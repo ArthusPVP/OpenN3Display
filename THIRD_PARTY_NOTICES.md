@@ -22,3 +22,13 @@ OpenN3Display's original source code (Python host GUI/CLI in `src/openn3display/
 | **PyUSB & `libusb-package` / `libusb-1.0.dll`** | BSD-3-Clause / LGPL-2.1 | https://github.com/pyusb/pyusb · https://libusb.info |
 
 For full research citations and prior-art attributions, see `docs/REFERENCES.md`.
+
+## N3 SDR sources
+
+The daemon and CVBS decoder in `device/analog-sdr/` use the GPL-3.0-or-later
+AnalG3N source baseline (`a6c8616`, upstream `sdr/`) with recovered N3
+adaptations and OpenN3Display changes. The accompanying headers retain their
+upstream notices. See `device/analog-sdr/sdr/LICENSE` for the GPL text and
+`device/analog-sdr/build_userspace.ps1` for the stripped userspace build.
+The portable archive includes these sources under `source/device/analog-sdr/`.
+The experimental fast-gain code is disabled in the bundled executables.

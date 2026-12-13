@@ -1,13 +1,8 @@
 /*
- * n3_analog_disp.c — Zero-/vendor-write direct /dev/dji_display (plane 4/5)
- * 1080p ARGB renderer + 5D Joystick/Button Controller for DJI Goggles N3 (e3t_zv300).
+ * n3_analog_disp.c ? zero-/vendor-write VIDEO0 NV12 renderer + 5D controls.
+ * Scale native ARGB SHM3 directly into 1080p ION, including OSD and menu.
  *
- * Reads lock-free double-buffered 640x360 ARGB32 SHM (/data/local/tmp/odji/sdr-shm.bin,
- * magic "2MHS", SYS_futex wakeup), 3x-upscales via L1-cached row buffer (59+ FPS, zero
- * uncached ION reads) into 1920x1080 ION DMA-BUF, draws crisp Band/Ch/RSSI/FPS OSD,
- * and polls /dev/input/event0..3 for untethered field channel/band/exit control.
- *
- * MIT License — OpenN3Display Contributors.
+ * MIT License â€” OpenN3Display Contributors.
  */
 #define _GNU_SOURCE
 #include <arm_neon.h>
@@ -17,6 +12,7 @@
 #include <linux/futex.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -31,7 +27,7 @@
 
 #define DISP_W            1920
 #define DISP_H            1080
-#define DISP_STRIDE       (DISP_W * 4)  /* 7680 bytes (256-byte aligned!) */
+#define DISP_STRIDE       ((DISP_W + 255) & ~255)
 #define CANVAS_W          640u
 #define CANVAS_H          360u
 #define SDR_SHM3_MAGIC    0x53484d33u   /* "3MHS" (AnalG3N v10 SHM v3) */
@@ -41,10 +37,10 @@
 #define SHM3_OVL_W        640u
 #define SHM3_OVL_H        16u
 #define SHM3_FMT_UI       8u
-#define PLANE_GFX0        5
-#define ACQUIRE_MODE_DISP 1
-#define DUSS_FMT_ARGB8888 20015u
-#define FRM_DESC_SZ       0xc0u
+#define PLANE_VIDEO0      4
+#define ACQUIRE_MODE_DISP 6
+#define DUSS_FMT_NV12     2u
+#define FRM_DESC_SZ       0x330u
 
 #define DEFAULT_SHM_PATH  "/data/local/tmp/odji/sdr-shm.bin"
 #define DEFAULT_CMD_PATH  "/data/local/tmp/odji/analog.cmd"
@@ -117,13 +113,12 @@ typedef struct {
     uint8_t  pre_blend;
     uint8_t  pad0;
     uint32_t glb_alpha_val;
-    uint32_t alg;
-    uint32_t order;
+    uint8_t alg, order, pad1[2];
     uint32_t pos;
     int32_t  hoffset;
     int32_t  voffset;
-    uint32_t pad[4];
 } duss_disp_blend_t;
+_Static_assert(sizeof(duss_disp_blend_t) == 0x18, "VIDEO0 blend ABI");
 
 typedef int (*fn_hal_init_t)(duss_hal_dev_desc_t *);
 typedef int (*fn_dev_open_t)(const char *, void *, void **);
@@ -271,7 +266,7 @@ static const char *k_std_names[3] = { "AUTO", "NTSC", "PAL" };
 static const char *k_ant_names[4] = { "AUTO", "ANT2", "ANT3", "DUAL" };
 static const char *k_ant_cmds[4]  = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n", "set-antenna dual\n" };
 
-/* Centered DJI-styled Analog Quick Menu (11 rows — works with 5D Center + Back GPIO keys!) */
+/* Centered DJI-styled Analog Quick Menu (11 rows â€” works with 5D Center + Back GPIO keys!) */
 #define MENU_ROWS 11
 static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_idx,
                             int std_mode, int fast_bw, int ant_mode, int vsign_pos,
@@ -291,7 +286,7 @@ static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_i
     snprintf(lines[2],  sizeof lines[2],  "STANDARD    < %s >", k_std_names[std_mode]);
     snprintf(lines[3],  sizeof lines[3],  "VIDEO MODE  < %s >", fast_bw ? "FAST B/W (7.68M)" : "QUALITY COLOR");
     snprintf(lines[4],  sizeof lines[4],  "ANTENNA     < %s >", k_ant_names[ant_mode]);
-    snprintf(lines[5],  sizeof lines[5],  "NTSC V-SIGN < %s >", vsign_pos ? "+1" : "-1 (SMPTE)");
+    snprintf(lines[5],  sizeof lines[5],  "NTSC V-SIGN < %s >", vsign_pos ? "+1 (SMPTE)" : "-1");
     snprintf(lines[6],  sizeof lines[6],  "ASPECT      < %s >", aspect_16_9 ? "16:9 FULL" : "4:3 FPV");
     snprintf(lines[7],  sizeof lines[7],  "AUTO SCAN   [PRESS OK]");
     snprintf(lines[8],  sizeof lines[8],  "OSD BANNER  < %s >", show_osd ? "ON" : "OFF");
@@ -312,15 +307,15 @@ static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_i
 }
 
 /* Downsample/resample arbitrary native SHM3 frame (640 x src_h, e.g. 480 NTSC / 576 PAL / 240 FIELD / 360 UI)
- * into our 640x360 cached work canvas + blend top 640x16 overlay, so upscale_3x always runs at 59+ FPS! */
+ * into our 640x360 cached work canvas + blend top 640x16 overlay, for the menu, UI and pillarboxed paths. */
 static void resample_shm3_to_640x360(const uint32_t *src, uint32_t src_w, uint32_t src_h, uint32_t stride,
                                      const uint32_t *ovl, int aspect_16_9, uint32_t is_ui, uint32_t *dst)
 {
     if (src_w == 0 || src_h == 0) return;
     if (stride < src_w) stride = src_w;
-    if (is_ui || (src_w == CANVAS_W && src_h == CANVAS_H && stride == CANVAS_W)) {
+    if (src_w == CANVAS_W && src_h == CANVAS_H && stride == CANVAS_W) {
         memcpy(dst, src, CANVAS_W * CANVAS_H * 4);
-    } else if (aspect_16_9) {
+    } else if (is_ui || aspect_16_9) {
         for (uint32_t y = 0; y < CANVAS_H; y++) {
             uint32_t sy = (y * src_h) / CANVAS_H;
             const uint32_t *srow = src + sy * stride;
@@ -359,97 +354,190 @@ static void resample_shm3_to_640x360(const uint32_t *src, uint32_t src_w, uint32
     }
 }
 
-/* NEON 3x horizontal expansion: 640 ARGB32 pixels -> 1920 opaque ARGB32 pixels in L1 row_buf.
- * vst3q_u32 interleaves {v, v, v} to emit 12 output pixels (48 B) per single NEON store! */
-static inline void expand_640_to_1920_neon(const uint32_t *srow, uint32_t *row_buf)
+/* BT.601 studio range. SHM3 ARGB words are B,G,R,A in memory.
+ * Negative chroma wraps in unsigned lanes until the bias is added. */
+static inline uint8x16_t matrix_row(uint8x16_t a, uint8x16_t b, uint8x16_t c,
+                                    int ca, int cb, int cc, unsigned offset)
 {
-    const uint32x4_t alpha = vdupq_n_u32(0xFF000000u);
-    for (uint32_t x = 0; x < CANVAS_W; x += 4) {
-        uint32x4_t v = vorrq_u32(vld1q_u32(srow + x), alpha);
-        uint32x4x3_t tri = { { v, v, v } };
-        vst3q_u32(row_buf + x * 3, tri);
+    uint8x16_t wa = vdupq_n_u8(ca), wb = vdupq_n_u8(__builtin_abs(cb)), wc = vdupq_n_u8(__builtin_abs(cc));
+    uint16x8_t lo = vmull_u8(vget_low_u8(a), vget_low_u8(wa));
+    uint16x8_t hi = vmull_high_u8(a, wa);
+    if (cb < 0) {
+        lo = vmlsl_u8(lo, vget_low_u8(b), vget_low_u8(wb));
+        hi = vmlsl_high_u8(hi, b, wb);
+        lo = vmlsl_u8(lo, vget_low_u8(c), vget_low_u8(wc));
+        hi = vmlsl_high_u8(hi, c, wc);
+    } else {
+        lo = vmlal_u8(lo, vget_low_u8(b), vget_low_u8(wb));
+        hi = vmlal_high_u8(hi, b, wb);
+        lo = vmlal_u8(lo, vget_low_u8(c), vget_low_u8(wc));
+        hi = vmlal_high_u8(hi, c, wc);
+    }
+    return vaddq_u8(vrshrn_high_n_u16(vrshrn_n_u16(lo, 8), hi, 8), vdupq_n_u8(offset));
+}
+
+typedef struct {
+    uint8_t y[DISP_W], uv[DISP_W];
+} nv_row;
+
+/* Two source pixels expand to six Y samples and three UV pairs.
+ * Average across the middle pair, then vertically between display rows. */
+static void expand_nv12(const uint32_t *src, nv_row *out)
+{
+    for (unsigned x = 0; x < CANVAS_W; x += 16) {
+        uint8x16x4_t p = vld4q_u8((const uint8_t *)(src + x));
+        uint8x16_t b = p.val[0], g = p.val[1], r = p.val[2];
+        uint8x16_t luma = matrix_row(r,g,b, 66,129,25,16);
+        uint8x16_t u = matrix_row(b,r,g, 112,-38,-74,128);
+        uint8x16_t v = matrix_row(r,g,b, 112,-94,-18,128);
+        vst3q_u8(out->y + 3*x, ((uint8x16x3_t){{luma, luma, luma}}));
+        uint8x16_t left = vzip1q_u8(vuzp1q_u8(u,u), vuzp1q_u8(v,v));
+        uint8x16_t right = vzip1q_u8(vuzp2q_u8(u,u), vuzp2q_u8(v,v));
+        uint8x16_t mid = vrhaddq_u8(left, right);
+        vst3q_u16((uint16_t *)(out->uv + 3*x), ((uint16x8x3_t){{
+            vreinterpretq_u16_u8(left), vreinterpretq_u16_u8(mid), vreinterpretq_u16_u8(right)}}));
     }
 }
 
-/* Fast NEON 3x nearest upscale: 640x360 ARGB32 -> 1920x1080 ARGB32 (opaque alpha).
- * Uses a 7.5 KiB L1-cached row buffer so we NEVER read back from uncached ION memory! */
-static void upscale_3x(const uint32_t *src, uint32_t *dst)
+static void render_rows(const uint32_t *src, unsigned height, unsigned stride,
+                        const uint32_t *overlay, const char *osd, uint8_t *dst, unsigned first, unsigned end)
 {
-    uint32_t row_buf[DISP_W] __attribute__((aligned(64)));
-    for (uint32_t y = 0; y < CANVAS_H; y++) {
-        expand_640_to_1920_neon(src + y * CANVAS_W, row_buf);
-        uint32_t *d0 = dst + (y * 3 + 0) * DISP_W;
-        memcpy(d0,               row_buf, DISP_STRIDE);
-        memcpy(d0 + DISP_W,      row_buf, DISP_STRIDE);
-        memcpy(d0 + DISP_W * 2,  row_buf, DISP_STRIDE);
+    nv_row rows[2] __attribute__((aligned(64)));
+    uint32_t tmp[CANVAS_W];
+    uint32_t pill[CANVAS_W * 15];
+    unsigned bw = 0;
+    if (osd && *osd) {
+        bw = 16 + 6 * strlen(osd);
+        if (bw > CANVAS_W - 14) bw = CANVAS_W - 14;
+        draw_box(pill, 10, 0, bw, 15, 0xff0d1117u, 0xff262c36u);
+        draw_text(pill, 18, 4, osd, 0xfff0f6fcu);
+    }
+    uint8_t *uv = dst + DISP_STRIDE * (DISP_H + first / 2);
+    unsigned last = UINT32_MAX, last_layer = UINT32_MAX, idx = 0;
+    for (unsigned y = first; y < end; ++y) {
+        unsigned sy = y * height / DISP_H, cy = y / 3;
+        int top = overlay && cy < SHM3_OVL_H;
+        int bottom = bw && cy >= CANVAS_H - 23 && cy < CANVAS_H - 8;
+        unsigned layer = top || bottom ? cy : CANVAS_H;
+        int changed = sy != last || layer != last_layer;
+        if (changed) {
+            idx ^= 1;
+            const uint32_t *row = src + sy * stride;
+            if (top || bottom) {
+                memcpy(tmp, row, sizeof tmp);
+                if (top) {
+                    const uint32_t *o = overlay + cy * CANVAS_W;
+                    for (unsigned x = 0; x < CANVAS_W; x++) if (o[x] >> 24) tmp[x] = o[x];
+                } else {
+                    memcpy(tmp + 10, pill + (cy - (CANVAS_H - 23)) * CANVAS_W + 10, bw * 4);
+                }
+                row = tmp;
+            }
+            expand_nv12(row, &rows[idx]);
+            last = sy;
+            last_layer = layer;
+        }
+        memcpy(dst + y * DISP_STRIDE, rows[idx].y, DISP_W);
+        if (y & 1) {
+            if (changed) {
+                #pragma clang loop unroll_count(4)
+                for (unsigned x = 0; x < DISP_W; x += 16)
+                    vst1q_u8(uv+x, vrhaddq_u8(vld1q_u8(rows[0].uv+x), vld1q_u8(rows[1].uv+x)));
+            } else memcpy(uv, rows[idx].uv, DISP_W);
+            uv += DISP_STRIDE;
+        }
     }
 }
 
-/* Zero-copy 1-pass NEON scaler: scales native SHM3 (640 x src_h, e.g. 240/480/576) directly
- * into 1920x1080 ION DMA-BUF without touching work_canvas! Eliminates 1.8 MB/frame of RAM traffic.
- * Bottom-left OSD pill (last 24 canvas rows) is composited only into those 24 rows in L1 cache. */
-static void upscale_shm3_direct_1pass_neon(const uint32_t *src, uint32_t src_h, uint32_t stride,
-                                           const uint32_t *ovl, const char *osd_text, uint32_t *dst)
+/* Dispatch half the rows to a persistent helper below the decoder's RT
+ * priority. Each half starts on a UV boundary and writes disjoint bytes. */
+static struct {
+    const uint32_t *src;
+    unsigned height, stride;
+    const char *osd;
+    uint8_t *dst;
+    int busy;
+} job;
+static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t job_changed = PTHREAD_COND_INITIALIZER;
+static int parallel;
+
+static void *render_lower(void *unused)
 {
-    uint32_t row_buf[DISP_W] __attribute__((aligned(64)));
-    uint32_t tmp_row[CANVAS_W] __attribute__((aligned(64)));
-    uint32_t osd_strip[CANVAS_W * 24] __attribute__((aligned(64)));
-    const uint32_t osd_y0 = CANVAS_H - 24u;
-    int has_osd = (osd_text != NULL && osd_text[0] != '\0');
-    if (stride < CANVAS_W) stride = CANVAS_W;
-
-    if (has_osd) {
-        for (uint32_t ly = 0; ly < 24u; ly++) {
-            uint32_t sy = ((osd_y0 + ly) * src_h) / CANVAS_H;
-            memcpy(osd_strip + ly * CANVAS_W, src + sy * stride, CANVAS_W * 4);
-        }
-        /* Draw bottom-left OSD pill inside the 24-row strip (y offset = 24 - bh - 8 = 1) */
-        int len = (int)strlen(osd_text);
-        int bw = len * 6 + 16;
-        if (10 + bw >= (int)CANVAS_W) bw = (int)CANVAS_W - 14;
-        for (int yy = 1; yy < 16; yy++) {
-            uint32_t *r = osd_strip + (uint32_t)yy * CANVAS_W;
-            for (int xx = 10; xx < 10 + bw; xx++) {
-                r[xx] = (yy == 1 || yy == 15 || xx == 10 || xx == 10 + bw - 1) ? 0xFF262C36u : 0xFF0D1117u;
-            }
-        }
-        /* Render 5x7 text directly into osd_strip at (18, 5) */
-        int tx = 18;
-        for (const char *p = osd_text; *p && tx + 6 < (int)CANVAS_W; p++, tx += 6) {
-            uint8_t g[7];
-            glyph_5x7(*p, g);
-            for (int gy = 0; gy < 7; gy++) {
-                uint32_t *r = osd_strip + (uint32_t)(5 + gy) * CANVAS_W;
-                for (int gx = 0; gx < 5; gx++) {
-                    if (g[gy] & (1u << (4 - gx))) r[tx + gx] = 0xFFF0F6FCu;
-                }
-            }
-        }
+    (void)unused;
+    cpu_set_t cores;
+    CPU_ZERO(&cores);
+    CPU_SET(1, &cores);
+    CPU_SET(2, &cores);
+    if (sched_setaffinity(0, sizeof cores, &cores))
+        fprintf(stderr, "NV12 helper using inherited CPU affinity\n");
+    pthread_mutex_lock(&job_lock);
+    for (;;) {
+        while (!job.busy) pthread_cond_wait(&job_changed, &job_lock);
+        pthread_mutex_unlock(&job_lock);
+        render_rows(job.src, job.height, job.stride, NULL, job.osd, job.dst, DISP_H/2, DISP_H);
+        pthread_mutex_lock(&job_lock);
+        job.busy = 0;
+        pthread_cond_signal(&job_changed);
     }
+}
 
-    for (uint32_t y = 0; y < CANVAS_H; y++) {
-        const uint32_t *srow;
-        if (has_osd && y >= osd_y0) {
-            srow = osd_strip + (y - osd_y0) * CANVAS_W;
-        } else {
-            uint32_t sy = (y * src_h) / CANVAS_H;
-            srow = src + sy * stride;
-            if (ovl && y < SHM3_OVL_H) {
-                memcpy(tmp_row, srow, CANVAS_W * 4);
-                const uint32_t *orow = ovl + y * SHM3_OVL_W;
-                for (uint32_t x = 0; x < SHM3_OVL_W; x++) {
-                    uint32_t p = orow[x];
-                    if (p >> 24) tmp_row[x] = p;
-                }
-                srow = tmp_row;
-            }
-        }
-        expand_640_to_1920_neon(srow, row_buf);
-        uint32_t *d0 = dst + (y * 3 + 0) * DISP_W;
-        memcpy(d0,               row_buf, DISP_STRIDE);
-        memcpy(d0 + DISP_W,      row_buf, DISP_STRIDE);
-        memcpy(d0 + DISP_W * 2,  row_buf, DISP_STRIDE);
+static void render_nv12(const uint32_t *src, unsigned height, unsigned stride,
+                        const uint32_t *overlay, const char *osd, uint8_t *dst)
+{
+    if (!parallel) {
+        render_rows(src, height, stride, overlay, osd, dst, 0, DISP_H);
+        return;
     }
+    pthread_mutex_lock(&job_lock);
+    job.src = src;
+    job.height = height;
+    job.stride = stride;
+    job.osd = osd;
+    job.dst = dst;
+    job.busy = 1;
+    pthread_cond_signal(&job_changed);
+    pthread_mutex_unlock(&job_lock);
+    render_rows(src, height, stride, overlay, NULL, dst, 0, DISP_H/2);
+    pthread_mutex_lock(&job_lock);
+    while (job.busy) pthread_cond_wait(&job_changed, &job_lock);
+    pthread_mutex_unlock(&job_lock);
+}
+
+#define NBUFS 4
+static void *desc[NBUFS];
+static uint32_t submitted[NBUFS], recycled;
+
+/* VIDEO0 may discard queued frames. A returned descriptor also retires
+ * earlier submissions. Never overwrite an ION surface still in scanout. */
+static int recycle_frame(void *inst, int8_t plane, void *fb, void *user)
+{
+    (void)inst; (void)plane; (void)user;
+    for (int i = 0; i < NBUFS; ++i) {
+        if (fb != desc[i]) continue;
+        uint32_t seq = __atomic_load_n(&submitted[i], __ATOMIC_ACQUIRE);
+        uint32_t old = __atomic_load_n(&recycled, __ATOMIC_RELAXED);
+        while ((int32_t)(seq - old) > 0 &&
+               !__atomic_compare_exchange_n(&recycled, &old, seq, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+        break;
+    }
+    return 0;
+}
+
+static int next_surface(uint32_t frames)
+{
+    int slot = frames % NBUFS;
+    uint32_t seq = __atomic_load_n(&submitted[slot], __ATOMIC_RELAXED);
+    for (int i = 0; i < 250 && !g_stop; ++i) {
+        if ((int32_t)(seq - __atomic_load_n(&recycled, __ATOMIC_ACQUIRE)) <= 0) {
+            __atomic_store_n(&submitted[slot], frames+1, __ATOMIC_RELEASE);
+            return slot;
+        }
+        usleep(1000);
+    }
+    if (g_stop) _exit(0);
+    fprintf(stderr, "VIDEO0 frame recycle timeout at frame %u\n", frames);
+    _exit(1);
 }
 
 /* Draw SMPTE color bars + animated moving bar for --synth-test */
@@ -485,7 +573,7 @@ typedef struct {
     int std_mode;     /* 0=AUTO, 1=NTSC, 2=PAL */
     int fast_bw;      /* 0=QUALITY COLOR, 1=FAST B/W */
     int ant_mode;     /* 0=AUTO, 1=ANT2, 2=ANT3, 3=DUAL */
-    int vsign_pos;    /* 0=-1 (OpenGoggles SMPTE), 1=+1 */
+    int vsign_pos;    /* 1=+1 (SMPTE 170M default), 0=-1 */
     int aspect_16_9;  /* 0=4:3, 1=16:9 */
     int menu_open;
     int menu_cursor;
@@ -522,8 +610,8 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->ch_idx = ch_idx;
     ic->std_mode = 0;     /* AUTO */
     ic->fast_bw = 0;      /* QUALITY COLOR */
-    ic->ant_mode = 0;     /* AUTO */
-    ic->vsign_pos = 0;    /* -1 (SMPTE) */
+    ic->ant_mode = 0;     /* Ignore legacy ant= entries. Manual selection lasts one session. */
+    ic->vsign_pos = 1;    /* +1 (SMPTE 170M) */
     ic->aspect_16_9 = 1;  /* 16:9 FULL */
     ic->menu_open = 0;
     ic->menu_cursor = 0;
@@ -544,9 +632,9 @@ static void save_analog_conf(const input_ctl_t *ic)
     FILE *fp = fopen(tmp, "w");
     if (!fp) return;
     fprintf(fp,
-            "band=%c\nch=%d\nstd=%d\nfast_bw=%d\nant=%d\nvsign=%d\naspect169=%d\nosd=%d\n",
+            "band=%c\nch=%d\nstd=%d\nfast_bw=%d\nvsign=%d\naspect169=%d\nosd=%d\n",
             k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
-            ic->fast_bw, ic->ant_mode, ic->vsign_pos, ic->aspect_16_9, ic->show_osd);
+            ic->fast_bw, ic->vsign_pos, ic->aspect_16_9, ic->show_osd);
     fclose(fp);
     (void)rename(tmp, ANALOG_CONF_PATH);
 }
@@ -574,9 +662,6 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             if (x >= 0 && x <= 2) ic->std_mode = x;
         } else if (strcmp(k, "fast_bw") == 0) {
             ic->fast_bw = atoi(v) ? 1 : 0;
-        } else if (strcmp(k, "ant") == 0) {
-            int x = atoi(v);
-            if (x >= 0 && x <= 3) ic->ant_mode = x;
         } else if (strcmp(k, "vsign") == 0) {
             ic->vsign_pos = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "aspect169") == 0) {
@@ -789,22 +874,22 @@ int main(int argc, char **argv)
     devs[2] = (duss_hal_dev_desc_t){ NULL, NULL, NULL, NULL };
 
     int rc = hal_init(devs);
-    if (rc != 0) { fprintf(stderr, "hal_init ret=%d\n", rc); return 1; }
+    if (rc != 0) { fprintf(stderr, "hal_init ret=%d\n", rc); _exit(1); }
 
     uint32_t zero = 0;
     void *ion = NULL, *disp_dev = NULL, *disp_inst = NULL;
     if (dev_open("/dev/ion0", &zero, &ion) != 0 || dev_start(ion, &zero) != 0) {
         fprintf(stderr, "ion open/start failed\n");
-        return 1;
+        _exit(1);
     }
     if (dev_open("/dev/dji_display", &zero, &disp_dev) != 0 || disp_open(disp_dev, &disp_inst, 0) != 0) {
         fprintf(stderr, "disp open failed\n");
-        return 1;
+        _exit(1);
     }
 
-    int8_t plane = PLANE_GFX0;
+    int8_t plane = PLANE_VIDEO0;
     rc = disp_acquire(disp_inst, ACQUIRE_MODE_DISP, &plane);
-    if (rc != 0) { fprintf(stderr, "disp_acquire plane 5 ret=%d\n", rc); return 1; }
+    if (rc != 0 || plane != PLANE_VIDEO0) { fprintf(stderr, "VIDEO0 acquire plane=%d ret=%d\n", plane, rc); _exit(1); }
 
     duss_disp_blend_t bl;
     memset(&bl, 0, sizeof bl);
@@ -813,34 +898,42 @@ int main(int argc, char **argv)
     bl.glb_alpha_val = 255;
     bl.order = 0;
     rc = disp_blend(disp_inst, plane, &bl);
-    if (rc != 0) { fprintf(stderr, "disp_blend ret=%d\n", rc); return 1; }
+    if (rc != 0) { fprintf(stderr, "disp_blend ret=%d\n", rc); _exit(1); }
 
-    void *ion_mem[2] = {0};
-    void *ion_va[2]  = {0};
-    void *desc[2]    = {0};
-    size_t buf_bytes = (size_t)DISP_STRIDE * DISP_H + 4096u;
-    for (int i = 0; i < 2; i++) {
+    int (*reg_cb)(void *, int8_t, void *, void *) =
+        must_sym(h_hal, "duss_hal_display_register_frame_cycle_callback");
+    if (!reg_cb || reg_cb(disp_inst, plane, (void *)recycle_frame, NULL)) {
+        fprintf(stderr, "VIDEO0 recycle callback registration failed\n");
+        _exit(1);
+    }
+    void *ion_mem[NBUFS] = {0}, *ion_va[NBUFS] = {0};
+    const size_t buf_bytes = DISP_STRIDE * ((DISP_H + 15) & ~15) * 3 / 2 + 4096u;
+    for (int i = 0; i < NBUFS; i++) {
         if (mem_alloc(ion, &ion_mem[i], buf_bytes, 0x80, 0, 0) != 0 ||
             mem_map(ion_mem[i], &ion_va[i]) != 0) {
-            fprintf(stderr, "ION alloc/map [%d] failed\n", i);
-            return 1;
+            fprintf(stderr, "VIDEO0 NV12 ION alloc/map [%d] failed\n", i);
+            _exit(1);
         }
         desc[i] = calloc(1, FRM_DESC_SZ);
         if (!desc[i]) {
             fprintf(stderr, "calloc(FRM_DESC_SZ) [%d] failed\n", i);
-            return 1;
+            _exit(1);
         }
         PUT_PTR(desc[i], 0x20, ion_mem[i]);
-        PUT_U32(desc[i], 0x28, DUSS_FMT_ARGB8888);
+        PUT_U32(desc[i], 0x28, DUSS_FMT_NV12);
         PUT_U32(desc[i], 0x38, DISP_W);
         PUT_U32(desc[i], 0x3c, DISP_H);
         PUT_U32(desc[i], 0x40, DISP_STRIDE);
         PUT_U32(desc[i], 0x4c, DISP_H);
         PUT_U32(desc[i], 0x50, (uint32_t)(DISP_STRIDE * DISP_H));
-        PUT_U32(desc[i], 0xb0, 1);
+        PUT_U32(desc[i], 0x5c, DISP_STRIDE);
+        PUT_U32(desc[i], 0x60, DISP_STRIDE * DISP_H);
+        PUT_U32(desc[i], 0x68, DISP_H / 2);
+        PUT_U32(desc[i], 0x6c, DISP_STRIDE * DISP_H / 2);
+        PUT_U32(desc[i], 0xb0, 2);
     }
 
-    fprintf(stderr, "n3_analog_disp: plane=%d 1920x1080 ARGB ready (mode=%s)\n",
+    fprintf(stderr, "n3_analog_disp: plane=%d 1920x1080 NV12 ready (mode=%s)\n",
             plane, synth_test ? "synth-test" : shm_path);
 
     input_ctl_t ic;
@@ -852,13 +945,16 @@ int main(int argc, char **argv)
     uint32_t *work_canvas = malloc(CANVAS_W * CANVAS_H * 4);
     if (!work_canvas) {
         fprintf(stderr, "malloc(work_canvas) failed\n");
-        return 1;
+        _exit(1);
     }
+    pthread_t helper;
+    parallel = pthread_create(&helper, NULL, render_lower, NULL) == 0;
+    if (!parallel) fprintf(stderr, "NV12 using single-thread fallback\n");
     uint64_t t_start = now_us();
     uint64_t t_report = t_start;
     uint32_t frames = 0;
     double cur_fps = 0.0;
-    int slot = 0;
+    uint64_t blit_us = 0;
 
     if (synth_test) {
         while (!g_stop) {
@@ -869,9 +965,12 @@ int main(int argc, char **argv)
                 snprintf(osd, sizeof osd, "N3 ANALOG SYNTH TEST | %.1f FPS | HOLD BACK TO EXIT", cur_fps);
                 draw_osd_banner(work_canvas, osd);
             }
-            upscale_3x(work_canvas, (uint32_t *)ion_va[slot]);
-            disp_push(disp_inst, plane, desc[slot]);
-            slot ^= 1;
+            int slot = next_surface(frames);
+            render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, NULL, ion_va[slot]);
+            if (disp_push(disp_inst, plane, desc[slot])) {
+                fprintf(stderr, "VIDEO0 synth push failed\n");
+                _exit(1);
+            }
             frames++;
             uint64_t now = now_us();
             if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) break;
@@ -950,10 +1049,10 @@ int main(int argc, char **argv)
                      ic.fast_bw ? "BW" : "CLR", k_ant_names[ic.ant_mode]);
         }
 
+        int slot = next_surface(frames);
+        uint64_t start_blit = now_us();
         if (!ic.menu_open && !(sfmt & SHM3_FMT_UI) && sw == CANVAS_W && ic.aspect_16_9) {
-            /* Fast 1-pass NEON path: SHM3 -> ION directly (zero work_canvas round-trip!) */
-            upscale_shm3_direct_1pass_neon(shm->pixels[sidx], sh, sstride, shm->ovl,
-                                           ic.show_osd ? osd : NULL, (uint32_t *)ion_va[slot]);
+            render_nv12(shm->pixels[sidx], sh, sstride, shm->ovl, osd, ion_va[slot]);
         } else {
             resample_shm3_to_640x360(shm->pixels[sidx], sw, sh, sstride, shm->ovl,
                                      ic.aspect_16_9, (sfmt & SHM3_FMT_UI), work_canvas);
@@ -965,19 +1064,25 @@ int main(int argc, char **argv)
                                 ic.std_mode, ic.fast_bw, ic.ant_mode, ic.vsign_pos,
                                 ic.aspect_16_9, ic.show_osd);
             }
-            upscale_3x(work_canvas, (uint32_t *)ion_va[slot]);
+            render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, NULL, ion_va[slot]);
         }
-        disp_push(disp_inst, plane, desc[slot]);
-        slot ^= 1;
+        blit_us += now_us() - start_blit;
+        rc = disp_push(disp_inst, plane, desc[slot]);
+        if (rc) {
+            fprintf(stderr, "VIDEO0 NV12 push failed ret=%d\n", rc);
+            _exit(1);
+        }
         frames++;
 
         uint64_t now = now_us();
         if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) break;
         if (now - t_report >= 2000000ULL) {
             cur_fps = (double)(frames - last_report_frames) * 1e6 / (double)(now - t_report);
+            unsigned avg_blit = (unsigned)(blit_us / (frames - last_report_frames));
+            blit_us = 0;
             last_report_frames = frames;
-            fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u\n",
-                    frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode);
+            fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u\n",
+                    frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit);
             t_report = now;
         }
     }

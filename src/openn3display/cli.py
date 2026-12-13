@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("probe-gpu", help="Auto-detect available hardware H.264 encoders (DXGI-NVENC, NVENC, QSV, AMF)")
     sub.add_parser("enable-adb", help="Enable session-only root ADB on freshly booted N3 (01.00.0900)")
     sub.add_parser("install-persist", help="Install self-rearming /cache/upgrade_test persistent root ADB + /data/dji/on_boot.sh hook (zero /vendor writes)")
-    sub.add_parser("uninstall-persist", help="Remove /cache/upgrade_test persistence so goggles boot 100% stock")
+    sub.add_parser("uninstall-persist", help="Remove /cache/upgrade_test persistence so goggles boot 100%% stock")
     sub.add_parser("persist-status", help="Check whether /cache/upgrade_test persistent root is armed")
     sub.add_parser("restore", help="Restore stock goggle UI (setprop dji.glasses_service 1)")
 
@@ -52,7 +52,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("analog-install", help="Install zero-/vendor-write 5.8 GHz Sparrow2 Analog bundle to /data/dji/analog")
     sub.add_parser("analog-uninstall", help="Remove /data/dji/analog and restore stock Digital O4")
     sub.add_parser("analog-install-menu", help="Install native DJI Settings > Analog menu (/vendor/mod_n3_menu.so + supervisor)")
-    sub.add_parser("analog-remove-menu", help="Remove /vendor/mod_n3_menu.so and restore 100% stock DJI UI")
+    sub.add_parser("analog-remove-menu", help="Remove /vendor/mod_n3_menu.so and restore 100%% stock DJI UI")
+    sub.add_parser("analog-uninstall-all", help="Auto-detect and remove all OpenN3Display files so goggles boot 100%% stock")
     p_as = sub.add_parser("analog-start", help="Start live 5.8 GHz Sparrow2 Analog FPV on goggles")
     p_as.add_argument("--band", default="R")
     p_as.add_argument("--ch", type=int, default=5)
@@ -141,6 +142,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "analog-remove-menu":
         ok, msg = AnalogController(cfg, on_log=print).remove_native_menu()
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "analog-uninstall-all":
+        ok, msg = AnalogController(cfg, on_log=print).uninstall_everything()
         print(("OK: " if ok else "FAILED: ") + msg)
         return 0 if ok else 1
 

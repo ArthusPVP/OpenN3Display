@@ -3,8 +3,8 @@
 100% zero-/vendor-write architecture:
 - Stages verified prebuilt binaries into /data/dji/analog/ (survives reboots)
 - Runs volatile RAM-only Sparrow2 AP hook + 2-word N3 L1C2 Mute-Lock (s2_rf_switch.sh)
-- Decodes 44-46 FPS dual-antenna MRC + 4-strip TBC (s2_sdr_daemon)
-- Renders full-screen 1080p ARGB directly on /dev/dji_display (n3_analog_disp)
+- Decodes NTSC/PAL video in four strips per field (s2_sdr_daemon)
+- Renders full-screen 1080p NV12 directly on /dev/dji_display (n3_analog_disp)
   with 5D joystick channel/band tuning and Back-hold Digital O4 restore.
 """
 
@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+import subprocess
+import time
+import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -44,6 +47,7 @@ ANALOG_FILES = (
 
 DEVICE_ANALOG_HOME = "/data/dji/analog"
 DEVICE_LAUNCHER = f"{DEVICE_ANALOG_HOME}/n3_analog_launcher.sh"
+START_LOG = "/data/local/tmp/odji/analog_start.log"
 DEVICE_MENU_SUPERVISOR = f"{DEVICE_ANALOG_HOME}/n3_menu_supervisor.sh"
 DEVICE_MENU_SO = "/vendor/mod_n3_menu.so"
 
@@ -90,7 +94,13 @@ class AnalogController:
     def _has_adb(self) -> bool:
         try:
             r = self.dev.adb("get-state", timeout=4.0)
-            return r.returncode == 0 and "device" in r.stdout
+            if r.returncode == 0 and "device" in r.stdout:
+                return True
+            from . import device as _devmod
+
+            if (time.monotonic() - _devmod._LAST_ADB_RESTART_AT) < 5.0:
+                return self.dev.wait_for_adb_ready(timeout=3.0)
+            return False
         except Exception:
             return False
 
@@ -153,9 +163,9 @@ class AnalogController:
         import time
 
         self.dev.shell(
-            "pkill -f n3_menu_supervisor.sh 2>/dev/null; "
+            "pkill -f '[n]3_menu_supervisor.sh' 2>/dev/null; "
             "rm -f /data/local/tmp/odji/menu_supervisor.pid /data/local/tmp/odji/menu_helper.pid "
-            "/data/local/tmp/odji/glasses_stop /data/local/tmp/odji/glasses_start"
+            "/data/local/tmp/odji/glasses_stop /data/local/tmp/odji/glasses_start; true"
         )
         self.dev.shell("setprop dji.glasses_service 0")
         for _ in range(25):
@@ -234,14 +244,29 @@ class AnalogController:
             return False, f"Failed to stage mod_n3_menu.so: {(r_push.stderr or r_push.stdout).strip()}"
         self.dev.shell("chmod 755 /data/dji/.n3_menu_stage")
 
-        # Two-phase commit pairs: (source_on_data, vendor_stage, vendor_final)
-        commit_items: list[tuple[str, str, str]] = [
-            ("/data/dji/.n3_menu_stage", "/vendor/.odji_stage_menu.so", DEVICE_MENU_SO),
-            *[
-                (f"{DEVICE_ANALOG_HOME}/{b}", f"/vendor/.odji_stage_{b}", f"/vendor/odji_{b}")
-                for b in helper_bins
-            ],
-        ]
+        commit_script = (
+            "#!/system/bin/sh\n"
+            "rollback() { rm -f /vendor/.odji_stage_* && sync; exit 1; }\n"
+            "cp /data/dji/.n3_menu_stage /vendor/.odji_stage_menu.so && chmod 755 /vendor/.odji_stage_menu.so || rollback\n"
+            f"for b in {' '.join(helper_bins)}; do\n"
+            f"  cp {DEVICE_ANALOG_HOME}/$b /vendor/.odji_stage_$b && chmod 755 /vendor/.odji_stage_$b || rollback\n"
+            "done\n"
+            "sync\n"
+            f"mv -f /vendor/.odji_stage_menu.so {DEVICE_MENU_SO} || rollback\n"
+            f"for b in {' '.join(helper_bins)}; do\n"
+            "  mv -f /vendor/.odji_stage_$b /vendor/odji_$b || rollback\n"
+            "done\n"
+            "sync\n"
+        )
+        r_sh = self.dev.shell(
+            f"cat > /data/dji/.n3_menu_commit.sh << 'EOF'\n{commit_script}EOF\n"
+            "chmod 755 /data/dji/.n3_menu_commit.sh"
+        )
+        if r_sh.returncode != 0:
+            self.dev.shell("rm -f /data/dji/.n3_menu_stage /data/dji/.n3_menu_commit.sh")
+            self.dev.restore_stock_ui()
+            return False, f"Failed staging commit script: {(r_sh.stderr or r_sh.stdout).strip()}"
+
         copy_err = ""
         try:
             rw = self.dev.shell("mount -o remount,rw /vendor")
@@ -249,29 +274,13 @@ class AnalogController:
                 self.dev.restore_stock_ui()
                 return False, f"Failed to remount /vendor rw: {(rw.stderr or rw.stdout).strip()}"
 
-            # Phase 1: Stage all 5 binaries into /vendor/.odji_stage_* without touching live paths
-            for src_p, stg_p, _dst_p in commit_items:
-                rc_s, err_s = self.dev.run_in_dji_services(
-                    f"cp {src_p} {stg_p} && chmod 755 {stg_p} && sync"
-                )
-                if rc_s != 0:
-                    copy_err = f"Failed staging {stg_p} (rc={rc_s}): {err_s}"
-                    break
-
-            # Phase 2: Commit all 5 atomically only if Phase 1 succeeded 100%
-            if not copy_err:
-                for _src_p, stg_p, dst_p in commit_items:
-                    rc_m, err_m = self.dev.run_in_dji_services(f"mv -f {stg_p} {dst_p} && sync")
-                    if rc_m != 0:
-                        copy_err = f"Failed committing {dst_p} (rc={rc_m}): {err_m}"
-                        break
-
-            # Rollback any leftover stage files on failure while /vendor is still rw
-            if copy_err:
-                self.dev.run_in_dji_services("rm -f /vendor/.odji_stage_* && sync")
+            # Single transactional two-phase commit inside dji_services (~12s instead of ~78s)
+            rc_c, err_c = self.dev.run_in_dji_services("/system/bin/sh /data/dji/.n3_menu_commit.sh")
+            if rc_c != 0:
+                copy_err = f"Transactional /vendor menu commit failed (rc={rc_c}): {err_c}"
         finally:
             self.dev.shell("mount -o remount,ro /vendor")
-            self.dev.shell("rm -f /data/dji/.n3_menu_stage")
+            self.dev.shell("rm -f /data/dji/.n3_menu_stage /data/dji/.n3_menu_commit.sh")
 
         if not self._vendor_is_ro():
             self.on_log("WARNING: /vendor did not immediately report ro; retrying remount,ro...")
@@ -319,12 +328,15 @@ class AnalogController:
         self._stop_glasses_clean()
         try:
             self.dev.shell("mount -o remount,rw /vendor")
-            self.dev.run_in_dji_services(f"rm -f {DEVICE_MENU_SO} /vendor/odji_* && sync")
+            self.dev.run_in_dji_services(f"rm -f {DEVICE_MENU_SO} /vendor/odji_* /vendor/.odji_stage_* && sync")
         finally:
             self.dev.shell("mount -o remount,ro /vendor")
         if not self._vendor_is_ro():
             self.dev.shell("mount -o remount,ro /vendor")
-        still_there = self.dev.shell(f"[ -e {DEVICE_MENU_SO} ] && echo EXISTS || echo GONE").stdout.strip()
+        still_there = self.dev.shell(
+            f"([ -e {DEVICE_MENU_SO} ] || ls /vendor/odji_* /vendor/.odji_stage_* >/dev/null 2>&1) "
+            "&& echo EXISTS || echo GONE"
+        ).stdout.strip()
         ro_ok = self._vendor_is_ro()
         ok, msg = self.dev.restore_stock_ui()
         if "EXISTS" in still_there:
@@ -353,13 +365,168 @@ class AnalogController:
             return False, f"Failed removing Analog bundle: {(r.stderr or r.stdout).strip()}"
         return True, "Analog bundle removed cleanly. Goggles restored to stock Digital O4."
 
+    def uninstall_everything(self) -> tuple[bool, str]:
+        """Auto-detect and cleanly remove ALL OpenN3Display files from the goggles.
+
+        Automatically enables session-only ADB if needed, inspects /vendor, /data/dji,
+        /cache/upgrade_test, and /data/local/tmp, removes every installed component in
+        safe order, verifies stock UI, and instructs the user to disconnect & reboot.
+        """
+        if not self._has_adb():
+            self.on_log("ADB not active — enabling session-only ADB to inspect and clean goggles...")
+            adb_ok, adb_msg = self.dev.enable_adb_session()
+            if not adb_ok:
+                return False, f"Could not enable session ADB: {adb_msg}"
+
+        self.on_log("Scanning goggles for all installed OpenN3Display components...")
+        probe = self.dev.shell(
+            "(pgrep -f '[n]3_analog_disp|[s]2_sdr_daemon|[s]2_rf_switch' >/dev/null 2>&1 "
+            "|| /data/dji/analog/s2_usb3_ctl ping >/dev/null 2>&1 "
+            "|| /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1) && echo RUN=1 || echo RUN=0; "
+            "pgrep -f '[n]3_video0_rx' >/dev/null 2>&1 && echo V0=1 || echo V0=0; "
+            "pgrep -f '[n]3_menu_supervisor.sh' >/dev/null 2>&1 && echo SUP=1 || echo SUP=0; "
+            "[ -e /vendor/mod_n3_menu.so ] && echo MENU=1 || echo MENU=0; "
+            "ls /vendor/odji_* /vendor/.odji_stage_* >/dev/null 2>&1 && echo ODJI_V=1 || echo ODJI_V=0; "
+            "[ -e /vendor/mod_pc_display_exp.so ] && echo EXP=1 || echo EXP=0; "
+            "([ -d /data/dji/analog ] || [ -f /data/dji/on_boot.sh ] || [ -f /data/dji/.n3_menu_commit.sh ] "
+            "|| [ -f /data/dji/.n3_menu_stage ] || [ -f /data/dji/glasses_menu.log ]) && echo BUNDLE=1 || echo BUNDLE=0; "
+            "([ -d /data/local/tmp/odji ] || [ -e /data/local/tmp/die_probe ] || [ -e /data/local/tmp/s2_usb3_ctl ] "
+            "|| [ -e /data/local/tmp/run_pcd_exp.sh ] "
+            "|| ls /data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_* /data/local/tmp/pc-display* >/dev/null 2>&1) "
+            "&& echo SCRATCH=1 || echo SCRATCH=0",
+            timeout=12.0,
+        )
+        if probe.returncode != 0:
+            err_scan = (probe.stderr or probe.stdout or f"exit code {probe.returncode}").strip()
+            return False, f"Failed scanning goggles for installed components: {err_scan}"
+
+        out = probe.stdout or ""
+        has_run = "RUN=1" in out
+        has_v0 = "V0=1" in out
+        has_sup = "SUP=1" in out
+        has_menu = ("MENU=1" in out) or ("ODJI_V=1" in out)
+        has_exp = "EXP=1" in out
+        has_bundle = "BUNDLE=1" in out
+        has_scratch = "SCRATCH=1" in out
+        has_persist, _ = self.dev.check_persistent_root()
+
+        removed: list[str] = []
+        errors: list[str] = []
+
+        if has_run:
+            self.on_log("Active Analog session detected — stopping Analog & restoring Digital O4 before uninstall...")
+            ok_s, msg_s = self.stop_analog()
+            still_active = self.dev.shell(
+                "(pgrep -f '[n]3_analog_disp|[s]2_sdr_daemon' >/dev/null 2>&1 "
+                "|| /data/dji/analog/s2_usb3_ctl ping >/dev/null 2>&1 "
+                "|| /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1) && echo ACTIVE || echo STOPPED",
+                timeout=8.0,
+            )
+            if not ok_s or "ACTIVE" in (still_active.stdout or ""):
+                return (
+                    False,
+                    "Safety abort: could not cleanly stop active Analog session before removing files "
+                    f"({msg_s}). Please click 'Stop & Restore O4' first, confirm stock Digital O4 is back, and retry.",
+                )
+            removed.append("Active Analog session stopped & Digital O4 restored")
+
+        if has_v0:
+            self.on_log("Active PC VIDEO0 receiver detected — stopping before uninstall...")
+            self.dev.shell("pkill -f '[n]3_video0_rx' 2>/dev/null || true", timeout=8.0)
+            ok_v0, msg_v0 = self.dev.restore_stock_ui()
+            if not ok_v0:
+                return (
+                    False,
+                    "Safety abort: could not stop active PC VIDEO0 receiver before removing files "
+                    f"({msg_v0}). Click 'Restore Stock UI' first, then retry.",
+                )
+            removed.append("Active PC VIDEO0 receiver stopped")
+
+        if has_menu:
+            self.on_log("Removing native Settings > Analog menu (/vendor/mod_n3_menu.so + /vendor/odji_*)...")
+            ok_m, msg_m = self.remove_native_menu()
+            if ok_m:
+                removed.append("Native Settings > Analog menu (/vendor/mod_n3_menu.so & /vendor/odji_*)")
+            else:
+                errors.append(f"Remove Menu: {msg_m}")
+
+        if has_exp:
+            self.on_log("Removing legacy /vendor/mod_pc_display_exp.so...")
+            self._stop_glasses_clean()
+            rw_e = self.dev.shell("mount -o remount,rw /vendor")
+            if rw_e.returncode != 0:
+                errors.append(f"Remove legacy OMX mod: remount rw failed ({(rw_e.stderr or rw_e.stdout).strip()})")
+            else:
+                try:
+                    rc_e, err_e = self.dev.run_in_dji_services("rm -f /vendor/mod_pc_display_exp.so && sync")
+                finally:
+                    self.dev.shell("mount -o remount,ro /vendor")
+                still_exp = self.dev.shell("[ -e /vendor/mod_pc_display_exp.so ] && echo EXISTS || echo GONE").stdout
+                if rc_e == 0 and "EXISTS" not in still_exp and self._vendor_is_ro():
+                    removed.append("Legacy OMX mod (/vendor/mod_pc_display_exp.so)")
+                else:
+                    errors.append(f"Remove legacy OMX mod: rc={rc_e} {err_e}".strip())
+
+        # Uninstall Persistent Root BEFORE wiping /data/local/tmp/odji (uninstall_persistent_root uses pchk)
+        if has_persist:
+            self.on_log("Removing Persistent Root (/cache/upgrade_test/)...")
+            ok_p, msg_p = self.dev.uninstall_persistent_root()
+            if ok_p:
+                removed.append("Persistent Root (/cache/upgrade_test/)")
+            else:
+                errors.append(f"Remove Persistent Root: {msg_p}")
+
+        if has_bundle or has_scratch or has_persist or has_menu or has_exp or has_sup:
+            self.on_log("Removing /data/dji/analog/, /data/dji/on_boot.sh, and scratch files...")
+            r_rm = self.dev.shell(
+                "pkill -f '[n]3_menu_supervisor.sh' 2>/dev/null || true; "
+                "pkill -f '[n]3_video0_rx' 2>/dev/null || true; "
+                f"rm -rf {DEVICE_ANALOG_HOME} /data/dji/on_boot.sh /data/dji/glasses_menu.log "
+                "/data/dji/.n3_menu_stage /data/dji/.n3_menu_commit.sh "
+                "/data/local/tmp/odji /data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl "
+                "/data/local/tmp/run_pcd_exp.sh /data/local/tmp/pc-display* /data/local/tmp/ui.out "
+                "/data/local/tmp/v0.log /data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_*",
+                timeout=15.0,
+            )
+            if r_rm.returncode == 0:
+                if has_bundle:
+                    removed.append("Analog bundle & boot hook (/data/dji/analog, /data/dji/on_boot.sh)")
+                if has_scratch:
+                    removed.append("Temporary runtime files (/data/local/tmp/odji)")
+            else:
+                detail = (r_rm.stderr or r_rm.stdout or f"exit code {r_rm.returncode}").strip()
+                errors.append(f"Remove /data files: {detail}")
+
+        self.dev.restore_stock_ui()
+
+        if errors:
+            summary = "Partial uninstall — some items failed:\n• " + "\n• ".join(errors)
+            if removed:
+                summary += "\n\nRemoved:\n• " + "\n• ".join(removed)
+            return False, summary
+
+        if not removed:
+            return (
+                True,
+                "Your goggles are already 100% stock — no OpenN3Display files were found.\n\n"
+                "You can safely disconnect USB and reboot your goggles to clear the temporary ADB session.",
+            )
+
+        items_txt = "\n".join(f"• {x}" for x in removed)
+        self.on_log("Uninstall Everything complete — goggles restored to 100% stock.")
+        return (
+            True,
+            f"Successfully removed all OpenN3Display components:\n\n{items_txt}\n\n"
+            "Next step: Disconnect USB and reboot your goggles to complete restoration to 100% stock.",
+        )
+
     def is_installed(self) -> bool:
         if not self._has_adb():
             return False
         r = self.dev.shell(f"[ -x {DEVICE_LAUNCHER} ] && echo YES || echo NO", timeout=5.0)
         return "YES" in r.stdout
 
-    def query_analog_status(self) -> dict[str, object]:
+    def query_analog_status(self, *, persist_armed: bool | None = None) -> dict[str, object]:
         """Fast single-ADB query of Analog bundle, native menu, persist, Sparrow2 hook, and live renderer state."""
         res: dict[str, object] = {
             "adb_ok": False,
@@ -388,23 +555,34 @@ class AnalogController:
             timeout=6.0,
         )
         out = r.stdout or ""
-        persist_armed, _ = self.dev.check_persistent_root()
+        if persist_armed is None:
+            persist_armed, _ = self.dev.check_persistent_root()
         res["bundle_installed"] = "BUNDLE=1" in out
         res["menu_installed"] = "MENU=1" in out
         res["persist_armed"] = bool(persist_armed)
         res["on_boot_menu_ok"] = "BOOTMENU=1" in out
         res["menu_persistent"] = bool(res["menu_installed"] and res["persist_armed"] and res["on_boot_menu_ok"])
         res["analog_running"] = "DISP=1" in out
-        res["sparrow2_hook"] = "HOOK=1" in out
+        # The streaming daemon owns the bulk interface, so a separate
+        # ping may fail while the live session is healthy.
+        res["sparrow2_hook"] = "HOOK=1" in out or (
+            res["analog_running"] and "die=Sparrow2-Analog-RX" in out
+        )
         m_f = re.search(r"freq[=:]\s*(\d{4})", out)
         if m_f:
             res["freq_mhz"] = int(m_f.group(1))
-        m_r = re.search(r"rssi[=:]\s*(-?\d+)", out)
+        elif res["analog_running"]:
+            band = re.search(r"tuned_band=([0-4])\b", out)
+            channel = re.search(r"tuned_ch=([1-8])\b", out)
+            if band and channel:
+                res["freq_mhz"] = channel_freq_mhz("ABEFR"[int(band[1])], int(channel[1]))
+        m_r = re.search(r"(?:rssi|signal_db)[=:]\s*(-?\d+)", out)
         if m_r:
             res["rssi_db"] = int(m_r.group(1))
         return res
 
     def start_analog(self, band: str = "R", ch: int = 5) -> tuple[bool, str]:
+        band = band.strip().upper()
         freq = channel_freq_mhz(band, ch)
         adb_ok, adb_msg = self._ensure_adb()
         if not adb_ok:
@@ -416,16 +594,48 @@ class AnalogController:
             ok, msg = self.install_bundle()
             if not ok:
                 return False, msg
-        self.on_log(f"Starting native 5.8 GHz Analog on {band.upper()}{ch} ({freq} MHz) — volatile Sparrow2 bring-up may take ~20s...")
-        r = self.dev.shell(
-            f"/system/bin/sh {DEVICE_LAUNCHER} start {band.upper()} {ch} {freq} 0",
-            timeout=75.0,
+        self.on_log(f"Starting native 5.8 GHz Analog on {band}{ch} ({freq} MHz). Allow up to 60s for Sparrow2.")
+        # A USB reset may lose even the launch acknowledgement. Never dispatch
+        # twice, and never accept a previous session's log in that case.
+        session = uuid.uuid4().hex
+        launch = (
+            f"mkdir -p /data/local/tmp/odji || exit 1; : >{START_LOG} || exit 1; "
+            f"echo {session} >{START_LOG}.id || exit 1; "
+            f"nohup /system/bin/sh {DEVICE_LAUNCHER} start {band} {ch} {freq} 0 "
+            f">{START_LOG} 2>&1 </dev/null &"
         )
-        out = (r.stdout + "\n" + r.stderr).strip()
-        if "ANALOG_STARTED" in out:
-            self.on_log(f"Live 5.8 GHz Analog active on {band.upper()}{ch} ({freq} MHz). Use 5D joystick or Stop button.")
-            return True, f"Live Analog active on {band.upper()}{ch} ({freq} MHz)"
-        return False, out or "Failed to start Analog mode"
+        probe = (
+            f'[ "$(cat {START_LOG}.id)" = {session} ] || exit 1; '
+            f"cat {START_LOG}; echo; "
+            "if pgrep -x n3_analog_disp >/dev/null 2>&1; then echo DISP=1; fi"
+        )
+        deadline = time.monotonic() + 60.0
+        try:
+            r = self.dev.shell(launch, timeout=5.0)
+            last = r.stderr.strip()
+        except subprocess.TimeoutExpired:
+            last = "ADB launch acknowledgement timed out"
+        while (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(1.5, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                r = self.dev.shell(probe, timeout=min(4.0, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+            if r.returncode:
+                last = r.stderr.strip() or last
+                continue
+            out = r.stdout.strip()
+            if re.search(r"\b(?:ERROR|ABORT):", out):
+                return False, out
+            if "ANALOG_STARTED" in out or ("SETUP OK" in out and "DISP=1" in out.splitlines()):
+                msg = f"Live Analog active on {band}{ch} ({freq} MHz)"
+                self.on_log(f"{msg}. Use 5D joystick or Stop button.")
+                return True, msg
+            last = out or last
+        return False, f"Analog start unconfirmed after 60s. Check {START_LOG}.\n{last[-1000:]}"
 
     def stop_analog(self) -> tuple[bool, str]:
         adb_ok, adb_msg = self._ensure_adb()

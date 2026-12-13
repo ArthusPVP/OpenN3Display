@@ -79,11 +79,11 @@ daemon_running() {
         dp="$(cat "$RUN_DIR/sdr_daemon.pid" 2>/dev/null)"
         [ -n "$dp" ] && kill -0 "$dp" 2>/dev/null && return 0
     fi
-    pgrep -f 's2_sdr_daemon' >/dev/null 2>&1
+    pgrep -f '[s]2_sdr_daemon' >/dev/null 2>&1
 }
 
 disp_running() {
-    pgrep -f 'n3_analog_disp' >/dev/null 2>&1
+    pgrep -f '[n]3_analog_disp' >/dev/null 2>&1
 }
 
 # Lock CPU DVFS floor high during live Analog decode to prevent 15-20ms frequency-dip stutters;
@@ -119,9 +119,64 @@ restore_cpu_dvfs() {
     fi
 }
 
+# Only sessions that actually paused the running remote agent own its
+# restoration. Bind the marker to this boot so a reboot cannot revive a
+# service that stock firmware intentionally left off.
+GFSK_MARK="$RUN_DIR/gfsk.saved"
+gfsk_restore() {
+    [ -s "$GFSK_MARK" ] || return 0
+    saved="$(cat "$GFSK_MARK" 2>/dev/null)"
+    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+    [ -n "$boot" ] || return 1
+    if [ "${saved%:*}" != "$boot" ]; then
+        rm -f "$GFSK_MARK"
+        return 0
+    fi
+    setprop dji.gfsk_agent_service 1 || return 1
+    tries=0
+    while [ "$tries" -lt 20 ]; do
+        if [ "$(getprop init.svc.dji_gfsk_agent)" = running ]; then
+            [ "$(cat "$GFSK_MARK" 2>/dev/null)" != "$saved" ] || rm -f "$GFSK_MARK"
+            return 0
+        fi
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    echo "GFSK restore pending" >&2
+    return 1
+}
+
+gfsk_pause() {
+    [ "${N3_KEEP_GFSK:-0}" != 1 ] || return 0
+    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 0
+    [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 0
+    [ "$(getprop init.svc.dji_gfsk_agent)" = running ] || return 0
+    [ "$(getprop dji.gfsk_agent_service)" = 1 ] || return 0
+    # /proc/uptime is denied on N3. Require a whole elapsed minute
+    # from toybox uptime, skipping unknown or seconds-only formats.
+    uptime -p 2>/dev/null | grep -Eq '(^|[ ,])[1-9][0-9]* (week|day|hour|minute)s?(,|$)' || return 0
+    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+    [ -n "$boot" ] || return 0
+    [ ! -f "$GFSK_MARK" ] || return 0
+    echo "$boot:$$" > "$GFSK_MARK" || return 0
+    if setprop dji.gfsk_agent_service 0; then
+        tries=0
+        while [ "$tries" -lt 10 ]; do
+            if [ "$(getprop init.svc.dji_gfsk_agent)" = stopped ]; then
+                echo "Analog RX: paused GFSK agent"
+                return 0
+            fi
+            sleep 0.1
+            tries=$((tries + 1))
+        done
+    fi
+    gfsk_restore
+}
+
 stop_daemons() {
+    gfsk_restore
     restore_cpu_dvfs
-    pkill -f 'n3_analog_disp' 2>/dev/null
+    pkill -f '[n]3_analog_disp' 2>/dev/null
     if [ -f "$RUN_DIR/analog.cmd" ] && daemon_running; then
         echo "set-mode digital" >> "$RUN_DIR/analog.cmd" 2>/dev/null
         sleep 0.3
@@ -130,7 +185,7 @@ stop_daemons() {
         dp="$(cat "$RUN_DIR/sdr_daemon.pid" 2>/dev/null)"
         [ -n "$dp" ] && kill "$dp" 2>/dev/null
     fi
-    pkill -f 's2_sdr_daemon' 2>/dev/null
+    pkill -f '[s]2_sdr_daemon' 2>/dev/null
     i=0
     while [ "$i" -lt 10 ]; do
         if ! disp_running && ! daemon_running; then
@@ -144,8 +199,8 @@ stop_daemons() {
         dp="$(cat "$RUN_DIR/sdr_daemon.pid" 2>/dev/null)"
         [ -n "$dp" ] && kill -9 "$dp" 2>/dev/null
     fi
-    pkill -9 -f 'n3_analog_disp' 2>/dev/null
-    pkill -9 -f 's2_sdr_daemon' 2>/dev/null
+    pkill -9 -f '[n]3_analog_disp' 2>/dev/null
+    pkill -9 -f '[s]2_sdr_daemon' 2>/dev/null
     rm -f "$RUN_DIR/sdr_daemon.pid"
     sleep 0.2
 }
@@ -209,6 +264,7 @@ do_recover() {
     no_ui=0
     [ "${1:-}" = "--no-ui" ] && no_ui=1
     stop_daemons
+    gfsk_restore
     "$USB3_CTL" restore >/dev/null 2>&1 || true
     if [ "$no_ui" -eq 0 ]; then
         restore_glasses_ui
@@ -249,9 +305,10 @@ case "$cmd" in
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
         if [ "$DUR" -gt 0 ] 2>/dev/null; then
-            trap 'trap "" INT TERM; do_stop; exit 130' INT TERM
+            trap 'trap "" INT TERM HUP; do_stop; exit 130' INT TERM HUP
+            gfsk_pause
             "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1
-            trap - INT TERM
+            trap - INT TERM HUP
             do_stop
         else
             # Supervised background session with all stdio detached so `adb shell` returns immediately!
@@ -273,6 +330,16 @@ case "$cmd" in
                 i=$((i + 1))
             done
             if [ "$ok" -eq 1 ]; then
+                trap 'gfsk_restore; exit 130' INT TERM HUP
+                gfsk_pause
+                # The detached renderer supervisor invokes stop even after
+                # a crash. Cover a renderer that exited during the pause.
+                if ! pgrep -x n3_analog_disp >/dev/null 2>&1; then
+                    do_recover
+                    echo "ERROR: Analog renderer exited during startup"
+                    exit 1
+                fi
+                trap - INT TERM HUP
                 echo "ANALOG_STARTED band=$BAND ch=$CH freq=$FREQ"
             else
                 echo "ERROR: Analog renderer failed to start:"
@@ -295,15 +362,15 @@ case "$cmd" in
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
         boost_cpu_dvfs
-        trap 'trap "" INT TERM; stop_daemons; "$USB3_CTL" restore >/dev/null 2>&1; exit 130' INT TERM
+        trap 'trap "" INT TERM HUP; do_recover --no-ui; exit 130' INT TERM HUP
+        gfsk_pause
         "$DAEMON_BIN" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         echo "$!" > "$RUN_DIR/sdr_daemon.pid"
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
         "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1
-        trap - INT TERM
-        stop_daemons
-        "$USB3_CTL" restore >/dev/null 2>&1
+        trap - INT TERM HUP
+        do_recover --no-ui
         echo "ANALOG_MENU_SESSION_ENDED"
         ;;
     stop)

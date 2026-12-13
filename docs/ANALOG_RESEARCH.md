@@ -165,7 +165,7 @@ All critical milestones for native 5.8 GHz Analog FPV on DJI Goggles N3 (`e3t_zv
 
 ## 9. v0.3.0 Field Report & AnalG3N v10 CVBS Upgrade
 
-Following the first live analog Betaflight quadcopter field test on DJI Goggles N3 (`R8 5917 MHz`, `RSSI -21 dB`, `~36 FPS`, Betaflight OSD visible but monochrome with diagonal chroma-carrier dot crawl), OpenN3Display `v0.3.0` upgraded the analog SDR stack to **AnalG3N v10 (`a6c8616`, MIT)**:
+Following the first live analog Betaflight quadcopter field test on DJI Goggles N3 (`R8 5917 MHz`, `RSSI -21 dB`, `~36 FPS`, Betaflight OSD visible but monochrome with diagonal chroma-carrier dot crawl), OpenN3Display `v0.3.0` upgraded the analog SDR stack to **AnalG3N v10 (`a6c8616`, GPL-3.0-or-later)**:
 
 1. **Rebuilt `s2_sdr_daemon` (`335,088 B`, AArch64 NDK 26) with `sdr/cvbs/`:**
    - Least-squares H-sync line-lock (`cvbs_sync.c`) and windowed-sinc 640-px resampling (`cvbs_line.c`).
@@ -288,3 +288,139 @@ Following the initial `cp=1` (`15.36 MSPS`) bring-up in `v0.3.2`, deep live-hard
 - **3-Thread CVBS `SCHED_FIFO` Core Mask Fix (`mask=6u → 7u`):** Pinning 3 `SCHED_FIFO` decode threads onto only 2 cores (`Cores 1–2`) caused thread starvation (`dec_us: 7.5 ms → 45.5 ms`). Expanding the decode mask to `Cores 0–2` (`7u`, prio 30, below Core 0 USB reaper prio 45) restored `dec_us = 7.2–7.7 ms` with `late=0`.
 - **640×480 Weave Default (`g_deinterlace = 2`) & Widened Color-Killer Hysteresis (`norm < 0.08f || coh < 0.22f`):** Eliminated 240p vertical bob jitter and Color ↔ B/W flashing.
 - **LK UART Check Retry & Clean `cpufreq` Guards (`s2_rf_switch.sh`, `n3_analog_launcher.sh`):** Added automatic retry + `350 ms` timeout on LK `dw $L1C_CHECK_ADDR` / `dw $CP_PATCH_ADDR1` so brief UART hiccups never silently skip Mute-Lock/CP staging, and guarded `scaling_min_freq`/`scaling_governor` writes with `[ -w ... ]` to suppress SELinux stderr noise.
+
+## 12. Analog userspace update
+
+### Scope and reproducibility
+
+Tested on `e3t_zv300`, external version `01.00.09.00`, using the tethered
+launcher and a stationary NTSC source on A1 (5865 MHz). All receive levels
+below are device estimates. No calibrated attenuator or power meter was
+available. The PC streaming sender and receiver and both packaged radio
+hooks stayed unchanged. No vendor partition writes were needed.
+
+The checkout lacked the daemon and decoder sources named by the notices.
+The restored code uses the local N3 adaptations and the GPL-3.0-or-later
+AnalG3N baseline at `a6c8616`. A rebuild of that starting point was
+322,200 bytes versus 322,696 bytes for the old stripped daemon. The
+offline comparison therefore uses the recovered source as its baseline.
+The live measurements below identify which executable was tested.
+
+Run `.\device\analog-sdr\build_userspace.ps1` from the repository with
+NDK 26.1.10909125. Run `python -m pytest -q tests/test_analog_native.py`
+with GCC or cc and a POSIX shell for the replay, gain controller and
+launcher tests. The portable archive includes the build recipe and source.
+
+### Decoder and replay
+
+Adjacent frequency excursions with quiet neighbours and consistent net
+phase are replaced with a pair that preserves their sum. This operates
+before clipping. A 17-tap symmetric complex FIR at 15.36 MS/s has unit DC
+gain, less than 1% amplitude deviation through 3.6 MHz and about −3.17 dB
+at 6 MHz. The raw capture path filters I and Q before the scope discriminator.
+
+In live mode the CP already performs FM discrimination and sends signed
+phase increments. Userspace cannot recover original amplitude or remove
+noise before that first discriminator. For noisy color video it integrates
+the increments, filters the resulting unit phasors, then differentiates the
+corrected phase. The adaptive switch uses the click rate and gain telemetry.
+`set-channel-filter 1`, `0` or `auto` in `analog.cmd` overrides that switch
+for the current process. The perf log reports the switch as `pf`.
+
+Locked H edges must fall within 1 µs of prediction. The line grid is limited
+to ±250 ppm and coasts for 2,000 missing lines. After two matching field
+intervals the V gate is ±1.5 lines and missing VBI pulses leave the predicted
+origin in place. Porch medians update the black reference with a 1/64 weight
+inside a 30% sync-height gate. Lost rows can reuse same-parity history for
+two frames. Weak visible rows are retained.
+
+| Synthetic check | Recovered baseline | Updated decoder |
+|---|---:|---:|
+| Clean NTSC, fields / bar error / step x | 13 / 0.034 / 480.07 | 13 / 0.034 / 480.07 |
+| Clean PAL, fields / bar error / step x | 10 / 0.021 / 480.01 | 10 / 0.021 / 480.01 |
+| NTSC false origin or parity corrections, 25 fields | 4 | 0 |
+| PAL false origin or parity corrections, 21 fields | 10 | 0 |
+
+The 0.45 s burst case uses 20 dB simulated CNR and moves a broad pulse
+train three lines every fourth field after acquisition. Corrections are
+a proxy for field rolls. The tests also exercise 6 ms holes, motion, the
+hold limit, a sustained H dropout, phase repair and the FIR response.
+These results do not establish a 3 dB sensitivity improvement.
+
+### Live measurements
+
+The desktop Start button launched R5 without a warning dialog. The
+launcher detached with all three standard streams redirected. It checks a
+fresh run marker before accepting the log. A1 → R5 → A1 retuning worked.
+Manual ANT2 and ANT3 reported −44 and −45 dB in one check. AUTO chose
+ANT3 at −46 dB and ANT2 on a subsequent start. The renderer ignored a
+legacy `ant=2` entry. The operator confirmed the picture and menu looked
+correct.
+
+| Metric | Before | Updated |
+|---|---:|---:|
+| Active bytes per 1920×1080 picture | ARGB8888 8,294,400 | NV12 3,110,400 |
+| Median of logged blit intervals | 2.462 ms | 1.253 ms |
+| Decode time per field | Old packaged daemon, two samples 7.810 and 7.922 ms | First soak, median 6.933 ms |
+
+The instrumented ARGB renderer used the updated decoder for six intervals.
+The display driver reported plane 4, `yuv420sp-8`, 1920×1080. The 2.67×
+ratio describes active pixel bytes. The 2048-byte stride spans 3,317,760
+bytes including padding. Each allocation has 3,346,432 bytes including
+guard space. The two rendering threads split at a UV row boundary. Timing
+includes scaling and OSD composition and excludes the display queue.
+No power, temperature or glass-to-glass latency measurement was made.
+
+The first AUTO soak ran for 300.87 s after warm-up, before GFSK pausing
+and the final filter optimization. Signal readings ranged from −52 to
+−43 dB. The 150 renderer intervals averaged 59.84 FPS (56.9–60.5),
+with mean blit times of 1.224–1.635 ms per interval. The 140 decoder
+intervals reported 6.832–7.157 ms per field, `clr=1`, `pf=0`, `late=0`,
+`conc%=0`, `slips=0` and no increase in holes. Reacquisitions rose from
+2 to 5. The driver drop and repeat totals grew by 310 and 354. These
+counters and interval averages cannot certify every frame or rule out
+brief freezes. Concealment is reported in whole percent.
+
+With the filter forced on for a separate timing test, the initial SIMD
+version took 11.032–11.152 ms per field. Vectorizing phase integration,
+unrolling the FIR and tuning scheduling for Cortex-A55 reduced this to
+9.419–9.608 ms over the last seven forced intervals at 60 FPS on the final daemon.
+This exercises filter cost on the available signal. It does not simulate
+the RF level at the receiver sensitivity limit.
+
+The final AUTO soak used the packaged userspace binaries with GFSK paused
+for 301.60 s after the forced-filter test. Device readings varied from
+−67 to −35 dB. AUTO started on ANT2 and switched to ANT3. Of 151 renderer
+intervals the mean was 59.31 FPS and the median was 59.9 FPS. The median
+blit was 1.260 ms (1.223–1.646 ms). During the early loss of sync the
+renderer reported 44.4, 37.6 and 34.2 FPS in successive intervals.
+The decoder logged one slip and the reacquisition counter went from 2
+to 9. Of 139 decoder intervals, 138 averaged under 10 ms per field.
+The median was 6.602 ms and the interval with the slip reached 10.713 ms.
+All intervals showed `late=0`, `conc%=0`, `clr=1`, `pf=0`, `ovr=0` and
+`dup=0`. The hole counter stayed at 1. The driver drop and repeat counts
+increased by 341 and 548. The renderer recovered to 60 FPS. The test
+missed the continuous 60 FPS and decode-time targets during signal loss.
+
+### Service recovery and fast gain
+
+The device reported `dji.gfsk_agent_service=1` and
+`init.svc.dji_gfsk_agent=running` before launch. The launcher requires
+the tested model and firmware, at least one whole minute of uptime and
+a running, enabled agent. It records ownership for the current boot,
+pauses the service and verifies the state. The launcher and renderer
+supervisor route exits through recovery. A live start produced `0/stopped`.
+Stop restored `1/running`, cleared the marker and left `dji_glasses`
+running with one `0x1c00` socket. RF emissions were not measured.
+
+The source-only `N3_FAST_GAIN_BENCH` implementation requires both peers
+and an explicit ADC full scale on the AP. It samples every 32nd I/Q
+pair within each chunk (up to 8,192 samples, about 0.53 ms), requests
+three indices down at 75% of full scale, then one index up after 16 ms
+quiet and at 2 ms intervals. The controller checks readback and can
+return control to userspace. The offline test uses an artificial full
+scale of 2,048. The offline M7 build measured 21,976 bytes within the
+24 KiB limit. The dB per index and actual attack time remain unmeasured.
+The shipping daemon uses userspace AGC. The experimental AP binary is
+excluded pending calibrated −20 and −80 dBm tests, recovery timing and
+verification of zero USB errors and radio stalls.

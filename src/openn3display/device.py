@@ -117,6 +117,10 @@ class DeviceStatus:
         return self.glasses_service_prop == "1" and self.init_svc_state == "running" and self.mailbox_0x1c00
 
 
+_DJI_SERVICES_LOCK = threading.RLock()
+_LAST_ADB_RESTART_AT = 0.0
+
+
 class DeviceController:
     """Manages ADB commands, RNDIS health, safe UI start/stop sequencing, and launcher execution."""
 
@@ -171,28 +175,56 @@ class DeviceController:
             return False, [], f"mapping check failed (rc={res.returncode}): {res.stderr or res.stdout}".strip()
         return True, [line.strip() for line in res.stdout.splitlines() if line.strip()], ""
 
+    def wait_for_adb_ready(self, timeout: float = 4.0) -> bool:
+        """Poll `adb get-state` briefly until an attached goggles ADB interface is ready."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                st_r = self.adb("get-state", timeout=2.0)
+                if st_r.returncode == 0 and "device" in (st_r.stdout or "").lower():
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.2)
+        return False
+
     def query_status(self) -> DeviceStatus:
         st = DeviceStatus()
         st.rndis_ok = self.ping_host()
-        try:
-            r = self.shell(
-                "echo PROP=$(getprop dji.glasses_service); "
-                "echo SVC=$(getprop init.svc.dji_glasses); "
-                "grep -q 0x1c00 /proc/net/unix && echo MB=1 || echo MB=0; "
-                f"grep -iq ':{self.cfg.port:04X} .* 0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null && echo LISTEN=1 || echo LISTEN=0; "
-                "echo VMOUNT=$(mount | grep ' /vendor ' | head -n 1); "
-                "echo MD5_EXP=$(md5sum /vendor/mod_pc_display_exp.so 2>/dev/null | cut -d' ' -f1); "
-                "echo MD5_STOCK=$(md5sum /vendor/mod_pc_display.so 2>/dev/null | cut -d' ' -f1); "
-                "echo MD5_HOOK=$(md5sum /vendor/mod_display_hook.so 2>/dev/null | cut -d' ' -f1); "
-                "echo BAT=$(tail -c 4194304 /blackbox/system/system.log 2>/dev/null | grep cur_vol: | tail -n 1)",
-                timeout=15.0,
-            )
-        except Exception as exc:
-            st.error = str(exc)
-            return st
-
-        if r.returncode != 0:
+        status_cmd = (
+            "echo PROP=$(getprop dji.glasses_service); "
+            "echo SVC=$(getprop init.svc.dji_glasses); "
+            "grep -q 0x1c00 /proc/net/unix && echo MB=1 || echo MB=0; "
+            f"grep -iq ':{self.cfg.port:04X} .* 0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null && echo LISTEN=1 || echo LISTEN=0; "
+            "echo VMOUNT=$(mount | grep ' /vendor ' | head -n 1); "
+            "echo MD5_EXP=$(md5sum /vendor/mod_pc_display_exp.so 2>/dev/null | cut -d' ' -f1); "
+            "echo MD5_STOCK=$(md5sum /vendor/mod_pc_display.so 2>/dev/null | cut -d' ' -f1); "
+            "echo MD5_HOOK=$(md5sum /vendor/mod_display_hook.so 2>/dev/null | cut -d' ' -f1); "
+            "echo BAT=$(tail -c 4194304 /blackbox/system/system.log 2>/dev/null | grep cur_vol: | tail -n 1)"
+        )
+        r: subprocess.CompletedProcess | None = None
+        for attempt in range(2):
+            try:
+                r = self.shell(status_cmd, timeout=15.0)
+            except Exception as exc:
+                if attempt == 0 and (time.monotonic() - _LAST_ADB_RESTART_AT) < 5.0:
+                    self.wait_for_adb_ready(timeout=3.0)
+                    continue
+                st.error = str(exc)
+                return st
+            if r.returncode == 0:
+                break
+            err_txt = (r.stderr or r.stdout or "").lower()
+            if attempt == 0 and (
+                (time.monotonic() - _LAST_ADB_RESTART_AT) < 5.0
+                or "offline" in err_txt
+                or "authorizing" in err_txt
+            ):
+                self.wait_for_adb_ready(timeout=3.0)
+                continue
             st.error = (r.stderr or r.stdout).strip()
+            return st
+        if r is None or r.returncode != 0:
             return st
 
         st.adb_ok = True
@@ -223,6 +255,7 @@ class DeviceController:
 
     def run_in_dji_services(self, command: str, timeout: float = 45.0) -> tuple[int, str]:
         """Execute a device shell command inside the `dji_services` domain via OpenDJI's USB helper."""
+        global _LAST_ADB_RESTART_AT
         opendji_root = find_opendji_root(self.cfg.opendji_root)
         tools_root = Path(opendji_root) / "tools" / "root"
         if not (tools_root / "vendor_push.py").is_file():
@@ -235,17 +268,28 @@ class DeviceController:
         import usb.core
         import vendor_push as vp  # type: ignore
 
-        backend = libusb_package.get_libusb1_backend()
-        orig_find = usb.core.find
-        usb.core.find = lambda *a, **kw: orig_find(*a, **{**kw, "backend": kw.get("backend") or backend})
+        with _DJI_SERVICES_LOCK:
+            had_adb = False
+            try:
+                st_r = self.adb("get-state", timeout=2.0)
+                had_adb = st_r.returncode == 0 and "device" in (st_r.stdout or "").lower()
+            except Exception:
+                had_adb = False
 
-        self.adb("kill-server", timeout=15.0)
-        try:
-            rc, _out, err = vp.rce_cmd(command, timeout=timeout)
-        finally:
-            usb.core.find = orig_find
-            self.adb("start-server", timeout=20.0)
-        return rc, err
+            backend = libusb_package.get_libusb1_backend()
+            orig_find = usb.core.find
+            usb.core.find = lambda *a, **kw: orig_find(*a, **{**kw, "backend": kw.get("backend") or backend})
+
+            self.adb("kill-server", timeout=15.0)
+            try:
+                rc, _out, err = vp.rce_cmd(command, timeout=timeout)
+            finally:
+                usb.core.find = orig_find
+                self.adb("start-server", timeout=20.0)
+                _LAST_ADB_RESTART_AT = time.monotonic()
+            if had_adb:
+                self.wait_for_adb_ready(timeout=4.0)
+            return rc, err
 
     def sync_launcher_script(self) -> tuple[bool, str]:
         """Push LF-normalized `run_pcd_exp.sh` to `/data/local/tmp/odji/` and verify SHA-256."""

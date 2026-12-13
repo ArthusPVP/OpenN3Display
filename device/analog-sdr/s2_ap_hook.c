@@ -21,6 +21,13 @@
 #include <stddef.h>
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
 #include "s2_cp_offload.h"
+#if defined(N3_FAST_GAIN_BENCH) && !defined(TARGET_G3_1400)
+#include "sdr/n3_fast_gain.h"
+#ifndef N3_ADC_FULL_SCALE
+#error Specify measured N3 ADC full scale for the bench build
+#endif
+static n3_gain_state fast;
+#endif
 #endif
 
 typedef int      (*omc_init_fn)(void);
@@ -621,6 +628,13 @@ static __attribute__((noinline, minsize)) uint32_t g3_set_rx_gain(uint32_t arg, 
         r25 = g_g3_gain_r25[idx];
         g_rfic_gain_custom = (idx != 12u) ? 1 : 0;
     }
+#ifdef N3_FAST_REQUEST
+    if (arg == 0xffu) {
+        fast.index = 12;
+        fast.quiet_samples = 0;
+    } else if (arg <= 13u) fast.index = (uint8_t)arg;
+    else fast.failed = 1;
+#endif
     g_rfic_cur_r21 = r21;
     g_rfic_cur_r25 = r25;
 
@@ -683,6 +697,34 @@ static __attribute__((noinline, minsize)) uint32_t g3_set_rx_gain(uint32_t arg, 
     }
     return 0u;
 }
+
+#ifdef N3_FAST_REQUEST
+/* Read the active lane of completed CP input chunks. The dual path packs
+ * the second lane at word 3 on duplicated beats and word 1 otherwise. */
+static void fast_gain_chunk(const uint32_t *src, uint32_t n, int dual, int dup)
+{
+    unsigned peak = 0, stride = dup ? 4 : 2;
+    for (unsigned i = 0; i < n; i += 32) {
+        for (int lane = 0; lane <= dual; ++lane) {
+            uint32_t z = src[i * stride + (lane ? stride - 1 : 0)];
+            unsigned a = __builtin_abs((int16_t)z);
+            unsigned b = __builtin_abs((int16_t)(z >> 16));
+            if (peak < a) peak = a;
+            if (peak < b) peak = b;
+        }
+    }
+    unsigned idx = n3_gain_target(&fast, peak, n, N3_ADC_FULL_SCALE);
+    if (idx == fast.index) return;
+    uint32_t result[4];
+    const unsigned old = fast.index;
+    g3_set_rx_gain(idx, 0, result);
+    if (result[3] != 257u * g_g3_gain_r25[idx]) {
+        fast.failed = 1;
+        g3_set_rx_gain(old, 0, NULL);
+    }
+    g_cp_need_reseed = 1;
+}
+#endif
 
 static void g3_set_rx_gain_restore(void)
 {
@@ -834,6 +876,11 @@ static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
     REG32(G3_SCAN_SLOT1_B) = bw1 | nf;
 #else
     n3_set_seize_suppress(0);
+    /* Briefly unlock N3 L1C2 slot-hold (0x73029db0: b -> beq) so L1C2 tunes to the new channel! */
+    uint32_t n3_hold_orig = REG32(0x73029db0u);
+    if (n3_hold_orig == 0x7320e040u) {
+        REG32(0x73029db0u) = 0x7320d040u;
+    }
     uint32_t w0 = (REG32(L1C_SCAN_SLOT0) & 0x0000ffffu) | (nf << 16);
     uint32_t w1 = (REG32(L1C_SCAN_SLOT1) & 0xffff0000u) | nf;
     REG32(L1C_SCAN_SLOT0) = w0;
@@ -862,6 +909,10 @@ static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
         }
     }
 #else
+    if (n3_hold_orig == 0x7320e040u) {
+        REG32(0x73029db0u) = 0x7320e040u;
+        __asm__ volatile("dsb sy\n\t" ::: "memory");
+    }
     if (cur == nf) {
         if (g_rfic_gain_custom) {
             g3_rfic_apply_live_spi(g_rfic_cur_r21, g_rfic_cur_r25, 0u);
@@ -2060,6 +2111,18 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     if (flags & 4096u) usb_tx_pool_upgrade(dev);   /* bit 12: 24 KiB USB TX requests (see usb_tx_pool_upgrade) */
 #endif
     /* Always stream via overlapped 8 KiB USB3 TX ring (odji_usb_tx_task) for both streaming & one-shot! */
+#ifdef N3_FAST_REQUEST
+    const int requested = (flags & N3_FAST_REQUEST) && use_cp && keep_dma_warm && !dc_fit;
+    if (!warm_ok || !requested) fast.quiet_samples = 0;
+    if (requested && !g_rfic_tpl_scanned) {
+        if (!g_rfic_cur_r21) fast.index = 12;
+        g3_rfic_save_lut_once();
+        g3_rfic_scan_templates_once();
+    }
+    if (requested && (!g_rfic_lut_saved || g_rfic_lut_addr != 0x73002e34u ||
+                      !g_rfic_full_cnt || REG32(RFIC_LUT_PTR) != g_rfic_lut_addr))
+        fast.failed = 1;
+#endif
     const uint32_t tx_chunk_max = TX_SLOT_BYTES;
     uint32_t tx_slot_seq = 0u;
     uint32_t tx_fill     = 0u;
@@ -2105,6 +2168,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         uint32_t st_w = ((init_mean_abs & 0xffffu) << 16) |
                         (((g_last_stream_tx_diag & 0x3c0u) | lag_q) << 6) |
                         (g_last_stream_overruns & 0x3fu);
+#ifdef N3_FAST_REQUEST
+        if (requested) st_w = (st_w & 0xffffu) | n3_gain_reply(&fast, init_mean_abs);
+#endif
         /* Queue the header as its own 16 B TX slot (the same 16 B USB write send_rsp did)
          * instead of blocking here until the host reads it: host turnaround was DMA backlog.
          * A failed write sets g_tx_err, which ends this epoch cold like a failed send_rsp.
@@ -2247,6 +2313,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         if (!dma_frozen && avail > snap_at) {
             /* Exact 6.0000 ms (dup2=0) / 3.0000 ms (dup2=1) 737,280 B overrun snap, marked like a seize */
             overruns++;
+#ifdef N3_FAST_REQUEST
+            fast.quiet_samples = 0;
+#endif
             if (gap_fill && fill_nom < (total_out_bytes >> 1)) {
                 if (!fill_pending) fill_at_total = dma_total - avail;
                 fill_pending += fill_nom >> dup2;
@@ -2347,6 +2416,10 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         uint32_t *out_ptr32 = (uint32_t *)(g_fm_field + (slot * TX_SLOT_BYTES) + tx_fill);
 
         uint32_t n_out   = decim2_bw ? (take >> 1) : (use_cp ? take : ((take / 3u) << 1));
+#ifdef N3_FAST_REQUEST
+        if (fill_n) fast.quiet_samples = 0;
+        else if (requested && !fast.failed) fast_gain_chunk(chunk_src, take, dual_mrc, dup2);
+#endif
         if (fill_n) {
             for (uint32_t k = 0u; k < (fill_n >> 2); k++) out_ptr32[k] = FM_FILL_WORD;
             n_out = fill_n;
@@ -3150,6 +3223,9 @@ static void odji_sdr_task(void *arg)
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
             uint32_t res[4];
             res[0] = 0u; res[1] = 0u; res[2] = 0u; res[3] = 0u;
+#ifdef N3_FAST_REQUEST
+            fast.quiet_samples = 0;
+#endif
             uint32_t st = g3_set_rx_gain(req->a0, req->a1, res);
             g_warm_mean_abs = 0u; /* warm DC/envelope are for the old gain: reseed next epoch */
             g_cp_need_reseed = 1u;

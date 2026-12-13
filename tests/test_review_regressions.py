@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 import threading
 from unittest.mock import MagicMock, patch
@@ -23,7 +24,7 @@ from openn3display.streamer import AUD, split_aus
 
 
 def test_version_matches_release() -> None:
-    assert __version__ == "0.3.3"
+    assert __version__ == "0.3.4"
 
 
 def test_accent_amber_defined_and_analog_status_ui_no_nameerror() -> None:
@@ -179,16 +180,15 @@ def test_analog_install_native_menu_fails_closed_on_helper_copy_error() -> None:
         return_value=MagicMock(returncode=0, stdout="DEV=e3t_zv300\nFW1=01.00.0900\n", stderr="")
     )  # type: ignore[method-assign]
     ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "restored"))  # type: ignore[method-assign]
-    # Phase 1: first file stages OK, second fails, third call is rollback rm -f /vendor/.odji_stage_*
-    ctl.dev.run_in_dji_services = MagicMock(side_effect=[(0, ""), (1, "ENOSPC"), (0, "")])  # type: ignore[method-assign]
+    # Single transactional commit script call fails -> must remount ro and restore stock UI
+    ctl.dev.run_in_dji_services = MagicMock(return_value=(1, "ENOSPC"))  # type: ignore[method-assign]
 
     ok, msg = ctl.install_native_menu()
     assert not ok
-    assert ".odji_stage_die_probe" in msg
+    assert "Transactional /vendor menu commit failed" in msg
     ctl.dev.restore_stock_ui.assert_called_once()
-    # Verify rollback command ran
-    rollback_cmd = ctl.dev.run_in_dji_services.call_args_list[-1].args[0]
-    assert "rm -f /vendor/.odji_stage_*" in rollback_cmd
+    assert ctl.dev.run_in_dji_services.call_count == 1
+    assert ".n3_menu_commit.sh" in ctl.dev.run_in_dji_services.call_args.args[0]
 
 
 def test_compatibility_manifest_and_early_abort() -> None:
@@ -230,6 +230,71 @@ def test_persistent_root_backup_snapshots_existing_files(tmp_path: Path) -> None
     assert manifest["files"]["upgrade_info"]["existed"] is False
 
 
+@pytest.fixture
+def analog_start(monkeypatch):
+    ctl = AnalogController(StreamConfig())
+    monkeypatch.setattr(ctl, "_ensure_adb", lambda: (True, ""))
+    monkeypatch.setattr(ctl, "is_installed", lambda: True)
+    monkeypatch.setattr("openn3display.analog.check_device_compatibility", lambda _: MagicMock(ok=True))
+    clock = MagicMock()
+    clock.monotonic.return_value = 0
+    clock.sleep.side_effect = lambda dt: setattr(clock.monotonic, "return_value", clock.monotonic() + dt)
+    monkeypatch.setattr("openn3display.analog.time", clock)
+    ctl.dev.shell = MagicMock()
+    return ctl
+
+
+def _adb_result(out="", rc=0, err=""):
+    return subprocess.CompletedProcess(["adb"], rc, out, err)
+
+
+def test_detached_analog_start(analog_start) -> None:
+    shell = analog_start.dev.shell
+    shell.side_effect = [_adb_result(), _adb_result("DISP=1"), _adb_result("ANALOG_STARTED band=A ch=1")]
+    assert analog_start.start_analog("a", 1)[0]
+    launch, first, second = [c.args[0] for c in shell.call_args_list]
+    assert "nohup /system/bin/sh /data/dji/analog/n3_analog_launcher.sh start A 1 5865 0" in launch
+    assert launch.endswith(">/data/local/tmp/odji/analog_start.log 2>&1 </dev/null &")
+    assert first == second and "pgrep -x n3_analog_disp" in first
+    assert "cat /data/local/tmp/odji/analog_start.log" in first
+
+
+def test_analog_start_survives_usb_reset(analog_start) -> None:
+    shell = analog_start.dev.shell
+    shell.side_effect = [
+        subprocess.TimeoutExpired("adb", 5), _adb_result("ANALOG_STARTED", 1, "offline"),
+        subprocess.TimeoutExpired("adb", 4), _adb_result("[rf-switch] SETUP OK"),
+        _adb_result("[rf-switch] SETUP OK\nDISP=1"),
+    ]
+    assert analog_start.start_analog()[0]
+    assert shell.call_count == 5
+    assert sum("nohup" in c.args[0] for c in shell.call_args_list) == 1
+
+
+@pytest.mark.parametrize("failure", ["ERROR: renderer failed", "[rf-switch] ABORT: unsupported device"])
+def test_analog_start_reports_failure(analog_start, failure) -> None:
+    out = f"SETUP OK\n{failure}\nDISP=1"
+    analog_start.dev.shell.side_effect = [_adb_result(), _adb_result(out)]
+    assert analog_start.start_analog() == (False, out)
+
+
+def test_analog_start_deadline(analog_start) -> None:
+    analog_start.dev.shell.return_value = _adb_result("SETUP OK")
+    ok, msg = analog_start.start_analog()
+    assert not ok and "60s" in msg and "SETUP OK" in msg
+    assert analog_start.dev.shell.call_count == 40
+
+
+def test_analog_status_live_usb_owner(analog_start) -> None:
+    analog_start._has_adb = MagicMock(return_value=True)
+    analog_start.dev.check_persistent_root = MagicMock(return_value=(False, ""))
+    analog_start.dev.shell.return_value = _adb_result(
+        "DISP=1\nHOOK=0\ndie=Sparrow2-Analog-RX\ntuned_band=0\ntuned_ch=1\nsignal_db=-46"
+    )
+    st = analog_start.query_analog_status()
+    assert st["sparrow2_hook"] and st["freq_mhz"] == 5865 and st["rssi_db"] == -46
+
+
 def test_analog_shell_scripts_hardening() -> None:
     root = Path(__file__).resolve().parents[1] / "device" / "analog-sdr"
     rf_sh = (root / "s2_rf_switch.sh").read_text(encoding="utf-8")
@@ -260,3 +325,199 @@ def test_analog_status_uses_ground_truth_persistent_root_check() -> None:
     st = ctl.query_analog_status()
     assert st["persist_armed"] is False
     assert st["menu_persistent"] is False
+
+
+def test_cli_help_has_no_raw_argparse_interpolation() -> None:
+    root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        ["python", "-m", "openn3display", "--help"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "option_strings" not in proc.stdout
+    assert "100% stock" in proc.stdout
+    assert "analog-uninstall-all" in proc.stdout
+
+
+def test_uninstall_everything_enables_session_adb_and_cleans_all() -> None:
+    ctl = AnalogController(StreamConfig())
+    ctl._has_adb = MagicMock(return_value=False)  # type: ignore[method-assign]
+    ctl.dev.enable_adb_session = MagicMock(return_value=(True, "ADB active"))  # type: ignore[method-assign]
+    ctl.dev.shell = MagicMock(  # type: ignore[method-assign]
+        side_effect=[
+            _adb_result("RUN=0\nMENU=1\nEXP=0\nBUNDLE=1\nSCRATCH=1\n"),
+            _adb_result(""),  # rm -rf /data/dji/analog ...
+        ]
+    )
+    ctl.dev.check_persistent_root = MagicMock(return_value=(True, "ARMED"))  # type: ignore[method-assign]
+    ctl.remove_native_menu = MagicMock(return_value=(True, "Menu removed"))  # type: ignore[method-assign]
+    ctl.dev.uninstall_persistent_root = MagicMock(return_value=(True, "Persist removed"))  # type: ignore[method-assign]
+    ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "Restored"))  # type: ignore[method-assign]
+
+    ok, msg = ctl.uninstall_everything()
+    assert ok
+    ctl.dev.enable_adb_session.assert_called_once()
+    ctl.remove_native_menu.assert_called_once()
+    ctl.dev.uninstall_persistent_root.assert_called_once()
+    assert "Disconnect USB and reboot your goggles" in msg
+    assert "Persistent Root" in msg
+    assert "Native Settings > Analog menu" in msg
+    rm_cmd = ctl.dev.shell.call_args_list[1].args[0]
+    assert "[n]3_menu_supervisor.sh" in rm_cmd
+    assert "[n]3_video0_rx" in rm_cmd
+
+
+def test_tuning_unlocks_l1c2_slot_hold() -> None:
+    root = Path(__file__).resolve().parents[1] / "device" / "analog-sdr"
+    daemon_src = (root / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8")
+    hook_src = (root / "s2_ap_hook.c").read_text(encoding="utf-8")
+    assert "n3_set_slot_hold(fd, 0);" in daemon_src
+    assert "n3_set_slot_hold(fd, 1);" in daemon_src
+    assert "0x73029db0u" in daemon_src
+    assert "0x73029db0u" in hook_src
+
+
+def test_uninstall_everything_aborts_if_active_analog_fails_to_stop() -> None:
+    """Must never delete /data or /vendor files if active Analog fails to stop."""
+    ctl = AnalogController(StreamConfig(), on_log=lambda _m: None)
+    ctl._has_adb = MagicMock(return_value=True)  # type: ignore[method-assign]
+    probe_out = "RUN=1\nV0=0\nSUP=0\nMENU=1\nODJI_V=1\nEXP=0\nBUNDLE=1\nSCRATCH=1\n"
+    shell_calls: list[str] = []
+
+    def fake_shell(cmd: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+        shell_calls.append(cmd)
+        if "echo RUN=1" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, probe_out, "")
+        return subprocess.CompletedProcess(["adb"], 0, "ACTIVE\n", "")
+
+    ctl.dev.shell = MagicMock(side_effect=fake_shell)  # type: ignore[method-assign]
+    ctl.dev.check_persistent_root = MagicMock(return_value=(True, "ARMED"))  # type: ignore[method-assign]
+    ctl.stop_analog = MagicMock(return_value=(False, "still locked"))  # type: ignore[method-assign]
+    ctl.remove_native_menu = MagicMock(return_value=(True, "ok"))  # type: ignore[method-assign]
+    ctl.dev.uninstall_persistent_root = MagicMock(return_value=(True, "ok"))  # type: ignore[method-assign]
+
+    ok, msg = ctl.uninstall_everything()
+    assert ok is False
+    assert "Safety abort" in msg
+    ctl.stop_analog.assert_called_once()
+    ctl.remove_native_menu.assert_not_called()
+    ctl.dev.uninstall_persistent_root.assert_not_called()
+    assert not any("rm -rf" in c for c in shell_calls)
+
+
+def test_uninstall_everything_handles_legacy_partial_installs() -> None:
+    """Earlier-version remnants (/vendor/odji_* without mod_n3_menu.so, mod_pc_display_exp.so, scratch) clean up."""
+    ctl = AnalogController(StreamConfig(), on_log=lambda _m: None)
+    ctl._has_adb = MagicMock(return_value=True)  # type: ignore[method-assign]
+    probe_out = "RUN=0\nV0=0\nSUP=0\nMENU=0\nODJI_V=1\nEXP=1\nBUNDLE=1\nSCRATCH=1\n"
+    shell_calls: list[str] = []
+
+    def fake_shell(cmd: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+        shell_calls.append(cmd)
+        if "echo RUN=0" in cmd or "echo RUN=1" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, probe_out, "")
+        if "mod_pc_display_exp.so ] && echo EXISTS" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, "GONE\n", "")
+        if "/proc/mounts" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, "/dev/block/vendor /vendor ext4 ro,relatime 0 0\n", "")
+        return subprocess.CompletedProcess(["adb"], 0, "", "")
+
+    ctl.dev.shell = MagicMock(side_effect=fake_shell)  # type: ignore[method-assign]
+    ctl.dev.check_persistent_root = MagicMock(return_value=(False, "NOT INSTALLED"))  # type: ignore[method-assign]
+    ctl.remove_native_menu = MagicMock(return_value=(True, "Removed menu"))  # type: ignore[method-assign]
+    ctl.dev.run_in_dji_services = MagicMock(return_value=(0, ""))  # type: ignore[method-assign]
+    ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "Stock UI running"))  # type: ignore[method-assign]
+
+    ok, msg = ctl.uninstall_everything()
+    assert ok is True
+    ctl.remove_native_menu.assert_called_once()
+    assert any("mod_pc_display_exp.so" in call.args[0] for call in ctl.dev.run_in_dji_services.call_args_list)
+    assert any("/data/local/tmp/run_pcd_exp.sh" in c for c in shell_calls)
+    assert "mod_pc_display_exp.so" in msg
+
+
+def test_query_analog_status_reuses_supplied_persist_armed() -> None:
+    ctl = AnalogController(StreamConfig(), on_log=lambda _m: None)
+    ctl._has_adb = MagicMock(return_value=True)  # type: ignore[method-assign]
+    ctl.dev.check_persistent_root = MagicMock(side_effect=AssertionError("should not be called"))  # type: ignore[method-assign]
+    out = "BUNDLE=1\nMENU=1\nBOOTMENU=1\nDISP=0\nHOOK=0\n"
+    ctl.dev.shell = MagicMock(return_value=subprocess.CompletedProcess(["adb"], 0, out, ""))  # type: ignore[method-assign]
+
+    st = ctl.query_analog_status(persist_armed=True)
+    assert st["adb_ok"] is True
+    assert st["persist_armed"] is True
+    assert st["menu_persistent"] is True
+    ctl.dev.check_persistent_root.assert_not_called()
+
+
+def test_run_in_dji_services_waits_for_adb_ready_when_connected(monkeypatch, tmp_path: Path) -> None:
+    import sys
+    import types
+
+    tools_dir = tmp_path / "tools" / "root"
+    tools_dir.mkdir(parents=True)
+    (tools_dir / "vendor_push.py").write_text("# stub\n", encoding="utf-8")
+
+    fake_vp = types.ModuleType("vendor_push")
+    fake_vp.rce_cmd = lambda _cmd, timeout=45.0: (0, "", "")  # type: ignore[attr-defined]
+    fake_libusb = types.ModuleType("libusb_package")
+    fake_libusb.get_libusb1_backend = lambda: "stub"  # type: ignore[attr-defined]
+    fake_usb = types.ModuleType("usb")
+    fake_usb_core = types.ModuleType("usb.core")
+    fake_usb_core.find = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_usb.core = fake_usb_core  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "vendor_push", fake_vp)
+    monkeypatch.setitem(sys.modules, "libusb_package", fake_libusb)
+    monkeypatch.setitem(sys.modules, "usb", fake_usb)
+    monkeypatch.setitem(sys.modules, "usb.core", fake_usb_core)
+    monkeypatch.setattr("openn3display.device.find_opendji_root", lambda _p="": tmp_path)
+
+    dev = DeviceController(StreamConfig())
+    adb_calls: list[tuple[str, ...]] = []
+    state_count = {"n": 0}
+
+    def fake_adb(*args: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+        adb_calls.append(args)
+        if args == ("get-state",):
+            state_count["n"] += 1
+            # 1st call: before kill-server -> connected; 2nd: re-enumerating; 3rd: ready again
+            return subprocess.CompletedProcess(["adb"], 0, "device\n" if state_count["n"] != 2 else "", "")
+        return subprocess.CompletedProcess(["adb"], 0, "", "")
+
+    dev.adb = fake_adb  # type: ignore[method-assign]
+    rc, err = dev.run_in_dji_services("echo ok")
+    assert rc == 0
+    assert err == ""
+    assert state_count["n"] == 3
+    assert ("kill-server",) in adb_calls
+    assert ("start-server",) in adb_calls
+
+
+def test_serialized_device_op_refreshes_only_after_fsm_idle() -> None:
+    fake = object.__new__(app_mod.OpenN3DisplayApp)
+    fake._fsm = StateMachine()
+    fake._tasks = DeviceTaskRunner(fake._fsm)
+    fake._busy_seq = 0
+    fake._busy_tasks = {}
+    fake._closing_flag = False
+    fake._log = lambda _m: None
+    fake._begin_busy = lambda _lbl: 1  # type: ignore[method-assign]
+    fake._end_busy = lambda _tok: None  # type: ignore[method-assign]
+    fake._sync_install_button_states = MagicMock()  # type: ignore[method-assign]
+    observed_idle: list[bool] = []
+    done_ev = threading.Event()
+
+    def record_refresh() -> None:
+        observed_idle.append(fake._fsm.is_idle)
+        done_ev.set()
+
+    fake._refresh_all_status_async = MagicMock(side_effect=record_refresh)  # type: ignore[method-assign]
+    fake._safe_after = lambda _ms, fn: fn()  # type: ignore[method-assign]
+
+    fake._run_serialized_device_op("TEST", lambda: None, "testing", refresh_after=True)
+    assert done_ev.wait(timeout=3.0)
+    assert observed_idle == [True]
+    fake._sync_install_button_states.assert_called_once()

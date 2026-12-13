@@ -1,0 +1,513 @@
+/* cvbs_line.c - one line: despike, low-pass interpolate straight onto the 640-px output grid (line-locked: the
+ * same offset from the H edge on every line), burst, adaptive comb, band-pass, demodulation by the carrier
+ * table, chroma low-pass, ARGB.
+ *
+ * Pixels sit at the same place on all lines of a field, and NTSC lines differ by 180 deg of carrier (PAL: lines
+ * two apart), so comb lines line up pixel for pixel. The carrier phase is the line's own (from the line count)
+ * plus a per-pixel table; the line part is folded into the burst reference, so demodulation is one table
+ * multiply per pixel. Loading and rendering touch only their line and per-slice scratch (parallel); the burst
+ * PLL is sequential. */
+#include "cvbs_int.h"
+#include "cvbs_math.h"
+#include "channel.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#define FC_HZ 5.0e6                  /* input low-pass: video to 4.2 MHz, FM noise (rising with f) above */
+
+static double sincd(double x)
+{
+    if (m_fabs(x) < 1e-9) return 1.0;
+    double s, c;
+    m_sincos(CVBS_PI * x, &s, &c);
+    return s / (CVBS_PI * x);
+}
+
+void cvbs_line_init(cvbs_t *d)
+{
+    const cvbs_std_t *S = d->std;
+    for (int i = 0; i < 256; ++i) {
+        double sn, cs;
+        m_sincos(i * (CVBS_2PI / 256), &sn, &cs);
+        d->sine[i] = (int16_t)m_round(8192 * sn);
+        if (i < 64) {
+            d->sine_lo[i] = (uint8_t)d->sine[i];
+            d->sine_hi[i] = (uint8_t)(d->sine[i] >> 8);
+        }
+    }
+    const double fc2 = 2.0 * FC_HZ / (double)d->cfg.fs;
+    for (int p = 0; p < SP; p++) {
+        double f = (double)p / SP, sum = 0.0, w[ST];
+        for (int j = 0; j < ST; j++) {                   /* windowed sinc (Lanczos-4): tap j at offset (j - 3) - f */
+            double x = (double)(j - 3) - f;
+            w[j] = m_fabs(x) < 4.0 ? sincd(fc2 * x) * sincd(x / 4.0) : 0.0;
+            sum += w[j];
+        }
+        for (int j = 0; j < ST; j++) d->sinc[p][j] = (float)(w[j] / sum);
+#if defined(__aarch64__)
+        for (int j = 0; j < ST; j++) { union { __fp16 h; uint16_t u; } cv; cv.h = (__fp16)d->sinc[p][j]; d->sinch[p][j] = cv.u; }
+#endif
+    }
+    /* chroma band-pass, 5 taps on the pixel grid: 0 at DC, 1 and flat at fsc */
+    double wc = CVBS_2PI * S->fsc * S->act_us * 1e-6 / CVBS_W, s1, c1, s2, c2;
+    m_sincos(wc, &s1, &c1);
+    m_sincos(2.0 * wc, &s2, &c2);
+    /* a0 + 2 a1 + 2 a2 = 0;  a0 + 2 a1 c1 + 2 a2 c2 = 1;  a1 s1 + 2 a2 s2 = 0 */
+    double a2 = 1.0 / (2.0 * (c2 - 1.0) - 4.0 * (c1 - 1.0) * s2 / s1), a1 = -2.0 * a2 * s2 / s1;
+    d->bp[0] = (float)(-2.0 * a1 - 2.0 * a2);
+    d->bp[1] = (float)a1;
+    d->bp[2] = (float)a2;
+    const double nt[5] = { -a2, -a1, 1.0 - (-2.0 * a1 - 2.0 * a2), -a1, -a2 };   /* notch = 1 - band-pass */
+    for (int i = 0; i < 4; i++) {                    /* (notch * [1 1 1] / 3), tap i from the centre */
+        double t = 0.0;
+        for (int k = -1; k <= 1; k++) { int j = i + k + 2; if (j >= 0 && j < 5) t += nt[j]; }
+        d->mk[i] = (float)(t / 3.0);
+    }
+    d->pp = S->act_us * d->spu / CVBS_W;
+    d->lo_gb = 0.0;
+}
+
+/* carrier tables for the current line length (sequential, before a strip's lines are loaded) */
+void cvbs_line_grid(cvbs_t *d)
+{
+    if (d->lo_gb == d->gb) return;
+    const cvbs_std_t *S = d->std;
+    const double wsc = CVBS_2PI * (S->fsc / S->fh) / d->gb;       /* carrier, rad per input sample */
+    d->dth = wsc * d->pp;
+    d->th0 = wsc * (S->act_us0 * d->spu + 0.5 * d->pp);
+    for (int j = 0; j < PX_N; j++) {
+        double s, c;
+        m_sincos(d->dth * (double)(j - PXO), &s, &c);
+        d->lo_c[j] = (float)c;
+        d->lo_s[j] = (float)s;
+    }
+    d->lo_gb = d->gb;
+}
+
+/* carrier phase at the H edge of line lam, with fsc locked to fh (slow drift is tracked by the burst PLL) */
+static double line_phase(const cvbs_std_t *S, int64_t lam)
+{
+    double ratio = S->fsc / S->fh, fr = ratio - m_floor(ratio);
+    double x = (double)(lam % 1000000) * fr;
+    return CVBS_2PI * (x - m_floor(x));
+}
+
+#if defined(__aarch64__)
+/* Clamp and interpolate the repaired line in half precision. */
+__attribute__((target("fullfp16")))
+static void load_px_f16(const cvbs_t *d, int nin, float lo, float hi, float sg,
+                        uint64_t P, uint64_t Q, cvbs_scr_t *sc, float *px)
+{
+    _Float16 *x = (_Float16 *)sc->hraw;
+    const _Float16 hlo = (_Float16)lo, hhi = (_Float16)hi, hsg = (_Float16)sg;
+    for (int i = 0; i < nin; i++) {
+        _Float16 t = hsg * (_Float16)sc->fm[i];
+        x[i] = t < hlo ? hlo : (t > hhi ? hhi : t);
+    }
+    const float16_t *tab = (const float16_t *)&d->sinch[0][0];
+    const float16_t *xs = (const float16_t *)x;
+    int j = 0;
+    for (; j + 8 <= PX_N; j += 8) {
+        float16x8_t t[8];
+        for (int k = 0; k < 8; k++, P += Q)
+            t[k] = vmulq_f16(vld1q_f16(tab + ((P >> 26) & (SP - 1)) * ST), vld1q_f16(xs + (P >> 32) - 3));
+        float16x8_t r = vpaddq_f16(vpaddq_f16(vpaddq_f16(t[0], t[1]), vpaddq_f16(t[2], t[3])),
+                                   vpaddq_f16(vpaddq_f16(t[4], t[5]), vpaddq_f16(t[6], t[7])));
+        vst1q_f32(px + j, vcvt_f32_f16(vget_low_f16(r)));
+        vst1q_f32(px + j + 4, vcvt_high_f32_f16(r));
+    }
+    for (; j < PX_N; j++, P += Q) {
+        const float16_t *h = tab + ((P >> 26) & (SP - 1)) * ST, *xx = xs + (P >> 32) - 3;
+        float acc = 0.0f;
+        for (int k = 0; k < ST; k++) acc += (float)h[k] * (float)xx[k];
+        px[j] = acc;
+    }
+}
+#endif
+
+#if defined(__aarch64__)
+/* Mirror into the first quadrant. The quarter turn itself is outside
+ * the two 64-byte tables and is exactly 8192. */
+static inline void sine16(int16_t *dst, uint8x16_t phase, uint8x16x4_t lo, uint8x16x4_t hi)
+{
+    int8x16_t p = vreinterpretq_s8_u8(phase);
+    uint8x16_t t = vreinterpretq_u8_s8(vabsq_s8(p));
+    t = vminq_u8(t, vsubq_u8(vdupq_n_u8(128), t));
+    uint8x16_t l = vqtbl4q_u8(lo, t);
+    uint8x16_t h = vqtbx4q_u8(vdupq_n_u8(32), hi, t);
+    uint8x16_t neg = vcltzq_s8(p);
+    uint8x16_t sl = veorq_u8(l, neg), sh = veorq_u8(h, neg);
+    int16x8_t a = vreinterpretq_s16_u8(vzip1q_u8(sl, sh));
+    int16x8_t b = vreinterpretq_s16_u8(vzip2q_u8(sl, sh));
+    vst1q_s16(dst, vsubw_s8(a, vget_low_s8(vreinterpretq_s8_u8(neg))));
+    vst1q_s16(dst+8, vsubw_high_s8(b, vreinterpretq_s8_u8(neg)));
+}
+
+/* Unit phasors have amplitude 8192, so symmetric pairs fit in int16
+ * and even the sum of absolute products fits in int32. */
+static inline int16x8_t phasor_fir(const int16_t *x)
+{
+    int16x8_t mid = vld1q_s16(x);
+    int32x4_t lo = vmull_n_s16(vget_low_s16(mid), channel_taps[0]);
+    int32x4_t hi = vmull_high_n_s16(mid, channel_taps[0]);
+#pragma clang loop unroll(full)
+    for (int k = 1; k <= 8; ++k) {
+        int16x8_t pair = vaddq_s16(vld1q_s16(x-k), vld1q_s16(x+k));
+        lo = vmlal_n_s16(lo, vget_low_s16(pair), channel_taps[k]);
+        hi = vmlal_high_n_s16(hi, pair, channel_taps[k]);
+    }
+    return vcombine_s16(vrshrn_n_s32(lo, 15), vrshrn_n_s32(hi, 15));
+}
+
+static inline float32x4_t phase_delta(int16x4_t a, int16x4_t b, int16x4_t x, int16x4_t y)
+{
+    float32x4_t cross = vcvtq_f32_s32(vmlsl_s16(vmull_s16(b, x), a, y));
+    float32x4_t dot = vcvtq_f32_s32(vmlal_s16(vmull_s16(a, x), b, y));
+    float32x4_t num = vmulq_f32(vmulq_n_f32(cross, (float)(256 / CVBS_2PI)), dot);
+    float32x4_t den = vmlaq_f32(vmulq_f32(dot, dot), vmulq_n_f32(cross, 0.28f), cross);
+    float32x4_t r = vrecpeq_f32(den);
+    return vmulq_f32(num, vmulq_f32(r, vrecpsq_f32(den, r)));
+}
+#endif
+
+/* The CP only exports signed phase increments. Integrate modulo one turn,
+ * reconstruct unit phasors, filter both quadratures and differentiate
+ * the corrected phase. Amplitude information is unavailable on this path.
+ * The first and last eight samples are guards outside the visible picture. */
+static void filter_phase(const cvbs_t *d, cvbs_scr_t *sc, int n)
+{
+    int16_t *re = sc->iq[0], *im = sc->iq[1];
+    uint8_t phase = 0;
+    int i = 0;
+#if defined(__aarch64__)
+    uint8x16x4_t lo = vld1q_u8_x4(d->sine_lo), hi = vld1q_u8_x4(d->sine_hi);
+    uint8x16_t zero = vdupq_n_u8(0), carry = zero;
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t p = vreinterpretq_u8_s8(vld1q_s8(sc->fm+i));
+        p = vaddq_u8(p, vextq_u8(zero, p, 15));
+        p = vaddq_u8(p, vextq_u8(zero, p, 14));
+        p = vaddq_u8(p, vextq_u8(zero, p, 12));
+        p = vaddq_u8(p, vextq_u8(zero, p, 8));
+        p = vaddq_u8(p, carry);
+        carry = vdupq_laneq_u8(p, 15);
+        sine16(re+i, vaddq_u8(p, vdupq_n_u8(64)), lo, hi);
+        sine16(im+i, p, lo, hi);
+    }
+    phase = vgetq_lane_u8(carry, 0);
+#endif
+    for (; i < n; ++i) {
+        phase += sc->fm[i];
+        re[i] = d->sine[(phase + 64) & 255];
+        im[i] = d->sine[phase];
+    }
+    /* Difference from the input phase via z_filtered * conj(z_input).
+     * The centre tap dominates the sum of all other magnitudes so the
+     * real part is positive. Approximate atan around zero. */
+    float *correction = sc->raw;
+    i = 8;
+#if defined(__aarch64__)
+    for (; i + 8 <= n - 8; i += 8) {
+        int16x8_t a = phasor_fir(re+i), b = phasor_fir(im+i);
+        int16x8_t x = vld1q_s16(re+i), y = vld1q_s16(im+i);
+        vst1q_f32(correction+i, phase_delta(vget_low_s16(a), vget_low_s16(b), vget_low_s16(x), vget_low_s16(y)));
+        vst1q_f32(correction+i+4, phase_delta(vget_high_s16(a), vget_high_s16(b), vget_high_s16(x), vget_high_s16(y)));
+    }
+#endif
+    for (; i < n - 8; ++i) {
+        int a = channel_fir(re + i, 1), b = channel_fir(im + i, 1);
+        float cross = (float)(b * re[i] - a * im[i]);
+        float dot = (float)(a * re[i] + b * im[i]);
+        correction[i] = (float)(256 / CVBS_2PI) * cross * dot / (dot * dot + 0.28f * cross * cross);
+    }
+    i = 9;
+#if defined(__aarch64__)
+    for (; i + 8 <= n - 8; i += 8) {
+        float32x4_t a = vsubq_f32(vld1q_f32(correction+i), vld1q_f32(correction+i-1));
+        float32x4_t b = vsubq_f32(vld1q_f32(correction+i+4), vld1q_f32(correction+i+3));
+        int16x8_t diff = vcombine_s16(vmovn_s32(vcvtaq_s32_f32(a)), vmovn_s32(vcvtaq_s32_f32(b)));
+        vst1_s8(sc->fm+i, vadd_s8(vld1_s8(sc->fm+i), vmovn_s16(diff)));
+    }
+#endif
+    for (; i < n - 8; ++i) {
+        float delta = correction[i] - correction[i - 1];
+        sc->fm[i] = (int8_t)(sc->fm[i] + (int)(delta + (delta < 0 ? -0.5f : 0.5f)));
+    }
+}
+
+void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc)
+{
+    cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
+    if (a->lam == lam) return;
+    a->lam = lam;
+    a->ok = 0;
+    const cvbs_std_t *S = d->std;
+    const double pp = d->pp;
+    const double pos0 = cvbs_gt(d, lam) + S->act_us0 * d->spu + (0.5 - PXO) * pp, pend = pos0 + (PX_N - 1) * pp;
+    if (pos0 - 4.0 < (double)v->floor || pend + 8.0 > (double)v->wr) return;
+    if (cvbs_in_hole(v, pos0 - 4.0, pend + 5.0)) return;
+
+    /* Phase repair precedes range clipping so opposite excursions cancel. */
+    const int64_t i0 = (int64_t)m_floor(pos0) - 3;
+    int nin = (int)(pend - (double)i0) + 6;
+    if (nin > LRAW) nin = LRAW;
+    const float span = (float)S->span_ratio * d->sync_h;
+    const float lo = d->tip - 0.6f * d->sync_h, hi = d->blank + 2.2f * span;
+    const float sg = d->cfg.invert ? -1.0f : 1.0f;
+    const uint64_t mask = v->mask, rs = (uint64_t)i0 & mask;
+    int n1 = (int)(mask + 1 - rs) < nin ? (int)(mask + 1 - rs) : nin;     /* split at the ring wrap */
+    const int8_t *b1 = (const int8_t *)v->buf + rs, *b2 = (const int8_t *)v->buf;
+    for (int i = 0; i < n1; ++i) sc->fm[i] = b1[i];
+    for (int i = n1; i < nin; ++i) sc->fm[i] = b2[i - n1];
+    a->nclk = repair_phase(sc->fm, nin, (int)span);
+    /* A missing sync alone never hides picture. Detect digital silence
+     * or near-random full-scale noise across the entire active line. */
+    if (d->lost[lam & (NAL - 1)]) {
+        int flat = 0, wild = 0, count = 0;
+        for (int i = nin / 8; i < nin; i += 7) {
+            int diff = __builtin_abs(sc->fm[i] - sc->fm[i-1]);
+            flat += diff == 0;
+            wild += diff > 1.25f * span;
+            count++;
+        }
+        if (flat == count || wild * 2 > count) return;
+    }
+    if (d->cfg.channel_filter && d->cfg.fs == 15360000u)
+        filter_phase(d, sc, nin);
+    uint64_t P = (uint64_t)((pos0 - (double)i0) * 4294967296.0), Q = (uint64_t)(pp * 4294967296.0);
+    float *px = a->px;
+    a->nin = nin;
+#if defined(__aarch64__)
+    if (d->cfg.fp16)
+        load_px_f16(d, nin, lo, hi, sg, P, Q, sc, px);
+    else
+#endif
+    {
+        float *x2 = sc->raw;
+        for (int i = 0; i < nin; i++) x2[i] = clampf(sg * (float)sc->fm[i], lo, hi);
+
+        /* low-pass interpolation onto the pixel grid (32.32 fixed-point position) */
+        int j = 0;
+#if defined(__aarch64__)
+        /* 4 outputs per pass: independent chains, one pairwise-add tree for all 4 sums (in-order A55) */
+        for (; j + 4 <= PX_N; j += 4) {
+            float32x4_t t[4];
+            for (int i = 0; i < 4; i++, P += Q) {
+                const float *h = d->sinc[(P >> 26) & (SP - 1)], *xx = x2 + (P >> 32) - 3;
+                t[i] = vfmaq_f32(vmulq_f32(vld1q_f32(h), vld1q_f32(xx)), vld1q_f32(h + 4), vld1q_f32(xx + 4));
+            }
+            vst1q_f32(px + j, vpaddq_f32(vpaddq_f32(t[0], t[1]), vpaddq_f32(t[2], t[3])));
+        }
+#endif
+        for (; j < PX_N; j++, P += Q) {
+            const float *h = d->sinc[(P >> 26) & (SP - 1)], *xx = x2 + (P >> 32) - 3;
+            px[j] = h[0] * xx[0] + h[1] * xx[1] + h[2] * xx[2] + h[3] * xx[3] + h[4] * xx[4] + h[5] * xx[5] + h[6] * xx[6] + h[7] * xx[7];
+        }
+    }
+
+    /* burst phasor, absolute carrier phase: sum y exp(-j (TH + dth x)), TH = the line's phase at pixel 0 */
+    const int k0 = PXO + (int)((S->burst_us0 - S->act_us0) * d->spu / pp), k1 = PXO + (int)((S->burst_us1 - S->act_us0) * d->spu / pp);
+    float mean = 0.0f, zr = 0.0f, zi = 0.0f;
+    for (int k = k0; k < k1; k++) mean += px[k];
+    mean /= (float)(k1 - k0);
+    for (int k = k0; k < k1; k++) {
+        float y = px[k] - mean;
+        zr += y * d->lo_c[k];
+        zi -= y * d->lo_s[k];
+    }
+    double sn, cs;
+    m_sincos(line_phase(S, lam) + d->th0, &sn, &cs);
+    a->cth = (float)cs;
+    a->sth = (float)sn;
+    a->bre = 2.0f * (zr * a->cth + zi * a->sth) / (float)(k1 - k0);
+    a->bim = 2.0f * (zi * a->cth - zr * a->sth) / (float)(k1 - k0);
+    a->ok = 1;
+}
+
+static const cvbs_aline_t *slot(const cvbs_t *d, int64_t lam)
+{
+    const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
+    return (a->lam == lam && a->ok) ? a : 0;
+}
+
+/* Burst PLL (EMA over lines), ACC and colour killer for one row; sequential over the rows of a strip.
+ * Demod: burst at +90 deg (-U axis): U = -Re(z conj r), V = -Im(z conj r); PAL V switch from the line's own
+ * burst swing; ACC brings the burst to its standard amplitude (gain capped at 4). */
+/* burst of line lam on the reference axis: PAL bursts swing +-45 deg about -U with the V switch, undone with the
+ * learned switch polarity. 0 if the line has no burst. */
+static int burst_axis(const cvbs_t *d, int64_t lam, float *re, float *im, float *sw)
+{
+    const cvbs_aline_t *a = slot(d, lam);
+    if (!a) return 0;
+    *re = a->bre; *im = a->bim; *sw = 1.0f;
+    if (d->std->id == CVBS_PAL) {
+        *sw = (d->pal_pol >= 0.0f ? 1.0f : -1.0f) * ((lam & 1) ? -1.0f : 1.0f);
+        const float h = 0.70710678f, ci = *sw < 0.0f ? -h : h;        /* rotate by -+45 deg */
+        float nr = a->bre * h - a->bim * ci, ni = a->bre * ci + a->bim * h;
+        *re = nr; *im = ni;
+    }
+    return 1;
+}
+
+static inline float cosang(float ar, float ai, float br, float bi)
+{
+    return (ar * br + ai * bi) / (m_sqrtf((ar * ar + ai * ai) * (br * br + bi * bi)) + 1e-12f);
+}
+
+/* Burst reference for one row; sequential over a strip, whose lines (and the comb lines after it) are loaded.
+ * EMA over lines against burst noise, but the burst also steps (the camera's line timing jumps across a hole and
+ * wanders, by up to ~1 sample = 84 deg NTSC): a burst > 30 deg off the reference whose next two lines agree with
+ * it is a step, taken at once (an EMA would smear it into a fading hue streak); off alone, an outlier, skipped.
+ * After 8 skipped in a row, plain EMA again, so a burst that turned to noise still reaches the colour killer. */
+void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
+{
+    const cvbs_std_t *S = d->std;
+    const cvbs_aline_t *a = slot(d, lam);
+    const float span = (float)S->span_ratio * d->sync_h;
+    float sw = 1.0f, br, bi;
+    if (a) {
+        float bmag = m_sqrtf(a->bre * a->bre + a->bim * a->bim);
+        float rm = m_sqrtf(d->ref_re * d->ref_re + d->ref_im * d->ref_im);
+        if (S->id == CVBS_PAL && rm > 0.05f * bmag) {  /* learn the V-switch polarity against the line number */
+            float side = a->bim * d->ref_re - a->bre * d->ref_im;   /* > 0: +45 side, switch -1 */
+            float alt = (lam & 1) ? -1.0f : 1.0f;
+            d->pal_pol = 0.9f * d->pal_pol + 0.1f * (side > 0.0f ? -alt : alt);
+        }
+        burst_axis(d, lam, &br, &bi, &sw);
+        int ema = 1;
+        if (rm > 0.05f * bmag && cosang(br, bi, d->ref_re, d->ref_im) < 0.866f && d->burst_rej < 8) {
+            float r1, i1, r2, i2, s1, s2;
+            ema = 0;
+            if (burst_axis(d, lam + 1, &r1, &i1, &s1) && burst_axis(d, lam + 2, &r2, &i2, &s2) &&
+                cosang(br, bi, r1, i1) > 0.94f && cosang(br, bi, r2, i2) > 0.94f) {
+                float sr = br + r1 + r2, si = bi + i1 + i2, k = rm / (m_sqrtf(sr * sr + si * si) + 1e-12f);
+                d->ref_re = sr * k; d->ref_im = si * k;          /* step: new direction, same magnitude */
+                d->burst_rej = 0;
+            } else {
+                d->burst_rej++;
+            }
+        }
+        if (ema) {
+            d->ref_re = 0.85f * d->ref_re + 0.15f * br;
+            d->ref_im = 0.85f * d->ref_im + 0.15f * bi;
+            d->burst_rej = 0;
+        }
+        d->ref_mag = 0.85f * d->ref_mag + 0.15f * bmag;
+    }
+    float rmag = m_sqrtf(d->ref_re * d->ref_re + d->ref_im * d->ref_im);
+    float norm = rmag / ((float)S->burst_amp * span), coh = d->ref_mag > 0.0f ? rmag / d->ref_mag : 0.0f;
+    if (!d->color_on && norm > 0.26f && coh > 0.62f) d->color_on = 1;
+    if (d->color_on && (norm < 0.08f || coh < 0.22f || rmag < 1e-6f)) d->color_on = 0;
+    d->st.burst = norm;
+    d->st.color = d->color_on;
+    rc->color = a && d->cfg.mode == CVBS_MODE_COLOR && d->color_on && S->fsc + 0.6e6 < 0.5 * (double)d->cfg.fs;
+    if (!rc->color) return;
+    rc->rre = d->ref_re / rmag;
+    rc->rim = d->ref_im / rmag;
+    float g = (float)S->burst_amp * span / rmag;
+    if (g > 4.0f) g = 4.0f;
+    g *= (float)(d->cfg.sat_pct > 0 ? d->cfg.sat_pct : 60) * 0.01f;   /* standard level looks garish on FPV cameras */
+    if (S->id != CVBS_PAL && d->cfg.ntsc_vsign < 0) sw = -1.0f;
+    rc->gu = -2.0f * g / span;
+    rc->gv = rc->gu * sw;
+}
+
+/* One row, in chunks of CH pixels through every stage, so the intermediates stay in L1 (the A55's 32 KB L1 does
+ * not hold whole-row arrays for all stages, and it has no L2 here: whole-row passes ran at a third of the speed). */
+#define CH 64                                               /* CVBS_W % CH == 0 */
+#ifndef LUMA_C
+#define LUMA_C 4.0f                                         /* luma [1 C 1] / (C + 2) */
+#endif
+#define CORE2 (0.03f * 0.03f)
+
+/* single precision: any CPU */
+#if defined(__aarch64__)
+#define recip(v) ({ float32x4_t _v = (v), _r = vrecpeq_f32(_v); vmulq_f32(_r, vrecpsq_f32(_v, _r)); })   /* ~1e-5 rel. */
+#define RENDER_YUV_NEON \
+        {\
+            const float32x4_t vbl = vdupq_n_f32(bl), vinv = vdupq_n_f32(inv), z = vdupq_n_f32(0.0f), one = vdupq_n_f32(1.0f);\
+            const float32x4_t k255 = vdupq_n_f32(255.0f), half = vdupq_n_f32(0.5f);\
+            for (; i + 4 <= CH; i += 4) {\
+                float32x4_t y = vmulq_f32(vsubq_f32(vld1q_f32(Y + i), vbl), vinv);\
+                float32x4_t sat = vmulq_f32(vminq_f32(vmaxq_f32(vmulq_n_f32(vsubq_f32(vdupq_n_f32(1.04f), y), 1.0f / 0.12f), z), one),\
+                                            vminq_f32(vmaxq_f32(vmulq_n_f32(y, 1.0f / 0.05f), z), one));\
+                float32x4_t r0 = vld1q_f32(U + i), i0 = vld1q_f32(V + i);\
+                float32x4_t uu = vmulq_f32(vmulq_n_f32(sat, gu), vfmaq_n_f32(vmulq_n_f32(r0, rre), i0, rim));\
+                float32x4_t vv = vmulq_f32(vmulq_n_f32(sat, gv), vfmsq_n_f32(vmulq_n_f32(i0, rre), r0, rim));\
+                float32x4_t m2v = vfmaq_f32(vmulq_f32(uu, uu), vv, vv), cr = vmulq_f32(m2v, recip(vaddq_f32(m2v, vdupq_n_f32(CORE2))));\
+                uu = vmulq_f32(uu, cr);\
+                vv = vmulq_f32(vv, cr);\
+                float32x4_t R = vfmaq_n_f32(y, vv, 1.1403f), B = vfmaq_n_f32(y, uu, 2.0325f);\
+                float32x4_t G = vfmsq_n_f32(vfmsq_n_f32(y, uu, 0.3947f), vv, 0.5806f);\
+                uint32x4_t ri = vcvtq_u32_f32(vfmaq_f32(half, vminq_f32(vmaxq_f32(R, z), one), k255));\
+                uint32x4_t gi = vcvtq_u32_f32(vfmaq_f32(half, vminq_f32(vmaxq_f32(G, z), one), k255));\
+                uint32x4_t bi = vcvtq_u32_f32(vfmaq_f32(half, vminq_f32(vmaxq_f32(B, z), one), k255));\
+                uint32x4_t px = vorrq_u32(vorrq_u32(vshlq_n_u32(ri, 16), vshlq_n_u32(gi, 8)), vorrq_u32(bi, vdupq_n_u32(0xff000000u)));\
+                vst1q_u32(o + i, px);\
+            }\
+        }
+#else
+#define RENDER_YUV_NEON
+#endif
+#define CF float
+#define RNAME render_f32
+#define RSUF _f32
+#define RATTR
+#include "cvbs_render.inc"
+#undef CF
+#undef RNAME
+#undef RSUF
+#undef RATTR
+#undef RENDER_YUV_NEON
+
+/* half precision: AArch64 with FEAT_FP16 (cfg.fp16, set by the caller from HWCAP_ASIMDHP) */
+#if defined(__aarch64__)
+#define recip16(v) ({ float16x8_t _v = (v), _r = vrecpeq_f16(_v); vmulq_f16(_r, vrecpsq_f16(_v, _r)); })
+#define RENDER_YUV_NEON \
+        { \
+            const float16x8_t vbl = vdupq_n_f16(bl), vinv = vdupq_n_f16(inv), z = vdupq_n_f16(0), one = vdupq_n_f16(1); \
+            const float16x8_t k255 = vdupq_n_f16(255), half = vdupq_n_f16(0.5f), core = vdupq_n_f16(CORE2); \
+            const float16_t hgu = (float16_t)gu, hgv = (float16_t)gv, hre = (float16_t)rre, him = (float16_t)rim; \
+            for (; i + 8 <= CH; i += 8) { \
+                float16x8_t y = vmulq_f16(vsubq_f16(vld1q_f16((const float16_t *)(Y + i)), vbl), vinv); \
+                float16x8_t sat = vmulq_f16(vminq_f16(vmaxq_f16(vmulq_n_f16(vsubq_f16(vdupq_n_f16(1.04f), y), (float16_t)(1.0f / 0.12f)), z), one), \
+                                            vminq_f16(vmaxq_f16(vmulq_n_f16(y, (float16_t)(1.0f / 0.05f)), z), one)); \
+                float16x8_t r0 = vld1q_f16((const float16_t *)(U + i)), i0 = vld1q_f16((const float16_t *)(V + i)); \
+                float16x8_t uu = vmulq_f16(vmulq_n_f16(sat, hgu), vfmaq_n_f16(vmulq_n_f16(r0, hre), i0, him)); \
+                float16x8_t vv = vmulq_f16(vmulq_n_f16(sat, hgv), vfmsq_n_f16(vmulq_n_f16(i0, hre), r0, him)); \
+                float16x8_t m2v = vfmaq_f16(vmulq_f16(uu, uu), vv, vv), cr = vmulq_f16(m2v, recip16(vaddq_f16(m2v, core))); \
+                uu = vmulq_f16(uu, cr); \
+                vv = vmulq_f16(vv, cr); \
+                float16x8_t R = vfmaq_n_f16(y, vv, (float16_t)1.1403f), B = vfmaq_n_f16(y, uu, (float16_t)2.0325f); \
+                float16x8_t G = vfmsq_n_f16(vfmsq_n_f16(y, uu, (float16_t)0.3947f), vv, (float16_t)0.5806f); \
+                uint16x8_t ri = vcvtq_u16_f16(vfmaq_f16(half, vminq_f16(vmaxq_f16(R, z), one), k255)); \
+                uint16x8_t gi = vcvtq_u16_f16(vfmaq_f16(half, vminq_f16(vmaxq_f16(G, z), one), k255)); \
+                uint16x8_t bi = vcvtq_u16_f16(vfmaq_f16(half, vminq_f16(vmaxq_f16(B, z), one), k255)); \
+                const uint32x4_t aa = vdupq_n_u32(0xff000000u); \
+                vst1q_u32(o + i, vorrq_u32(vorrq_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(ri)), 16), vshlq_n_u32(vmovl_u16(vget_low_u16(gi)), 8)), \
+                                           vorrq_u32(vmovl_u16(vget_low_u16(bi)), aa))); \
+                vst1q_u32(o + i + 4, vorrq_u32(vorrq_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(ri)), 16), vshlq_n_u32(vmovl_u16(vget_high_u16(gi)), 8)), \
+                                               vorrq_u32(vmovl_u16(vget_high_u16(bi)), aa))); \
+            } \
+        }
+#define CF _Float16
+#define RNAME render_f16
+#define RSUF _f16
+#define RATTR __attribute__((target("fullfp16")))
+#include "cvbs_render.inc"
+#undef CF
+#undef RNAME
+#undef RSUF
+#undef RATTR
+#undef RENDER_YUV_NEON
+#endif
+
+void cvbs_line_render(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvbs_scr_t *sc, uint32_t *dst,
+                      uint8_t *yh, int tnr)
+{
+    (void)sc;
+#if defined(__aarch64__)
+    if (d->cfg.fp16) { render_f16(d, lam, rc, dst, yh, tnr); return; }
+#endif
+    render_f32(d, lam, rc, dst, yh, tnr);
+}

@@ -162,6 +162,20 @@ try {
         if (Test-Path $NoticesSrc) {
             Copy-Item $NoticesSrc (Join-Path $DistDir "THIRD_PARTY_NOTICES.md") -Force
         }
+        # Keep the SDR sources, GPL text and userspace build recipe with
+        # the binaries. Do not include local outputs or bench builds.
+        $AnalogSource = Join-Path $DistDir "source\device\analog-sdr"
+        New-Item -ItemType Directory -Force -Path $AnalogSource | Out-Null
+        foreach ($pattern in @("*.c", "*.h", "*.ld", "*.sh", "build_userspace.ps1")) {
+            Copy-Item (Join-Path $Root "device\analog-sdr\$pattern") $AnalogSource
+        }
+        foreach ($part in @("sdr", "sdr\cvbs")) {
+            $subdir = Join-Path $AnalogSource $part
+            New-Item -ItemType Directory -Force -Path $subdir | Out-Null
+            Get-ChildItem (Join-Path $Root "device\analog-sdr\$part") -File |
+                Where-Object { $_.Extension -in ".c", ".h", ".inc" -or $_.Name -eq "LICENSE" } |
+                Copy-Item -Destination $subdir
+        }
 
         $ZipPath = Join-Path $Root "dist\OpenN3Display-Portable-Windows-x64.zip"
         if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }

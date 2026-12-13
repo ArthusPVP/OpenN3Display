@@ -99,6 +99,8 @@ class OpenN3DisplayApp(tk.Tk):
         self._last_persist_ok = False
         self._last_persist_str = "unknown"
         self._last_analog_status: dict[str, object] = {}
+        self._status_epoch = 0
+        self._status_refresh_pending = False
 
         self._build_ui()
         self._apply_cfg_to_ui(self.cfg)
@@ -477,7 +479,6 @@ class OpenN3DisplayApp(tk.Tk):
         self.var_bitrate = tk.StringVar()
         self.var_output_idx = tk.StringVar()
         self.var_mode = tk.StringVar()
-        self.var_auto_adb = tk.BooleanVar()
         self.var_show_hud = tk.BooleanVar()
 
         self._grid_combo(
@@ -497,20 +498,13 @@ class OpenN3DisplayApp(tk.Tk):
 
         self._mk_check(
             settings,
-            text="Auto-enable ADB session after goggles reboot (N3 fw 01.00.0900)",
-            variable=self.var_auto_adb,
-            bg=BG_CARD,
-        ).grid(row=3, column=0, columnspan=4, sticky="w", padx=16, pady=(8, 1))
-
-        self._mk_check(
-            settings,
             text="Show native on-goggles Battery % & SoC Temp OSD (invisible on PC)",
             variable=self.var_show_hud,
             bg=BG_CARD,
-        ).grid(row=4, column=0, columnspan=4, sticky="w", padx=16, pady=(1, 4))
+        ).grid(row=3, column=0, columnspan=4, sticky="w", padx=16, pady=(8, 4))
 
         footer = tk.Frame(settings, bg=BG_CARD, highlightthickness=0, bd=0)
-        footer.grid(row=5, column=0, columnspan=4, sticky="ew", padx=16, pady=(8, 12))
+        footer.grid(row=4, column=0, columnspan=4, sticky="ew", padx=16, pady=(8, 12))
 
         self._mk_button(
             footer, text="Save Settings", bg=ACCENT_BLUE, hover=ACCENT_BLUE_H, padx=16, pady=6, command=self._on_save_settings
@@ -573,7 +567,7 @@ class OpenN3DisplayApp(tk.Tk):
         meta = tk.Frame(hero, bg=BG_CARD, highlightthickness=0, bd=0)
         meta.pack(side="right", padx=14, pady=8)
         tk.Label(
-            meta, text="44-46 FPS · N3 L1C2 Mute-Lock", bg=BG_CARD, fg=FG_PRIMARY, font=("Segoe UI", 9, "bold"), anchor="e"
+            meta, text="NV12 · VIDEO0", bg=BG_CARD, fg=FG_PRIMARY, font=("Segoe UI", 9, "bold"), anchor="e"
         ).pack(anchor="e")
         tk.Label(
             meta, text="5D OK = Menu · Hold Back = O4", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8), anchor="e"
@@ -607,10 +601,9 @@ class OpenN3DisplayApp(tk.Tk):
 
         self._analog_chk_rows: dict[str, tuple[tk.Label, tk.Label, tk.Button]] = {}
         asteps = [
-            ("adb", "1. Goggles ADB root session active", "Enable ADB", self._on_enable_adb),
-            ("bundle", "2. Install 5.8 GHz Analog bundle (/data/dji/analog, zero /vendor writes)", "Install Bundle", self._on_analog_install),
-            ("menu", "3. Install Native DJI Settings > Analog menu (/vendor/mod_n3_menu.so)", "Install Menu", self._on_analog_install_menu),
-            ("persist", "4. Optional: Persistent Root (auto-attaches Settings > Analog on cold boot)", "Install", self._on_install_persist),
+            ("adb", "1. Enable ADB (Session) first — required to detect goggles status or install anything", "Enable ADB", self._on_enable_adb),
+            ("persist", "2. Install Persistent Root — required for standalone Settings > Analog menu on cold boot", "Install Persistent Root", self._on_install_persist),
+            ("menu", "3. Install Analog + Native Settings > Analog Menu (bundle + on-goggles menu)", "Install Analog + Menu", self._on_analog_install_menu),
         ]
         for key, text, btxt, cmd in asteps:
             row = tk.Frame(self._analog_chk_body, bg=BG_CARD, highlightthickness=0, bd=0)
@@ -663,7 +656,7 @@ class OpenN3DisplayApp(tk.Tk):
         )
         self.btn_analog_scan.pack(side="right", padx=12, pady=8)
 
-        # Standalone Bundle + Native DJI Settings Menu card
+        # Unified On-Goggles Install & Clean Uninstall bar
         bundle = tk.Frame(self.tab_analog, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
         bundle.pack(fill="x", pady=(0, 10))
         tk.Label(
@@ -674,25 +667,27 @@ class OpenN3DisplayApp(tk.Tk):
             font=("Segoe UI", 8, "bold"),
         ).pack(side="left", padx=(14, 10), pady=10)
 
-        self.btn_analog_uninstall = self._mk_button(
-            bundle, text="Uninstall", bg="#5c2323", hover="#732b2b", padx=10, pady=5, command=self._on_analog_uninstall
+        self.btn_uninstall_all_analog = self._mk_button(
+            bundle,
+            text="Uninstall Everything (100% Stock)",
+            bg="#5c2323",
+            hover="#732b2b",
+            padx=12,
+            pady=5,
+            command=self._on_uninstall_everything,
         )
-        self.btn_analog_uninstall.pack(side="right", padx=(4, 12), pady=8)
-
-        self.btn_menu_remove = self._mk_button(
-            bundle, text="Remove Menu", bg="#5c2323", hover="#732b2b", padx=10, pady=5, command=self._on_analog_remove_menu
-        )
-        self.btn_menu_remove.pack(side="right", padx=4, pady=8)
+        self.btn_uninstall_all_analog.pack(side="right", padx=(6, 12), pady=8)
 
         self.btn_menu_install = self._mk_button(
-            bundle, text="Install Menu", bg=ACCENT_BLUE, hover=ACCENT_BLUE_H, padx=12, pady=5, command=self._on_analog_install_menu
+            bundle,
+            text="Install Analog + Menu",
+            bg=ACCENT_BLUE,
+            hover=ACCENT_BLUE_H,
+            padx=14,
+            pady=5,
+            command=self._on_analog_install_menu,
         )
         self.btn_menu_install.pack(side="right", padx=4, pady=8)
-
-        self.btn_analog_install = self._mk_button(
-            bundle, text="Install Bundle", bg=ACCENT_GREEN, hover=ACCENT_GREEN_H, padx=12, pady=5, command=self._on_analog_install
-        )
-        self.btn_analog_install.pack(side="right", padx=4, pady=8)
 
         self._device_action_buttons.extend([
             self.btn_analog_start,
@@ -700,10 +695,8 @@ class OpenN3DisplayApp(tk.Tk):
             self.btn_analog_synth,
             self.btn_analog_tune,
             self.btn_analog_scan,
-            self.btn_analog_install,
-            self.btn_analog_uninstall,
             self.btn_menu_install,
-            self.btn_menu_remove,
+            self.btn_uninstall_all_analog,
         ])
 
         self.txt_analog_out = self._make_textbox(self.tab_analog, height_lines=14, font_size=9, expand=True)
@@ -712,7 +705,7 @@ class OpenN3DisplayApp(tk.Tk):
             "Native 5.8 GHz Sparrow2 Analog FPV (DJI Goggles N3 fw 01.00.0900)\n"
             "-----------------------------------------------------------------\n"
             "- Zero /vendor writes, zero modem flash writes (100% volatile RAM-only hook).\n"
-            "- Uses N3's built-in LHCP antennas (ANT2+ANT3) with 2-word L1C2 Mute-Lock (44-46 FPS).\n"
+            "- Uses N3's built-in LHCP antennas (ANT2+ANT3) with automatic selection at startup.\n"
             "- No analog drone yet? Click 'Scan Raceband (R1-R8)' to see live 5 GHz Wi-Fi spikes\n"
             "  or 'Synth Color Bars (6s)' to verify 1080p60 direct /dev/dji_display rendering.\n"
             "- On-goggles 5D Joystick controls while in Analog mode:\n"
@@ -749,20 +742,26 @@ class OpenN3DisplayApp(tk.Tk):
         persist_bar.pack(fill="x", pady=(0, 12))
         tk.Label(
             persist_bar,
-            text="PERSISTENT ROOT (/cache/upgrade_test · zero /vendor writes)",
+            text="PERSISTENT ROOT (auto-ADB on boot & required for standalone Settings > Analog menu)",
             bg=BG_CARD,
             fg=FG_SECONDARY,
             font=("Segoe UI", 8, "bold"),
         ).pack(side="left", padx=(14, 10), pady=10)
+        self.btn_uninstall_all_dev = self._mk_button(
+            persist_bar,
+            text="Uninstall Everything (100% Stock)",
+            bg="#5c2323",
+            hover="#732b2b",
+            padx=12,
+            pady=5,
+            command=self._on_uninstall_everything,
+        )
+        self.btn_uninstall_all_dev.pack(side="right", padx=(6, 12), pady=8)
         self.btn_install_persist = self._mk_button(
-            persist_bar, text="Install", bg=ACCENT_GREEN, hover=ACCENT_GREEN_H, padx=14, pady=5, command=self._on_install_persist
+            persist_bar, text="Install Persistent Root", bg=ACCENT_GREEN, hover=ACCENT_GREEN_H, padx=12, pady=5, command=self._on_install_persist
         )
-        self.btn_install_persist.pack(side="left", padx=5, pady=8)
-        self.btn_uninstall_persist = self._mk_button(
-            persist_bar, text="Uninstall", bg="#5c2323", hover="#732b2b", padx=14, pady=5, command=self._on_uninstall_persist
-        )
-        self.btn_uninstall_persist.pack(side="left", padx=5, pady=8)
-        self._device_action_buttons.extend([self.btn_install_persist, self.btn_uninstall_persist])
+        self.btn_install_persist.pack(side="right", padx=4, pady=8)
+        self._device_action_buttons.extend([self.btn_install_persist, self.btn_uninstall_all_dev])
 
         self.txt_status = self._make_textbox(self.tab_device, height_lines=8, font_size=10, expand=False)
         self.txt_dev_logs = self._make_textbox(self.tab_device, height_lines=10, font_size=9, expand=True)
@@ -959,7 +958,7 @@ class OpenN3DisplayApp(tk.Tk):
         else:
             icon2.configure(text="○", fg="#d29922")
             lbl2.configure(
-                text="2. Unlock ADB session on goggles (or click Start Streaming with Auto-ADB checked)",
+                text="2. Enable ADB (Session) first — without ADB the app cannot detect goggles status, battery, or installed features",
                 fg=FG_PRIMARY,
             )
             btn2.pack(side="right")
@@ -985,17 +984,24 @@ class OpenN3DisplayApp(tk.Tk):
 
         # Step 4: Optional Persistent Root
         icon4, lbl4, btn4 = self._chk_rows["persist"]
-        if self._last_persist_ok:
+        if not st.adb_ok:
+            icon4.configure(text="◌", fg=FG_MUTED)
+            lbl4.configure(
+                text="4. Enable ADB above to detect Persistent Root status",
+                fg=FG_MUTED,
+            )
+            btn4.pack_forget()
+        elif self._last_persist_ok:
             icon4.configure(text="✓", fg="#3fb950")
             lbl4.configure(
-                text="4. Persistent Root installed — goggles auto-connect after every reboot (no Zadig on other PCs)",
+                text="4. Persistent Root armed — auto-enables ADB on boot & ready for standalone Settings > Analog menu",
                 fg=FG_SECONDARY,
             )
             btn4.pack_forget()
         else:
             icon4.configure(text="◌", fg=FG_MUTED)
             lbl4.configure(
-                text="4. Optional: Install Persistent Root to auto-connect after reboot & skip Zadig on other PCs",
+                text="4. Optional: Install Persistent Root (auto-ADB on reboot & required for standalone Settings > Analog menu)",
                 fg=FG_MUTED,
             )
             btn4.pack(side="right")
@@ -1242,20 +1248,17 @@ class OpenN3DisplayApp(tk.Tk):
 
         try:
             self.btn_install_persist.configure(
-                text="Installed" if persist_ok else "Install",
-                state="disabled" if persist_ok else "normal",
+                text="Persistent Root Installed" if persist_ok else "Install Persistent Root",
+                state="disabled" if (persist_ok or not adb_ok) else "normal",
             )
-            self.btn_uninstall_persist.configure(state="normal" if (adb_ok and persist_ok) else "disabled")
-            self.btn_analog_install.configure(
-                text="Bundle Installed" if bundle_ok else "Install Bundle",
-                state="disabled" if bundle_ok else "normal",
-            )
-            self.btn_analog_uninstall.configure(state="normal" if (adb_ok and bundle_ok) else "disabled")
-            self.btn_menu_install.configure(
-                text="Menu Installed" if menu_ok else "Install Menu",
-                state="disabled" if menu_ok else "normal",
-            )
-            self.btn_menu_remove.configure(state="normal" if (adb_ok and menu_ok) else "disabled")
+            if menu_ok and bundle_ok and persist_ok:
+                self.btn_menu_install.configure(text="Analog + Menu Installed", state="disabled")
+            elif not adb_ok:
+                self.btn_menu_install.configure(text="Install Analog + Menu (Enable ADB first)", state="disabled")
+            elif not persist_ok:
+                self.btn_menu_install.configure(text="Install Analog + Menu (Requires Persistent Root)", state="disabled")
+            else:
+                self.btn_menu_install.configure(text="Install Analog + Menu", state="normal")
         except tk.TclError:
             pass
 
@@ -1353,7 +1356,6 @@ class OpenN3DisplayApp(tk.Tk):
         self.var_bitrate.set(cfg.bitrate)
         self.var_output_idx.set(str(cfg.output_idx))
         self.var_mode.set(cfg.encoder_mode)
-        self.var_auto_adb.set(cfg.auto_enable_adb)
         self.var_show_hud.set(cfg.show_hud)
 
     def _collect_cfg_from_ui(self) -> StreamConfig:
@@ -1366,7 +1368,7 @@ class OpenN3DisplayApp(tk.Tk):
             output_idx=int(self.var_output_idx.get().strip() or "0"),
             bitrate=self.var_bitrate.get().strip() or "12M",
             auto_start_device=True,
-            auto_enable_adb=self.var_auto_adb.get(),
+            auto_enable_adb=True,
             show_hud=self.var_show_hud.get(),
         )
         cfg.validate()
@@ -1473,7 +1475,14 @@ class OpenN3DisplayApp(tk.Tk):
         if self._stream_worker:
             self._stream_worker.stop()
 
-    def _run_serialized_device_op(self, badge: str, fn, busy_label: str = "") -> None:
+    def _run_serialized_device_op(
+        self,
+        badge: str,
+        fn,
+        busy_label: str = "",
+        *,
+        refresh_after: bool = False,
+    ) -> None:
         busy_tok = self._begin_busy(busy_label or badge.title())
 
         def _work(_cancel_ev: threading.Event) -> None:
@@ -1483,12 +1492,21 @@ class OpenN3DisplayApp(tk.Tk):
             self._log(f"Device operation error: {exc}")
             self._safe_after(0, lambda e=str(exc): messagebox.showerror("Device Operation Error", e))
 
+        def _on_fin() -> None:
+            def _ui_fin() -> None:
+                self._end_busy(busy_tok)
+                self._sync_install_button_states()
+                if refresh_after:
+                    self._refresh_all_status_async()
+
+            self._safe_after(0, _ui_fin)
+
         started = self._tasks.submit_exclusive(
             AppState.DEVICE_OP,
             badge,
             _work,
             on_error=_on_err,
-            on_finally=lambda: self._safe_after(0, lambda t=busy_tok: self._end_busy(t)),
+            on_finally=_on_fin,
         )
         if not started:
             self._end_busy(busy_tok)
@@ -1506,7 +1524,6 @@ class OpenN3DisplayApp(tk.Tk):
             self._log(f"Restore result: {ok} ({msg})")
             if not ok:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Restore Stock UI", m))
-            self._safe_after(0, self._refresh_status_async)
 
         if self._tasks.has_active_exclusive:
             self._log("Force Restore requested — cancelling active task before restoring stock UI...")
@@ -1522,13 +1539,17 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda t=wait_tok: self._end_busy(t))
                 self._safe_after(
                     0,
-                    lambda: self._run_serialized_device_op("RESTORING...", work, "Restoring stock goggle UI..."),
+                    lambda: self._run_serialized_device_op(
+                        "RESTORING...", work, "Restoring stock goggle UI...", refresh_after=True
+                    ),
                 )
 
             self._tasks.submit_background("force-restore-wait", _wait_and_restore)
             return
 
-        self._run_serialized_device_op("RESTORING...", work, "Restoring stock goggle UI...")
+        self._run_serialized_device_op(
+            "RESTORING...", work, "Restoring stock goggle UI...", refresh_after=True
+        )
 
     def _on_install_persist(self) -> None:
         if not messagebox.askyesno(
@@ -1552,9 +1573,10 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showinfo("Persistent Root Installed", m))
             else:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Persistent Root", m))
-            self._safe_after(0, self._refresh_status_async)
 
-        self._run_serialized_device_op("INSTALLING...", work, "Installing persistent root...")
+        self._run_serialized_device_op(
+            "INSTALLING...", work, "Installing persistent root...", refresh_after=True
+        )
 
     def _on_uninstall_persist(self) -> None:
         if not messagebox.askyesno(
@@ -1571,9 +1593,10 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showinfo("Persistent Root Removed", m))
             else:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Persistent Root", m))
-            self._safe_after(0, self._refresh_status_async)
 
-        self._run_serialized_device_op("REMOVING...", work, "Removing persistent root...")
+        self._run_serialized_device_op(
+            "REMOVING...", work, "Removing persistent root...", refresh_after=True
+        )
 
     def _on_enable_adb(self) -> None:
         try:
@@ -1589,9 +1612,10 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showinfo("Enable ADB Session", m))
             else:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Enable ADB Session", m))
-            self._safe_after(0, self._refresh_status_async)
 
-        self._run_serialized_device_op("ENABLING ADB...", work, "Enabling ADB session on goggles...")
+        self._run_serialized_device_op(
+            "ENABLING ADB...", work, "Enabling ADB session on goggles...", refresh_after=True
+        )
 
     def _probe_gpu_async(self) -> None:
         if self._streaming:
@@ -1614,12 +1638,15 @@ class OpenN3DisplayApp(tk.Tk):
         if not self._tasks.submit_background("gpu_probe", work):
             self._end_busy(busy_tok)
 
-    def _refresh_status_async(self) -> None:
+    def _refresh_all_status_async(self) -> None:
+        """Refresh Stream, Device, Persistent Root, and Analog state in a single serialized snapshot."""
         try:
             cfg = self._collect_cfg_from_ui()
         except Exception:
             cfg = self.cfg
-        busy_tok = self._begin_busy("Checking goggles status...")
+        self._status_epoch += 1
+        req_epoch = self._status_epoch
+        busy_tok = self._begin_busy("Checking goggles & Analog status...")
 
         def work() -> None:
             try:
@@ -1627,12 +1654,29 @@ class OpenN3DisplayApp(tk.Tk):
                 st = dev.query_status()
                 mi04_state, mi04_str = dev.check_mi04_driver()
                 persist_ok = False
-                persist_str = "unknown"
+                persist_str = "NOT INSTALLED (enable ADB first)"
                 if st.adb_ok:
                     persist_ok, persist_str = dev.check_persistent_root()
+
+                analog_ctl = AnalogController(cfg, on_log=self._log)
+                analog_st = analog_ctl.query_analog_status(persist_armed=persist_ok if st.adb_ok else None)
+                if st.adb_ok and not analog_st.get("adb_ok"):
+                    time.sleep(0.5)
+                    analog_st = analog_ctl.query_analog_status(persist_armed=persist_ok)
+                elif not st.adb_ok and analog_st.get("adb_ok"):
+                    st = dev.query_status()
+                    if st.adb_ok:
+                        persist_ok, persist_str = dev.check_persistent_root()
+                        analog_st["persist_armed"] = bool(persist_ok)
+                        analog_st["menu_persistent"] = bool(
+                            analog_st.get("menu_installed") and persist_ok and analog_st.get("on_boot_menu_ok")
+                        )
+
                 text = self._format_status(st, cfg, persist_str, mi04_str)
 
                 def _apply() -> None:
+                    if req_epoch != self._status_epoch:
+                        return
                     self._last_status = st
                     self._last_mi04_state = mi04_state
                     self._last_mi04_str = mi04_str
@@ -1640,14 +1684,24 @@ class OpenN3DisplayApp(tk.Tk):
                     self._last_persist_str = persist_str
                     self._set_textbox(self.txt_status, text)
                     self._refresh_checklist_view()
-                    self._sync_install_button_states()
+                    self._apply_analog_status_ui(analog_st)
 
                 self._safe_after(0, _apply)
             finally:
-                self._safe_after(0, lambda t=busy_tok: self._end_busy(t))
+                def _done() -> None:
+                    self._end_busy(busy_tok)
+                    if self._status_refresh_pending and not self._closing:
+                        self._status_refresh_pending = False
+                        self._refresh_all_status_async()
 
-        if not self._tasks.submit_background("status", work):
+                self._safe_after(0, _done)
+
+        if not self._tasks.submit_background("all_status", work):
+            self._status_refresh_pending = True
             self._end_busy(busy_tok)
+
+    def _refresh_status_async(self) -> None:
+        self._refresh_all_status_async()
 
     @staticmethod
     def _format_status(
@@ -1658,7 +1712,7 @@ class OpenN3DisplayApp(tk.Tk):
     ) -> str:
         bat = f"{st.battery_percent}%" if st.battery_percent is not None else "unknown (check goggle OSD)"
         lines = [
-            f"ADB Connected       : {'YES' if st.adb_ok else 'NO'}",
+            f"ADB Connected       : {'YES' if st.adb_ok else 'NO — Enable ADB first (without ADB, status, battery, and installed features cannot be detected)'}",
             f"USB Bulk (MI_04)    : {mi04_str}",
             f"RNDIS ({cfg.host}) : {'PING OK' if st.rndis_ok else 'UNREACHABLE (use Auto-Setup RNDIS or USB Plug-and-Play)'}",
             f"Stock Goggle UI     : {'RUNNING' if st.stock_ui_up else 'STOPPED'} "
@@ -1681,9 +1735,10 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showinfo("USB Driver (MI_04 WinUSB)", m))
             else:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("USB Driver (MI_04 WinUSB)", m))
-            self._safe_after(0, self._refresh_status_async)
 
-        self._run_serialized_device_op("USB DRIVER...", work, "Checking / launching USB Driver (MI_04)...")
+        self._run_serialized_device_op(
+            "USB DRIVER...", work, "Checking / launching USB Driver (MI_04)...", refresh_after=True
+        )
 
     def _on_assign_rndis(self) -> None:
         cfg = self.cfg
@@ -1692,11 +1747,12 @@ class OpenN3DisplayApp(tk.Tk):
             ok, msg = DeviceController(cfg, on_log=self._log).assign_windows_rndis_ip()
             if ok:
                 self._safe_after(0, lambda m=msg: messagebox.showinfo("RNDIS IP", m))
-                self._safe_after(0, self._refresh_status_async)
             else:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("RNDIS IP", m))
 
-        self._run_serialized_device_op("SETTING RNDIS...", work, "Assigning RNDIS IP (192.168.60.1)...")
+        self._run_serialized_device_op(
+            "SETTING RNDIS...", work, "Assigning RNDIS IP (192.168.60.1)...", refresh_after=True
+        )
 
     def _on_pull_device_logs(self) -> None:
         cfg = self.cfg
@@ -1742,7 +1798,7 @@ class OpenN3DisplayApp(tk.Tk):
         if not adb_ok:
             self.val_analog_state.configure(text="NO ADB", fg=FG_MUTED)
             self.val_analog_rf.configure(text="Offline", fg=FG_MUTED)
-            self.val_analog_menu.configure(text="Unknown", fg=FG_MUTED)
+            self.val_analog_menu.configure(text="Enable ADB", fg=ACCENT_AMBER)
         else:
             if running:
                 self.val_analog_state.configure(text="LIVE ANALOG", fg=ACCENT_GREEN)
@@ -1783,39 +1839,58 @@ class OpenN3DisplayApp(tk.Tk):
             else:
                 bt.pack_forget()
 
-        _set_arow("adb", adb_ok, "1. Goggles ADB root session active" if adb_ok else "1. Connect goggles & unlock ADB session", not adb_ok)
-        _set_arow("bundle", bundle_ok, "2. 5.8 GHz Analog bundle installed (/data/dji/analog)" if bundle_ok else "2. Install 5.8 GHz Analog bundle (/data/dji/analog, zero /vendor writes)", not bundle_ok)
-        if menu_persistent:
-            menu_msg = "3. Native Settings > Analog menu — Persistent on cold boot"
-        elif menu_ok:
-            menu_msg = "3. Native Settings > Analog menu — Session only (install Step 4 for cold boot)"
+        _set_arow(
+            "adb",
+            adb_ok,
+            "1. Goggles ADB root session active" if adb_ok else "1. Enable ADB (Session) first — without ADB the app cannot detect goggles status or installed features",
+            not adb_ok,
+        )
+        if not adb_ok:
+            _set_arow("persist", False, "2. Enable ADB above to check Persistent Root status", False, optional=True)
+            _set_arow("menu", False, "3. Enable ADB above to check Analog + Settings Menu status", False, optional=True)
+            self.lbl_analog_chk_summary.configure(
+                text="Enable ADB first — without ADB we cannot detect goggles state or installed features",
+                fg=ACCENT_AMBER,
+            )
         else:
-            menu_msg = "3. Install Native DJI Settings > Analog menu (/vendor/mod_n3_menu.so)"
-        _set_arow("menu", menu_ok, menu_msg, not menu_ok)
-        _set_arow("persist", persist_ok, "4. Persistent Root armed (cold-boot standalone ready)" if persist_ok else "4. Optional: Install Persistent Root for cold-boot standalone menu", not persist_ok, optional=True)
+            _set_arow(
+                "persist",
+                persist_ok,
+                "2. Persistent Root armed (required for cold-boot Settings > Analog menu)"
+                if persist_ok
+                else "2. Install Persistent Root first — required so Settings > Analog survives reboots",
+                not persist_ok,
+            )
+            if menu_persistent and bundle_ok:
+                menu_msg = "3. Analog + Native Settings > Analog menu installed (persistent on cold boot)"
+            elif menu_ok and not persist_ok:
+                menu_msg = "3. Settings > Analog menu present, but Persistent Root (Step 2) is required for cold boot"
+            elif not persist_ok:
+                menu_msg = "3. Install Analog + Native Settings > Analog menu (complete Step 2 Persistent Root first)"
+            else:
+                menu_msg = "3. Install Analog + Native Settings > Analog menu (bundle + on-goggles menu in 1 click)"
+            _set_arow("menu", bool(menu_persistent and bundle_ok), menu_msg, bool(persist_ok and not (menu_persistent and bundle_ok)))
 
-        if adb_ok and bundle_ok and menu_persistent:
-            self.lbl_analog_chk_summary.configure(text="✓ Persistent — Auto-attaches Settings > Analog on every boot", fg=ACCENT_GREEN)
-        elif adb_ok and bundle_ok and menu_ok:
-            self.lbl_analog_chk_summary.configure(text="✓ Active (Session) — Install Step 4 for cold-boot persistence", fg=ACCENT_BLUE)
-        elif adb_ok and bundle_ok:
-            self.lbl_analog_chk_summary.configure(text="Bundle ready — optionally install Settings > Analog menu", fg=ACCENT_BLUE)
-        else:
-            self.lbl_analog_chk_summary.configure(text="Follow steps below to enable Analog FPV", fg=ACCENT_AMBER)
+            if bundle_ok and menu_persistent:
+                self.lbl_analog_chk_summary.configure(
+                    text="✓ Ready — Standalone Settings > Analog menu active on every boot",
+                    fg=ACCENT_GREEN,
+                )
+            elif not persist_ok:
+                self.lbl_analog_chk_summary.configure(
+                    text="Install Persistent Root (Step 2) for standalone menu, or click Start Analog for PC-tethered mode",
+                    fg=ACCENT_AMBER,
+                )
+            else:
+                self.lbl_analog_chk_summary.configure(
+                    text="Persistent Root ready — click Install Analog + Menu (Step 3)",
+                    fg=ACCENT_BLUE,
+                )
 
         self._sync_install_button_states()
 
     def _refresh_analog_status_async(self) -> None:
-        cfg = self.cfg
-
-        def work() -> None:
-            try:
-                st = AnalogController(cfg, on_log=self._log).query_analog_status()
-            except Exception:
-                st = {"adb_ok": False}
-            self._safe_after(0, lambda s=st: self._apply_analog_status_ui(s))
-
-        self._tasks.submit_background("analog_status", work)
+        self._refresh_all_status_async()
 
     def _on_analog_install(self) -> None:
         cfg = self.cfg
@@ -1823,13 +1898,14 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).install_bundle()
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
-            self._refresh_analog_status_async()
             if ok:
                 self._safe_after(0, lambda m=msg: messagebox.showinfo("Analog Bundle Installed", m))
             else:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Bundle", m))
 
-        self._run_serialized_device_op("INSTALLING...", work, "Installing N3 5.8 GHz Analog bundle...")
+        self._run_serialized_device_op(
+            "INSTALLING...", work, "Installing N3 5.8 GHz Analog bundle...", refresh_after=True
+        )
 
     def _on_analog_uninstall(self) -> None:
         if not messagebox.askyesno(
@@ -1842,22 +1918,34 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).uninstall_bundle()
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
-            self._refresh_analog_status_async()
             if ok:
                 self._safe_after(0, lambda m=msg: messagebox.showinfo("Analog Removed", m))
             else:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Uninstall", m))
 
-        self._run_serialized_device_op("REMOVING...", work, "Removing N3 Analog bundle...")
+        self._run_serialized_device_op(
+            "REMOVING...", work, "Removing N3 Analog bundle...", refresh_after=True
+        )
 
     def _on_analog_install_menu(self) -> None:
+        if not self._last_persist_ok:
+            messagebox.showwarning(
+                "Persistent Root Required",
+                "Install Persistent Root (Step 2) first.\n\n"
+                "Without Persistent Root, the native DJI Settings > Analog menu cannot auto-attach "
+                "after a goggles reboot.\n\n"
+                "Tip: If you only want PC-tethered Analog with zero /vendor writes, just click "
+                "'Start 5.8 GHz Analog' above (it stages the bundle automatically).",
+            )
+            return
         if not messagebox.askyesno(
-            "Install Native Settings > Analog Menu",
-            "Install clean-room MIT mod_n3_menu.so to /vendor/mod_n3_menu.so and enable "
-            "the native Settings > Analog menu on your goggles?\n\n"
+            "Install Analog + Native Settings > Analog Menu",
+            "Install the 5.8 GHz Analog bundle (/data/dji/analog) AND the native DJI "
+            "Settings > Analog menu (/vendor/mod_n3_menu.so + helpers) in one step?\n\n"
             "- Adds Analog Mode / Band / Channel right below About in DJI Settings\n"
-            "- Validated ELF64, atomic push, immediately remounted /vendor ro\n"
-            "- 3-restart auto-fallback to stock UI + 1-click Remove Menu anytime",
+            "- Auto-attaches on every cold boot via your installed Persistent Root\n"
+            "- Validated ELF64, single transactional /vendor commit, remounted ro\n"
+            "- 1-click 'Uninstall Everything (100% Stock)' removes all files anytime",
         ):
             return
         cfg = self.cfg
@@ -1865,13 +1953,47 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).install_native_menu()
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
-            self._refresh_analog_status_async()
             if ok:
-                self._safe_after(0, lambda m=msg: messagebox.showinfo("Native Menu Installed", m))
+                self._safe_after(0, lambda m=msg: messagebox.showinfo("Analog + Menu Installed", m))
             else:
-                self._safe_after(0, lambda m=msg: messagebox.showwarning("Native Menu", m))
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog + Menu Install", m))
 
-        self._run_serialized_device_op("INSTALLING MENU...", work, "Installing native Settings > Analog menu...")
+        self._run_serialized_device_op(
+            "INSTALLING MENU...",
+            work,
+            "Installing Analog bundle + native Settings menu...",
+            refresh_after=True,
+        )
+
+    def _on_uninstall_everything(self) -> None:
+        if not messagebox.askyesno(
+            "Uninstall Everything (Restore 100% Stock)",
+            "Scan your goggles and remove ALL OpenN3Display components?\n\n"
+            "- Automatically enables temporary session-only ADB if ADB is not active\n"
+            "- If Analog or PC streaming is running, stops it first & verifies Digital O4 returns before deleting files\n"
+            "- Detects & removes: active sessions, native Settings > Analog menu "
+            "(/vendor/mod_n3_menu.so & /vendor/odji_*), legacy v0.1-v0.3 OMX mod if present, "
+            "/data/dji/analog, /data/dji/on_boot.sh, scratch files, and Persistent Root (/cache/upgrade_test)\n"
+            "- Restores stock DJI O4 UI and remounts /vendor read-only\n\n"
+            "Proceed with full uninstall?",
+        ):
+            return
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = AnalogController(cfg, on_log=self._log).uninstall_everything()
+            self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            if ok:
+                self._safe_after(0, lambda m=msg: messagebox.showinfo("Uninstall Complete — Reboot Goggles", m))
+            else:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Uninstall Everything", m))
+
+        self._run_serialized_device_op(
+            "UNINSTALLING ALL...",
+            work,
+            "Detecting & removing all OpenN3Display files...",
+            refresh_after=True,
+        )
 
     def _on_analog_remove_menu(self) -> None:
         if not messagebox.askyesno(
@@ -1884,13 +2006,14 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).remove_native_menu()
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
-            self._refresh_analog_status_async()
             if ok:
                 self._safe_after(0, lambda m=msg: messagebox.showinfo("Native Menu Removed", m))
             else:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Remove Menu", m))
 
-        self._run_serialized_device_op("REMOVING MENU...", work, "Removing native Settings > Analog menu...")
+        self._run_serialized_device_op(
+            "REMOVING MENU...", work, "Removing native Settings > Analog menu...", refresh_after=True
+        )
 
     def _on_analog_start(self) -> None:
         cfg = self.cfg
@@ -1900,11 +2023,12 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).start_analog(band=band, ch=ch)
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
-            self._refresh_analog_status_async()
             if not ok:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Start", m))
 
-        self._run_serialized_device_op("ANALOG...", work, f"Starting 5.8 GHz Analog ({band}{ch})...")
+        self._run_serialized_device_op(
+            "ANALOG...", work, f"Starting 5.8 GHz Analog ({band}{ch})...", refresh_after=True
+        )
 
     def _on_analog_stop(self) -> None:
         cfg = self.cfg
@@ -1912,11 +2036,12 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).stop_analog()
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
-            self._refresh_analog_status_async()
             if not ok:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Stop", m))
 
-        self._run_serialized_device_op("RESTORING...", work, "Stopping Analog & restoring Digital O4...")
+        self._run_serialized_device_op(
+            "RESTORING...", work, "Stopping Analog & restoring Digital O4...", refresh_after=True
+        )
 
     def _on_analog_tune(self) -> None:
         cfg = self.cfg
@@ -1926,11 +2051,12 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).tune(band, ch)
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
-            self._refresh_analog_status_async()
             if not ok:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Tune", m))
 
-        self._run_serialized_device_op("TUNING...", work, f"Tuning Analog RX to {band}{ch}...")
+        self._run_serialized_device_op(
+            "TUNING...", work, f"Tuning Analog RX to {band}{ch}...", refresh_after=True
+        )
 
     def _on_analog_synth(self) -> None:
         cfg = self.cfg

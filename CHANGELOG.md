@@ -2,6 +2,16 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.3.4] — N3 Analog UX, Checklist Sync, Tuning & Safe Uninstall
+
+- Start now survives brief ADB disconnects. It launches once, checks a session-specific marker and polls the log and renderer for up to 60 seconds. The status card reads live daemon telemetry when the radio is busy.
+- Antenna selection starts in AUTO. Manual overrides end with the session, including on devices with an old `ant=2` setting.
+- Restored the GPL N3 daemon and CVBS source tree. Added phase-pair repair, channel filtering, a gated black reference, H/V prediction and up to two frames of lost-line concealment. False vertical corrections in the synthetic burst test fell from 4 to 0 for NTSC and 10 to 0 for PAL.
+- Changed Analog VIDEO0 to NV12. Active bytes per frame fell from 8,294,400 to 3,110,400. The median logged blit fell from 2.462 to 1.253 ms. A five-minute A1 run averaged 59.84 FPS with median decode of 6.933 ms, zero reported late fields and 0% reported concealment. [Measurements and limits](docs/ANALOG_RESEARCH.md#12-analog-userspace-update)
+- In a second five-minute A1 run on the packaged build, signal readings varied from −67 to −35 dB. The renderer averaged 59.31 FPS with a median blit of 1.260 ms. Median decode was 6.602 ms. One sync slip coincided with 10.713 ms decode and a dip to 34.2 FPS. The final interval returned to 60 FPS.
+- On supported N3 firmware the launcher pauses a running GFSK agent after the first minute of uptime and restores it during recovery. Set `N3_KEEP_GFSK=1` in the launcher environment to opt out.
+- Fast gain is experimental and disabled. The AP and CP binaries are unchanged. Calibrated testing at −20 and −80 dBm is still required.
+
 ## [0.3.3] — Crystal-Clear N3 Analog FPV (`0` Steady-State Seizes, `0%` Concealed, `0` Stripes, Instant Retune, 44 dB HW RFIC AGC, 24 KiB USB TX, `640×480` Weave)
 
 ### Hardware & Firmware Breakthroughs (DJI Goggles N3 `e3t_zv300`, fw `01.00.0900`)

@@ -24,10 +24,15 @@ try {
     & "$bin\aarch64-linux-android28-clang.cmd" -O3 -mcpu=cortex-a55 -mno-outline-atomics -Wall -Wextra `
         -o build/n3_analog_disp "$d/n3_analog_disp.c" -ldl
     if ($LASTEXITCODE) { throw 'Renderer build failed' }
+    & "$bin\aarch64-linux-android28-clang.cmd" -shared -fPIC -O2 -Wall -Wextra `
+        -o build/mod_n3_menu.so "$d/mod_n3_menu.c" -ldl
+    if ($LASTEXITCODE) { throw 'Menu preload build failed' }
     & "$bin\llvm-strip.exe" -o "$out/s2_sdr_daemon" build/daemon.elf
     if ($LASTEXITCODE) { throw 'Daemon strip failed' }
     & "$bin\llvm-strip.exe" -o "$out/n3_analog_disp" build/n3_analog_disp
     if ($LASTEXITCODE) { throw 'Renderer strip failed' }
+    & "$bin\llvm-strip.exe" -o "$out/mod_n3_menu.so" build/mod_n3_menu.so
+    if ($LASTEXITCODE) { throw 'Menu preload strip failed' }
     if (-not $syncBundle) {
         Write-Host "Stripped userspace programs ready in $out"
         return
@@ -40,7 +45,7 @@ try {
     $lines = foreach ($line in Get-Content $manifest) {
         $name = ($line -split '\s+')[1]
         $sha = (Get-FileHash "$out/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($name -notmatch '\.sh$|^(s2_sdr_daemon|n3_analog_disp)$' -and $sha -ne $line.Split(' ')[0]) {
+        if ($name -notmatch '\.sh$|^(s2_sdr_daemon|n3_analog_disp|mod_n3_menu\.so)$' -and $sha -ne $line.Split(' ')[0]) {
             throw "Unexpected change to $name"
         }
         "$sha  $name"

@@ -44,6 +44,7 @@
 
 #define DEFAULT_SHM_PATH  "/data/local/tmp/odji/sdr-shm.bin"
 #define DEFAULT_CMD_PATH  "/data/local/tmp/odji/analog.cmd"
+#define PATH_DISP_STOP    "/data/local/tmp/odji/disp_stop"
 #define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"
 
 #define PUT_U32(p, off, val) (*(uint32_t *)((uint8_t *)(p) + (off)) = (uint32_t)(val))
@@ -719,6 +720,10 @@ static void apply_menu_change(input_ctl_t *ic, int delta)
 
 static void input_poll(input_ctl_t *ic)
 {
+    if (access(PATH_DISP_STOP, F_OK) == 0) {
+        g_stop = 1;
+        return;
+    }
     struct input_event ev;
     uint64_t now = now_us();
     if (ic->back_down_us > 0 && (now - ic->back_down_us) >= 1200000ULL) {
@@ -987,29 +992,41 @@ int main(int argc, char **argv)
 
     /* Live SHM mode */
     int fd = -1;
-    while (!g_stop && fd < 0) {
-        input_poll(&ic);
-        fd = open(shm_path, O_RDONLY);
-        if (fd < 0) {
-            if (duration_sec > 0 && (now_us() - t_start) >= (uint64_t)duration_sec * 1000000ULL) {
-                fprintf(stderr, "n3_analog_disp: timed out waiting for %s\n", shm_path);
-                _exit(0);
-            }
-            usleep(50000);
-        }
-    }
-    if (fd < 0) _exit(0);
-
+    uint64_t t_wait_osd = 0;
+    uint32_t surf_seq = 0;
+    int wait_phase = 0; /* 0 = waiting for shm_path, 1 = waiting for SHM3 size */
     struct stat st;
     while (!g_stop) {
         input_poll(&ic);
-        if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(sdr_shm3_t)) break;
-        if (duration_sec > 0 && (now_us() - t_start) >= (uint64_t)duration_sec * 1000000ULL) {
-            fprintf(stderr, "n3_analog_disp: timed out waiting for SHM3 size\n");
+        if (wait_phase == 0) {
+            fd = open(shm_path, O_RDONLY);
+            if (fd >= 0) {
+                wait_phase = 1;
+            }
+        }
+        if (wait_phase == 1) {
+            if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(sdr_shm3_t)) break;
+        }
+        uint64_t now = now_us();
+        if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) {
+            fprintf(stderr, "n3_analog_disp: timed out waiting for %s\n", shm_path);
             _exit(0);
+        }
+        if ((now - t_start) >= 1000000ULL && (now - t_wait_osd) >= 500000ULL) {
+            t_wait_osd = now;
+            memset(work_canvas, 0, CANVAS_W * CANVAS_H * sizeof(uint32_t));
+            char msg[96];
+            const char *stage = (wait_phase == 0) ? "LOCKING SPARROW2 RX..." : "STARTING SDR STREAM...";
+            snprintf(msg, sizeof msg, "N3 ANALOG %c%d (%u MHZ) | %s (HOLD BACK 1.2s TO EXIT)",
+                     k_band_names[ic.band_idx], ic.ch_idx + 1, k_band_freqs[ic.band_idx][ic.ch_idx], stage);
+            draw_osd_banner(work_canvas, msg);
+            int slot = next_surface(surf_seq++);
+            render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, NULL, ion_va[slot]);
+            (void)disp_push(disp_inst, plane, desc[slot]);
         }
         usleep(50000);
     }
+    if (g_stop || fd < 0) _exit(0);
     sdr_shm3_t *shm = mmap(NULL, sizeof(sdr_shm3_t), PROT_READ, MAP_SHARED, fd, 0);
     if (shm == MAP_FAILED) {
         fprintf(stderr, "mmap %s failed: %s\n", shm_path, strerror(errno));
@@ -1049,7 +1066,7 @@ int main(int argc, char **argv)
                      ic.fast_bw ? "BW" : "CLR", k_ant_names[ic.ant_mode]);
         }
 
-        int slot = next_surface(frames);
+        int slot = next_surface(surf_seq++);
         uint64_t start_blit = now_us();
         if (!ic.menu_open && !(sfmt & SHM3_FMT_UI) && sw == CANVAS_W && ic.aspect_16_9) {
             render_nv12(shm->pixels[sidx], sh, sstride, shm->ovl, osd, ion_va[slot]);

@@ -424,3 +424,78 @@ scale of 2,048. The offline M7 build measured 21,976 bytes within the
 The shipping daemon uses userspace AGC. The experimental AP binary is
 excluded pending calibrated −20 and −80 dBm tests, recovery timing and
 verification of zero USB errors and radio stalls.
+
+---
+
+## 13. DVR Architecture & Implementation Paths for N3 (`e3t_zv300`)
+
+Research conducted across `OpenN3Display` (`v0.3.4`), `djAI`, `AnalG3N` (`7122be1`), `tinkerglass`, and `OpenDJI` identifies three viable DVR paths on DJI Goggles N3, as well as the current dormant state of the built-in daemon DVR engine.
+
+### 13.1 Existing Dormant MJPEG-in-AVI Engine in `OpenN3Display`
+`device/analog-sdr/s2_sdr_daemon_n3.c` already compiles and spawns a freestanding `640×360` MJPEG-in-AVI DVR worker (`sdr/dvr_mjpeg.h`), inherited from the `AnalG3N` `a6c8616` baseline, **but it is not wired to any UI trigger or indicator**:
+- **Already active inside `s2_sdr_daemon`:**
+  - `dvr_worker_main()` is spawned unconditionally at startup and listens on `/data/local/tmp/odji/analog.cmd` for `record-start`, `record-stop`, and `record-toggle` (guarded on `cur_mode == 1`).
+  - `dvr_submit_video()` captures the `640×360` canvas after `shm3_commit()` into a 2-slot ring (`g_dvr_ring`), `dvr_open_clip()` probes `/mnt/media_rw/sdcard0/DCIM/AnalG3N`, `/sdcard/DCIM/AnalG3N`, `/mnt/media_rw/emulated/DCIM/AnalG3N`, and `/data/local/tmp/odji/dvr`, and `dvr_flush_clip()` appends an `idx1` seek table (`AVIIF_KEYFRAME`) and updates the AVI header with measured FPS.
+  - Recording state is published in `analog.status` (`recording=0|1`) and `sdr_shm3_t.hud_meta` (`bit 10` = recording, `bits 11..23` = duration in seconds).
+- **Four gaps preventing production use today:**
+  1. **No user triggers or OSD readout:** `n3_analog_disp.c` has no Record row in its 11-row quick menu, no PC UI/CLI trigger, and does not read `shm->hud_meta` recording bits (while `s2_sdr_daemon_n3.c` only draws the `shm->ovl` top `REC MM:SS` pill when `hud_side == 0`, which defaults to `1`).
+  2. **Scalar CPU encoder & Core 0 contention:** OpenN3Display's `sdr/dvr_mjpeg.h` uses scalar integer DCT (no `DVR_NEON`) and `dvr_worker_main()` runs at CFS `nice 4` without CPU pinning. On `djAI`, scalar/CFS dropped frames to `40 FPS`, whereas NEON + `SCHED_FIFO 5` pinned off Core 0 reached `51 FPS` (`~9 ms`/frame on G3). Note N3's 1.2 GHz A55 cores have ~33% less clock headroom than G3's 1.6 GHz cores (`analog-cpu-re.md` §6), so 60 FPS MJPEG must be benchmarked live against the 3 CVBS decode threads (`6.6–9.6 ms`, `mask 7u`) + NV12 blit (`1.25 ms`).
+  3. **256 KiB JPEG buffer cap & missing `statfs` guard:** `DVR_JPEG_CAP` is `256 KiB` (`AnalG3N` `7122be1` bumped this to `1024 KiB` because high-entropy noisy analog frames overflow 256 KiB and get dropped), and `dvr_open_clip()` has no free-space reserve check before falling back to internal `/data` (`~490 MB` shared with DJI logs).
+  4. **Premature `SIGTERM` on exit:** `n3_analog_launcher.sh` (`stop_daemons()`) writes `set-mode digital` and waits only `0.3 s` before `kill`, whereas `s2_sdr_daemon_n3.c` waits up to `600 ms` (`30 × 20 ms`) for `dvr_worker_main()` to flush `idx1` and close the AVI cleanly.
+
+### 13.2 Comparison of DVR Implementation Options
+
+| Path | Codec & Container | CPU / Storage Cost | Implementation Effort & Trade-offs |
+|---|---|---|---|
+| **A. Upgraded SW MJPEG-in-AVI** *(Recommended first step)* | `640×360` MJPEG `.avi` on `/mnt/media_rw/sdcard0/DCIM/OpenN3Display` | Medium-high A55 load (`~9+ ms`/frame); large `.avi` files; does **not** play in stock DJI Album without custom playback (`dvr_thumb.h` + `dvr_mjdec.h`) | **Low.** Zero `/vendor` writes. Port `djAI` `DVR_NEON` + `SYS_statfs` reserve (`256 MiB` SD / `200 MiB` `/data`) + `AnalG3N` `1 MiB` JPEG cap + `SCHED_FIFO 5` off Core 0 + `n3_analog_disp.c` 2-button menu/OSD + `n3_analog_launcher.sh` flush wait. Consider optional 30 FPS frame-skip if 60 FPS saturates 1.2 GHz cores. Verify SELinux `su` vs `dji_services` write access to `/mnt/media_rw/sdcard0/DCIM` on N3 first. |
+| **B. Direct N3 Hardware H.264/HEVC (`vc8000e`)** | `1080p` or `640×480` H.264 `.mp4` / `.mov` | **Near-0% CPU**; **~8× smaller files**; natively playable in stock DJI Album | **High.** Tinkerglass's G3 `record.c` (`RecordManager` inside `dji_glasses` + `dji_media_server` + `movtime.c`) is **not** a drop-in while `dji_glasses` is stopped. OpenDJI confirmed N3 ships `OMX.dji.video_encoder.avc.vc8000e` (`libOmxVC8000Enc.so`), `libOmxFFmuxer.so`, and `libOmxRecorder.so`; `n3_analog_disp.c` already holds `1920×1080` NV12 ION buffers, so feeding `vc8000e` directly (or running inside `dji_glasses`) avoids software encoding. |
+| **C. Tethered PC-Side (`live.mjpg` FIFO)** | MJPEG pipe over ADB → PC `.mp4` | Low device encoding I/O (only while USB-tethered) | **Low**, but unsuitable for untethered flight. |
+
+Note on N3 hardware triggers and audio: N3 has **no speaker/audio jack** (only a piezo buzzer) and no dedicated physical `REC` button (`event0` exposes only `KEY_ENTER` + `KEY_BACK` while `dji_glasses` is stopped), so N3 DVR controls must operate via the 2-button on-screen menu, `OK` gestures, or the desktop app.
+
+---
+
+## 14. Cross-Repo Ecosystem Audit vs. OpenN3Display `v0.3.4` (`2026-12-10` to `2026-12-13`)
+
+Comparing recent updates across **`OpenDJI`** (`#57`–`#66`), **`tinkerglass`** (`#133`, `#139`, `#145`, `#146`, `#148`), **`AnalG3N`** (`a6c8616`..`7122be1`, archived), **`djAI`** (`b66d746`..`82a186d`), **`OpenGoggles`** (`51010a7`..`938a80d`), and **`fuck-visor`** (`8ec6c49` v8) against `OpenN3Display` `v0.3.4`:
+
+### 14.1 High-Value Candidates Applicable to N3
+- **`AnalG3N` (`7122be1`) `HYBRID` YUV Pipeline (`sdr/cvbs/cvbs_yuv.c` + `sdr_scale_nv12.h`):** Outputs BT.709 YUV rows directly from CVBS, adds a 5-tap NEON temporal grain filter (`cvbs_grain_row`), and scales with a 4-tap Catmull-Rom NEON NV12 filter + OSD-stroke guard (`sn_osd_guard`). Because `n3_analog_disp.c` outputs `NV12` to `PLANE_VIDEO0` (currently via ARGB intermediate + 3× pixel/row duplication in `expand_nv12()`), porting this eliminates redundant color conversion and sharpens fine detail.
+- **`djAI` (`b66d746`) 1-Click WinUSB Driver Setup (`wdi-simple.exe`):** Currently `src/openn3display/device.py` downloads and launches interactive `zadig-2.9.exe`, requiring users to navigate Zadig menus for `MI_04`. Bundling `wdi-simple.exe` (via MIT `capablerobot-usbregister`, LGPL-3.0 notice) makes `VID_2CA3&PID_0020&MI_04` setup a single elevated UAC action on Windows.
+- **`OpenGoggles` (`40ad796`) Porch-Noise Color Killer:** Measures post-burst porch noise at `fsc` and gates color enable on `burst_amp / porch_noise_amp > 2.6` (off `< 1.7`), preventing false magenta/confetti color lock on weak or B/W cameras.
+- **`tinkerglass` (PR #145, `f61ed1e` / `a397179`) On-Time-Lines Signal Gate (`view/video.h`):** Suppresses false "No video signal" drops when `>= 50%` of line syncs arrive on time (`hsync_on_time`) for 2 s (with a 1 s startup guard), even on over-deviating transmitters measuring `8–17%` FM noise.
+- **`AnalG3N` (`a6c8616`) Live Telemetry & Saturation Menu Row:** Expose `fps`, `dec_us`, `conc_pct`, `fp16`, and `ant_active` in `write_analog_status_now()` and add a Color Saturation control in `n3_analog_disp.c` (`set-sat` is already accepted in `s2_sdr_daemon_n3.c:3970`).
+- **`OpenDJI` (`analog-cpu-re.md` §§2, 5) Service CPU Reclamation & Guardrails:** Stopping `sys_perf_monitor` (`setprop ctl.stop sys_perf_log`, ~10% of 1 core + `/blackbox` writes) and testing `setprop dji.media_server 0` (frees Cores 1–2 while `dji_glasses` is stopped; must verify clean restore on exit). OpenDJI also warns never to issue live `route_control` (`00/89`, drops N3 RNDIS/ADB).
+
+### 14.2 Bench-Gated Items & Items Already Covered / N3-Excluded
+- **Bench-gated before shipping:**
+  - **`fuck-visor` (`8ec6c49` v8):** Removing the 4 backwards `[1,1]/2` `shadd16` IF pre-filter instructions in `s2_cp_hook_n3.c` fixes `0.92×` color subcarrier attenuation at the cost of `-3.01 dB` pre-detection IF noise filtering (needs range A/B). Also adds a 2-slot `cp_q_t` CP queue, `g_fill_carry`, and `is_lap`.
+  - **`OpenDJI` (`935b69d`, `cf924f2` `#62`/`#66`):** Proved `0x73340000..0x733bffff` (`512 KiB`, 4 subframes) has `0` changed bytes from stock L1C DMA on N3 (`za530_lite`), enabling `m7_cache.h` AP D-cache acceleration (`OpenN3Display` currently isolates its `816 KiB` ring at `0x73240000..0x7330bfff` via the `0x73068000` `0xc44b` stub; note `16 ms` `CMD_IQ_CAPTURE` at `0x731d8000` still crosses `HARQRAM0`).
+  - **`OpenGoggles` (`2e4def9`):** 32-bin p2/p98 `auto-level` fast auto-exposure (~30–60 ms dark-to-bright recovery).
+  - **`djAI` (`652bd76`):** Pre-write `/vendor` foreign-mod detection before `install_native_menu()`.
+- **Already present in `OpenN3Display` `v0.3.4`:** AnalG3N v10 CVBS comb pipeline, `278528 B` NTSC field window, `USB_POOL_GET=0x000279df` N3 24 KiB USB TX pool (solving the N3 `POLLHUP` drop documented as open in archived `AnalG3N/findings/sdr/n3-stream-pollhup-diagnosis.md`), `OpenGoggles` frozen-scan guard/gain suppression, GFSK pause/restore, and menu cursor wrapping.
+- **Not applicable to current N3 architecture:** `AnalG3N` `sv_race.h` OLED beam-racing (G3 100 Hz OLED only; N3 is 60 Hz LCD), `AnalG3N` `sdr/tg` AGPL radio port (G3 1600 addresses), and `dji_glasses`-resident mods (`mod_clip_poll`, PR #133, PR #148) unless N3 keeps `dji_glasses` running (§15).
+
+---
+
+## 15. Tinkerglass Comparison, Enforcing SELinux, and `dji_glasses` Lifecycle Trade-offs
+
+### 15.1 Why Tinkerglass Achieves Lower Latency & Sharper Video (G3 vs. N3)
+Keeping `dji_glasses` running is **not** why Tinkerglass has higher video quality or speed—both Tinkerglass (`screen.c`) and OpenN3Display (`n3_analog_disp.c`) render raw NV12 pixels directly to the exact same hardware display plane (**`PLANE_VIDEO0`**, plane 4, via `libduml_hal.so`), where `n3_analog_disp.c` already hits `~59.8 FPS` at `1.25 ms` median blit. Tinkerglass's advantages come instead from:
+1. **G3 hardware advantages not present on N3:** Dual **100 Hz OLED** panels enabling `pace.h` beam-racing (`~27 ms` glass-to-glass latency; N3 uses a 60 Hz LCD), **4 active RX chains** (`mrc4.c` across `RXDFE0..3` vs. N3's **2 chains** `RXDFE2/3`), and **`1600 MHz`** A55 clocks (`eagle2`) vs. **`1200 MHz`** on `e3t` (`analog-cpu-re.md` §6).
+2. **Portable software differences we *can* adopt without `dji_glasses`:** 4-tap Catmull-Rom bicubic YUV scaling + temporal grain filtering (`picture.c` / `AnalG3N` `cvbs_yuv.c` + `sdr_scale_nv12.h`) replacing `n3_analog_disp.c`'s 3× pixel/line duplication, 20 MHz (`bw=5`) + `fastgain` (`N3_FAST_GAIN_BENCH` already prototyped), and PR #145 `on_time` signal detection.
+
+### 15.2 Enforcing SELinux vs. Keeping `dji_glasses` Running for 5D Keys
+On N3 (`01.00.0900`), SELinux stays **Enforcing** (`setenforce 0` is blocked by `neverallow` in `precompiled_sepolicy`, and G3's `/dev/mem` `0x17b6648` address is specific to G3 kernels and must never be probed/written blindly on N3). However, disabling SELinux is **not required** to run `dji_glasses` during Analog:
+- `dji_glasses` (`u:r:dji_services:s0`) cannot `LD_PRELOAD` `.so` files from `/data/`, **but can `LD_PRELOAD` `.so` files placed flat in `/vendor/`** (the same two-domain `dji_services` `/vendor` staging path already used by `mod_n3_menu.so` / `/vendor/odji_*`).
+- Because `EVIOCGRAB` is denied on N3, OpenDJI's `mod_input_guard` pattern (`EwBspKeyEventProcess` / `EwBspTouchEventProcess` GOT/PLT interposition via `dlsym(RTLD_NEXT, ...)`, requiring zero executable code patching) allows `dji_glasses` to keep forwarding OMC 5D joystick directions onto `/dev/input/event3` (`UP/DOWN/LEFT/RIGHT`) without driving hidden stock DJI menus while an `overlay-on` marker is present.
+
+### 15.3 Trade-off Summary: Stopping `dji_glasses` vs. Keeping `dji_glasses` Active on N3
+
+| Dimension | Stop `dji_glasses` *(Current OpenN3Display)* | Keep `dji_glasses` Running *(Tinkerglass / OpenDJI Pattern)* |
+|---|---|---|
+| **Tethered `/vendor` writes** | **Zero `/vendor` writes** (`/data/dji/analog/` only) | Requires `/vendor/` `LD_PRELOAD` `.so` mods (`mod_input_guard`, `GRAP0` hide, `mod_clip_poll`) |
+| **5D Joystick Controls** | `event0` GPIO only (**2 buttons: `OK` / `BACK`**); `event3` stops | **Full 5D (`UP/DOWN/LEFT/RIGHT/OK/BACK`)** via `omc_keys` (`event3`) |
+| **CPU Contention (`1.2 GHz` A55)** | Core 3 dedicated to `n3_analog_disp`; no UI/media overhead | `dji_glasses` shares Core 3; `bgRecTask` clip polling burns up to **62% of 1 core** on N3 unless `mod_clip_poll` / `dji.media_server=0` is applied |
+| **Overlays, Album & HW DVR** | Standalone OSD/menu; requires own SW/OMX DVR | Enables native `GRAP0` overlays, Album pause, and stock `RecordManager` (`vc8000e`) DVR path |
+| **Display & Firmware Risk** | Immune to stock O4 "No Signal"/sleep screens covering `VIDEO0`; independent of UI symbols during flight | Must suppress stock UI banners/sleep timers on `GRAP0` and maintain `libew_gls` / `libMediaRecorderClient` hook offsets |

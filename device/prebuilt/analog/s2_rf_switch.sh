@@ -226,7 +226,7 @@ lk_start_uart() {
     stty -F /dev/ttyS1 921600 raw -echo -iuclc 2>/dev/null || true
     cat /dev/ttyS1 >> "$UART_LOG" 2>/dev/null &
     UART_PID=$!
-    usleep 250000 2>/dev/null || sleep 1
+    usleep 100000 2>/dev/null || sleep 1
 }
 
 lk_send_cmd() {
@@ -234,8 +234,22 @@ lk_send_cmd() {
     wait_us="${2:-200000}"
     off="$(uart_log_size)"
     printf '%s\r' "$cmd" > /dev/ttyS1 2>/dev/null || return 1
-    usleep "$wait_us" 2>/dev/null || sleep 1
-    tail -c "+$((off + 1))" "$UART_LOG" 2>/dev/null || true
+    if usleep 15000 2>/dev/null; then
+        elapsed=15000
+        while true; do
+            reply="$(tail -c "+$((off + 1))" "$UART_LOG" 2>/dev/null || true)"
+            case "$reply" in
+                *"]"*) printf '%s' "$reply"; return 0 ;;
+            esac
+            [ "$elapsed" -ge "$wait_us" ] && break
+            usleep 15000 2>/dev/null || break
+            elapsed=$((elapsed + 15000))
+        done
+        printf '%s' "$reply"
+    else
+        sleep 1
+        tail -c "+$((off + 1))" "$UART_LOG" 2>/dev/null || true
+    fi
 }
 
 lk_sync_prompt() {
@@ -323,14 +337,15 @@ fail_and_revert() {
 }
 
 cmd_setup() {
+    force_reset="${1:-0}"
     acquire_lock || return 1
     log_msg "=== SETUP volatile Analog RF image ==="
 
-    # Fast path: hook already active in Sparrow2 RAM
-    if [ -x "$USB3_CTL" ] && "$USB3_CTL" ping >/dev/null 2>&1; then
+    # Fast path: hook already active in Sparrow2 RAM (unless force_reset requested)
+    if [ "$force_reset" != "1" ] && [ -x "$USB3_CTL" ] && "$USB3_CTL" ping >/dev/null 2>&1; then
         log_msg "Sparrow2 analog RX hook already active"
         popup_set "DONE" "100" "ANALOG SOURCE READY" "VOLATILE RF IMAGE ALREADY ACTIVE"
-        usleep 700000 2>/dev/null || sleep 1
+        [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ] || usleep 700000 2>/dev/null || sleep 1
         popup_clear
         return 0
     fi
@@ -633,16 +648,16 @@ cmd_setup() {
 
     popup_set "SETUP" "96" "SETTING UP ANALOG RF..." "VERIFYING ANALOG RX LINK"
     tries=0
-    while [ "$tries" -lt 20 ]; do
+    while [ "$tries" -lt 40 ]; do
         if [ -x "$USB3_CTL" ] && "$USB3_CTL" ping >/dev/null 2>&1; then
             RF_SETUP_DIRTY=0
             log_msg "SETUP OK: Sparrow2 volatile Analog RX online!"
             popup_set "DONE" "100" "ANALOG SOURCE READY" "VOLATILE RAM ONLY - REBOOT RESTORES STOCK"
-            usleep 900000 2>/dev/null || sleep 1
+            [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ] || usleep 700000 2>/dev/null || sleep 1
             popup_clear
             return 0
         fi
-        usleep 500000 2>/dev/null || sleep 1
+        usleep 250000 2>/dev/null || sleep 1
         tries=$((tries + 1))
     done
 
@@ -651,11 +666,12 @@ cmd_setup() {
 }
 
 case "${1:-status}" in
-    setup)  cmd_setup ;;
-    revert) cmd_revert ;;
-    status) cmd_status ;;
+    setup)       cmd_setup 0 ;;
+    reset-setup) cmd_setup 1 ;;
+    revert)      cmd_revert ;;
+    status)      cmd_status ;;
     *)
-        echo "Usage: $0 {setup|revert|status}" >&2
+        echo "Usage: $0 {setup|reset-setup|revert|status}" >&2
         exit 2
         ;;
 esac

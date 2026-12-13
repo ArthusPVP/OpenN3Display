@@ -143,7 +143,10 @@ class AnalogController:
             self.dev.shell(
                 "cat > /data/dji/on_boot.sh << 'EOF'\n"
                 "#!/system/bin/sh\n"
-                "mkdir -p /data/local/tmp/odji\n"
+                "BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)\n"
+                "case \"$BOOT_ID\" in ''|*[!0-9a-f-]*) exit 0 ;; esac\n"
+                "mkdir -p /data/local/tmp/odji || exit 1\n"
+                "mkdir \"/data/local/tmp/odji/boot_${BOOT_ID}.done\" 2>/dev/null || exit 0\n"
                 "rm -f /data/local/tmp/odji/menu_supervisor.pid /data/local/tmp/odji/menu_helper.pid "
                 "/data/local/tmp/odji/glasses_stop /data/local/tmp/odji/glasses_start "
                 "/data/local/tmp/odji/menu_trigger /data/local/tmp/odji/menu_guard\n"

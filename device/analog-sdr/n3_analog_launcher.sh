@@ -176,6 +176,7 @@ gfsk_pause() {
 stop_daemons() {
     gfsk_restore
     restore_cpu_dvfs
+    : > "$RUN_DIR/disp_stop" 2>/dev/null || true
     pkill -f '[n]3_analog_disp' 2>/dev/null
     if [ -f "$RUN_DIR/analog.cmd" ] && daemon_running; then
         echo "set-mode digital" >> "$RUN_DIR/analog.cmd" 2>/dev/null
@@ -189,7 +190,7 @@ stop_daemons() {
     i=0
     while [ "$i" -lt 10 ]; do
         if ! disp_running && ! daemon_running; then
-            rm -f "$RUN_DIR/sdr_daemon.pid"
+            rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop"
             return 0
         fi
         sleep 0.2
@@ -201,7 +202,7 @@ stop_daemons() {
     fi
     pkill -9 -f '[n]3_analog_disp' 2>/dev/null
     pkill -9 -f '[s]2_sdr_daemon' 2>/dev/null
-    rm -f "$RUN_DIR/sdr_daemon.pid"
+    rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop"
     sleep 0.2
 }
 
@@ -225,11 +226,8 @@ wait_glasses_stopped() {
     return 1
 }
 
-ensure_sparrow2_hook() {
-    if "$USB3_CTL" ping >/dev/null 2>&1; then
-        return 0
-    fi
-    # Wait up to 15s if another s2_rf_switch.sh (e.g. an in-flight revert) holds the lock
+wait_rf_switch_lock() {
+    # Wait up to 15s if another s2_rf_switch.sh (e.g. an in-flight setup/revert) holds the lock
     w=0
     while [ -d "$RUN_DIR/rf-switch.lock" ] && [ "$w" -lt 30 ]; do
         lpid="$(cat "$RUN_DIR/rf-switch.lock/pid" 2>/dev/null || true)"
@@ -240,6 +238,13 @@ ensure_sparrow2_hook() {
         sleep 0.5
         w=$((w + 1))
     done
+}
+
+ensure_sparrow2_hook() {
+    if "$USB3_CTL" ping >/dev/null 2>&1; then
+        return 0
+    fi
+    wait_rf_switch_lock
     /system/bin/sh "$ANALOG_HOME/s2_rf_switch.sh" setup
 }
 
@@ -262,10 +267,25 @@ do_recover() {
     # Canonical single-owner recovery state machine:
     #   TEARDOWN_DAEMONS (DVFS + display + SDR daemon) -> RESTORE_SPARROW2 -> VERIFY_UI (0x1c00)
     no_ui=0
-    [ "${1:-}" = "--no-ui" ] && no_ui=1
+    force_revert=0
+    for arg in "$@"; do
+        case "$arg" in
+            --no-ui) no_ui=1 ;;
+            --revert) force_revert=1 ;;
+        esac
+    done
     stop_daemons
     gfsk_restore
-    "$USB3_CTL" restore >/dev/null 2>&1 || true
+    wait_rf_switch_lock
+    if [ "$force_revert" -eq 1 ]; then
+        /system/bin/sh "$ANALOG_HOME/s2_rf_switch.sh" revert >/dev/null 2>&1 || true
+    else
+        if ! "$USB3_CTL" restore >/dev/null 2>&1; then
+            if "$USB3_CTL" ping >/dev/null 2>&1; then
+                /system/bin/sh "$ANALOG_HOME/s2_rf_switch.sh" revert >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
     if [ "$no_ui" -eq 0 ]; then
         restore_glasses_ui
         i=0
@@ -281,7 +301,7 @@ do_recover() {
 }
 
 do_stop() {
-    do_recover
+    do_recover "$@"
     echo "ANALOG_STOPPED"
 }
 
@@ -298,7 +318,7 @@ case "$cmd" in
         stop_daemons
         ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; setprop dji.glasses_service 1; exit 1; }
-        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
+        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop"
         boost_cpu_dvfs
         nohup "$DAEMON_BIN" </dev/null >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         echo "$!" > "$RUN_DIR/sdr_daemon.pid"
@@ -315,15 +335,19 @@ case "$cmd" in
             nohup /system/bin/sh -c '"$1" --shm "$2" --band "$3" --ch "$4" >"$5" 2>&1; /system/bin/sh "$6" stop >/dev/null 2>&1' _ \
                 "$DISP_BIN" "$RUN_DIR/sdr-shm.bin" "$BAND" "$CH" "$RUN_DIR/analog_disp.log" "$ANALOG_HOME/n3_analog_launcher.sh" \
                 </dev/null >/dev/null 2>&1 &
-            # Verify both display process and SHM came online before reporting success
+            # Verify both display process and SHM came online before reporting success.
+            # Allow up to 45s while s2_sdr_daemon or rf-switch recovery is still active.
             ok=0
             i=0
-            while [ "$i" -lt 25 ]; do
+            while [ "$i" -lt 225 ]; do
                 if disp_running && [ -f "$RUN_DIR/sdr-shm.bin" ]; then
                     ok=1
                     break
                 fi
                 if ! disp_running && [ "$i" -gt 4 ]; then
+                    break
+                fi
+                if [ "$i" -ge 25 ] && ! daemon_running && [ ! -d "$RUN_DIR/rf-switch.lock" ]; then
                     break
                 fi
                 sleep 0.2
@@ -335,7 +359,7 @@ case "$cmd" in
                 # The detached renderer supervisor invokes stop even after
                 # a crash. Cover a renderer that exited during the pause.
                 if ! pgrep -x n3_analog_disp >/dev/null 2>&1; then
-                    do_recover
+                    do_recover --revert
                     echo "ERROR: Analog renderer exited during startup"
                     exit 1
                 fi
@@ -345,7 +369,7 @@ case "$cmd" in
                 echo "ERROR: Analog renderer failed to start:"
                 tail -n 10 "$RUN_DIR/analog_disp.log" 2>/dev/null
                 tail -n 10 "$RUN_DIR/sdr_daemon.log" 2>/dev/null
-                do_stop >/dev/null 2>&1
+                do_stop --revert >/dev/null 2>&1
                 exit 1
             fi
         fi
@@ -360,7 +384,7 @@ case "$cmd" in
         stop_daemons
         ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
-        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
+        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop"
         boost_cpu_dvfs
         trap 'trap "" INT TERM HUP; do_recover --no-ui; exit 130' INT TERM HUP
         gfsk_pause

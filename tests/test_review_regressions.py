@@ -521,3 +521,24 @@ def test_serialized_device_op_refreshes_only_after_fsm_idle() -> None:
     assert done_ev.wait(timeout=3.0)
     assert observed_idle == [True]
     fake._sync_install_button_states.assert_called_once()
+
+
+def test_launcher_waits_for_daemon_recovery_and_reverts_on_startup_abort() -> None:
+    root = Path(__file__).resolve().parents[1] / "device" / "analog-sdr"
+    launch_sh = (root / "n3_analog_launcher.sh").read_text(encoding="utf-8")
+    assert "wait_rf_switch_lock()" in launch_sh
+    assert 'while [ "$i" -lt 225 ]' in launch_sh
+    assert 'if [ "$i" -ge 25 ] && ! daemon_running && [ ! -d "$RUN_DIR/rf-switch.lock" ]' in launch_sh
+    assert "do_stop --revert" in launch_sh
+    assert "do_recover --revert" in launch_sh
+    assert 's2_rf_switch.sh" revert' in launch_sh
+
+
+def test_daemon_and_ap_hook_site5_recovery_hardening() -> None:
+    root = Path(__file__).resolve().parents[1] / "device" / "analog-sdr"
+    daemon_src = (root / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8")
+    disp_src = (root / "n3_analog_disp.c").read_text(encoding="utf-8")
+    assert "static int n3_tune_and_clock(int fd, u32 nf)" in daemon_src
+    assert "site5_reclock" in daemon_src
+    assert "g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u && !site5_reclock" in daemon_src
+    assert "PATH_DISP_STOP" in disp_src

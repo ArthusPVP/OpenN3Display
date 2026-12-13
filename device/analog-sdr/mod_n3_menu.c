@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -123,22 +124,30 @@ static void mlog(const char *msg)
 
 static void load_choice(void)
 {
-    FILE *f = fopen(PATH_CHOICE_CONF, "r");
-    if (!f) return;
-    int b = 0, c = 4;
-    if (fscanf(f, "%d %d", &b, &c) == 2) {
-        if (b >= 0 && b < 5) g_sel_band = b;
-        if (c >= 0 && c < 8) g_sel_ch = c;
-    }
-    fclose(f);
+    int fd = open(PATH_CHOICE_CONF, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return;
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    char *end = NULL;
+    long b = strtol(buf, &end, 10);
+    if (end == buf || *end != ' ') return;
+    const char *ch_str = end + 1;
+    long c = strtol(ch_str, &end, 10);
+    if (end == ch_str || (*end && *end != '\n' && *end != '\r')) return;
+    if (b >= 0 && b < 5) g_sel_band = (int)b;
+    if (c >= 0 && c < 8) g_sel_ch = (int)c;
 }
 
 static void save_choice(void)
 {
-    FILE *f = fopen(PATH_CHOICE_CONF, "w");
-    if (!f) return;
-    fprintf(f, "%d %d\n", g_sel_band, g_sel_ch);
-    fclose(f);
+    int fd = open(PATH_CHOICE_CONF, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    const char buf[4] = { (char)('0' + g_sel_band), ' ', (char)('0' + g_sel_ch), '\n' };
+    (void)write(fd, buf, sizeof(buf));
+    close(fd);
 }
 
 static int make_page_rw(void *addr)
@@ -358,39 +367,67 @@ int odji_mod_entry(void)
     return 0;
 }
 
+static char *guard_fmt_u64(char *dst, unsigned long val, char sep)
+{
+    char digits[24];
+    size_t n = 0;
+    do {
+        digits[n++] = (char)('0' + (val % 10UL));
+        val /= 10UL;
+    } while (val);
+    while (n) *dst++ = digits[--n];
+    *dst++ = sep;
+    return dst;
+}
+
 static int check_crash_guard(void)
 {
     if (access(PATH_NO_MENU, F_OK) == 0) {
         mlog("Kill switch active — standing down");
         return 0;
     }
-    time_t now = time(NULL);
-    time_t prev = 0;
-    int fails = 0;
-    long prev_pid = 0;
-    long my_pid = (long)getpid();
-    FILE *f = fopen(PATH_MENU_GUARD, "r");
-    if (f) {
-        (void)fscanf(f, "%ld %d %ld", (long *)&prev, &fails, &prev_pid);
-        fclose(f);
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0 || ts.tv_sec < 0) {
+        mlog("clock_gettime failed — standing down");
+        return 0;
     }
+    unsigned long now = (unsigned long)ts.tv_sec;
+    unsigned long my_pid = (unsigned long)getpid();
+    int fd = open(PATH_MENU_GUARD, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0666);
+    if (fd < 0) return 0;
+    if (flock(fd, LOCK_EX) != 0) {
+        close(fd);
+        return 0;
+    }
+    char buf[80];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    unsigned long prev = 0, fails = 0, prev_pid = 0;
+    if (n > 0) {
+        buf[n] = '\0';
+        char *end = NULL;
+        prev = strtoul(buf, &end, 10);
+        if (end && *end == ' ') fails = strtoul(end + 1, &end, 10);
+        if (end && *end == ' ') prev_pid = strtoul(end + 1, &end, 10);
+    }
+    int recent = (prev > 0 && now >= prev && (now - prev) < 30UL);
     /* Ignore duplicate constructor calls within the same PID */
-    if (prev_pid == my_pid) {
+    if (recent && prev_pid == my_pid) {
+        close(fd);
         return 1;
     }
-    if (prev > 0 && (now - prev) < 30 && fails >= 3) {
+    if (recent && fails >= 3UL) {
+        close(fd);
         mlog("Crash guard tripped (3 quick restarts) — standing down to stock UI");
         return 0;
     }
-    if (prev > 0 && (now - prev) >= 30) {
-        fails = 0;
-    }
-    f = fopen(PATH_MENU_GUARD, "w");
-    if (f) {
-        fprintf(f, "%ld %d %ld\n", (long)now, fails + 1, my_pid);
-        fclose(f);
-    }
-    return 1;
+    char *end = guard_fmt_u64(buf, now, ' ');
+    end = guard_fmt_u64(end, recent ? (fails + 1UL) : 1UL, ' ');
+    end = guard_fmt_u64(end, my_pid, '\n');
+    size_t out_len = (size_t)(end - buf);
+    int ok = (lseek(fd, 0, SEEK_SET) == 0 && write(fd, buf, out_len) == (ssize_t)out_len &&
+              ftruncate(fd, (off_t)out_len) == 0);
+    close(fd);
+    return ok ? 1 : 0;
 }
 
 __attribute__((constructor))

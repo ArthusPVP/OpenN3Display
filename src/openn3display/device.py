@@ -45,6 +45,10 @@ log() {
 
 BOOT=$(getprop persist.sys.boot_index)
 CTX=$(id -Z 2>/dev/null)
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+case "$BOOT_ID" in ''|*[!0-9a-f-]*) exit 0 ;; esac
+mkdir -p /data/local/tmp/odji || exit 1
+mkdir "/data/local/tmp/odji/persist_boot_${BOOT_ID}.done" 2>/dev/null || exit 0
 log "persist_ran_boot_${BOOT}_$(date +%s) ctx=${CTX}"
 
 # 1) Delayed self-rearm after upgrade_test removes UP_INFO_BLK_UP_TEST_SAVED_CMD

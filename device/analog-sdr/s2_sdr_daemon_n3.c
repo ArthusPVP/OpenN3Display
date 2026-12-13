@@ -653,6 +653,19 @@ static void set_bw4_clean(int fd)
     s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
 }
 
+/* Unlock N3 L1C2 slot-hold around tune + bw=5->4 clock reset, then re-lock cleanly. */
+static int n3_tune_and_clock(int fd, u32 nf)
+{
+    struct odji_rsp rsp;
+    u32 tres[2] = {0};
+    n3_set_slot_hold(fd, 0);
+    (void)s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+    set_bw4_clean(fd);
+    int trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+    n3_set_slot_hold(fd, 1);
+    return trc;
+}
+
 /* ---- Read E3T CPU/SoC temperature in Celsius ---- */
 static s32 read_soc_temp_c(void)
 {
@@ -3539,6 +3552,7 @@ int c_main(int argc, char **argv)
     u64 last_recov_us = 0ULL;
     u32 recov_fast_tries = 0u;
     u32 dead_streak = 0u; /* stream failures since the last good epoch (radio alive but not streaming) */
+    int site5_reclock = 0;
     u32 dup_streak = 0u;
     u32 dup_fix_tries = 0u;
     u64 last_dup_fix_us = 0ULL;
@@ -3640,7 +3654,7 @@ int c_main(int argc, char **argv)
                             /* Already analog with a live fd (menu Apply): skip the probe, its 100 ms drain
                              * laps the warm ring. The stream loop detects a dead link. */
                             if (!fresh || ensure_analog_rf(&fd) == 0) {
-                                u32 rb = 0, tres[2] = {0};
+                                u32 rb = 0;
                                 /* Already analog (menu apply re-sends this line): SET_BW stops the
                                  * warm DMA on the M7, a sample gap the worker is never told about. */
                                 if (fresh) s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
@@ -3667,16 +3681,11 @@ int c_main(int argc, char **argv)
                                 if (nf) {
                                     if (fresh || nf != last_tuned_nf) {
                                         if (!fresh) pipe_drain();
-                                        n3_set_slot_hold(fd, 0);
-                                        int trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
-                                        /* Force clean bw=5->4 RXDFE DMA clock transition on both initial tune
-                                         * and live channel retune -> locks cleanly in dup=0 without stale L1C state! */
-                                        set_bw4_clean(fd);
-                                        trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
-                                        n3_set_slot_hold(fd, 1);
+                                        int trc = n3_tune_and_clock(fd, nf);
                                         dup_streak = 0u;
                                         dup_fix_tries = 0u;
                                         dead_streak = 0u;
+                                        site5_reclock = 0;
                                         g_dual_fallback = g_dual_crashed;
                                         if (g_rf_gain_mode != 0 && g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
                                             apply_rf_gain_idx(fd, g_rf_gain_idx);
@@ -3724,6 +3733,7 @@ int c_main(int argc, char **argv)
                             dup_streak = 0u;
                             dup_fix_tries = 0u;
                             dead_streak = 0u;
+                            site5_reclock = 0;
                             g_dual_fallback = g_dual_crashed;
                             pipe_drain();
                             g_cv_inited = 0;
@@ -3785,15 +3795,11 @@ int c_main(int argc, char **argv)
                                 g_finetune_nf = 0;
                                 u32 nf = mhz_to_nf(cur_freq);
                                 if (nf) {
-                                    u32 tres[2] = {0};
-                                    n3_set_slot_hold(fd, 0);
-                                    s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
-                                    set_bw4_clean(fd);
-                                    s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
-                                    n3_set_slot_hold(fd, 1);
+                                    n3_tune_and_clock(fd, nf);
                                     last_tuned_nf = nf;
                                     dup_streak = 0u;
                                     dup_fix_tries = 0u;
+                                    site5_reclock = 0;
                                     g_dual_fallback = g_dual_crashed;
                                     pipe_pending_reset = 1;
                                     g_ant_probe_idx = 0u;
@@ -4271,6 +4277,7 @@ int c_main(int argc, char **argv)
                     s2_cmd_stream_to_ring(fd, CMD_IQ_FIELD_FM, epoch_bytes, asel, 0u, fm_flags,
                                           &rsp, 3000) == 0) {
                     dead_streak = 0u;
+                    site5_reclock = 0;
                     u64 usb_dt_ms = (now_us() - t_u0) / 1000ULL;
                     __atomic_store_n(&g_bb_usb_ms, (u32)usb_dt_ms, __ATOMIC_RELAXED);
                     u32 cur_pk_iq = (rsp.status >> 16) & 0xffffu;
@@ -4287,10 +4294,12 @@ int c_main(int argc, char **argv)
                             last_dup_fix_us = t_now;
                             if (g_spec_pending) spec_consume(fd, 3000); /* decode it before pausing */
                             bb_pause_worker();
-                            set_bw4_clean(fd);
                             if (last_tuned_nf) {
-                                u32 tres[2] = {0};
-                                s2_cmd(fd, CMD_TUNE_5G, last_tuned_nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                n3_tune_and_clock(fd, last_tuned_nf);
+                            } else {
+                                n3_set_slot_hold(fd, 0);
+                                set_bw4_clean(fd);
+                                n3_set_slot_hold(fd, 1);
                             }
                             if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
                                 apply_rf_gain_idx(fd, g_rf_gain_idx);
@@ -4372,16 +4381,44 @@ int c_main(int argc, char **argv)
                         g_ant_probe_rem = 1u;
                         out_str("[sdr] DUAL lost the radio -> best single antenna until antenna/mode change\n");
                     }
-                    bb_pause_worker();
-                    bb_signal_epoch(0);
-                    close_sparrow2_bulk10(fd);
-                    fd = -1;
-                    g_usb_2k_framing = 0;
-                    /* The fast path re-opens a radio that still answers, so a radio whose RX DMA
-                     * no longer arms (site 5, 0xe0000005) looped here for 25 min (2026-12-10).
-                     * The third failure without a good epoch in between forces the full setup. */
-                    recov_fast_tries = (++dead_streak >= 3u || g_stream_err_site == 13u) ? 2u : 0u; /* 13 = POLLHUP: die gone, fast probes can't succeed */
-                    last_recov_us = 0ULL;
+                    if (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u && !site5_reclock) {
+                        if (cur_ant == 0u) {
+                            g_auto_ant_idx ^= 1u; /* avoid chain-specific Sparrow2 slow-start (ANT2 <-> ANT3) */
+                        }
+                        out_str("[sdr] DMA arm timeout (site=5 0xe0000005) -> switching chain & re-clocking in place...\n");
+                        site5_reclock = 1;
+                        g_ant_probe_rem = 0u;
+                        bb_pause_worker();
+                        bb_signal_epoch(0);
+                        u32 nf = last_tuned_nf ? last_tuned_nf
+                                               : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
+                        if (nf) {
+                            n3_tune_and_clock(fd, nf);
+                            last_tuned_nf = nf;
+                        } else {
+                            n3_set_slot_hold(fd, 0);
+                            set_bw4_clean(fd);
+                            n3_set_slot_hold(fd, 1);
+                        }
+                        if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
+                            apply_rf_gain_idx(fd, g_rf_gain_idx);
+                        }
+                        sleep_ms(15);
+                        pipe_pending_reset = 1;
+                    } else {
+                        if (g_stream_err_site == 5u) g_ant_probe_rem = 0u;
+                        bb_pause_worker();
+                        bb_signal_epoch(0);
+                        close_sparrow2_bulk10(fd);
+                        fd = -1;
+                        g_usb_2k_framing = 0;
+                        /* The fast path re-opens a radio that still answers, so a radio whose RX DMA
+                         * no longer arms (site 5, 0xe0000005) looped here for 25 min (2026-12-10).
+                         * Escalate quickly once in-place reclocking has already failed. */
+                        dead_streak++;
+                        recov_fast_tries = (dead_streak >= 3u || (site5_reclock && dead_streak >= 1u) || g_stream_err_site == 13u) ? 2u : 0u; /* 13 = POLLHUP: die gone, fast probes can't succeed */
+                        last_recov_us = 0ULL;
+                    }
                 }
             } else if (s2_cmd(fd, CMD_IQ_FIELD_FM, probe_bytes, asel, 0u,
                               (cur_vmode == 1) ? (2u | (cp_on ? 64u : 0u)) : (cp_on ? 64u : 32u),
@@ -4416,29 +4453,28 @@ int c_main(int argc, char **argv)
                 if (recov_fast_tries < 2u) {
                     recov_fast_tries++;
                     ok_rec = probe_hook_live(&fd);
-                } else if (dead_streak >= 3u) {
-                    out_str("s2_sdr_daemon: radio answers but won't stream -> radio reset + full Analog RF setup...\n");
+                } else if (dead_streak >= 3u || (site5_reclock && dead_streak >= 1u)) {
+                    out_str("s2_sdr_daemon: radio answers but won't stream -> direct Sparrow2 reset + Analog RF setup...\n");
                     dead_streak = 0u;
+                    site5_reclock = 0;
                     sys_unlink(PATH_ANALOG_ON);
-                    /* "setup" alone returns early while the hook still answers ping: reset the radio
-                     * first (what a manual digital -> analog switch does, which cleared it). */
-                    run_rf_switch("revert");
-                    ok_rec = (run_rf_switch("setup") == 0) && probe_hook_live(&fd);
-                    if (ok_rec) recov_fast_tries = 0u;
+                    ok_rec = (run_rf_switch("reset-setup") == 0) && probe_hook_live(&fd);
+                    if (ok_rec) {
+                        recov_fast_tries = 0u;
+                        g_ant_probe_rem = 1u;
+                    }
                 } else {
                     out_str("s2_sdr_daemon: Sparrow2 hook lost — auto-recovering volatile Analog RF...\n");
                     ok_rec = (ensure_analog_rf(&fd) == 0);
                     if (ok_rec) recov_fast_tries = 0u;
                 }
                 if (ok_rec && fd >= 0) {
-                    u32 rb = 0, tres[2] = {0};
+                    u32 rb = 0;
                     s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
                     u32 nf = last_tuned_nf ? last_tuned_nf
                                            : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
                     if (nf) {
-                        s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
-                        set_bw4_clean(fd);
-                        s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                        n3_tune_and_clock(fd, nf);
                         last_tuned_nf = nf;
                     }
                     dup_streak = 0u;

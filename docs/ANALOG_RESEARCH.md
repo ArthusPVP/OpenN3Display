@@ -499,3 +499,19 @@ On N3 (`01.00.0900`), SELinux stays **Enforcing** (`setenforce 0` is blocked by 
 | **CPU Contention (`1.2 GHz` A55)** | Core 3 dedicated to `n3_analog_disp`; no UI/media overhead | `dji_glasses` shares Core 3; `bgRecTask` clip polling burns up to **62% of 1 core** on N3 unless `mod_clip_poll` / `dji.media_server=0` is applied |
 | **Overlays, Album & HW DVR** | Standalone OSD/menu; requires own SW/OMX DVR | Enables native `GRAP0` overlays, Album pause, and stock `RecordManager` (`vc8000e`) DVR path |
 | **Display & Firmware Risk** | Immune to stock O4 "No Signal"/sleep screens covering `VIDEO0`; independent of UI symbols during flight | Must suppress stock UI banners/sleep timers on `GRAP0` and maintain `libew_gls` / `libMediaRecorderClient` hook offsets |
+
+## 16. Step A sign-off
+
+With the VTX powered on, the N3 on `3cdf8bf` locked A1 at −32 dB and
+100% H-sync. The 602.1-second soak averaged 59.88 FPS. All 301 renderer
+windows reported 100% H-sync. All 281 decoder windows reported 0%
+concealment. The daemon logged zero site-5 errors, USB stream errors,
+and watchdog resets. Median renderer blit was 2.091 ms and median decode
+was 6.598 ms per field.
+
+Three renderer windows measured −61, −62, and −61 dB, below the requested
+−60 dB floor. The decoder logged two slips and one interval with a late
+field. The automatic O4 stability check also saw a transient socket loss.
+Subsequent checks confirmed a running stock UI, exactly one `0x1c00`
+socket, and a successful RNDIS ping. The operator accepted these
+observations and signed off Step A before Phase 2.

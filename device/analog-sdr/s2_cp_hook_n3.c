@@ -414,14 +414,18 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* a0=r3,b0=r4, a1=r5,b1=r6, a2=r7,b2=r8, a3=r9,b3=r10 */
         "ldr     r2,  [sp, #28]\n\t"
         "shsub16 r3, r3, r2\n\t" "shsub16 r5, r5, r2\n\t" "shsub16 r7, r7, r2\n\t" "shsub16 r9, r9, r2\n\t"
+#ifndef CP_NO_IF_LPF
         /* In-place backwards [1,1]/2 Complex IF Pre-Filter on A (-3.01 dB pre-detect RF noise!) */
         "ldr     r14, [sp, #36]\n\t" "str r9, [sp, #36]\n\t"
         "shadd16 r9, r9, r7\n\t" "shadd16 r7, r7, r5\n\t" "shadd16 r5, r5, r3\n\t" "shadd16 r3, r3, r14\n\t"
+#endif
         "ldr     r2,  [sp, #32]\n\t"
         "shsub16 r4, r4, r2\n\t" "shsub16 r6, r6, r2\n\t" "shsub16 r8, r8, r2\n\t" "shsub16 r10, r10, r2\n\t"
+#ifndef CP_NO_IF_LPF
         /* In-place backwards [1,1]/2 Complex IF Pre-Filter on B (0 for 1-ant!) */
         "ldr     r14, [sp, #40]\n\t" "str r10, [sp, #40]\n\t"
         "shadd16 r10, r10, r8\n\t" "shadd16 r8, r8, r6\n\t" "shadd16 r6, r6, r4\n\t" "shadd16 r4, r4, r14\n\t"
+#endif
         /* s0 */
         "ldr     r14, [sp, #12]\n\t"
         "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
@@ -459,11 +463,15 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "30:\n\t"
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* a0=r3,b0=r6, a1=r7,b1=r10 */
         "ldr     r2,  [sp, #28]\n\t" "shsub16 r3, r3, r2\n\t" "shsub16 r7, r7, r2\n\t"
+#ifndef CP_NO_IF_LPF
         "ldr     r14, [sp, #36]\n\t" "str r7, [sp, #36]\n\t"
         "shadd16 r7, r7, r3\n\t" "shadd16 r3, r3, r14\n\t"
+#endif
         "ldr     r2,  [sp, #32]\n\t" "shsub16 r6, r6, r2\n\t" "shsub16 r10, r10, r2\n\t"
+#ifndef CP_NO_IF_LPF
         "ldr     r14, [sp, #40]\n\t" "str r10, [sp, #40]\n\t"
         "shadd16 r10, r10, r6\n\t" "shadd16 r6, r6, r14\n\t"
+#endif
         "ldr     r14, [sp, #12]\n\t"
         "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
         "ldr     r14, [sp, #24]\n\t"

@@ -619,17 +619,16 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
 void cvbs_line_render(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvbs_scr_t *sc, uint32_t *dst,
                       uint8_t *yh, int tnr)
 {
-    (void)sc;
 #if defined(__aarch64__)
-    if (d->cfg.fp16) { render_f16(d, lam, rc, dst, yh, tnr); return; }
+    if (d->cfg.fp16) { render_f16(d, lam, rc, sc, dst, yh, tnr); return; }
 #endif
-    render_f32(d, lam, rc, dst, yh, tnr);
+    render_f32(d, lam, rc, sc, dst, yh, tnr);
 }
 
-void cvbs_line_render_yuv(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uint8_t *dst)
+void cvbs_line_render_yuv(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvbs_scr_t *sc, uint8_t *dst)
 {
 #if defined(__aarch64__)
-    if (d->cfg.fp16) { render_yuv_f16(d, lam, rc, dst); return; }
+    if (d->cfg.fp16) { render_yuv_f16(d, lam, rc, sc, dst); return; }
 #endif
-    render_yuv_f32(d, lam, rc, dst);
+    render_yuv_f32(d, lam, rc, sc, dst);
 }

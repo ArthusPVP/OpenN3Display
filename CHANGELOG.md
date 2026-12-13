@@ -2,6 +2,13 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.3.5] — Phase 3: Service CPU Reclamation, 20 MHz `bw=5` Toggle, `auto-level` & M7 Silicon Validation
+
+- **Service CPU Reclamation (`n3_analog_launcher.sh`):** Added boot-ID-guarded `bg_services_pause()` / `bg_services_restore()` pausing `sys_perf_log` and `dji.media_server` alongside `dji.gfsk_agent_service` during Analog sessions (`N3_KEEP_PERF=1` / `N3_KEEP_MEDIA=1` opt-outs) and cleanly restoring all three on exit. On live `A1 5865 MHz`, `HYBRID` scaler post-commit blit dropped from `2.43–2.82 ms` to **`0.86–0.87 ms`** (`59.9–60.0 FPS`, `0` late, `0%` concealment).
+- **20 MHz (`bw=5`) Live Runtime Switch (`s2_sdr_daemon_n3.c`):** Added `set-bw 4|5` via `analog.cmd` (`4` = 10 MHz default) routing cleanly through `n3_tune_and_clock()` (`4 ↔ 5`) with L1C2 slot-hold unlock and gain restore (`59.9–60.5 FPS`, `0` late, `0` slips on live `A1`).
+- **`OpenGoggles` `2e4def9` 32-Bin p2/p98 `auto-level` (`sdr/cvbs/*`, `s2_sdr_daemon_n3.c`):** Added runtime `set-auto-level 0|1` / `auto_level=` (`0` default) with slice-local active luma histogramming, `< 24/255` noise hold, `>= 240/255` passthrough, and strict-aliasing-safe initialization (`~50–100 µs` live overhead).
+- **M7 Firmware Silicon Audit (`s2_cp_hook_n3.c`, `s2_cp_hook_n3.ld`, `s2_ap_hook.c`):** Added `s2_cp_hook_n3.ld` and `#ifndef CP_NO_IF_LPF` A/B flag; live N3 benching proved keeping `shadd16` `[1,1]/2` IF filtering is required for `bw=5` lock stability and keeping `N3_FAST_GAIN_BENCH` disabled avoids in-frame SPI stalls (`holes=8 → 93`, `conc=5–8%`, `m7lag_us` up to `6.75 ms`). Prebuilt `s2_ap_hook.bin` and `s2_cp_hook_n3.bin` stay unchanged (`SHA256SUMS.txt` verified).
+
 ## [0.3.4] — N3 Analog UX, Checklist Sync, Tuning & Safe Uninstall
 
 - Start now survives brief ADB disconnects. It launches once, checks a session-specific marker and polls the log and renderer for up to 60 seconds. The status card reads live daemon telemetry when the radio is busy.

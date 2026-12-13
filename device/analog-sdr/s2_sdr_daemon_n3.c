@@ -642,16 +642,17 @@ static void n3_set_slot_hold(int fd, int hold)
     }
 }
 
-/* Force a clean L1C 20 MHz (bw=5) -> 10 MHz (bw=4) RXDFE DMA clock transition.
- * Eliminates G3 0x0c dual-antenna DMA getting stuck in 16 B/sample (dup=1) half-updated
- * beats when stock L1C was sitting on bw=4 slot 0 or 2.4 GHz slot 1. Call AFTER CMD_TUNE_5G
- * (so cur_nf is valid 5 GHz and set_bw_code() executes real L1C slot transitions on G3). */
+/* Force a clean L1C RXDFE DMA clock transition (4u = 10 MHz default, 5u = 20 MHz).
+ * Toggling through the opposite BW guarantees L1C executes a real slot transition
+ * so dual-antenna DMA never stays stuck in 16 B/sample (dup=1) half-updated beats. */
+static u32 g_rf_bw = 4u;
 static void set_bw4_clean(int fd)
 {
     struct odji_rsp rsp;
     u32 rb = 0;
-    s2_cmd(fd, CMD_SET_BW, 5u, 0, 0, 0, &rsp, &rb, 4u, 3000);
-    s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
+    u32 pre = (g_rf_bw == 5u) ? 4u : 5u;
+    s2_cmd(fd, CMD_SET_BW, pre,     0, 0, 0, &rsp, &rb, 4u, 3000);
+    s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
 }
 
 /* Unlock N3 L1C2 slot-hold around tune + bw=5->4 clock reset, then re-lock cleanly. */
@@ -783,6 +784,7 @@ static u8  g_cvbs_mem[CVBS_STATE_BYTES] __attribute__((aligned(64)));
 static int g_cv_inited;
 static u32 g_cv_fs;
 static int g_sat_pct = 60;            /* analog.cmd set-sat: colour saturation, % of the standard level */
+static int g_auto_level = 0;          /* analog.cmd set-auto-level 0|1: OpenGoggles 32-bin p2/p98 stretch */
 /* Legacy renderers use ARGB. The YUV-capable renderer advertises support. */
 static int g_renderer_yuv;
 static int g_cvbs_preset = CVBS_PRESET_QUALITY;
@@ -2154,6 +2156,8 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq)
         } else if (starts_with(line, "color_sat=")) {
             s32 sp = parse_dec(line + 10);
             g_sat_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
+        } else if (starts_with(line, "auto_level=")) {
+            g_auto_level = parse_dec(line + 11) ? 1 : 0;
         } else if (starts_with(line, "scale_mode=")) {
             __atomic_store_n(&g_scale_native, parse_dec(line + 11) ? 1 : 0, __ATOMIC_RELAXED);
         } else if (starts_with(line, "gain=")) {
@@ -2949,6 +2953,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.parfor     = g_par_ok ? parfor_dispatch : NULL;
     c.no_tnr     = 0;
     c.sat_pct    = g_sat_pct;
+    c.auto_level = g_auto_level;
     c.preset     = g_renderer_yuv ? g_cvbs_preset : CVBS_PRESET_QUALITY;
     c.channel_filter = cp_on && __atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED);
     c.fp16       = g_fp16_on && cpu_has_fp16();
@@ -3673,7 +3678,7 @@ int c_main(int argc, char **argv)
                                 u32 rb = 0;
                                 /* Already analog (menu apply re-sends this line): SET_BW stops the
                                  * warm DMA on the M7, a sample gap the worker is never told about. */
-                                if (fresh) s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
+                                if (fresh) s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
                                 /* On fresh Switch-Aircraft / Analog entry without explicit freq,
                                  * check if current channel has carrier; if empty, auto-lock R1-R8 (~0.35s)! */
                                 if (!was_analog && !had_freq && !g_nf_override) {
@@ -3996,6 +4001,34 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "set-sat ")) {
                             s32 sp = parse_dec(line + 8);
                             g_sat_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
+                        } else if (starts_with(line, "set-auto-level ")) {
+                            g_auto_level = parse_dec(line + 15) ? 1 : 0;
+                        } else if (starts_with(line, "set-bw ")) {
+                            u32 nbw = (parse_dec(line + 7) == 5) ? 5u : 4u;
+                            if (nbw != g_rf_bw) {
+                                g_rf_bw = nbw;
+                                if (cur_mode == 1 && fd >= 0) {
+                                    if (g_spec_pending) spec_consume(fd, 3000);
+                                    bb_pause_worker();
+                                    pipe_drain();
+                                    u32 nf = last_tuned_nf ? last_tuned_nf
+                                                           : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
+                                    if (nf) {
+                                        n3_tune_and_clock(fd, nf);
+                                        last_tuned_nf = nf;
+                                    } else {
+                                        n3_set_slot_hold(fd, 0);
+                                        set_bw4_clean(fd);
+                                        n3_set_slot_hold(fd, 1);
+                                    }
+                                    if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
+                                        apply_rf_gain_idx(fd, g_rf_gain_idx);
+                                    }
+                                    pipe_pending_reset = 1;
+                                    out_str(g_rf_bw == 5u ? "[sdr] RF BW set to 20 MHz (bw=5)\n"
+                                                          : "[sdr] RF BW set to 10 MHz (bw=4)\n");
+                                }
+                            }
                         } else if (starts_with(line, "record-toggle")) {
                             int nw = __atomic_load_n(&g_dvr_want, __ATOMIC_ACQUIRE) ? 0 : 1;
                             if (nw && cur_mode != 1) nw = 0; /* only record active analog feed */
@@ -4490,7 +4523,7 @@ int c_main(int argc, char **argv)
                 }
                 if (ok_rec && fd >= 0) {
                     u32 rb = 0;
-                    s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
+                    s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
                     u32 nf = last_tuned_nf ? last_tuned_nf
                                            : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
                     if (nf) {

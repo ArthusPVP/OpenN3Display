@@ -21,19 +21,22 @@ RATTR static inline void soften_(const CF *y, CF *Y)
 }
 
 #ifdef RYUV
-RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uint8_t *dst)
+RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvbs_scr_t *sc, uint8_t *dst)
 {
     uint8_t *const yh = 0;
     const int tnr = 0;
 #else
-RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uint32_t *dst, uint8_t *yh, int tnr)
+RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvbs_scr_t *sc, uint32_t *dst, uint8_t *yh, int tnr)
 {
 #endif
     const cvbs_std_t *S = d->std;
     const cvbs_aline_t *a = slot(d, lam), *up = slot(d, lam - S->comb_d), *dn = slot(d, lam + S->comb_d);
     if (!a) return;
     const float spanf = (float)S->span_ratio * d->sync_h;
-    const CF inv = (CF)(1.0f / spanf), bl = (CF)d->blank;
+    const float inv0_f = 1.0f / spanf;
+    const CF inv_raw = (CF)inv0_f, bl_raw = (CF)d->blank;
+    const CF inv = (CF)(inv0_f * (d->cfg.auto_level ? d->ae_gain : 1.0f));
+    const CF bl = (CF)(d->blank + (d->cfg.auto_level ? d->ae_black * spanf : 0.0f));
     const int color = rc->color;
     /* comb: 3-line where both neighbours match, else the matching 2-line, else 1-D (band-pass alone). Match: the
      * line difference with the subcarrier notched out, over 3 px. Missing neighbour: an infinite mismatch. */
@@ -104,7 +107,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
                 km = km > kw[i + 1] ? km : kw[i + 1];
                 km = km > kw[i + 2] ? km : kw[i + 2];
                 CF dy = Y[i + 2] - Y[i - 2];
-                CF e = CABS(dy) * inv;                       /* luma step over 4 px */
+                CF e = CABS(dy) * inv_raw;                   /* luma step over 4 px */
                 CF st = c1 - (e - c015) * c3f;
                 st = CCLAMP(st, c0, c1);
                 CF at = (c1 - c08 * km) * st * c16;
@@ -120,8 +123,8 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
             if (tnr) {
                 CF ddb[CH + 2], *dd = ddb + 1;              /* dd[-1 .. CH] */
                 dd[-1] = dprev;
-                for (int i = 0; i < CH; i++) dd[i] = (Y[i] - bl) * k - (CF)yc[i];
-                dd[CH] = x0 + CH < CVBS_W ? (Y[CH] - bl) * k - (CF)yc[CH] : c0;
+                for (int i = 0; i < CH; i++) dd[i] = (Y[i] - bl_raw) * k - (CF)yc[i];
+                dd[CH] = x0 + CH < CVBS_W ? (Y[CH] - bl_raw) * k - (CF)yc[CH] : c0;
                 dprev = dd[CH - 1];
                 const int i0 = x0 == 0 ? 1 : 0, i1 = x0 + CH == CVBS_W ? CH - 1 : CH;   /* the 2 edge pixels stay live */
                 const CF c13 = (CF)(1.0f / 3.0f), c16t = (CF)16, ci16 = (CF)(1.0f / 16.0f);
@@ -135,9 +138,17 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
             }
             const CF c255 = (CF)255, ch5 = (CF)0.5f;
             for (int i = 0; i < CH; i++) {
-                CF q = (Y[i] - bl) * k + ch5;
+                CF q = (Y[i] - bl_raw) * k + ch5;
                 q = CCLAMP(q, c0, c255);
                 yc[i] = (uint8_t)q;
+            }
+        }
+        if (d->cfg.auto_level && sc) {
+            for (int j = 0; j < CH; j += 8) {
+                float y01 = ((float)Y[j] - d->blank) * inv0_f;
+                int bin = (int)(y01 * 31.0f + 0.5f);
+                bin = bin < 0 ? 0 : (bin > 31 ? 31 : bin);
+                sc->ae_hist[bin]++;
             }
         }
 

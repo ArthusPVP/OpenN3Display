@@ -25,6 +25,59 @@ static void drop_lines(cvbs_t *d)
     for (int i = 0; i < NAL; i++) { d->al[i].lam = INT64_MIN; d->al[i].ok = 0; }
 }
 
+static void ae_reset(cvbs_t *d)
+{
+    d->ae_black = 0.0f;
+    d->ae_gain = 1.0f;
+    for (int s = 0; s < NSL; s++)
+        for (int b = 0; b < 32; b++) d->scr[s].ae_hist[b] = 0u;
+}
+
+/* OpenGoggles 32-bin p2/p98 fast auto-exposure / contrast stretch per field. */
+static void ae_finalize(cvbs_t *d)
+{
+    uint32_t hist[32], total = 0u;
+    for (int b = 0; b < 32; b++) hist[b] = 0u;
+    for (int s = 0; s < NSL; s++) {
+        for (int b = 0; b < 32; b++) {
+            uint32_t c = d->scr[s].ae_hist[b];
+            d->scr[s].ae_hist[b] = 0u;
+            hist[b] += c;
+            total += c;
+        }
+    }
+    if (!d->cfg.auto_level) {
+        d->ae_black = 0.0f;
+        d->ae_gain = 1.0f;
+        return;
+    }
+    if (!d->locked || total < 256u) return;
+    uint32_t t2 = total / 50u;
+    uint32_t t98 = (total * 49u) / 50u;
+    uint32_t acc = 0u;
+    int b2 = 0, b98 = 31;
+    int got2 = 0;
+    for (int b = 0; b < 32; b++) {
+        acc += hist[b];
+        if (!got2 && acc >= t2) { b2 = b; got2 = 1; }
+        if (acc >= t98) { b98 = b; break; }
+    }
+    float p2 = (float)b2 * (1.0f / 31.0f);
+    float p98 = (float)b98 * (1.0f / 31.0f);
+    float span = p98 - p2;
+    if (span < (24.0f / 255.0f)) return; /* flat/black scene: avoid amplifying noise */
+    float tb = 0.0f, tg = 1.0f;
+    if (span < (240.0f / 255.0f)) {
+        tb = (p2 > 0.02f) ? (p2 - 0.02f) : 0.0f;
+        tg = 0.96f / span;
+        tg = clampf(tg, 0.75f, 2.50f);
+    }
+    float ag = (tg < d->ae_gain) ? 0.35f : 0.10f;
+    float ab = (tb < d->ae_black) ? 0.35f : 0.10f;
+    d->ae_gain += ag * (tg - d->ae_gain);
+    d->ae_black += ab * (tb - d->ae_black);
+}
+
 void cvbs_reset(cvbs_t *d)
 {
     if (d->pushed) d->fb = d->spare;
@@ -41,6 +94,7 @@ void cvbs_reset(cvbs_t *d)
     d->ref_re = d->ref_im = d->ref_mag = 0.0f;
     d->color_on = d->burst_rej = 0;
     d->need = 0;
+    ae_reset(d);
     drop_lines(d);
     for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = 0;
 }
@@ -61,6 +115,7 @@ void cvbs_config(cvbs_t *d, const cvbs_cfg_t *cfg)
 {
     int restart = cfg->fs != d->cfg.fs || cfg->std != d->cfg.std || cfg->invert != d->cfg.invert;
     int fmt = (cfg->preset == CVBS_PRESET_HYBRID) != d->yuv;
+    if ((cfg->auto_level != 0) != (d->cfg.auto_level != 0)) ae_reset(d);
     apply_cfg(d, cfg);
     if (fmt) {                       /* the field buffers change pixel format: no history, rebuild the field */
         d->hist_n = 0;
@@ -129,6 +184,7 @@ static void close_field(cvbs_t *d, cvbs_out_t *o)
         o->rows_to = d->rows;
     }
     cvbs_field_push(d);
+    ae_finalize(d);
     d->st.fields++;
     d->st.interlaced = d->il_score >= 2;
     d->st.parity = d->par;
@@ -189,7 +245,7 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
         const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
         if (a->lam == lam && a->ok && d->yuv) {
             uint8_t *row = (uint8_t *)d->fb + r * CVBS_YUV_ROW;
-            cvbs_line_render_yuv(d, lam, &d->rowc[r], row);
+            cvbs_line_render_yuv(d, lam, &d->rowc[r], &d->scr[sl & (NSL - 1)], row);
             if (d->grain_prev) cvbs_grain_row(row, d->grain_prev + r * CVBS_YUV_ROW);
             d->row_ok[r] = 1;
         } else if (a->lam == lam && a->ok) {

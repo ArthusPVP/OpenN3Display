@@ -43,10 +43,11 @@ typedef struct {
 } cvbs_aline_t;
 
 typedef struct {                     /* per-slice line scratch */
-    float   raw[LRAW];
-    int8_t  fm[LRAW];
-    int16_t iq[2][LRAW];
+    float    raw[LRAW];
+    int8_t   fm[LRAW];
+    int16_t  iq[2][LRAW];
     uint16_t hraw[LRAW + 8];   /* half-precision input (cfg.fp16 load path) */
+    uint32_t ae_hist[32];      /* per-slice active luma histogram when auto_level is active */
 } cvbs_scr_t;
 
 typedef struct { float rre, rim, gu, gv; int color; } cvbs_rowc_t;
@@ -80,6 +81,7 @@ struct cvbs {
 
     /* levels (codes, polarity applied) */
     float   tip, blank, sync_h;
+    float   ae_black, ae_gain;      /* OpenGoggles 32-bin p2/p98 auto-level black offset & gain */
 
     /* chroma */
     double  wsc;                     /* carrier, rad per input sample */
@@ -152,7 +154,7 @@ void   cvbs_line_render(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
 void   hold_lost_lines(cvbs_t *d, int r0, int r1);
 void   cvbs_field_push(cvbs_t *d);
 const uint32_t *cvbs_hist_k(const cvbs_t *d, int k, int *par);
-void   cvbs_line_render_yuv(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uint8_t *dst);
+void   cvbs_line_render_yuv(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvbs_scr_t *sc, uint8_t *dst);
 void   cvbs_grain_row(uint8_t *cur, const uint8_t *prev);
 void   cvbs_grain_row_ref(uint8_t *cur, const uint8_t *prev);
 void   cvbs_conceal_yuv(cvbs_t *d, int a, int b);

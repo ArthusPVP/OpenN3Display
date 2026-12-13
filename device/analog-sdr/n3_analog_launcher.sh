@@ -119,6 +119,97 @@ restore_cpu_dvfs() {
     fi
 }
 
+# Pause background telemetry and media services that steal CPU cores while Analog
+# is active. Bind markers to boot_id so a crash+reboot never alters stock state.
+PERF_MARK="$RUN_DIR/sys_perf_log.saved"
+MEDIA_MARK="$RUN_DIR/media_server.saved"
+bg_services_restore() {
+    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+    if [ -s "$MEDIA_MARK" ]; then
+        saved_m="$(cat "$MEDIA_MARK" 2>/dev/null)"
+        if [ -n "$boot" ] && [ "${saved_m%:*}" = "$boot" ]; then
+            if setprop dji.media_server 1 2>/dev/null; then
+                tries=0
+                while [ "$tries" -lt 20 ]; do
+                    if [ "$(getprop init.svc.dji_media_server)" = running ]; then
+                        [ "$(cat "$MEDIA_MARK" 2>/dev/null)" != "$saved_m" ] || rm -f "$MEDIA_MARK"
+                        break
+                    fi
+                    sleep 0.1
+                    tries=$((tries + 1))
+                done
+            fi
+        elif [ -n "$boot" ]; then
+            rm -f "$MEDIA_MARK"
+        fi
+    fi
+    if [ -s "$PERF_MARK" ]; then
+        saved_p="$(cat "$PERF_MARK" 2>/dev/null)"
+        if [ -n "$boot" ] && [ "${saved_p%:*}" = "$boot" ]; then
+            if setprop ctl.start sys_perf_log 2>/dev/null; then
+                tries=0
+                while [ "$tries" -lt 15 ]; do
+                    if [ "$(getprop init.svc.sys_perf_log)" = running ]; then
+                        [ "$(cat "$PERF_MARK" 2>/dev/null)" != "$saved_p" ] || rm -f "$PERF_MARK"
+                        break
+                    fi
+                    sleep 0.1
+                    tries=$((tries + 1))
+                done
+            fi
+        elif [ -n "$boot" ]; then
+            rm -f "$PERF_MARK"
+        fi
+    fi
+    return 0
+}
+
+bg_services_pause() {
+    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 0
+    [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 0
+    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+    [ -n "$boot" ] || return 0
+    if [ "${N3_KEEP_PERF:-0}" != 1 ] && [ ! -f "$PERF_MARK" ] && [ "$(getprop init.svc.sys_perf_log)" = running ]; then
+        if echo "$boot:$$" > "$PERF_MARK" 2>/dev/null && setprop ctl.stop sys_perf_log 2>/dev/null; then
+            tries=0
+            stopped_p=0
+            while [ "$tries" -lt 10 ]; do
+                if [ "$(getprop init.svc.sys_perf_log)" = stopped ]; then
+                    echo "Analog RX: paused sys_perf_log"
+                    stopped_p=1
+                    break
+                fi
+                sleep 0.1
+                tries=$((tries + 1))
+            done
+            [ "$stopped_p" -eq 1 ] || rm -f "$PERF_MARK"
+        else
+            rm -f "$PERF_MARK"
+        fi
+    fi
+    if [ "${N3_KEEP_MEDIA:-0}" != 1 ] && [ ! -f "$MEDIA_MARK" ] && [ "$(getprop init.svc.dji_media_server)" = running ] && [ "$(getprop dji.media_server)" = 1 ]; then
+        if echo "$boot:$$" > "$MEDIA_MARK" 2>/dev/null && setprop dji.media_server 0 2>/dev/null; then
+            tries=0
+            stopped_m=0
+            while [ "$tries" -lt 15 ]; do
+                if [ "$(getprop init.svc.dji_media_server)" = stopped ]; then
+                    echo "Analog RX: paused dji_media_server"
+                    stopped_m=1
+                    break
+                fi
+                sleep 0.1
+                tries=$((tries + 1))
+            done
+            if [ "$stopped_m" -eq 0 ]; then
+                setprop dji.media_server 1 2>/dev/null || true
+                rm -f "$MEDIA_MARK"
+            fi
+        else
+            rm -f "$MEDIA_MARK"
+        fi
+    fi
+}
+
 # Only sessions that actually paused the running remote agent own its
 # restoration. Bind the marker to this boot so a reboot cannot revive a
 # service that stock firmware intentionally left off.
@@ -175,6 +266,7 @@ gfsk_pause() {
 
 stop_daemons() {
     gfsk_restore
+    bg_services_restore
     restore_cpu_dvfs
     : > "$RUN_DIR/disp_stop" 2>/dev/null || true
     pkill -f '[n]3_analog_disp' 2>/dev/null
@@ -276,6 +368,7 @@ do_recover() {
     done
     stop_daemons
     gfsk_restore
+    bg_services_restore
     wait_rf_switch_lock
     if [ "$force_revert" -eq 1 ]; then
         /system/bin/sh "$ANALOG_HOME/s2_rf_switch.sh" revert >/dev/null 2>&1 || true
@@ -327,6 +420,7 @@ case "$cmd" in
         if [ "$DUR" -gt 0 ] 2>/dev/null; then
             trap 'trap "" INT TERM HUP; do_stop; exit 130' INT TERM HUP
             gfsk_pause
+            bg_services_pause
             "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1
             trap - INT TERM HUP
             do_stop
@@ -354,8 +448,9 @@ case "$cmd" in
                 i=$((i + 1))
             done
             if [ "$ok" -eq 1 ]; then
-                trap 'gfsk_restore; exit 130' INT TERM HUP
+                trap 'gfsk_restore; bg_services_restore; exit 130' INT TERM HUP
                 gfsk_pause
+                bg_services_pause
                 # The detached renderer supervisor invokes stop even after
                 # a crash. Cover a renderer that exited during the pause.
                 if ! pgrep -x n3_analog_disp >/dev/null 2>&1; then
@@ -388,6 +483,7 @@ case "$cmd" in
         boost_cpu_dvfs
         trap 'trap "" INT TERM HUP; do_recover --no-ui; exit 130' INT TERM HUP
         gfsk_pause
+        bg_services_pause
         "$DAEMON_BIN" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         echo "$!" > "$RUN_DIR/sdr_daemon.pid"
         sleep 0.8

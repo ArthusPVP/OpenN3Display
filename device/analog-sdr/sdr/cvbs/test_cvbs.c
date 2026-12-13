@@ -35,6 +35,8 @@ static void picture(const gen_t *g, int fr, int x, int f, float *y, float *u, fl
     int rows2 = 2 * g->S->active_rows;
     *u = *v = 0.0f;
     if (g->picture == 1) { *y = (x / 40 == f % 14 + 1) ? 0.9f : 0.1f; return; }   /* bar sweeping right, 40 px/field */
+    if (g->picture == 5) { *y = (x < 320) ? 0.25f : 0.55f; return; }
+    if (g->picture == 6) { *y = (x < 320) ? 0.00f : 0.96f; return; }
     if (fr < rows2 / 3) {
         const float *c = bars[x * 8 / 640];
         *y = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
@@ -145,10 +147,11 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
     cvbs_cfg_t cfg = { (uint32_t)g->fs, CVBS_AUTO, CVBS_MODE_COLOR, CVBS_DEINT_BOB, 0, 1, 0 };
     cfg.channel_filter = g->picture == 2;
     cfg.sat_pct = 100;                   /* measure against the standard level */
-    if (g->picture == 3 || g->picture == 4) {
+    if (g->picture == 3 || g->picture == 4 || g->picture == 5 || g->picture == 6) {
         cfg.preset = CVBS_PRESET_HYBRID;
         cfg.deint = CVBS_DEINT_WEAVE;
     }
+    if (g->picture == 5 || g->picture == 6) cfg.auto_level = 1;
     cvbs_init(d, &cfg);
     cvbs_span_t holes[64];
     int nh = 0;
@@ -318,6 +321,22 @@ static void check_yuv(const cvbs_t *d, int field, void *ctx)
     }
 }
 
+typedef struct { int full_scale; float gain, black; int lo_y, hi_y; } ae_chk_t;
+static void check_ae(const cvbs_t *d, int idx, void *ctx)
+{
+    ae_chk_t *c = (ae_chk_t *)ctx;
+    if (idx < 10) return;
+    int rows, frame_h, full;
+    unsigned native[640];
+    cvbs_native_geometry(d, &rows, &frame_h, &full);
+    cvbs_render_native_rows(d, native, 640, 0, 1);
+    const uint8_t *line = (const uint8_t *)native;
+    c->gain = d->ae_gain;
+    c->black = d->ae_black;
+    c->lo_y = line[160];
+    c->hi_y = line[480];
+}
+
 int main(int argc, char **argv)
 {
     n3_video_lock video = {0};
@@ -411,6 +430,17 @@ int main(int argc, char **argv)
         printf("%s VBI burst: %d fields, %d false origin/parity corrections\n",
                pal ? "PAL" : "NTSC", r.fields, r.corrections);
         CHECK(r.fields >= (pal ? 20 : 24) && !r.corrections && r.par_ok == r.par_seen, "VBI burst flywheel");
+    }
+    {
+        gen_t dim = { &CVBS_STD_NTSC_M, 15.36e6, 0, 0.0, 0, 5 };
+        ae_chk_t ac = {0};
+        run(&dim, (long)(0.35 * dim.fs), check_ae, &ac);
+        CHECK(ac.gain > 1.7f && ac.black > 0.12f, "auto-level stretch low contrast (g=%.2f b=%.2f)", ac.gain, ac.black);
+        CHECK(ac.lo_y < 55 && ac.hi_y >= 180, "auto-level rendered Y spread lo=%d hi=%d", ac.lo_y, ac.hi_y);
+        gen_t full = { &CVBS_STD_NTSC_M, 15.36e6, 0, 0.0, 0, 6 };
+        ae_chk_t fc = {1, 0, 0, 0, 0};
+        run(&full, (long)(0.35 * full.fs), check_ae, &fc);
+        CHECK(fc.gain < 1.05f && fc.black < 0.02f, "auto-level passthrough full contrast (g=%.2f b=%.2f)", fc.gain, fc.black);
     }
     printf(fails ? "cvbs: %d FAILED\n" : "cvbs: ALL PASS\n", fails);
     return fails != 0;

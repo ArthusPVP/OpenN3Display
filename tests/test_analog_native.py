@@ -83,6 +83,63 @@ gfsk_restore
     result.check_returncode()
 
 
+def test_bg_services_lifecycle(tmp_path: Path) -> None:
+    shell = _posix_shell()
+    launcher = (ROOT / "n3_analog_launcher.sh").read_text(encoding="utf-8")
+    functions = launcher[launcher.index("PERF_MARK="):launcher.index("\n# Only sessions that actually paused")]
+    script = r"""
+set -eu
+RUN_DIR=.
+bootid=first
+perf_state=running
+media_state=running
+media_prop=1
+changes=
+cat() {
+    if [ "$1" = /proc/sys/kernel/random/boot_id ]; then echo "$bootid"
+    else command cat "$@"; fi
+}
+getprop() {
+    case "$1" in
+        ro.product.device) echo e3t_zv300 ;;
+        dji.prop.external_version) echo 01.00.09.00 ;;
+        init.svc.sys_perf_log) echo "$perf_state" ;;
+        init.svc.dji_media_server) echo "$media_state" ;;
+        dji.media_server) echo "$media_prop" ;;
+    esac
+}
+setprop() {
+    case "$1:$2" in
+        ctl.stop:sys_perf_log) perf_state=stopped; changes="${changes}P-" ;;
+        ctl.start:sys_perf_log) perf_state=running; changes="${changes}P+" ;;
+        dji.media_server:0) media_prop=0; media_state=stopped; changes="${changes}M-" ;;
+        dji.media_server:1) media_prop=1; media_state=running; changes="${changes}M+" ;;
+        *) exit 2 ;;
+    esac
+}
+""" + functions + r"""
+N3_KEEP_PERF=1 N3_KEEP_MEDIA=1 bg_services_pause
+bg_services_restore
+[ -z "$changes" ]
+bg_services_pause
+[ "$changes" = "P-M-" ]
+[ -s "$PERF_MARK" ] && [ -s "$MEDIA_MARK" ]
+bg_services_restore
+bg_services_restore
+[ "$changes" = "P-M-M+P+" ]
+[ ! -f "$PERF_MARK" ] && [ ! -f "$MEDIA_MARK" ]
+bg_services_pause
+bootid=second
+bg_services_restore
+[ "$changes" = "P-M-M+P+P-M-" ]
+[ ! -f "$PERF_MARK" ] && [ ! -f "$MEDIA_MARK" ]
+"""
+    result = subprocess.run([shell, "-s"], input=script.encode(), cwd=tmp_path, timeout=15)
+    if os.name == "nt" and result.returncode == 0xC0000142:
+        pytest.skip("Git Bash runtime could not initialize in this Windows environment")
+    result.check_returncode()
+
+
 def test_generated_analog_boot_hook_claims_each_boot_once(tmp_path: Path) -> None:
     from types import SimpleNamespace
     from unittest.mock import MagicMock

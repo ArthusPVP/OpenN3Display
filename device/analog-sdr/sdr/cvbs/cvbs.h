@@ -70,6 +70,7 @@ typedef struct {
     int      channel_filter;   /* reconstruct normalized I/Q from the CP FM stream on noisy links */
     int      preset;           /* CVBS_PRESET_* */
     int      fp16;             /* 1: render in half precision (AArch64 FEAT_FP16 only: check HWCAP_ASIMDHP) */
+    int      auto_level;       /* 1: OpenGoggles 32-bin p2/p98 fast auto-exposure / contrast stretch */
 } cvbs_cfg_t;
 
 typedef struct {

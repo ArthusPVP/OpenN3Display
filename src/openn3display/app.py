@@ -564,6 +564,24 @@ class OpenN3DisplayApp(tk.Tk):
         )
         self.btn_analog_synth.pack(side="left", padx=4, pady=12)
 
+        self.btn_analog_dvr = self._mk_button(
+            hero,
+            text="●  Record DVR",
+            padx=12,
+            pady=9,
+            command=self._on_analog_dvr_toggle,
+        )
+        self.btn_analog_dvr.pack(side="left", padx=4, pady=12)
+
+        self.btn_analog_pull_dvr = self._mk_button(
+            hero,
+            text="Pull Last AVI",
+            padx=10,
+            pady=9,
+            command=self._on_analog_pull_dvr,
+        )
+        self.btn_analog_pull_dvr.pack(side="left", padx=4, pady=12)
+
         meta = tk.Frame(hero, bg=BG_CARD, highlightthickness=0, bd=0)
         meta.pack(side="right", padx=14, pady=8)
         tk.Label(
@@ -693,6 +711,8 @@ class OpenN3DisplayApp(tk.Tk):
             self.btn_analog_start,
             self.btn_analog_stop,
             self.btn_analog_synth,
+            self.btn_analog_dvr,
+            self.btn_analog_pull_dvr,
             self.btn_analog_tune,
             self.btn_analog_scan,
             self.btn_menu_install,
@@ -1790,20 +1810,34 @@ class OpenN3DisplayApp(tk.Tk):
             self._last_persist_ok = persist_ok
         menu_persistent = bool(st.get("menu_persistent"))
         running = bool(st.get("analog_running"))
+        recording = bool(st.get("recording"))
         hooked = bool(st.get("sparrow2_hook"))
         freq = st.get("freq_mhz")
         rssi = st.get("rssi_db")
+
+        btn_dvr = self.__dict__.get("btn_analog_dvr")
 
         # Update 4 KPI cards
         if not adb_ok:
             self.val_analog_state.configure(text="NO ADB", fg=FG_MUTED)
             self.val_analog_rf.configure(text="Offline", fg=FG_MUTED)
             self.val_analog_menu.configure(text="Enable ADB", fg=ACCENT_AMBER)
+            if btn_dvr is not None:
+                btn_dvr.configure(text="●  Record DVR", bg=BTN_GHOST)
         else:
-            if running:
+            if running and recording:
+                nfr = int(st.get("dvr_frames") or 0)
+                self.val_analog_state.configure(text=f"REC · {nfr}f", fg=ACCENT_RED)
+                if btn_dvr is not None:
+                    btn_dvr.configure(text="■  Stop DVR", bg=ACCENT_RED, hover=ACCENT_RED_H)
+            elif running:
                 self.val_analog_state.configure(text="LIVE ANALOG", fg=ACCENT_GREEN)
+                if btn_dvr is not None:
+                    btn_dvr.configure(text="●  Record DVR", bg=BTN_GHOST, hover=BTN_GHOST_H)
             else:
                 self.val_analog_state.configure(text="IDLE (O4)", fg=FG_PRIMARY)
+                if btn_dvr is not None:
+                    btn_dvr.configure(text="●  Record DVR", bg=BTN_GHOST, hover=BTN_GHOST_H)
             if freq:
                 rtxt = f"{freq} MHz" + (f" ({rssi}dB)" if rssi is not None else "")
                 self.val_analog_chan.configure(text=rtxt)
@@ -2068,6 +2102,44 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Synth Color Bars", m))
 
         self._run_serialized_device_op("SYNTH TEST...", work, "Running 6s 1080p60 synthetic color-bars test...")
+
+    def _on_analog_dvr_toggle(self) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = AnalogController(cfg, on_log=self._log).set_dvr("toggle")
+            self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            if not ok:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog DVR", m))
+
+        self._run_serialized_device_op(
+            "DVR...", work, "Toggling Analog MJPEG DVR recording...", refresh_after=True
+        )
+
+    def _on_analog_pull_dvr(self) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            ctl = AnalogController(cfg, on_log=self._log)
+            ok, clips, cmsg = ctl.list_dvr_clips()
+            if not ok:
+                self._safe_after(0, lambda m=cmsg: self._set_textbox(self.txt_analog_out, m))
+                self._safe_after(0, lambda m=cmsg: messagebox.showwarning("Pull DVR Clip", m))
+                return
+            if not clips:
+                self._safe_after(0, lambda m=cmsg: self._set_textbox(self.txt_analog_out, m))
+                self._safe_after(0, lambda m=cmsg: messagebox.showinfo("Pull DVR Clip", m))
+                return
+            pok, dest, pmsg = ctl.pull_dvr_clip(str(clips[0]["path"]))
+            listing = "\n".join(
+                f"  - {c['path']} ({int(c['size_bytes']) / (1024 * 1024):.2f} MiB)" for c in clips[:10]
+            )
+            full_msg = f"{pmsg}\n\nClips on goggles:\n{listing}"
+            self._safe_after(0, lambda t=full_msg: self._set_textbox(self.txt_analog_out, t))
+            if not pok:
+                self._safe_after(0, lambda m=pmsg: messagebox.showwarning("Pull DVR Clip", m))
+
+        self._run_serialized_device_op("PULLING AVI...", work, "Pulling latest DVR clip from goggles...")
 
     def _on_analog_scan(self) -> None:
         cfg = self.cfg

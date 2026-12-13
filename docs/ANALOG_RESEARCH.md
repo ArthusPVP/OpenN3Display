@@ -559,3 +559,20 @@ With `Arm.GnuArmEmbeddedToolchain` (`arm-none-eabi-gcc 14.2.1`) and NDK Clang (`
    - **`N3_FAST_GAIN_BENCH` (`N3_ADC_FULL_SCALE=2047`):** Compiled and bench-tested on live `A1 5865 MHz` (`s2_ap_hook_fast.bin` `21,487 B` + `s2_sdr_daemon_fast` `351,216 B`). In-frame SPI gain updates inside `run_iq_stream_raw()` increased `m7lag_us` from `500–1250 µs` to **`2,750–6,750 µs`**, generating **`7–8` RXDMA holes/sec (`holes=8 → 93`), `5–8%` concealment, `ovr=3`, and `11` sync slips in `bw=5`**, compared to `0` holes / `0%` concealment / `0` slips with slow closed-loop RFIC AGC. `N3_FAST_GAIN_BENCH` therefore remains **disabled** in shipped builds.
    - **`OpenDJI` `m7_cache.h` (`0x73340000` 512 KiB AP D-cache window):** Superseded on N3 by CP 624 MHz DSP offload (`cp=1`), where CP already caches SHARERAM via `MPU R10/R11` and burst-writes WT into `0x61180000` (`R12`) over the full `1,310,720 B` DMA ring (`m7lag_us = 0.5–1.25 ms`); shrinking the ring to `491 KiB` would hurt overrun margin with zero speedup.
 
+## 19. Phase 4 bench and live measurements (Analog MJPEG-in-AVI DVR & live monochrome)
+
+With Phase 4 deployed to `/data/dji/analog/*` and `/vendor/odji_*` on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`) and live `25 mW` NTSC VTX (`A1 5865 MHz`, `-41 to -31 dB` RSSI):
+
+1. **ARM64 `DVR_NEON` Bit-Identity (`device/analog-sdr/sdr/dvr_mjpeg.h`, `test_dvr_mjpeg.c`):**
+   - Cross-compiled `test_dvr_mjpeg.c` for AArch64 (`-O3 -mcpu=cortex-a55`) with NEON enabled vs `-DDVR_NO_NEON` scalar and ran both binaries on N3 Cortex-A55 silicon: both exited `0` producing exact `7,817`-byte `640×360` JPEGs.
+   - Live `.avi` header inspection caught and fixed `LIST hdrl` (`204 → 192`) and `LIST strl` (`128 → 116`) RIFF payload sizes overlapping `JUNK` at byte `212` (`test_dvr_mjpeg.c` now asserts strict chunk boundaries `hdrl→212`, `strl→212`, `JUNK→228`).
+2. **Live Monochrome Mode (`set-vmode fast`, `7.68 MSPS` B/W on `A1 5865 MHz`):**
+   - Switching `QUALITY` → `set-vmode fast` → `set-vmode quality` held **`59.9–60.6 FPS`** OLED output (`blit_us = 2,064–2,078 µs`), **`hsync_on_time = 100%`**, `0%` concealment, `0` sync slips, and halved `dec_us` from **`6,396 µs` (`burst%=48%`, `L=976206`) to `3,292–3,306 µs` (`burst%=25–33%`, `L=488102`)**.
+3. **Zero-Stall Async DVR Benchmark (`QUALITY` vs `HYBRID` on `/data/local/tmp/odji/dvr`):**
+   - Initial synchronous `cvbs_blit_640x360()` (`double` scaling inside `demod_worker`) + `SCHED_FIFO 5` on `dvr_worker_main()` dropped live OLED FPS to **`29.8–30.8 FPS`** (`ren_us = 16.25 ms`) in `QUALITY` and **`40.2–40.4 FPS`** (`scale_us = 18.39 ms`) in `HYBRID`.
+   - Offloading raw SHM3 row copy (`dvr_submit_shm_video()`) + integer fixed-point LUT scaling (`dvr_compose_canvas()`) to `dvr_worker_main()` (`Core 1–3`, CFS `nice +10`) restored full zero-stall live performance during recording:
+     - **`QUALITY` (`4:3`) while recording (`N3_0001.avi`, `469` frames, `11,348,138 B`):** OLED **`59.9 FPS`**, `hsync = 100%` (`hsync_on_time = 98%`), `dec_us = 6.37–6.45 ms`, `ren_us = 1.01–1.10 ms`, `blit_us = 2.06–2.12 ms`, `0` late, `0%` conc, `0` slips.
+     - **`HYBRID` (`4:3`) while recording (`N3_0002.avi`, `380` frames, `7,208,906 B`):** OLED **`59.4–60.0 FPS`**, `hsync = 100%` (`hsync_on_time = 100%`), `dec_us = 6.46–6.62 ms`, `ren_us = 0.40–0.44 ms`, `scale_us = 2.89–2.99 ms` (`work_us = 8.78–8.82 ms`), `0` late, `0%` conc, `0` slips, followed by clean graceful flush on `n3_analog_launcher.sh stop`.
+   - **End-to-End CLI + Strict RIFF/AVI Verification (`openn3display.cli analog-dvr`):** `analog-start --band A --ch 1` → `analog-dvr start` → `stop` → `list` → `pull` pulled a `10,267,902`-byte `.avi` (`LIST hdrl` @ `12` (`192`), `JUNK` @ `212` (`8`), `LIST movi` @ `228` (`10,262,874`), `idx1` @ `10,263,110` (`4,784`), `299` verified `FFD8..FFD9` `640×360` MJPEG frames at `44.00 FPS`); test clips removed leaving `/data` at `466M` free (`5%` used).
+
+

@@ -84,3 +84,57 @@ def test_sync_video0_binary_fails_closed_without_manifest(tmp_path, monkeypatch:
     ok, msg = dc.sync_video0_binary()
     assert not ok
     assert "manifest missing" in msg.lower()
+
+
+def test_analog_dvr_controls_and_clip_listing(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from openn3display.analog import AnalogController
+    from openn3display.config import StreamConfig
+
+    ctrl = AnalogController(StreamConfig())
+    monkeypatch.setattr(ctrl, "_has_adb", lambda: True)
+
+    monkeypatch.setattr(ctrl.dev, "shell", lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout="NO_DAEMON\n", stderr=""))
+    ok, msg = ctrl.set_dvr("start")
+    assert not ok
+    assert "not running" in msg.lower()
+
+    monkeypatch.setattr(
+        ctrl.dev,
+        "shell",
+        lambda *_a, **_kw: SimpleNamespace(
+            returncode=0,
+            stdout="recording=1\ndvr_frames=120\ndvr_file=/data/local/tmp/odji/dvr/N3_0001.avi\n",
+            stderr="",
+        ),
+    )
+    ok, msg = ctrl.set_dvr("start")
+    assert ok
+    assert "N3_0001.avi" in msg and "120" in msg
+
+    monkeypatch.setattr(
+        ctrl.dev,
+        "shell",
+        lambda *_a, **_kw: SimpleNamespace(
+            returncode=0,
+            stdout="1048576 /data/local/tmp/odji/dvr/N3_0001.avi\n2048 /sdcard/DCIM/OpenN3Display/N3_0002.avi\n",
+            stderr="",
+        ),
+    )
+    ok, clips, _ = ctrl.list_dvr_clips()
+    assert ok and len(clips) == 2
+    assert clips[0]["name"] == "N3_0001.avi" and clips[0]["size_bytes"] == 1048576
+
+    ok_bad, _, msg_bad = ctrl.pull_dvr_clip("../etc/passwd")
+    assert not ok_bad and "invalid" in msg_bad.lower()
+
+    def fake_adb(*args, **_kw):
+        if args[0] == "pull":
+            from pathlib import Path
+            Path(args[2]).write_bytes(b"RIFF....AVI ")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(ctrl.dev, "adb", fake_adb)
+    ok_p, dest, _ = ctrl.pull_dvr_clip("/data/local/tmp/odji/dvr/N3_0001.avi", local_dir=tmp_path)
+    assert ok_p and dest is not None and dest.exists()

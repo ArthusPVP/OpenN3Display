@@ -2,6 +2,13 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.3.6] — Phase 4: ARM64 NEON MJPEG-in-AVI Analog DVR, Quick-Menu Controls & Live Monochrome Verification
+
+- **ARM64 NEON MJPEG-in-AVI DVR (`sdr/dvr_mjpeg.h`, `s2_sdr_daemon_n3.c`):** Added `DVR_NEON` SIMD FDCT/quantization + 16-pixel `rgb2ycc` (`bit-identical` `7,817`-byte `test_dvr_mjpeg` match on N3 Cortex-A55 vs scalar `-DDVR_NO_NEON`), `1 MiB` JPEG cap (`DVR_JPEG_CAP`), `SYS_statfs` storage reserve guard (`>= 256 MiB` SD/DCIM, `>= 150 MiB` `/data/local/tmp/odji/dvr`), and strict RIFF `LIST 192 hdrl` / `LIST 116 strl` container alignment.
+- **Zero-Stall Async DVR Offload (`s2_sdr_daemon_n3.c`):** Moved aspect-aware integer fixed-point canvas scaling (`dvr_compose_canvas`) and OSD compositing off `demod_worker` onto `dvr_worker_main()` (`Core 1–3` CFS `nice +10`), keeping live `A1 5865 MHz` OLED output locked at **`59.9–60.0 FPS`** (`QUALITY` `blit_us = 2.06–2.12 ms`; `HYBRID` `scale_us = 2.89–2.99 ms`, `0` late, `0%` conc) during active `44–47 FPS` AVI recording.
+- **On-Goggles Quick Menu & Graceful Exit Flush (`n3_analog_disp.c`, `n3_analog_launcher.sh`):** Expanded quick menu to 16 rows adding `RECORD DVR`, `DECODER <QUALITY/HYBRID>`, `RF BW <10/20 MHZ>`, `AUTO LEVEL <OFF/ON>` (persisted in `analog.conf`), and blinking top-right `REC MM:SS` pill; `stop_daemons()` flushes active recordings before `SIGTERM` and `start)` pauses `dji_gfsk_agent`/`sys_perf_log`/`dji_media_server` before launching `s2_sdr_daemon`.
+- **Host UI & CLI DVR Integration (`analog.py`, `app.py`, `cli.py`):** Added `Record DVR` / `Stop DVR` + `Pull Last AVI` controls, live `REC · Nf` state badge, and `analog-dvr {start,stop,toggle,list,pull}` CLI subcommands (`cli.py` `__main__` entrypoint).
+
 ## [0.3.5] — Phase 3: Service CPU Reclamation, 20 MHz `bw=5` Toggle, `auto-level` & M7 Silicon Validation
 
 - **Service CPU Reclamation (`n3_analog_launcher.sh`):** Added boot-ID-guarded `bg_services_pause()` / `bg_services_restore()` pausing `sys_perf_log` and `dji.media_server` alongside `dji.gfsk_agent_service` during Analog sessions (`N3_KEEP_PERF=1` / `N3_KEEP_MEDIA=1` opt-outs) and cleanly restoring all three on exit. On live `A1 5865 MHz`, `HYBRID` scaler post-commit blit dropped from `2.43–2.82 ms` to **`0.86–0.87 ms`** (`59.9–60.0 FPS`, `0` late, `0%` concealment).

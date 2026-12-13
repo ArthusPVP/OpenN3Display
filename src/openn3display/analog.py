@@ -540,6 +540,9 @@ class AnalogController:
             "menu_persistent": False,
             "analog_running": False,
             "sparrow2_hook": False,
+            "recording": False,
+            "dvr_frames": 0,
+            "dvr_file": None,
             "freq_mhz": None,
             "rssi_db": None,
         }
@@ -582,6 +585,15 @@ class AnalogController:
         m_r = re.search(r"(?:rssi|signal_db)[=:]\s*(-?\d+)", out)
         if m_r:
             res["rssi_db"] = int(m_r.group(1))
+        m_rec = re.search(r"^recording=([01])\b", out, re.M)
+        if m_rec:
+            res["recording"] = m_rec.group(1) == "1"
+        m_df = re.search(r"^dvr_frames=(\d+)\b", out, re.M)
+        if m_df:
+            res["dvr_frames"] = int(m_df.group(1))
+        m_dp = re.search(r"^dvr_file=(/\S+)", out, re.M)
+        if m_dp:
+            res["dvr_file"] = m_dp.group(1)
         return res
 
     def start_analog(self, band: str = "R", ch: int = 5) -> tuple[bool, str]:
@@ -706,3 +718,93 @@ class AnalogController:
         if rows:
             return True, rows, f"Scanned {len(rows)} channels"
         return False, [], (r.stdout + "\n" + r.stderr).strip() or "No scan rows returned"
+
+    def set_dvr(self, action: str = "toggle") -> tuple[bool, str]:
+        """Start, stop, or toggle on-goggles MJPEG-in-AVI DVR recording during Analog."""
+        act = action.strip().lower()
+        if act not in ("start", "stop", "toggle"):
+            return False, f"Invalid DVR action {action!r} (expected start, stop, or toggle)"
+        if not self._has_adb():
+            return False, "ADB not connected"
+        r = self.dev.shell(
+            "pgrep -x s2_sdr_daemon >/dev/null 2>&1 || { echo NO_DAEMON; exit 0; }; "
+            f"echo 'record-{act}' >> /data/local/tmp/odji/analog.cmd && "
+            "sleep 0.4 && cat /data/local/tmp/odji/analog.status 2>/dev/null",
+            timeout=8.0,
+        )
+        out = r.stdout or ""
+        if "NO_DAEMON" in out:
+            return False, "Analog mode is not running. Start Analog first before recording."
+        rec = re.search(r"^recording=([01])\b", out, re.M)
+        fpath = re.search(r"^dvr_file=(/\S+)", out, re.M)
+        frames = re.search(r"^dvr_frames=(\d+)\b", out, re.M)
+        is_rec = bool(rec and rec.group(1) == "1")
+        clip = fpath.group(1) if fpath else ""
+        nfr = frames.group(1) if frames else "0"
+        if is_rec:
+            msg = f"DVR recording active ({clip or 'opening clip...'}, frames={nfr})"
+        else:
+            msg = f"DVR stopped{f' — saved {clip} ({nfr} frames)' if clip else ''}"
+        self.on_log(msg)
+        return True, msg
+
+    def list_dvr_clips(self) -> tuple[bool, list[dict[str, object]], str]:
+        """List saved .avi DVR clips on goggles SD card / internal storage (newest first)."""
+        if not self._has_adb():
+            return False, [], "ADB not connected"
+        dirs = " ".join(
+            (
+                "/mnt/media_rw/sdcard0/DCIM/OpenN3Display",
+                "/sdcard/DCIM/OpenN3Display",
+                "/mnt/media_rw/emulated/DCIM/OpenN3Display",
+                "/data/local/tmp/odji/dvr",
+                "/mnt/media_rw/sdcard0/DCIM/AnalG3N",
+                "/sdcard/DCIM/AnalG3N",
+            )
+        )
+        r = self.dev.shell(
+            f"for d in {dirs}; do [ -d \"$d\" ] && ls -1t \"$d\"/*.avi 2>/dev/null; done | "
+            "while IFS= read -r f; do sz=$(stat -c %s \"$f\" 2>/dev/null || wc -c < \"$f\" 2>/dev/null); echo \"$sz $f\"; done",
+            timeout=10.0,
+        )
+        clips: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for line in (r.stdout or "").splitlines():
+            parts = line.strip().split(" ", 1)
+            if len(parts) == 2 and parts[1].startswith("/") and parts[1].endswith(".avi") and parts[1] not in seen:
+                seen.add(parts[1])
+                try:
+                    sz = int(parts[0])
+                except ValueError:
+                    sz = 0
+                clips.append({"path": parts[1], "name": Path(parts[1]).name, "size_bytes": sz})
+        if clips:
+            return True, clips, f"Found {len(clips)} DVR clip(s)"
+        return True, [], "No DVR .avi clips found on goggles"
+
+    def pull_dvr_clip(
+        self, remote_path: str | None = None, local_dir: Path | None = None
+    ) -> tuple[bool, Path | None, str]:
+        """Pull an .avi DVR clip from the goggles to the local PC."""
+        if not self._has_adb():
+            return False, None, "ADB not connected"
+        target = remote_path
+        if not target:
+            ok, clips, msg = self.list_dvr_clips()
+            if not ok:
+                return False, None, msg
+            if not clips:
+                return False, None, "No DVR clips found on goggles to pull."
+            target = str(clips[0]["path"])
+        if not target.startswith("/") or not target.endswith(".avi") or ".." in target:
+            return False, None, f"Invalid DVR clip path: {target!r}"
+        dest_dir = local_dir or (Path.home() / "Videos" / "OpenN3Display")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_file = dest_dir / Path(target).name
+        r = self.dev.adb("pull", target, str(dest_file), timeout=120.0)
+        if r.returncode == 0 and dest_file.is_file():
+            sz_mb = dest_file.stat().st_size / (1024 * 1024)
+            msg = f"Pulled {dest_file.name} ({sz_mb:.2f} MiB) -> {dest_file}"
+            self.on_log(msg)
+            return True, dest_file, msg
+        return False, None, (r.stderr or r.stdout).strip() or f"Failed to pull {target}"

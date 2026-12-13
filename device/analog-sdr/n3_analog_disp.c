@@ -270,21 +270,29 @@ static const char *k_std_names[3] = { "AUTO", "NTSC", "PAL" };
 static const char *k_ant_names[4] = { "AUTO", "ANT2", "ANT3", "DUAL" };
 static const char *k_ant_cmds[4]  = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n", "set-antenna dual\n" };
 
-/* Centered DJI-styled Analog Quick Menu (11 rows â€” works with 5D Center + Back GPIO keys!) */
-#define MENU_ROWS 12
-#define SATURATION_ROW 9
-#define EXIT_ROW 10
-#define CLOSE_ROW 11
-#define MENU_TOP 46
-#define MENU_HEIGHT 268
+/* Centered DJI-styled Analog Quick Menu (16 rows — works with 5D Center + Back GPIO keys!) */
+#define MENU_ROWS 16
+#define REC_ROW 2
+#define PRESET_ROW 5
+#define BW_ROW 6
+#define AUTOLEVEL_ROW 7
+#define SATURATION_ROW 11
+#define OSD_ROW 12
+#define SCAN_ROW 13
+#define EXIT_ROW 14
+#define CLOSE_ROW 15
+#define MENU_TOP 30
+#define MENU_HEIGHT 300
 #define SATURATION_MIN 30
 #define SATURATION_MAX 120
 #define SATURATION_STEP 10
 static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_idx,
-                            int std_mode, int fast_bw, int ant_mode, int vsign_pos,
-                            int aspect_16_9, int show_osd, int saturation)
+                            int std_mode, int fast_bw, int preset, int rf_bw5,
+                            int auto_level, int ant_mode, int vsign_pos,
+                            int aspect_16_9, int show_osd, int saturation,
+                            int dvr_rec, unsigned dvr_sec)
 {
-    int mw = 336, mh = MENU_HEIGHT;
+    int mw = 340, mh = MENU_HEIGHT;
     int mx = ((int)CANVAS_W - mw) / 2;
     int my = MENU_TOP;
     draw_box(canvas, mx, my, mw, mh, 0xFF0D1117u, 0xFFF2C94Cu);
@@ -295,25 +303,35 @@ static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_i
     snprintf(lines[0],  sizeof lines[0],  "BAND        < %s >", k_band_full[band_idx]);
     snprintf(lines[1],  sizeof lines[1],  "CHANNEL     < CH %d (%u MHZ) >",
              ch_idx + 1, k_band_freqs[band_idx][ch_idx]);
-    snprintf(lines[2],  sizeof lines[2],  "STANDARD    < %s >", k_std_names[std_mode]);
-    snprintf(lines[3],  sizeof lines[3],  "VIDEO MODE  < %s >", fast_bw ? "FAST B/W (7.68M)" : "QUALITY COLOR");
-    snprintf(lines[4],  sizeof lines[4],  "ANTENNA     < %s >", k_ant_names[ant_mode]);
-    snprintf(lines[5],  sizeof lines[5],  "NTSC V-SIGN < %s >", vsign_pos ? "+1 (SMPTE)" : "-1");
-    snprintf(lines[6],  sizeof lines[6],  "ASPECT      < %s >", aspect_16_9 ? "16:9 FULL" : "4:3 FPV");
-    snprintf(lines[7],  sizeof lines[7],  "AUTO SCAN   [PRESS OK]");
-    snprintf(lines[8],  sizeof lines[8],  "OSD BANNER  < %s >", show_osd ? "ON" : "OFF");
+    if (dvr_rec) {
+        snprintf(lines[REC_ROW], sizeof lines[REC_ROW], "RECORD DVR  < REC %02u:%02u [STOP] >",
+                 (dvr_sec / 60u) % 100u, dvr_sec % 60u);
+    } else {
+        snprintf(lines[REC_ROW], sizeof lines[REC_ROW], "RECORD DVR  < IDLE [START OK] >");
+    }
+    snprintf(lines[3],  sizeof lines[3],  "STANDARD    < %s >", k_std_names[std_mode]);
+    snprintf(lines[4],  sizeof lines[4],  "VIDEO MODE  < %s >", fast_bw ? "FAST B/W (7.68M)" : "QUALITY COLOR");
+    snprintf(lines[PRESET_ROW], sizeof lines[PRESET_ROW], "DECODER     < %s >", preset ? "HYBRID (YUV)" : "QUALITY (ARGB)");
+    snprintf(lines[BW_ROW], sizeof lines[BW_ROW], "RF BW       < %s >", rf_bw5 ? "20 MHZ (BW5)" : "10 MHZ (BW4)");
+    snprintf(lines[AUTOLEVEL_ROW], sizeof lines[AUTOLEVEL_ROW], "AUTO LEVEL  < %s >", auto_level ? "ON (P2/P98)" : "OFF");
+    snprintf(lines[8],  sizeof lines[8],  "ANTENNA     < %s >", k_ant_names[ant_mode]);
+    snprintf(lines[9],  sizeof lines[9],  "NTSC V-SIGN < %s >", vsign_pos ? "+1 (SMPTE)" : "-1");
+    snprintf(lines[10], sizeof lines[10], "ASPECT      < %s >", aspect_16_9 ? "16:9 FULL" : "4:3 FPV");
+    snprintf(lines[SATURATION_ROW], sizeof lines[SATURATION_ROW], "SATURATION  < %d%% >", saturation);
+    snprintf(lines[OSD_ROW], sizeof lines[OSD_ROW], "OSD BANNER  < %s >", show_osd ? "ON" : "OFF");
+    snprintf(lines[SCAN_ROW], sizeof lines[SCAN_ROW], "AUTO SCAN   [PRESS OK]");
     snprintf(lines[EXIT_ROW], sizeof lines[EXIT_ROW], "EXIT TO O4  [PRESS OK]");
     snprintf(lines[CLOSE_ROW], sizeof lines[CLOSE_ROW], "CLOSE MENU  [PRESS OK]");
-    snprintf(lines[SATURATION_ROW], sizeof lines[SATURATION_ROW], "SATURATION  < %d%% >", saturation);
 
     for (int r = 0; r < MENU_ROWS; r++) {
-        int ry = my + 27 + r * 18;
+        int ry = my + 27 + r * 16;
+        uint32_t fg = (r == REC_ROW && dvr_rec) ? 0xFFFF6B6Bu : 0xFF9CA3AFu;
         if (r == cursor) {
-            draw_box(canvas, mx + 8, ry - 2, mw - 16, 15, 0xFF1F2937u, 0xFFF2C94Cu);
+            draw_box(canvas, mx + 8, ry - 2, mw - 16, 14, 0xFF1F2937u, 0xFFF2C94Cu);
             draw_text(canvas, mx + 14, ry + 2, ">", 0xFFF2C94Cu);
-            draw_text(canvas, mx + 24, ry + 2, lines[r], 0xFFFFFFFFu);
+            draw_text(canvas, mx + 24, ry + 2, lines[r], (r == REC_ROW && dvr_rec) ? 0xFFFF9090u : 0xFFFFFFFFu);
         } else {
-            draw_text(canvas, mx + 24, ry + 2, lines[r], 0xFF9CA3AFu);
+            draw_text(canvas, mx + 24, ry + 2, lines[r], fg);
         }
     }
     draw_text(canvas, mx + 12, my + mh - 13, "BACK:NEXT  OK:CHANGE/SELECT  HOLD BACK:EXIT", 0xFF6B7280u);
@@ -788,6 +806,9 @@ typedef struct {
     int ch_idx;
     int std_mode;     /* 0=AUTO, 1=NTSC, 2=PAL */
     int fast_bw;      /* 0=QUALITY COLOR, 1=FAST B/W */
+    int preset;       /* 0=QUALITY, 1=HYBRID */
+    int rf_bw5;       /* 0=10 MHz (bw=4), 1=20 MHz (bw=5) */
+    int auto_level;   /* 0=OFF, 1=OpenGoggles p2/p98 */
     int ant_mode;     /* 0=AUTO, 1=ANT2, 2=ANT3, 3=DUAL */
     int vsign_pos;    /* 1=+1 (SMPTE 170M default), 0=-1 */
     int aspect_16_9;  /* 0=4:3, 1=16:9 */
@@ -827,6 +848,9 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->ch_idx = ch_idx;
     ic->std_mode = 0;     /* AUTO */
     ic->fast_bw = 0;      /* QUALITY COLOR */
+    ic->preset = 0;       /* QUALITY ARGB default */
+    ic->rf_bw5 = 0;       /* 10 MHz default */
+    ic->auto_level = 0;   /* OFF default */
     ic->ant_mode = 0;     /* Ignore legacy ant= entries. Manual selection lasts one session. */
     ic->vsign_pos = 1;    /* +1 (SMPTE 170M) */
     ic->aspect_16_9 = 1;  /* 16:9 FULL */
@@ -850,9 +874,11 @@ static void save_analog_conf(const input_ctl_t *ic)
     FILE *fp = fopen(tmp, "w");
     if (!fp) return;
     fprintf(fp,
-            "band=%c\nch=%d\nstd=%d\nfast_bw=%d\nvsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\n",
+            "band=%c\nch=%d\nstd=%d\nfast_bw=%d\npreset=%d\nrf_bw=%d\nauto_level=%d\n"
+            "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\n",
             k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
-            ic->fast_bw, ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation);
+            ic->fast_bw, ic->preset, ic->rf_bw5 ? 5 : 4, ic->auto_level,
+            ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation);
     fclose(fp);
     (void)rename(tmp, ANALOG_CONF_PATH);
 }
@@ -881,6 +907,12 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             if (x >= 0 && x <= 2) ic->std_mode = x;
         } else if (strcmp(k, "fast_bw") == 0) {
             ic->fast_bw = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "preset") == 0) {
+            ic->preset = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "rf_bw") == 0) {
+            ic->rf_bw5 = (atoi(v) == 5) ? 1 : 0;
+        } else if (strcmp(k, "auto_level") == 0) {
+            ic->auto_level = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "vsign") == 0) {
             ic->vsign_pos = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "aspect169") == 0) {
@@ -895,11 +927,13 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
     }
     fclose(fp);
     /* Push saved decoder preferences straight to analog.cmd so Analog boots locked! */
-    char cmd[192];
+    char cmd[256];
     snprintf(cmd, sizeof cmd,
-             "set-standard %d\n%s%sset-ntsc-vflip %d\n%sset-sat %d\n",
+             "set-standard %d\n%sset-preset %d\nset-bw %d\nset-auto-level %d\n"
+             "%sset-ntsc-vflip %d\n%sset-sat %d\n",
              ic->std_mode,
              ic->fast_bw ? "set-vmode fast\n" : "set-vmode quality\n",
+             ic->preset, ic->rf_bw5 ? 5 : 4, ic->auto_level,
              k_ant_cmds[ic->ant_mode],
              ic->vsign_pos,
              ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n", ic->saturation);
@@ -917,31 +951,46 @@ static void apply_menu_change(input_ctl_t *ic, int delta)
     } else if (ic->menu_cursor == 1) {
         ic->ch_idx = (ic->ch_idx + 8 + delta) % 8;
         send_tune(ic);
-    } else if (ic->menu_cursor == 2) {
+    } else if (ic->menu_cursor == REC_ROW) {
+        send_analog_cmd(ic->cmd_path, "record-toggle\n");
+        return;
+    } else if (ic->menu_cursor == 3) {
         ic->std_mode = (ic->std_mode + 3 + delta) % 3;
         snprintf(cmd, sizeof cmd, "set-standard %d\n", ic->std_mode);
         send_analog_cmd(ic->cmd_path, cmd);
-    } else if (ic->menu_cursor == 3) {
+    } else if (ic->menu_cursor == 4) {
         ic->fast_bw = !ic->fast_bw;
         send_analog_cmd(ic->cmd_path, ic->fast_bw ? "set-vmode fast\n" : "set-vmode quality\n");
-    } else if (ic->menu_cursor == 4) {
+    } else if (ic->menu_cursor == PRESET_ROW) {
+        ic->preset = !ic->preset;
+        snprintf(cmd, sizeof cmd, "set-preset %d\n", ic->preset);
+        send_analog_cmd(ic->cmd_path, cmd);
+    } else if (ic->menu_cursor == BW_ROW) {
+        ic->rf_bw5 = !ic->rf_bw5;
+        snprintf(cmd, sizeof cmd, "set-bw %d\n", ic->rf_bw5 ? 5 : 4);
+        send_analog_cmd(ic->cmd_path, cmd);
+    } else if (ic->menu_cursor == AUTOLEVEL_ROW) {
+        ic->auto_level = !ic->auto_level;
+        snprintf(cmd, sizeof cmd, "set-auto-level %d\n", ic->auto_level);
+        send_analog_cmd(ic->cmd_path, cmd);
+    } else if (ic->menu_cursor == 8) {
         ic->ant_mode = (ic->ant_mode + 4 + delta) % 4;
         send_analog_cmd(ic->cmd_path, k_ant_cmds[ic->ant_mode]);
-    } else if (ic->menu_cursor == 5) {
+    } else if (ic->menu_cursor == 9) {
         ic->vsign_pos = !ic->vsign_pos;
         snprintf(cmd, sizeof cmd, "set-ntsc-vflip %d\n", ic->vsign_pos);
         send_analog_cmd(ic->cmd_path, cmd);
-    } else if (ic->menu_cursor == 6) {
+    } else if (ic->menu_cursor == 10) {
         ic->aspect_16_9 = !ic->aspect_16_9;
         send_analog_cmd(ic->cmd_path, ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n");
-    } else if (ic->menu_cursor == 8) {
-        ic->show_osd = !ic->show_osd;
     } else if (ic->menu_cursor == SATURATION_ROW) {
         ic->saturation += delta * SATURATION_STEP;
         if (ic->saturation > SATURATION_MAX) ic->saturation = SATURATION_MIN;
         if (ic->saturation < SATURATION_MIN) ic->saturation = SATURATION_MAX;
         snprintf(cmd, sizeof cmd, "set-sat %d\n", ic->saturation);
         send_analog_cmd(ic->cmd_path, cmd);
+    } else if (ic->menu_cursor == OSD_ROW) {
+        ic->show_osd = !ic->show_osd;
     }
     save_analog_conf(ic);
 }
@@ -992,9 +1041,9 @@ static void input_poll(input_ctl_t *ic)
                 } else if (ev.code == KEY_LEFT || ev.code == KEY_RIGHT) {
                     apply_menu_change(ic, (ev.code == KEY_RIGHT) ? 1 : -1);
                 } else if (ev.code == KEY_ENTER || ev.code == KEY_OK) {
-                    if (ic->menu_cursor <= 6 || ic->menu_cursor == 8 || ic->menu_cursor == SATURATION_ROW) {
+                    if (ic->menu_cursor < SCAN_ROW) {
                         apply_menu_change(ic, 1);
-                    } else if (ic->menu_cursor == 7) {
+                    } else if (ic->menu_cursor == SCAN_ROW) {
                         send_analog_cmd(ic->cmd_path, "search common\n");
                         ic->menu_open = 0;
                     } else if (ic->menu_cursor == EXIT_ROW) {
@@ -1312,6 +1361,8 @@ int main(int argc, char **argv)
                      ic.fast_bw ? "BW" : "CLR", k_ant_names[ic.ant_mode]);
         }
 
+        int dvr_rec = (shm->hud_meta & (1u << 10)) ? 1 : 0;
+        unsigned dvr_sec = (shm->hud_meta >> 11) & 0x1fffu;
         int slot = pending_slot;
         pending_slot = -1;
         uint64_t start_blit = now_us();
@@ -1325,9 +1376,11 @@ int main(int argc, char **argv)
             if (ic.menu_open) {
                 memset(work_canvas + MENU_TOP * CANVAS_W, 0, MENU_HEIGHT * CANVAS_W * sizeof *work_canvas);
                 draw_quick_menu(work_canvas, ic.menu_cursor, ic.band_idx, ic.ch_idx,
-                                ic.std_mode, ic.fast_bw, ic.ant_mode, ic.vsign_pos,
-                                ic.aspect_16_9, ic.show_osd, ic.saturation);
-                overlay.rect[overlay.count++] = (overlay_rect){MENU_TOP, MENU_TOP + MENU_HEIGHT, 152, 488};
+                                ic.std_mode, ic.fast_bw, ic.preset, ic.rf_bw5,
+                                ic.auto_level, ic.ant_mode, ic.vsign_pos,
+                                ic.aspect_16_9, ic.show_osd, ic.saturation,
+                                dvr_rec, dvr_sec);
+                overlay.rect[overlay.count++] = (overlay_rect){MENU_TOP, MENU_TOP + MENU_HEIGHT, 150, 490};
             }
             if (ic.show_osd) {
                 memset(work_canvas + (CANVAS_H-23) * CANVAS_W, 0, 15 * CANVAS_W * sizeof *work_canvas);
@@ -1357,8 +1410,10 @@ int main(int argc, char **argv)
             }
             if (ic.menu_open) {
                 draw_quick_menu(work_canvas, ic.menu_cursor, ic.band_idx, ic.ch_idx,
-                                ic.std_mode, ic.fast_bw, ic.ant_mode, ic.vsign_pos,
-                                ic.aspect_16_9, ic.show_osd, ic.saturation);
+                                ic.std_mode, ic.fast_bw, ic.preset, ic.rf_bw5,
+                                ic.auto_level, ic.ant_mode, ic.vsign_pos,
+                                ic.aspect_16_9, ic.show_osd, ic.saturation,
+                                dvr_rec, dvr_sec);
             }
             render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, NULL, ion_va[slot]);
         }

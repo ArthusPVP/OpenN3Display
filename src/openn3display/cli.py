@@ -64,6 +64,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("analog-scan", help="Scan 5.8 GHz Raceband R1-R8 RSSI on Sparrow2 ANT2+ANT3")
     p_asy = sub.add_parser("analog-synth", help="Run 1080p60 synthetic color-bars test on goggles")
     p_asy.add_argument("--duration", type=int, default=6)
+    p_advr = sub.add_parser("analog-dvr", help="Control or pull on-goggles MJPEG DVR recordings")
+    p_advr.add_argument("action", choices=["start", "stop", "toggle", "list", "pull"])
+    p_advr.add_argument("--out-dir", default=None)
 
     args = ap.parse_args(argv)
     cfg = load_settings()
@@ -179,6 +182,24 @@ def main(argv: list[str] | None = None) -> int:
         print(("OK: " if ok else "FAILED: ") + msg)
         return 0 if ok else 1
 
+    if args.cmd == "analog-dvr":
+        ctl = AnalogController(cfg, on_log=print)
+        if args.action == "list":
+            ok, clips, msg = ctl.list_dvr_clips()
+            print(("OK: " if ok else "FAILED: ") + msg)
+            for c in clips:
+                print(f"  {c['path']} ({int(c['size_bytes']) / (1024 * 1024):.2f} MiB)")
+            return 0 if ok else 1
+        if args.action == "pull":
+            from pathlib import Path
+            out_dir = Path(args.out_dir) if args.out_dir else None
+            ok, dest, msg = ctl.pull_dvr_clip(local_dir=out_dir)
+            print(("OK: " if ok else "FAILED: ") + msg)
+            return 0 if ok else 1
+        ok, msg = ctl.set_dvr(args.action)
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
     if args.cmd == "stream":
         if args.host is not None:
             cfg.host = args.host
@@ -243,3 +264,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if (stats is None or stats.frames > 0) else 1
 
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

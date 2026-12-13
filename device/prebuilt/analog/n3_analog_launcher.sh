@@ -271,7 +271,13 @@ stop_daemons() {
     : > "$RUN_DIR/disp_stop" 2>/dev/null || true
     pkill -f '[n]3_analog_disp' 2>/dev/null
     if [ -f "$RUN_DIR/analog.cmd" ] && daemon_running; then
-        echo "set-mode digital" >> "$RUN_DIR/analog.cmd" 2>/dev/null
+        printf 'record-stop\nset-mode digital\n' >> "$RUN_DIR/analog.cmd" 2>/dev/null
+        j=0
+        while [ "$j" -lt 15 ]; do
+            grep -q '^recording=1' "$RUN_DIR/analog.status" 2>/dev/null || break
+            sleep 0.1
+            j=$((j + 1))
+        done
         sleep 0.3
     fi
     if [ -f "$RUN_DIR/sdr_daemon.pid" ]; then
@@ -413,14 +419,15 @@ case "$cmd" in
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; setprop dji.glasses_service 1; exit 1; }
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop"
         boost_cpu_dvfs
+        gfsk_pause
+        bg_services_pause
+        trap 'trap "" INT TERM HUP; do_stop --revert >/dev/null 2>&1; exit 130' INT TERM HUP
         nohup "$DAEMON_BIN" </dev/null >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         echo "$!" > "$RUN_DIR/sdr_daemon.pid"
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
         if [ "$DUR" -gt 0 ] 2>/dev/null; then
             trap 'trap "" INT TERM HUP; do_stop; exit 130' INT TERM HUP
-            gfsk_pause
-            bg_services_pause
             "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1
             trap - INT TERM HUP
             do_stop
@@ -448,12 +455,10 @@ case "$cmd" in
                 i=$((i + 1))
             done
             if [ "$ok" -eq 1 ]; then
-                trap 'gfsk_restore; bg_services_restore; exit 130' INT TERM HUP
-                gfsk_pause
-                bg_services_pause
                 # The detached renderer supervisor invokes stop even after
-                # a crash. Cover a renderer that exited during the pause.
+                # a crash. Cover a renderer that exited during startup checks.
                 if ! pgrep -x n3_analog_disp >/dev/null 2>&1; then
+                    trap - INT TERM HUP
                     do_recover --revert
                     echo "ERROR: Analog renderer exited during startup"
                     exit 1
@@ -464,6 +469,7 @@ case "$cmd" in
                 echo "ERROR: Analog renderer failed to start:"
                 tail -n 10 "$RUN_DIR/analog_disp.log" 2>/dev/null
                 tail -n 10 "$RUN_DIR/sdr_daemon.log" 2>/dev/null
+                trap - INT TERM HUP
                 do_stop --revert >/dev/null 2>&1
                 exit 1
             fi

@@ -35,6 +35,7 @@ static int fast_fault, fast_active;
 #endif
 #include "dvr_mjpeg.h"
 #include "sdr_gain.h"
+#include "video_lock.h"
 #include "sdr_shm3.h"
 #include "analg3n_version.h"
 
@@ -782,6 +783,9 @@ static u8  g_cvbs_mem[CVBS_STATE_BYTES] __attribute__((aligned(64)));
 static int g_cv_inited;
 static u32 g_cv_fs;
 static int g_sat_pct = 60;            /* analog.cmd set-sat: colour saturation, % of the standard level */
+/* Legacy renderers use ARGB. The YUV-capable renderer advertises support. */
+static int g_renderer_yuv;
+static int g_cvbs_preset = CVBS_PRESET_QUALITY;
 static int g_fp16_on = 1;             /* analog.cmd set-fp16 0|1: half-precision decode where the CPU has it (A/B) */
 static int g_ntsc_vflip = 1;          /* analog.cmd set-ntsc-vflip: 1 = +1 (SMPTE 170M), 0 = -1 */
 static int g_aspect_16_9  = 0;        /* 0 = 4:3 native FPV (480x360), 1 = 16:9 widescreen (640x360) */
@@ -1137,6 +1141,7 @@ static void native_geom(int *rows, int *frame_h, unsigned *fmt)
     cvbs_native_geometry(g_cv, rows, frame_h, &full);
     cvbs_field(g_cv, NULL, &par);
     *fmt = full ? 0u : (SHM3_FMT_FIELD | (par ? SHM3_FMT_PARITY : 0u));
+    if (cvbs_is_yuv(g_cv)) *fmt |= SHM3_FMT_YUV;
 }
 
 /* publish the finished rows of the open field (rows are final once a strip is done: concealed in place) */
@@ -1559,6 +1564,7 @@ static volatile u32   g_bb_ch             = 5u;
 /* Live decoder numbers for analog.status (the menu's LIVE STATS and ANTENNA rows), set once per perf window. */
 static volatile u32 g_st_dec_us = 0u, g_st_conc_pct = 0u, g_st_fp16 = 0u, g_st_chain = 0u, g_st_dual_fb = 0u;
 static volatile u32 g_st_valid = 0u;
+static volatile u32 g_st_on_time = 0u;
 
 static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 uptime_s)
 {
@@ -1581,6 +1587,7 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
     p = buf_str(p, "tuned_ch=");   p = buf_u64(p, __atomic_load_n(&g_bb_ch, __ATOMIC_RELAXED));   p = buf_str(p, "\n");
     p = buf_str(p, "version=" ANALG3N_VERSION "\n");
     if (__atomic_load_n(&g_st_valid, __ATOMIC_RELAXED)) {
+        p = buf_str(p, "hsync_on_time="); p = buf_u64(p, __atomic_load_n(&g_st_on_time, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
         p = buf_str(p, "fps=");        p = buf_u64(p, (u64)g_live_fps);                                        p = buf_str(p, "\n");
         p = buf_str(p, "dec_us=");     p = buf_u64(p, (u64)__atomic_load_n(&g_st_dec_us, __ATOMIC_RELAXED));   p = buf_str(p, "\n");
         p = buf_str(p, "conc_pct=");   p = buf_u64(p, (u64)__atomic_load_n(&g_st_conc_pct, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
@@ -2942,6 +2949,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.parfor     = g_par_ok ? parfor_dispatch : NULL;
     c.no_tnr     = 0;
     c.sat_pct    = g_sat_pct;
+    c.preset     = g_renderer_yuv ? g_cvbs_preset : CVBS_PRESET_QUALITY;
     c.channel_filter = cp_on && __atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED);
     c.fp16       = g_fp16_on && cpu_has_fp16();
     if (reset_demod || !g_cv_inited || g_cv_fs != want_fs) {
@@ -3015,6 +3023,8 @@ static void demod_worker_main(void)
     u32 seen_epoch = 0xffffffffu, seen_reset_epoch = 0u, last_vmode = 0xffffffffu;
     int field_rows = 0;           /* rows of the open field already finished */
     int field_poor = 0;           /* its strips that coasted on the grid or slipped */
+    n3_video_lock video_lock;
+    mset(&video_lock, 0, sizeof video_lock);
     u32 conc_seen = 0u;
     u64 epoch_us = 0ULL, snow_us = 0ULL;
     u32 snow_n = 0u;
@@ -3065,6 +3075,8 @@ static void demod_worker_main(void)
             field_rows = 0;
             field_poor = 0;
             epoch_us = now_us();
+            mset(&video_lock, 0, sizeof video_lock);
+            __atomic_store_n(&g_st_on_time, 0u, __ATOMIC_RELAXED);
             demod_ensure_config(cur_vmode, do_reset, cur_ant);
             cvbs_reset(g_cv);
             conc_seen = cvbs_stats(g_cv)->rows_concealed;
@@ -3127,6 +3139,8 @@ static void demod_worker_main(void)
         }
 
         if (o.field_done) {
+            n3_video_lock_field(&video_lock, t1, epoch_us, (unsigned)o.hsync_on_time);
+            __atomic_store_n(&g_st_on_time, (u32)o.hsync_on_time, __ATOMIC_RELAXED);
             int rows = 0;
             cvbs_field(g_cv, &rows, NULL);
             const u32 conc = (st->rows_concealed >= conc_seen) ? (st->rows_concealed - conc_seen) : st->rows_concealed;
@@ -3249,7 +3263,9 @@ static void demod_worker_main(void)
                     }
                 }
             }
-            if (lost_us > 120000ULL && t1 - snow_us >= 33000ULL) {   /* ~30 FPS static keeps the E3T cool */
+            if (lost_us > 120000ULL && !n3_video_lock_recent(&video_lock, t1) &&
+                t1 - snow_us >= 33000ULL) {   /* ~30 FPS static keeps the E3T cool */
+                __atomic_store_n(&g_st_on_time, 0u, __ATOMIC_RELAXED);
                 snow_us = t1;
                 u32 fnum = ++g_pipe_frames;
                 render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant, 0u,
@@ -3973,6 +3989,10 @@ int c_main(int argc, char **argv)
                             g_ntsc_vflip = parse_dec(line + 15) ? 1 : 0;
                         } else if (starts_with(line, "set-fp16 ")) {
                             g_fp16_on = parse_dec(line + 9) ? 1 : 0;
+                        } else if (starts_with(line, "renderer-yuv ")) {
+                            g_renderer_yuv = parse_dec(line + 13) == 1;
+                        } else if (starts_with(line, "set-preset ")) {
+                            g_cvbs_preset = parse_dec(line + 11) == 1 ? CVBS_PRESET_HYBRID : CVBS_PRESET_QUALITY;
                         } else if (starts_with(line, "set-sat ")) {
                             s32 sp = parse_dec(line + 8);
                             g_sat_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;

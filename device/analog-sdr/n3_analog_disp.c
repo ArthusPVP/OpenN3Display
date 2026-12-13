@@ -37,6 +37,9 @@
 #define SHM3_OVL_W        640u
 #define SHM3_OVL_H        16u
 #define SHM3_FMT_UI       8u
+#define SHM3_FMT_YUV     16u
+#define SHM3_FMT_FIELD    1u
+#define SHM3_FMT_PARITY   2u
 #define PLANE_VIDEO0      4
 #define ACQUIRE_MODE_DISP 6
 #define DUSS_FMT_NV12     2u
@@ -268,14 +271,22 @@ static const char *k_ant_names[4] = { "AUTO", "ANT2", "ANT3", "DUAL" };
 static const char *k_ant_cmds[4]  = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n", "set-antenna dual\n" };
 
 /* Centered DJI-styled Analog Quick Menu (11 rows â€” works with 5D Center + Back GPIO keys!) */
-#define MENU_ROWS 11
+#define MENU_ROWS 12
+#define SATURATION_ROW 9
+#define EXIT_ROW 10
+#define CLOSE_ROW 11
+#define MENU_TOP 46
+#define MENU_HEIGHT 268
+#define SATURATION_MIN 30
+#define SATURATION_MAX 120
+#define SATURATION_STEP 10
 static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_idx,
                             int std_mode, int fast_bw, int ant_mode, int vsign_pos,
-                            int aspect_16_9, int show_osd)
+                            int aspect_16_9, int show_osd, int saturation)
 {
-    int mw = 336, mh = 250;
+    int mw = 336, mh = MENU_HEIGHT;
     int mx = ((int)CANVAS_W - mw) / 2;
-    int my = ((int)CANVAS_H - mh) / 2;
+    int my = MENU_TOP;
     draw_box(canvas, mx, my, mw, mh, 0xFF0D1117u, 0xFFF2C94Cu);
     draw_box(canvas, mx + 1, my + 1, mw - 2, 20, 0xFF161B22u, 0xFF262C36u);
     draw_text(canvas, mx + 12, my + 7, "ANALOG SETTINGS  (V10 COMB)", 0xFFF2C94Cu);
@@ -291,8 +302,9 @@ static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_i
     snprintf(lines[6],  sizeof lines[6],  "ASPECT      < %s >", aspect_16_9 ? "16:9 FULL" : "4:3 FPV");
     snprintf(lines[7],  sizeof lines[7],  "AUTO SCAN   [PRESS OK]");
     snprintf(lines[8],  sizeof lines[8],  "OSD BANNER  < %s >", show_osd ? "ON" : "OFF");
-    snprintf(lines[9],  sizeof lines[9],  "EXIT TO O4  [PRESS OK]");
-    snprintf(lines[10], sizeof lines[10], "CLOSE MENU  [PRESS OK]");
+    snprintf(lines[EXIT_ROW], sizeof lines[EXIT_ROW], "EXIT TO O4  [PRESS OK]");
+    snprintf(lines[CLOSE_ROW], sizeof lines[CLOSE_ROW], "CLOSE MENU  [PRESS OK]");
+    snprintf(lines[SATURATION_ROW], sizeof lines[SATURATION_ROW], "SATURATION  < %d%% >", saturation);
 
     for (int r = 0; r < MENU_ROWS; r++) {
         int ry = my + 27 + r * 18;
@@ -450,59 +462,262 @@ static void render_rows(const uint32_t *src, unsigned height, unsigned stride,
     }
 }
 
+#include "n3_scale_yuv.h"
+
+static cubic_geometry yuv_geom[2];
+static cubic_rows yuv_cache, yuv_cache_bot[2];
+
+typedef struct {
+    unsigned first, end, left, right;
+} overlay_rect;
+typedef struct {
+    const uint32_t *canvas;
+    overlay_rect rect[3];
+    unsigned count;
+} yuv_overlay;
+
+typedef struct {
+    uint32_t gen, slot, w, h, stride, fmt;
+    int aspect, done_y;
+} yuv_stage_t;
+
+/* Compose onto the cached output row before copying to uncached ION. */
+static void compose_yuv_row(uint8_t *out, int y, int chroma, const void *context)
+{
+    const yuv_overlay *overlay = context;
+    const unsigned r0 = (unsigned)y / 3, r1 = ((unsigned)y + (unsigned)chroma) / 3;
+    for (unsigned ri = 0; ri < overlay->count; ++ri) {
+        const overlay_rect *r = &overlay->rect[ri];
+        if (r0 >= r->end || r1 < r->first) continue;
+        if (!chroma) {
+            const uint32_t *row = overlay->canvas + r0 * CANVAS_W;
+            for (unsigned x = r->left; x < r->right; ++x) {
+                uint32_t p = row[x];
+                if (!(p >> 24)) continue;
+                unsigned red = (p >> 16) & 255, green = (p >> 8) & 255, blue = p & 255;
+                unsigned luma = 16 + ((47*red + 157*green + 16*blue + 128) >> 8);
+                out[3*x] = out[3*x + 1] = out[3*x + 2] = (uint8_t)luma;
+            }
+            continue;
+        }
+        for (unsigned x = (3*r->left) & ~1u; x < 3*r->right; x += 2) {
+            int cb = 0, cr = 0, count = 0;
+            for (unsigned vy = 0; vy < 2; ++vy) {
+                unsigned row = vy ? r1 : r0;
+                if (row < r->first || row >= r->end) continue;
+                for (unsigned vx = 0; vx < 2; ++vx) {
+                    unsigned col = (x + vx)/3;
+                    if (col < r->left || col >= r->right) continue;
+                    uint32_t p = overlay->canvas[row * CANVAS_W + col];
+                    if (!(p >> 24)) continue;
+                    int red = (p >> 16) & 255, green = (p >> 8) & 255, blue = p & 255;
+                    cb += 128 + ((112*blue - 26*red - 86*green + 128) >> 8);
+                    cr += 128 + ((112*red - 102*green - 10*blue + 128) >> 8);
+                    ++count;
+                }
+            }
+            if (count) {
+                out[x] = (uint8_t)((cb + (4-count)*out[x] + 2) / 4);
+                out[x+1] = (uint8_t)((cr + (4-count)*out[x+1] + 2) / 4);
+            }
+        }
+    }
+}
+
 /* Dispatch half the rows to a persistent helper below the decoder's RT
  * priority. Each half starts on a UV boundary and writes disjoint bytes. */
-static struct {
+typedef struct {
     const uint32_t *src;
     unsigned height, stride;
     const char *osd;
     uint8_t *dst;
     int busy;
-} job;
-static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t job_changed = PTHREAD_COND_INITIALIZER;
-static int parallel;
+    int yuv;
+    int par;
+    int y0, y1;
+    const yuv_overlay *overlay;
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+} render_job_t;
+static render_job_t jobs[2] = {
+    { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER },
+    { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER }
+};
+static int parallel_count;
 
-static void *render_lower(void *unused)
+static void *render_lower(void *arg)
 {
-    (void)unused;
+    int idx = (int)(intptr_t)arg;
+    render_job_t *j = &jobs[idx];
     cpu_set_t cores;
     CPU_ZERO(&cores);
-    CPU_SET(1, &cores);
-    CPU_SET(2, &cores);
+    CPU_SET(idx == 0 ? 2 : 1, &cores);
     if (sched_setaffinity(0, sizeof cores, &cores))
-        fprintf(stderr, "NV12 helper using inherited CPU affinity\n");
-    pthread_mutex_lock(&job_lock);
+        fprintf(stderr, "NV12 helper %d using inherited CPU affinity\n", idx);
+    {
+        struct sched_param sp = { .sched_priority = 20 };
+        (void)sched_setscheduler(0, SCHED_FIFO, &sp);
+    }
+    pthread_mutex_lock(&j->lock);
     for (;;) {
-        while (!job.busy) pthread_cond_wait(&job_changed, &job_lock);
-        pthread_mutex_unlock(&job_lock);
-        render_rows(job.src, job.height, job.stride, NULL, job.osd, job.dst, DISP_H/2, DISP_H);
-        pthread_mutex_lock(&job_lock);
-        job.busy = 0;
-        pthread_cond_signal(&job_changed);
+        while (!j->busy) pthread_cond_wait(&j->changed, &j->lock);
+        pthread_mutex_unlock(&j->lock);
+        if (j->yuv) {
+            cubic_cache_reset(&yuv_cache_bot[idx]);
+            cubic_render_rows(&yuv_geom[j->par], &yuv_cache_bot[idx], (const uint8_t *)j->src,
+                              (int)j->stride, j->dst, DISP_STRIDE, j->y0, j->y1,
+                              j->overlay ? compose_yuv_row : NULL, j->overlay);
+        } else {
+            render_rows(j->src, j->height, j->stride, NULL, j->osd, j->dst, DISP_H/2, DISP_H);
+        }
+        pthread_mutex_lock(&j->lock);
+        j->busy = 0;
+        pthread_cond_signal(&j->changed);
     }
 }
 
 static void render_nv12(const uint32_t *src, unsigned height, unsigned stride,
                         const uint32_t *overlay, const char *osd, uint8_t *dst)
 {
-    if (!parallel) {
+    if (parallel_count < 1) {
         render_rows(src, height, stride, overlay, osd, dst, 0, DISP_H);
         return;
     }
-    pthread_mutex_lock(&job_lock);
-    job.src = src;
-    job.height = height;
-    job.stride = stride;
-    job.osd = osd;
-    job.dst = dst;
-    job.busy = 1;
-    pthread_cond_signal(&job_changed);
-    pthread_mutex_unlock(&job_lock);
+    render_job_t *j = &jobs[0];
+    pthread_mutex_lock(&j->lock);
+    j->src = src;
+    j->height = height;
+    j->stride = stride;
+    j->osd = osd;
+    j->dst = dst;
+    j->yuv = 0;
+    j->busy = 1;
+    pthread_cond_signal(&j->changed);
+    pthread_mutex_unlock(&j->lock);
     render_rows(src, height, stride, overlay, NULL, dst, 0, DISP_H/2);
-    pthread_mutex_lock(&job_lock);
-    while (job.busy) pthread_cond_wait(&job_changed, &job_lock);
-    pthread_mutex_unlock(&job_lock);
+    pthread_mutex_lock(&j->lock);
+    while (j->busy) pthread_cond_wait(&j->changed, &j->lock);
+    pthread_mutex_unlock(&j->lock);
+}
+
+/* Pre-stage ready YUV rows of shm->build_slot onto pending ION buffer while s2_sdr_daemon decodes. */
+static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int aspect_16_9, uint8_t *dst, yuv_stage_t *st)
+{
+    if (!shm || shm->magic != SDR_SHM3_MAGIC || !dst) return 0;
+    uint32_t b = __atomic_load_n(&shm->build_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+    uint32_t a = __atomic_load_n(&shm->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+    if (b == a) return 0;
+    const sdr_shm3_slot_t *sl = &shm->slot[b];
+    uint32_t gen = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
+    if (gen == 0u || !(sl->fmt & SHM3_FMT_YUV) || (sl->fmt & SHM3_FMT_UI)) return 0;
+    if (sl->w != CANVAS_W || sl->h < 2u || sl->h > SHM3_MAX_H || sl->stride < sl->w || sl->stride > SHM3_MAX_W)
+        return 0;
+
+    int par = !!(sl->fmt & SHM3_FMT_PARITY);
+    cubic_geometry *g = &yuv_geom[par];
+    cubic_setup(g, (int)sl->h, aspect_16_9, !!(sl->fmt & SHM3_FMT_FIELD), par);
+
+    if (st->gen != gen || st->slot != b || st->w != sl->w || st->h != sl->h ||
+        st->stride != sl->stride || st->fmt != sl->fmt || st->aspect != aspect_16_9) {
+        cubic_cache_reset(&yuv_cache);
+        st->gen = gen; st->slot = b; st->w = sl->w; st->h = sl->h;
+        st->stride = sl->stride; st->fmt = sl->fmt; st->aspect = aspect_16_9;
+        st->done_y = 0;
+    }
+
+    int rr = (int)__atomic_load_n(&sl->rows_ready, __ATOMIC_ACQUIRE);
+    int upto = cubic_out_rows_ready(g, rr);
+    if (upto > 1010) upto = 1010; /* Leave bottom OSD band (1010..1056) for single-pass commit composition. */
+    if (upto <= st->done_y) return 0;
+
+    uint64_t t0 = now_us();
+    cubic_render_rows(g, &yuv_cache, (const uint8_t *)shm->pixels[b], (int)(2u * sl->stride),
+                      dst, DISP_STRIDE, st->done_y, upto, NULL, NULL);
+    uint64_t dt = now_us() - t0;
+    if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != gen) {
+        cubic_cache_reset(&yuv_cache);
+        st->gen = 0; st->done_y = 0;
+        return dt;
+    }
+    st->done_y = upto;
+    return dt;
+}
+
+static void render_yuv_finish(const uint32_t *src, unsigned height, unsigned stride, unsigned fmt,
+                              int aspect, uint8_t *dst, const yuv_overlay *overlay,
+                              int y_from, int fresh_cache)
+{
+    int par = !!(fmt & SHM3_FMT_PARITY);
+    cubic_geometry *g = &yuv_geom[par];
+    cubic_setup(g, (int)height, aspect, !!(fmt & SHM3_FMT_FIELD), par);
+    if (fresh_cache) cubic_cache_reset(&yuv_cache);
+    const int pitch = (int)(2u * stride);
+    cubic_overlay ov_fn = overlay->count ? compose_yuv_row : NULL;
+
+    if (y_from < DISP_H) {
+        int rem = DISP_H - y_from;
+        if (parallel_count == 2 && rem >= 180) {
+            /* Split tail across Core 3 (~42% hot cache) + Core 2 (~29%) + Core 1 (~29%). */
+            int mid1 = (y_from + (rem * 42) / 100) & ~1;
+            int mid2 = (y_from + (rem * 71) / 100) & ~1;
+            if (mid1 <= y_from) mid1 = (y_from + 2) & ~1;
+            if (mid2 <= mid1) mid2 = (mid1 + 2) & ~1;
+            if (mid2 >= DISP_H) mid2 = DISP_H - 2;
+            const yuv_overlay *ovp = ov_fn ? overlay : NULL;
+            pthread_mutex_lock(&jobs[0].lock);
+            jobs[0].src = src; jobs[0].stride = (unsigned)pitch; jobs[0].dst = dst;
+            jobs[0].par = par; jobs[0].y0 = mid1; jobs[0].y1 = mid2;
+            jobs[0].overlay = ovp; jobs[0].yuv = 1; jobs[0].busy = 1;
+            pthread_cond_signal(&jobs[0].changed);
+            pthread_mutex_unlock(&jobs[0].lock);
+            pthread_mutex_lock(&jobs[1].lock);
+            jobs[1].src = src; jobs[1].stride = (unsigned)pitch; jobs[1].dst = dst;
+            jobs[1].par = par; jobs[1].y0 = mid2; jobs[1].y1 = DISP_H;
+            jobs[1].overlay = ovp; jobs[1].yuv = 1; jobs[1].busy = 1;
+            pthread_cond_signal(&jobs[1].changed);
+            pthread_mutex_unlock(&jobs[1].lock);
+            cubic_render_rows(g, &yuv_cache, (const uint8_t *)src, pitch, dst, DISP_STRIDE,
+                              y_from, mid1, ov_fn, overlay);
+            for (int i = 0; i < 2; ++i) {
+                pthread_mutex_lock(&jobs[i].lock);
+                while (jobs[i].busy) pthread_cond_wait(&jobs[i].changed, &jobs[i].lock);
+                pthread_mutex_unlock(&jobs[i].lock);
+            }
+        } else if (parallel_count >= 1 && rem >= 120) {
+            /* Core 3 keeps a hot L1 cache and skips bottom OSD composition; give it ~62% of tail rows. */
+            int mid = (y_from + (rem * 62) / 100) & ~1;
+            if (mid <= y_from) mid = (y_from + 2) & ~1;
+            if (mid >= DISP_H) mid = DISP_H - 2;
+            render_job_t *j = &jobs[0];
+            pthread_mutex_lock(&j->lock);
+            j->src = src; j->stride = (unsigned)pitch; j->dst = dst;
+            j->par = par; j->y0 = mid; j->y1 = DISP_H;
+            j->overlay = ov_fn ? overlay : NULL; j->yuv = 1; j->busy = 1;
+            pthread_cond_signal(&j->changed);
+            pthread_mutex_unlock(&j->lock);
+            cubic_render_rows(g, &yuv_cache, (const uint8_t *)src, pitch, dst, DISP_STRIDE,
+                              y_from, mid, ov_fn, overlay);
+            pthread_mutex_lock(&j->lock);
+            while (j->busy) pthread_cond_wait(&j->changed, &j->lock);
+            pthread_mutex_unlock(&j->lock);
+        } else {
+            cubic_render_rows(g, &yuv_cache, (const uint8_t *)src, pitch, dst, DISP_STRIDE,
+                              y_from, DISP_H, ov_fn, overlay);
+        }
+    }
+
+    if (ov_fn && y_from > 0) {
+        for (unsigned ri = 0; ri < overlay->count; ++ri) {
+            int oy0 = ((int)overlay->rect[ri].first * 3) & ~1;
+            int oy1 = ((int)overlay->rect[ri].end * 3 + 1) & ~1;
+            if (oy0 < 0) oy0 = 0;
+            if (oy1 > y_from) oy1 = y_from;
+            if (oy0 < oy1) {
+                cubic_render_rows(g, &yuv_cache, (const uint8_t *)src, pitch, dst, DISP_STRIDE,
+                                  oy0, oy1, ov_fn, overlay);
+            }
+        }
+    }
 }
 
 #define NBUFS 4
@@ -579,6 +794,7 @@ typedef struct {
     int menu_open;
     int menu_cursor;
     int show_osd;
+    int saturation;
     uint64_t back_down_us;
     uint64_t last_back_tap_us;
     const char *cmd_path;
@@ -617,6 +833,7 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->menu_open = 0;
     ic->menu_cursor = 0;
     ic->show_osd = show_osd;
+    ic->saturation = 60;
     ic->back_down_us = 0;
     ic->last_back_tap_us = 0;
     ic->cmd_path = cmd_path;
@@ -633,15 +850,16 @@ static void save_analog_conf(const input_ctl_t *ic)
     FILE *fp = fopen(tmp, "w");
     if (!fp) return;
     fprintf(fp,
-            "band=%c\nch=%d\nstd=%d\nfast_bw=%d\nvsign=%d\naspect169=%d\nosd=%d\n",
+            "band=%c\nch=%d\nstd=%d\nfast_bw=%d\nvsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\n",
             k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
-            ic->fast_bw, ic->vsign_pos, ic->aspect_16_9, ic->show_osd);
+            ic->fast_bw, ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation);
     fclose(fp);
     (void)rename(tmp, ANALOG_CONF_PATH);
 }
 
 static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cli_ch_set)
 {
+    send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
     FILE *fp = fopen(ANALOG_CONF_PATH, "r");
     if (!fp) return;
     char line[64];
@@ -669,18 +887,22 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             ic->aspect_16_9 = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "osd") == 0) {
             ic->show_osd = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "saturation") == 0) {
+            int value = atoi(v);
+            if (value >= SATURATION_MIN && value <= SATURATION_MAX && value % SATURATION_STEP == 0)
+                ic->saturation = value;
         }
     }
     fclose(fp);
     /* Push saved decoder preferences straight to analog.cmd so Analog boots locked! */
     char cmd[192];
     snprintf(cmd, sizeof cmd,
-             "set-standard %d\n%s%sset-ntsc-vflip %d\n%s",
+             "set-standard %d\n%s%sset-ntsc-vflip %d\n%sset-sat %d\n",
              ic->std_mode,
              ic->fast_bw ? "set-vmode fast\n" : "set-vmode quality\n",
              k_ant_cmds[ic->ant_mode],
              ic->vsign_pos,
-             ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n");
+             ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n", ic->saturation);
     send_analog_cmd(ic->cmd_path, cmd);
     fprintf(stderr, "n3_analog_disp: loaded %s (std=%d fast=%d ant=%s vsign=%d)\n",
             ANALOG_CONF_PATH, ic->std_mode, ic->fast_bw, k_ant_names[ic->ant_mode], ic->vsign_pos);
@@ -714,6 +936,12 @@ static void apply_menu_change(input_ctl_t *ic, int delta)
         send_analog_cmd(ic->cmd_path, ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n");
     } else if (ic->menu_cursor == 8) {
         ic->show_osd = !ic->show_osd;
+    } else if (ic->menu_cursor == SATURATION_ROW) {
+        ic->saturation += delta * SATURATION_STEP;
+        if (ic->saturation > SATURATION_MAX) ic->saturation = SATURATION_MIN;
+        if (ic->saturation < SATURATION_MIN) ic->saturation = SATURATION_MAX;
+        snprintf(cmd, sizeof cmd, "set-sat %d\n", ic->saturation);
+        send_analog_cmd(ic->cmd_path, cmd);
     }
     save_analog_conf(ic);
 }
@@ -764,12 +992,12 @@ static void input_poll(input_ctl_t *ic)
                 } else if (ev.code == KEY_LEFT || ev.code == KEY_RIGHT) {
                     apply_menu_change(ic, (ev.code == KEY_RIGHT) ? 1 : -1);
                 } else if (ev.code == KEY_ENTER || ev.code == KEY_OK) {
-                    if (ic->menu_cursor <= 6 || ic->menu_cursor == 8) {
+                    if (ic->menu_cursor <= 6 || ic->menu_cursor == 8 || ic->menu_cursor == SATURATION_ROW) {
                         apply_menu_change(ic, 1);
                     } else if (ic->menu_cursor == 7) {
                         send_analog_cmd(ic->cmd_path, "search common\n");
                         ic->menu_open = 0;
-                    } else if (ic->menu_cursor == 9) {
+                    } else if (ic->menu_cursor == EXIT_ROW) {
                         fprintf(stderr, "n3_analog_disp: menu Exit to O4 selected\n");
                         g_stop = 1;
                         return;
@@ -952,14 +1180,18 @@ int main(int argc, char **argv)
         fprintf(stderr, "malloc(work_canvas) failed\n");
         _exit(1);
     }
-    pthread_t helper;
-    parallel = pthread_create(&helper, NULL, render_lower, NULL) == 0;
-    if (!parallel) fprintf(stderr, "NV12 using single-thread fallback\n");
+    pthread_t helpers[2];
+    parallel_count = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (pthread_create(&helpers[i], NULL, render_lower, (void *)(intptr_t)i) == 0)
+            parallel_count++;
+    }
+    if (!parallel_count) fprintf(stderr, "NV12 using single-thread fallback\n");
     uint64_t t_start = now_us();
     uint64_t t_report = t_start;
     uint32_t frames = 0;
     double cur_fps = 0.0;
-    uint64_t blit_us = 0;
+    uint64_t blit_us = 0, scale_us = 0, prestage_us = 0;
 
     if (synth_test) {
         while (!g_stop) {
@@ -1037,25 +1269,39 @@ int main(int argc, char **argv)
 
     uint32_t last_commit = 0;
     uint32_t last_report_frames = 0;
+    int pending_slot = -1;
+    yuv_stage_t staged;
+    memset(&staged, 0, sizeof staged);
     while (!g_stop) {
         input_poll(&ic);
+        if (pending_slot < 0) pending_slot = next_surface(surf_seq++);
         uint32_t cur_commit = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
         if (cur_commit == last_commit) {
             uint32_t cur_pub = __atomic_load_n(&shm->pub_seq, __ATOMIC_ACQUIRE);
-            struct timespec ts = { 0, 40000000 }; /* 40 ms */
-            syscall(SYS_futex, (uint32_t *)&shm->pub_seq, FUTEX_WAIT, cur_pub, &ts, NULL, 0);
-            uint64_t now = now_us();
-            if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) break;
-            continue;
+            prestage_us += try_prestage_yuv(shm, ic.aspect_16_9, ion_va[pending_slot], &staged);
+            cur_commit = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
+            if (cur_commit == last_commit &&
+                __atomic_load_n(&shm->pub_seq, __ATOMIC_ACQUIRE) == cur_pub) {
+                struct timespec ts = { 0, 40000000 }; /* 40 ms */
+                syscall(SYS_futex, (uint32_t *)&shm->pub_seq, FUTEX_WAIT, cur_pub, &ts, NULL, 0);
+                uint64_t now = now_us();
+                if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) break;
+                continue;
+            }
+            if (cur_commit == last_commit) continue;
         }
         last_commit = cur_commit;
-        if (shm->magic != SDR_SHM3_MAGIC) continue;
+        if (shm->magic != SDR_SHM3_MAGIC) { staged.gen = 0; staged.done_y = 0; continue; }
         uint32_t sidx = __atomic_load_n(&shm->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
         const sdr_shm3_slot_t *sl = &shm->slot[sidx];
+        uint32_t sgen = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
         uint32_t sw = sl->w, sh = sl->h, sstride = sl->stride, sfmt = sl->fmt;
-        if (sw == 0 || sh == 0 || sw > SHM3_MAX_W || sh > SHM3_MAX_H) continue;
-        if (sstride < sw || sstride > SHM3_MAX_W) continue;
-        if ((uint64_t)sh * (uint64_t)sstride > (uint64_t)SHM3_MAX_W * (uint64_t)SHM3_MAX_H) continue;
+        if (sw == 0 || sh == 0 || sw > SHM3_MAX_W || sh > SHM3_MAX_H ||
+            sstride < sw || sstride > SHM3_MAX_W ||
+            (uint64_t)sh * (uint64_t)sstride > (uint64_t)SHM3_MAX_W * (uint64_t)SHM3_MAX_H) {
+            staged.gen = 0; staged.done_y = 0;
+            continue;
+        }
 
         char osd[96];
         osd[0] = '\0';
@@ -1066,9 +1312,42 @@ int main(int argc, char **argv)
                      ic.fast_bw ? "BW" : "CLR", k_ant_names[ic.ant_mode]);
         }
 
-        int slot = next_surface(surf_seq++);
+        int slot = pending_slot;
+        pending_slot = -1;
         uint64_t start_blit = now_us();
-        if (!ic.menu_open && !(sfmt & SHM3_FMT_UI) && sw == CANVAS_W && ic.aspect_16_9) {
+        if (sfmt & SHM3_FMT_YUV) {
+            if (sw != CANVAS_W) _exit(1);
+            int staged_ok = (staged.gen != 0u && staged.gen == sgen && staged.slot == sidx &&
+                             staged.w == sw && staged.h == sh && staged.stride == sstride &&
+                             staged.fmt == sfmt && staged.aspect == ic.aspect_16_9);
+            int y_from = staged_ok ? staged.done_y : 0;
+            yuv_overlay overlay = {.canvas = work_canvas};
+            if (ic.menu_open) {
+                memset(work_canvas + MENU_TOP * CANVAS_W, 0, MENU_HEIGHT * CANVAS_W * sizeof *work_canvas);
+                draw_quick_menu(work_canvas, ic.menu_cursor, ic.band_idx, ic.ch_idx,
+                                ic.std_mode, ic.fast_bw, ic.ant_mode, ic.vsign_pos,
+                                ic.aspect_16_9, ic.show_osd, ic.saturation);
+                overlay.rect[overlay.count++] = (overlay_rect){MENU_TOP, MENU_TOP + MENU_HEIGHT, 152, 488};
+            }
+            if (ic.show_osd) {
+                memset(work_canvas + (CANVAS_H-23) * CANVAS_W, 0, 15 * CANVAS_W * sizeof *work_canvas);
+                draw_osd_banner(work_canvas, osd);
+                unsigned right = 26 + 6 * strlen(osd);
+                if (right > CANVAS_W) right = CANVAS_W;
+                overlay.rect[overlay.count++] = (overlay_rect){CANVAS_H-23, CANVAS_H-8, 10, right};
+            }
+            uint32x4_t alpha = vdupq_n_u32(0);
+            for (unsigned i = 0; i < SHM3_OVL_W * SHM3_OVL_H; i += 4)
+                alpha = vorrq_u32(alpha, vld1q_u32(shm->ovl + i));
+            if (vmaxvq_u32(alpha) >> 24) {
+                memcpy(work_canvas, shm->ovl, SHM3_OVL_W * SHM3_OVL_H * sizeof *work_canvas);
+                overlay.rect[overlay.count++] = (overlay_rect){0, SHM3_OVL_H, 0, SHM3_OVL_W};
+            }
+            const uint64_t start_scale = now_us();
+            render_yuv_finish(shm->pixels[sidx], sh, sstride, sfmt, ic.aspect_16_9,
+                              ion_va[slot], &overlay, y_from, !staged_ok);
+            scale_us += now_us() - start_scale;
+        } else if (!ic.menu_open && !(sfmt & SHM3_FMT_UI) && sw == CANVAS_W && ic.aspect_16_9) {
             render_nv12(shm->pixels[sidx], sh, sstride, shm->ovl, osd, ion_va[slot]);
         } else {
             resample_shm3_to_640x360(shm->pixels[sidx], sw, sh, sstride, shm->ovl,
@@ -1079,10 +1358,11 @@ int main(int argc, char **argv)
             if (ic.menu_open) {
                 draw_quick_menu(work_canvas, ic.menu_cursor, ic.band_idx, ic.ch_idx,
                                 ic.std_mode, ic.fast_bw, ic.ant_mode, ic.vsign_pos,
-                                ic.aspect_16_9, ic.show_osd);
+                                ic.aspect_16_9, ic.show_osd, ic.saturation);
             }
             render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, NULL, ion_va[slot]);
         }
+        staged.gen = 0; staged.done_y = 0;
         blit_us += now_us() - start_blit;
         rc = disp_push(disp_inst, plane, desc[slot]);
         if (rc) {
@@ -1095,11 +1375,14 @@ int main(int argc, char **argv)
         if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) break;
         if (now - t_report >= 2000000ULL) {
             cur_fps = (double)(frames - last_report_frames) * 1e6 / (double)(now - t_report);
-            unsigned avg_blit = (unsigned)(blit_us / (frames - last_report_frames));
-            blit_us = 0;
+            unsigned nrep = (unsigned)(frames - last_report_frames);
+            unsigned avg_blit = (unsigned)(blit_us / nrep);
+            unsigned avg_scale = (unsigned)(scale_us / nrep);
+            unsigned avg_work = (unsigned)((scale_us + prestage_us) / nrep);
+            blit_us = scale_us = prestage_us = 0;
             last_report_frames = frames;
-            fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u\n",
-                    frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit);
+            fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u\n",
+                    frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work);
             t_report = now;
         }
     }

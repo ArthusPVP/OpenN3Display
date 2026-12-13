@@ -8,6 +8,7 @@
 #include <string.h>
 #include "cvbs_int.h"
 #include "channel.h"
+#include "../video_lock.h"
 
 #define RING (1u << 20)
 static uint8_t ring[RING];
@@ -101,6 +102,10 @@ static float level(const gen_t *g, double t)
         if (pal) lvl += a * S->burst_amp * (-sin(ph) + sw * cos(ph)) * M_SQRT1_2;
         else     lvl += a * -S->burst_amp * sin(ph);
     }
+    /* A coherent interferer across the burst and porch must not turn
+     * a camera without chroma into a false color source. */
+    if (g->picture == 4 && ul >= 5.4 && ul < 9.3)
+        lvl += 0.13 * -sin(ph);
     int row = f2 ? line - (pal ? 336 : 284) : line - (pal ? 23 : 21);
     int par = f2;
     if (row >= 0 && row < S->active_rows && ul >= S->act_us0 && ul < S->act_us0 + S->act_us) {
@@ -140,6 +145,10 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
     cvbs_cfg_t cfg = { (uint32_t)g->fs, CVBS_AUTO, CVBS_MODE_COLOR, CVBS_DEINT_BOB, 0, 1, 0 };
     cfg.channel_filter = g->picture == 2;
     cfg.sat_pct = 100;                   /* measure against the standard level */
+    if (g->picture == 3 || g->picture == 4) {
+        cfg.preset = CVBS_PRESET_HYBRID;
+        cfg.deint = CVBS_DEINT_WEAVE;
+    }
     cvbs_init(d, &cfg);
     cvbs_span_t holes[64];
     int nh = 0;
@@ -292,8 +301,46 @@ static void check_motion(const cvbs_t *d, int idx, void *ctx)
     m->checked++;
 }
 
+static void check_yuv(const cvbs_t *d, int field, void *ctx)
+{
+    if (field < 4) return;
+    int color = *(const int *)ctx;
+    CHECK(cvbs_is_yuv(d) && cvbs_stats(d)->color == color, "HYBRID color gate");
+    int rows, frame_h, full;
+    unsigned native[640];
+    cvbs_native_geometry(d, &rows, &frame_h, &full);
+    CHECK(full && rows == frame_h && (rows == 480 || rows == 576), "HYBRID weave geometry");
+    cvbs_render_native_rows(d, native, 640, 0, 1);
+    const uint8_t *line = (const uint8_t *)native;
+    for (int x = 0; x < 640; ++x) CHECK(line[x] >= 16 && line[x] <= 235, "studio-range luma");
+    if (!color) {
+        for (int x = 640; x < 1280; ++x) CHECK(line[x] == 128, "monochrome chroma");
+    }
+}
+
 int main(int argc, char **argv)
 {
+    n3_video_lock video = {0};
+    for (uint64_t t = 20000; t < 3000000; t += 20000)
+        n3_video_lock_field(&video, t, 0, 50);
+    CHECK(!n3_video_lock_recent(&video, 2999999), "startup guard / 2-second qualification");
+    n3_video_lock_field(&video, 3000000, 0, 50);
+    CHECK(n3_video_lock_recent(&video, 3000000), "half the lines qualify");
+    n3_video_lock_field(&video, 3020000, 0, 49);
+    CHECK(n3_video_lock_recent(&video, 3250000) && !n3_video_lock_recent(&video, 3250001),
+          "hold only through a short fade");
+    uint8_t before[CVBS_YUV_ROW], scalar[CVBS_YUV_ROW], simd[CVBS_YUV_ROW];
+    unsigned seed = 7;
+    for (int i = 0; i < 48; ++i) {
+        for (int x = 0; x < CVBS_YUV_ROW; ++x) {
+            seed = 1664525u * seed + 1013904223u;
+            before[x] = (uint8_t)(seed >> 24);
+            scalar[x] = simd[x] = (uint8_t)clampi(before[x] + (int)((seed >> 16) % (1 + i)) - i/2, 0, 255);
+        }
+        cvbs_grain_row_ref(scalar, before);
+        cvbs_grain_row(simd, before);
+        CHECK(!memcmp(scalar, simd, sizeof scalar), "grain parity %d", i);
+    }
     /* Feed an erased raster until the H flywheel expires. */
     cvbs_t *d = calloc(1, cvbs_sizeof());
     cvbs_cfg_t cfg = {.fs = 15360000, .std = CVBS_NTSC};
@@ -343,6 +390,14 @@ int main(int argc, char **argv)
     test_standard("PAL clean", &CVBS_STD_PAL_BG, 0, 0);
     test_standard("PAL holes 6ms/35ms", &CVBS_STD_PAL_BG, 0, 35);
     test_standard("PAL CNR 20 dB", &CVBS_STD_PAL_BG, 20, 0);
+    for (int pal = 0; pal < 2; ++pal) {
+        for (int color = 0; color <= 1; ++color) {
+            gen_t yuv = {pal ? &CVBS_STD_PAL_BG : &CVBS_STD_NTSC_M, 15.36e6, 0,
+                         color ? 0.6 : 0, 0, color ? 3 : 4};
+            run_t r = run(&yuv, (long)(0.25 * yuv.fs), check_yuv, &color);
+            CHECK(r.fields >= 9 && r.par_ok == r.par_seen, "HYBRID field cadence");
+        }
+    }
     {
         gen_t g = { &CVBS_STD_NTSC_M, 15.36e6, 0, 0.6, 30, 1 };
         mv_t m = {0, 0};

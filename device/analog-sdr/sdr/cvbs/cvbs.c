@@ -17,6 +17,7 @@ static void apply_cfg(cvbs_t *d, const cvbs_cfg_t *c)
     if (!d->cfg.fs) d->cfg.fs = 15360000u;
     if (!d->cfg.ntsc_vsign) d->cfg.ntsc_vsign = 1;
     d->spu = (double)d->cfg.fs / 1e6;
+    d->yuv = d->cfg.preset == CVBS_PRESET_HYBRID;
 }
 
 static void drop_lines(cvbs_t *d)
@@ -35,6 +36,10 @@ void cvbs_reset(cvbs_t *d)
     d->vs_prev_ok = 0;
     d->yh_ok[0] = d->yh_ok[1] = 0;
     d->eh_n = d->eh_w = 0;
+    d->active_h_edges = 0;
+    d->porch_amp = d->agree = 0.0f;
+    d->ref_re = d->ref_im = d->ref_mag = 0.0f;
+    d->color_on = d->burst_rej = 0;
     d->need = 0;
     drop_lines(d);
     for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = 0;
@@ -55,7 +60,12 @@ void cvbs_init(cvbs_t *d, const cvbs_cfg_t *cfg)
 void cvbs_config(cvbs_t *d, const cvbs_cfg_t *cfg)
 {
     int restart = cfg->fs != d->cfg.fs || cfg->std != d->cfg.std || cfg->invert != d->cfg.invert;
+    int fmt = (cfg->preset == CVBS_PRESET_HYBRID) != d->yuv;
     apply_cfg(d, cfg);
+    if (fmt) {                       /* the field buffers change pixel format: no history, rebuild the field */
+        d->hist_n = 0;
+        cvbs_reset(d);
+    }
     if (!restart) return;
     if (cfg->std) cvbs_set_std(d, cfg->std == CVBS_PAL ? &CVBS_STD_PAL_BG : &CVBS_STD_NTSC_M);
     cvbs_line_init(d);
@@ -63,6 +73,7 @@ void cvbs_config(cvbs_t *d, const cvbs_cfg_t *cfg)
 }
 
 const cvbs_stats_t *cvbs_stats(const cvbs_t *d) { return &d->st; }
+int cvbs_is_yuv(const cvbs_t *d) { return d->yuv; }
 
 int cvbs_fill_byte(const cvbs_t *d)
 {
@@ -104,6 +115,7 @@ static void field_advance(cvbs_t *d)
     d->lam0 += d->step[d->par];
     if (d->il_score >= 2) d->par ^= 1;
     d->strip = 0;
+    d->active_h_edges = 0;
     d->vs_done = 0;
     for (int y = 0; y < d->rows; y++) d->row_ok[y] = 0;
 }
@@ -126,6 +138,7 @@ static void close_field(cvbs_t *d, cvbs_out_t *o)
     if (d->clk_s) d->st.click_rate = 0.7f * d->st.click_rate + 0.3f * (float)d->clk_n / (float)d->clk_s;
     d->clk_n = d->clk_s = 0;
     o->field_done = 1;
+    o->hsync_on_time = d->rows ? 100 * d->active_h_edges / d->rows : 0;
     d->strip = CVBS_STRIPS;
     d->adv_pending = 1;              /* advance on the next call: the caller may still render this field */
 }
@@ -174,7 +187,12 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
         int r = j->r0 + i;
         int64_t lam = row_lam(d, r);
         const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
-        if (a->lam == lam && a->ok) {
+        if (a->lam == lam && a->ok && d->yuv) {
+            uint8_t *row = (uint8_t *)d->fb + r * CVBS_YUV_ROW;
+            cvbs_line_render_yuv(d, lam, &d->rowc[r], row);
+            if (d->grain_prev) cvbs_grain_row(row, d->grain_prev + r * CVBS_YUV_ROW);
+            d->row_ok[r] = 1;
+        } else if (a->lam == lam && a->ok) {
             const int p = d->par & 1;
             cvbs_line_render(d, lam, &d->rowc[r], &d->scr[sl & (NSL - 1)], d->fb + r * CVBS_W,
                              d->cfg.no_tnr ? 0 : d->yh[p] + r * CVBS_W, d->yh_ok[p]);
@@ -312,6 +330,8 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         if (mj.st[i] < 0) continue;
         tried++;
         if (!mj.st[i]) continue;
+        if (lam >= row_lam(d, 0) && lam < row_lam(d, d->rows))
+            d->active_h_edges++;
         cvbs_grid_add(d, lam, mj.e[i]);
         d->last_h = lam;
         /* The porch and tip are already medians. Reject large, isolated
@@ -356,6 +376,12 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
         if (a->lam == lam && a->ok) { d->clk_n += (uint32_t)a->nclk; d->clk_s += (uint32_t)a->nin; }
         cvbs_line_chroma_ref(d, lam, &d->rowc[r]);
+    }
+    d->grain_prev = 0;                               /* HYBRID grain filter: the last field of this parity */
+    for (int k = 1; k <= 2 && d->yuv && !d->cfg.no_tnr && d->yh_ok[d->par & 1]; k++) {
+        int p;
+        const uint32_t *f = cvbs_hist_k(d, k, &p);
+        if (f && (d->il_score < 2 || p == d->par)) { d->grain_prev = (const uint8_t *)f; break; }
     }
     run_slices(d, r1 - r0, render_slice, &job);
     PROF_ADD(4, tr);

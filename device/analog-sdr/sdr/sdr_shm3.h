@@ -34,6 +34,7 @@
 #define SHM3_FMT_PARITY   2u    /* that field occupies the odd frame lines */
 #define SHM3_FMT_NEAREST  4u    /* nearest-neighbour scaling (RAW CLR) */
 #define SHM3_FMT_UI       8u    /* 640x360 UI canvas: legacy exact 3x integer path */
+#define SHM3_FMT_YUV     16u    /* 2*stride bytes per row: Y[640], Cb[320], Cr[320] */
 
 /* present_mode / scaler_mode (menu ANALOG FPV rows) */
 #define SHM3_PRESENT_FIELD 0u   /* tear-free: flip once per complete field (default) */

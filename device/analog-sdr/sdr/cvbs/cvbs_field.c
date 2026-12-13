@@ -22,7 +22,7 @@ static inline uint32_t mix(uint32_t a, uint32_t b, int w8)     /* a + (b - a) * 
 }
 
 /* k-th newest presented field (1 = newest), its parity; 0 if not there */
-static const uint32_t *hist_k(const cvbs_t *d, int k, int *par)
+const uint32_t *cvbs_hist_k(const cvbs_t *d, int k, int *par)
 {
     if (k > d->hist_n) return 0;
     int i = (d->hh + NHIST - (k - 1)) % NHIST;               /* hh, hh - 1, ... */
@@ -50,7 +50,7 @@ static void fill_gap(cvbs_t *d, int a, int b)
     const int ua = (a > 0 && d->row_ok[a - 1] == 1) ? a - 1 : -1;
     const int lb = (b < h && d->row_ok[b] == 1) ? b : -1;
     int p1 = 0, p2 = 0;
-    const uint32_t *H1 = hist_k(d, 1, &p1), *H2 = hist_k(d, 2, &p2);
+    const uint32_t *H1 = cvbs_hist_k(d, 1, &p1), *H2 = cvbs_hist_k(d, 2, &p2);
     const int cont = a > 0 && d->row_ok[a - 1] == 2;
     if (!cont) {                                    /* else: the gap continues from the previous strip */
         /* cut test: mean luma error of the held picture on the decoded rows next to the gap */
@@ -104,7 +104,8 @@ void hold_lost_lines(cvbs_t *d, int r0, int r1)
         }
         int b = y;
         while (b < r1 && !d->row_ok[b]) b++;
-        fill_gap(d, y, b);
+        if (d->yuv) cvbs_conceal_yuv(d, y, b);
+        else fill_gap(d, y, b);
         y = b;
     }
 }
@@ -168,10 +169,11 @@ static void ela_row(const cvbs_t *d, int ra, uint32_t *dst)
  * (field 2 back agrees), ELA where moving. Causal: only past fields, no added latency. */
 void cvbs_render_native_rows(const cvbs_t *d, uint32_t *dst, int stride, int r0, int r1)
 {
+    if (d->yuv) { cvbs_render_native_rows_yuv(d, (uint8_t *)dst, 2 * stride, r0, r1); return; }
     const int h = d->rows, il = d->il_score >= 2, p = il ? d->par : 0;
     int pp = 0, pp2 = 0;
     const int k0 = d->pushed;                    /* after the close, hist[hh] is this field itself */
-    const uint32_t *prev = hist_k(d, 1 + k0, &pp), *p2 = hist_k(d, 2 + k0, &pp2);
+    const uint32_t *prev = cvbs_hist_k(d, 1 + k0, &pp), *p2 = cvbs_hist_k(d, 2 + k0, &pp2);
     const int prev_ok = prev && il && pp != d->par, p2_ok = p2 && pp2 == d->par;
     for (int y = r0; y < r1; y++) {
         uint32_t *o = dst + (long)y * stride;            /* dst = frame row 0 (rows are staged strip by strip) */
@@ -203,6 +205,7 @@ void cvbs_render_native_rows(const cvbs_t *d, uint32_t *dst, int stride, int r0,
 
 void cvbs_blit_640x360(const cvbs_t *d, uint32_t *dst, int aspect_16_9)
 {
+    if (d->yuv) { cvbs_blit_640x360_yuv(d, dst, aspect_16_9); return; }
     const int h = d->rows, p = d->il_score >= 2 ? d->par : 0;
     const int ow = aspect_16_9 ? W : 480, ox = (W - ow) / 2;
     for (int y = 0; y < 360; y++) {

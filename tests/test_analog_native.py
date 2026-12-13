@@ -161,7 +161,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "gain"])
+@pytest.mark.parametrize("suite", ["cvbs", "gain", "scale_yuv"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -170,7 +170,9 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
     sources = [sdr / "test_n3_fast_gain.c"]
     if suite == "cvbs":
         sources = [sdr / "cvbs" / f"{name}.c" for name in
-                   ("test_cvbs", "cvbs", "cvbs_sync", "cvbs_line", "cvbs_field")]
+                   ("test_cvbs", "cvbs", "cvbs_sync", "cvbs_line", "cvbs_field", "cvbs_yuv")]
+    elif suite == "scale_yuv":
+        sources = [ROOT / "test_n3_scale_yuv.c"]
     exe = tmp_path / f"test_{suite}.exe"
     subprocess.run([compiler, "-O3", *sources, "-lm", "-o", exe], check=True, timeout=90)
     subprocess.run([exe], check=True, timeout=90)

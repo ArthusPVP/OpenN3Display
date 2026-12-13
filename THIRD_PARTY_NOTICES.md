@@ -32,3 +32,9 @@ upstream notices. See `device/analog-sdr/sdr/LICENSE` for the GPL text and
 `device/analog-sdr/build_userspace.ps1` for the stripped userspace build.
 The portable archive includes these sources under `source/device/analog-sdr/`.
 The experimental fast-gain code is disabled in the bundled executables.
+
+The HYBRID YUV decoder and temporal grain filter use the GPL-3.0-or-later
+CVBS changes from AnalG3N `7122be1`. The MIT N3 renderer uses its own
+Catmull-Rom scaler with the same planar YUV row layout. The decoder's
+porch-noise check follows the method documented by OpenGoggles `40ad796`.
+The line-sync gate implements the timing described in Tinkerglass PR #145.

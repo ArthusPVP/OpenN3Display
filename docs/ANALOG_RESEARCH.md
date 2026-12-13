@@ -515,3 +515,27 @@ field. The automatic O4 stability check also saw a transient socket loss.
 Subsequent checks confirmed a running stock UI, exactly one `0x1c00`
 socket, and a successful RNDIS ping. The operator accepted these
 observations and signed off Step A before Phase 2.
+
+## 17. Phase 2 tethered measurements
+
+The renderer advertises planar YUV support on startup. The daemon uses
+the existing ARGB Quality mode by default. `set-preset 1` in
+`/data/local/tmp/odji/analog.cmd` enables HYBRID for a compatible renderer,
+and `set-preset 0` returns to Quality. The on-goggles saturation row
+persists a 30–120% setting in ten-point increments. The decoder reports
+accepted line timing as `hsync_on_time`, separate from the renderer's
+concealment-based H-sync score.
+
+| Tethered A1 mode | Post-commit blit (`scale_us`) | Total scaler CPU (`work_us`) | Median renderer FPS |
+|---|---:|---:|---:|
+| Quality (`4:3`, default) | `2.07–2.35 ms` | — | `59.9–60.0` |
+| HYBRID, first visual test | `20.906 ms` | — | `47.6` |
+| HYBRID, initial signed NEON | `16.700 ms` (`16.63 ms`) | — | `59.4` |
+| HYBRID (`4:3`, NEON 4-tap H + 2-tap V + `rows_ready` + 3-core tail) | `2.74–2.89 ms` (`2.68–2.82 ms`) | `~8.94–9.02 ms` | `59.9` |
+| HYBRID (`16:9`, 3× NEON H + 2-tap V + `rows_ready` + 3-core tail) | **`2.49–2.54 ms` (`2.43–2.48 ms`)** | `~7.27–7.33 ms` | `59.9–60.0` |
+
+In the initial Phase 2 build (`n3_scale_yuv.h`), signed `veor` NEON math, 4-tap vertical Catmull-Rom across 1,620 output rows, an `8.5 ms` scalar OSD row scan (`Scale_bench` `16.514 ms` bright vs `7.989 ms` dark), and single-shot post-commit rendering pushed HYBRID to `16.700 ms` (`~116` CPU ticks/s).
+
+Replacing `n3_scale_yuv.h` with unsigned NEON arithmetic (exact 3× `vst3q_u8` Catmull-Rom in 16:9, unsigned `vqtbl1q_u8` in 4:3, NEON stroke-detecting OSD guard, 2-tap bilinear vertical Y + bilinear Chroma fitting inside a `7.68 KB` L1 ring, and dual-parity `yuv_geom[2]` setup) cut full-frame single-thread N3 CPU time to `6.84 ms` (16:9) / `7.92 ms` (4:3). Pairing that with `shm->build_slot` `rows_ready` strip pre-staging during decode (`try_prestage_yuv()`) and a balanced 3-core post-commit tail split cut HYBRID latency to **`2.43–2.48 ms` post-commit (`2.49–2.54 ms` total blit, ~`55` CPU ticks/s) in `16:9`** and **`2.68–2.82 ms` post-commit (`2.74–2.89 ms` total blit, ~`68` CPU ticks/s) in `4:3`**, at `59.9–60.0 FPS`, `0` late fields, and `0%` concealment (`dec_us=6.73–6.81 ms`, `-33 to -30 dB` on `A1`, `100%` H-sync).
+
+`Quality` remains the default preset (`22` CPU ticks/s); `set-preset 1` enables `HYBRID` (`set-preset 0` reverts). PAL and NTSC replay tests covered YUV output and monochrome input with subcarrier interference, `test_n3_scale_yuv.c` verified ARM64 NEON + host scalar bit-identical strip-vs-full scaling, `4:3` pillars, `FIELD` parity, and OSD stroke preservation (`104` pytest checks passed, `0` skipped). Live monochrome and untethered `Settings > Analog` visual checks remain to be run.

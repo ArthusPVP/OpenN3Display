@@ -35,6 +35,7 @@ static inline double prof_now(void) { struct timespec t; clock_gettime(CLOCK_THR
 typedef struct {
     float   px[PX_N];                /* composite on the line-locked pixel grid (same offset from the H edge on all lines) */
     float   bre, bim;                /* burst phasor (absolute carrier phase) */
+    float   porch_amp;               /* post-burst subcarrier amplitude */
     float   cth, sth;                /* cos / sin of the carrier phase of pixel 0 */
     int64_t lam;                     /* line index, INT64_MIN = empty */
     int     ok;                      /* 0 = in a hole / not available */
@@ -74,6 +75,7 @@ struct cvbs {
     uint8_t held[2][CVBS_H_MAX];
     int     step[2];                 /* learned field step after a par 0 / par 1 field */
     int     strip, weak, vs_done, adv_pending;
+    int     active_h_edges;
     uint64_t need;
 
     /* levels (codes, polarity applied) */
@@ -82,10 +84,12 @@ struct cvbs {
     /* chroma */
     double  wsc;                     /* carrier, rad per input sample */
     float   ref_re, ref_im, ref_mag; /* smoothed burst phasor, smoothed |burst| */
+    float   porch_amp;              /* matching noise reference */
     int     color_on;
     uint32_t clk_n, clk_s;           /* clicks / samples in the current field */
     int     burst_rej;               /* bursts skipped in a row as outliers */
     float   pal_pol;                 /* PAL V-switch polarity vs line number (EMA of +-1) */
+    float   agree;                   /* HYBRID: EMA of bursts agreeing with the line comb_d before (same phase) */
 
     cvbs_aline_t al[NAL];
     float   sinc[SP][ST];             /* input -> pixel grid: low-pass interpolator */
@@ -112,6 +116,8 @@ struct cvbs {
     uint8_t  yh[2][CVBS_W * CVBS_H_MAX];  /* temporal NR: filtered luma (0..255) of the last field per parity */
     int      yh_ok[2];
     int      gap_cut;                    /* last concealment decision (gaps across strips) */
+    int      yuv;                        /* fields hold YUV rows (cfg.preset == HYBRID) */
+    const uint8_t *grain_prev;           /* HYBRID: last same-parity field for the grain filter, 0 = none */
 
     int8_t   acq[ACQ_MAX];
     cvbs_stats_t st;
@@ -145,6 +151,13 @@ void   cvbs_line_render(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
 /* cvbs_field.c */
 void   hold_lost_lines(cvbs_t *d, int r0, int r1);
 void   cvbs_field_push(cvbs_t *d);
+const uint32_t *cvbs_hist_k(const cvbs_t *d, int k, int *par);
+void   cvbs_line_render_yuv(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uint8_t *dst);
+void   cvbs_grain_row(uint8_t *cur, const uint8_t *prev);
+void   cvbs_grain_row_ref(uint8_t *cur, const uint8_t *prev);
+void   cvbs_conceal_yuv(cvbs_t *d, int a, int b);
+void   cvbs_render_native_rows_yuv(const cvbs_t *d, uint8_t *dst, int pitch, int r0, int r1);
+void   cvbs_blit_640x360_yuv(const cvbs_t *d, uint32_t *dst, int aspect_16_9);
 
 static inline float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
 static inline int   clampi(int x, int lo, int hi) { return x < lo ? lo : (x > hi ? hi : x); }

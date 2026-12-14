@@ -64,9 +64,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("analog-scan", help="Scan 5.8 GHz Raceband R1-R8 RSSI on Sparrow2 ANT2+ANT3")
     p_asy = sub.add_parser("analog-synth", help="Run 1080p60 synthetic color-bars test on goggles")
     p_asy.add_argument("--duration", type=int, default=6)
-    p_advr = sub.add_parser("analog-dvr", help="Control or pull on-goggles MJPEG DVR recordings")
+    p_advr = sub.add_parser("analog-dvr", help="Control or pull on-goggles AVI, MP4 or MOV DVR recordings")
     p_advr.add_argument("action", choices=["start", "stop", "toggle", "list", "pull"])
     p_advr.add_argument("--out-dir", default=None)
+    p_advr.add_argument("--clip", help="Remote path reported by analog-dvr list")
+    p_advr.add_argument("--format", choices=["auto", "avi", "mp4", "mp4-osd"], default="auto",
+                        help="auto prefers SD MP4 then AVI. Explicit MP4 allows internal storage if SD is absent")
 
     args = ap.parse_args(argv)
     cfg = load_settings()
@@ -193,10 +196,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "pull":
             from pathlib import Path
             out_dir = Path(args.out_dir) if args.out_dir else None
-            ok, dest, msg = ctl.pull_dvr_clip(local_dir=out_dir)
+            ok, dest, msg = ctl.pull_dvr_clip(args.clip, local_dir=out_dir)
             print(("OK: " if ok else "FAILED: ") + msg)
             return 0 if ok else 1
-        ok, msg = ctl.set_dvr(args.action)
+        ok, msg = ctl.set_dvr(args.action, args.format)
         print(("OK: " if ok else "FAILED: ") + msg)
         return 0 if ok else 1
 

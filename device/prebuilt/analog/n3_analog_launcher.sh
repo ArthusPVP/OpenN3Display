@@ -82,8 +82,23 @@ daemon_running() {
     pgrep -f '[s]2_sdr_daemon' >/dev/null 2>&1
 }
 
+# Menu sessions run /vendor/odji_n3_analog_disp, whose 15-character process
+# name never matches n3_analog_disp: track the renderer by pid first.
+DISP_PID="$RUN_DIR/disp.pid"
 disp_running() {
-    pgrep -f '[n]3_analog_disp' >/dev/null 2>&1
+    if [ -f "$DISP_PID" ]; then
+        rp="$(cat "$DISP_PID" 2>/dev/null)"
+        [ -n "$rp" ] && kill -0 "$rp" 2>/dev/null && return 0
+    fi
+    pgrep -x n3_analog_disp >/dev/null 2>&1
+}
+
+disp_kill() {
+    if [ -f "$DISP_PID" ]; then
+        rp="$(cat "$DISP_PID" 2>/dev/null)"
+        [ -n "$rp" ] && kill "$@" "$rp" 2>/dev/null
+    fi
+    pkill "$@" -x n3_analog_disp 2>/dev/null
 }
 
 # Lock CPU DVFS floor high during live Analog decode to prevent 15-20ms frequency-dip stutters;
@@ -130,7 +145,7 @@ bg_services_restore() {
         if [ -n "$boot" ] && [ "${saved_m%:*}" = "$boot" ]; then
             if setprop dji.media_server 1 2>/dev/null; then
                 tries=0
-                while [ "$tries" -lt 20 ]; do
+                while [ "$tries" -lt 50 ]; do
                     if [ "$(getprop init.svc.dji_media_server)" = running ]; then
                         [ "$(cat "$MEDIA_MARK" 2>/dev/null)" != "$saved_m" ] || rm -f "$MEDIA_MARK"
                         break
@@ -148,7 +163,7 @@ bg_services_restore() {
         if [ -n "$boot" ] && [ "${saved_p%:*}" = "$boot" ]; then
             if setprop ctl.start sys_perf_log 2>/dev/null; then
                 tries=0
-                while [ "$tries" -lt 15 ]; do
+                while [ "$tries" -lt 50 ]; do
                     if [ "$(getprop init.svc.sys_perf_log)" = running ]; then
                         [ "$(cat "$PERF_MARK" 2>/dev/null)" != "$saved_p" ] || rm -f "$PERF_MARK"
                         break
@@ -225,7 +240,7 @@ gfsk_restore() {
     fi
     setprop dji.gfsk_agent_service 1 || return 1
     tries=0
-    while [ "$tries" -lt 20 ]; do
+    while [ "$tries" -lt 50 ]; do
         if [ "$(getprop init.svc.dji_gfsk_agent)" = running ]; then
             [ "$(cat "$GFSK_MARK" 2>/dev/null)" != "$saved" ] || rm -f "$GFSK_MARK"
             return 0
@@ -265,11 +280,15 @@ gfsk_pause() {
 }
 
 stop_daemons() {
-    gfsk_restore
-    bg_services_restore
+    rm -f "$RUN_DIR/avc.request" "$RUN_DIR/dvr.request"
+    j=0
+    while pgrep -x n3_avc >/dev/null 2>&1 && [ "$j" -lt 30 ]; do
+        sleep 0.1
+        j=$((j+1))
+    done
     restore_cpu_dvfs
     : > "$RUN_DIR/disp_stop" 2>/dev/null || true
-    pkill -f '[n]3_analog_disp' 2>/dev/null
+    disp_kill
     if [ -f "$RUN_DIR/analog.cmd" ] && daemon_running; then
         printf 'record-stop\nset-mode digital\n' >> "$RUN_DIR/analog.cmd" 2>/dev/null
         j=0
@@ -288,7 +307,7 @@ stop_daemons() {
     i=0
     while [ "$i" -lt 10 ]; do
         if ! disp_running && ! daemon_running; then
-            rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop"
+            rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop" "$DISP_PID"
             return 0
         fi
         sleep 0.2
@@ -298,16 +317,158 @@ stop_daemons() {
         dp="$(cat "$RUN_DIR/sdr_daemon.pid" 2>/dev/null)"
         [ -n "$dp" ] && kill -9 "$dp" 2>/dev/null
     fi
-    pkill -9 -f '[n]3_analog_disp' 2>/dev/null
+    disp_kill -9
     pkill -9 -f '[s]2_sdr_daemon' 2>/dev/null
-    rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop"
+    rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop" "$DISP_PID"
     sleep 0.2
+}
+
+LEASE="$RUN_DIR/analog-on"
+ACK="$RUN_DIR/analog-ack"
+
+# Guarded mode keeps dji_glasses running for the 5D keys. Opt out without a
+# /vendor write with N3_NO_GUARD=1 or /data/local/tmp/odji/no_guard.
+guard_eligible() {
+    [ "${N3_NO_GUARD:-0}" != 1 ] || return 1
+    [ ! -e "$RUN_DIR/no_guard" ] || return 1
+    [ -f /vendor/mod_n3_menu.so ] && [ ! -f "$RUN_DIR/no_menu" ] || return 1
+    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 1
+    [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 1
+}
+
+# $1: acknowledgement wait in 0.1 s ticks. A freshly started dji_glasses
+# needs several seconds before GRAP0 and both input hooks have been seen.
+guard_enter() {
+    unset N3_GUARDED
+    guard_eligible || return 1
+    [ "$(grep -c 0x1c00 /proc/net/unix)" = 1 ] || return 1
+    boot="$(cat /proc/sys/kernel/random/boot_id)" || return 1
+    [ -n "$boot" ] || return 1
+    rm -f "$ACK"
+    echo "$boot:$$" > "$LEASE.tmp" && mv "$LEASE.tmp" "$LEASE" || return 1
+    tries=0
+    while [ "$tries" -lt "${1:-12}" ]; do
+        if cmp -s "$LEASE" "$ACK"; then
+            export N3_GUARDED=1
+            echo "Analog: GRAP0 and input guard acknowledged"
+            return 0
+        fi
+        sleep 0.1
+        tries=$((tries+1))
+    done
+    rm -f "$LEASE"
+    return 1
+}
+
+guard_leave() {
+    unset N3_GUARDED
+    [ -f "$LEASE" ] || [ -f "$ACK" ] || return 0
+    rm -f "$LEASE"
+    tries=0
+    while [ -e "$ACK" ] && [ "$tries" -lt 15 ]; do
+        sleep 0.1
+        tries=$((tries+1))
+    done
+    if [ -e "$ACK" ]; then
+        echo "ERROR: guard did not release, requesting UI restart" >&2
+        wait_glasses_stopped || return 1
+        rm -f "$ACK"
+    fi
+}
+
+prepare_live() {
+    stop_daemons
+    guard_leave || return 1
+    gfsk_restore
+    bg_services_restore
+    rm -f "$RUN_DIR/dvr.request" "$RUN_DIR/avc.status" "$RUN_DIR/avc.request" "$RUN_DIR/disp_stop"
+    gfsk_pause
+    GUARD_WANTED=0
+    if [ "$(getprop init.svc.dji_gfsk_agent)" = stopped ] &&
+       [ "$(getprop dji.gfsk_agent_service)" = 0 ] && guard_eligible; then
+        GUARD_WANTED=1
+    fi
+    # Sparrow2 is reset only while dji_glasses is stopped (AGENT_KT rule 6).
+    # The UI stays down until the stream is healthy: see guarded_attach.
+    wait_glasses_stopped || return 1
+    ensure_sparrow2_hook || return 1
+    boost_cpu_dvfs
+    bg_services_pause
+}
+
+# Wait for $1 one-second samples in a row in which the daemon's field counter
+# advanced, giving up after $2 seconds (0: for as long as the session lives).
+# Sparrow2's start-of-stream site=5 and the daemon's reset-and-retry both fall
+# inside this wait; on 2026-12-13 a menu session needed five resets (~3 min).
+stream_healthy() {
+    need="${1:-4}"
+    limit="${2:-45}"
+    i=0
+    good=0
+    last=-1
+    while [ "$limit" -eq 0 ] || [ "$i" -lt "$limit" ]; do
+        daemon_running || return 1
+        [ ! -e "$RUN_DIR/disp_stop" ] || return 1
+        [ "$i" -lt 3 ] || disp_running || return 1
+        f="$(sed -n 's/^frames=//p' "$RUN_DIR/analog.status" 2>/dev/null)" || f=-1
+        case "$f" in ''|*[!0-9]*) f=-1 ;; esac
+        if [ "$f" -gt "$last" ] && [ "$last" -ge 0 ] && [ ! -d "$RUN_DIR/rf-switch.lock" ]; then
+            good=$((good + 1))
+            [ "$good" -lt "$need" ] || return 0
+        else
+            good=0
+        fi
+        last="$f"
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# Guarded mode: bring dji_glasses back with the input guard only once the
+# Analog stream is healthy. A Sparrow2 reset is refused while the UI is bound,
+# so the startup reset-and-retry must have finished before this point.
+# A live dji_glasses does not disturb an established stream (2026-12-13).
+# The session starts exactly like a legacy one (renderer up, UI stopped) and
+# any failure leaves it that way. n3_analog_disp turns guarded on its own once
+# the lease and the menu guard's acknowledgement match.
+session_live() {
+    daemon_running && disp_running && [ ! -e "$RUN_DIR/disp_stop" ]
+}
+
+# Called with the recovery lock held, once the stream is healthy. If the
+# session ended meanwhile, recovery owns the UI: leave it alone.
+guarded_attach() {
+    [ "${GUARD_WANTED:-0}" = 1 ] || return 0
+    session_live || return 0
+    if glasses_up_menu && guard_enter 100 && cmp -s "$LEASE" "$ACK" && session_live; then
+        echo "Analog: guarded UI attached"
+        return 0
+    fi
+    session_live || return 0
+    echo "Analog: guarded attach failed; UI stays stopped"
+    guard_leave
+    wait_glasses_stopped
+}
+
+# Run beside the renderer. The wait for a healthy stream has no time limit
+# and holds no lock, so a stop (PC, menu or renderer exit) is never delayed;
+# only the UI start and guard entry run under the recovery lock.
+attach_guard_async() {
+    [ "${GUARD_WANTED:-0}" = 1 ] || return 0
+    (
+        echo "Analog: waiting for a healthy stream before attaching the UI"
+        stream_healthy 4 0 || { echo "Analog: session ended before the stream was healthy"; exit 0; }
+        flock -x 9 || exit 1
+        guarded_attach
+        flock -u 9
+    ) 9< "$RUN_DIR" </dev/null >"$RUN_DIR/guard_attach.log" 2>&1 &
 }
 
 wait_glasses_stopped() {
     setprop dji.glasses_service 0
     # If custom LD_PRELOAD dji_glasses is running (via helper or cold-boot supervisor), signal stop!
-    if [ -f "$RUN_DIR/menu_helper.pid" ] || [ -f "$RUN_DIR/menu_supervisor.pid" ]; then
+    if [ -f "$RUN_DIR/menu_helper.pid" ] || { [ "$cmd" != start-menu ] && [ "$cmd" != synth-menu ] && [ -f "$RUN_DIR/menu_supervisor.pid" ]; }; then
         echo 1 > "$RUN_DIR/glasses_stop"
     fi
     pkill -x dji_glasses 2>/dev/null || true
@@ -324,10 +485,60 @@ wait_glasses_stopped() {
     return 1
 }
 
+hook_live() {
+    timeout 3 "$USB3_CTL" ping >/dev/null 2>&1
+}
+
+# Start dji_glasses with the menu library at most once, under the same
+# O_EXCL lock as n3_menu_supervisor.sh, and wait for its 0x1c00 socket.
+LAUNCH_LOCK="$RUN_DIR/glasses_launch.lock"
+glasses_up_menu() {
+    [ "$(grep -c 0x1c00 /proc/net/unix)" = 1 ] && return 0
+    [ -f /vendor/mod_n3_menu.so ] && [ ! -f "$RUN_DIR/no_menu" ] || return 1
+    case "$CUR_CTX" in
+        *start_dji_system*|*dji_services*)
+            boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+            now="$(date +%s 2>/dev/null || echo 0)"
+            if (set -C; echo "$boot $now" > "$LAUNCH_LOCK") 2>/dev/null; then
+                if [ "$(grep -c 0x1c00 /proc/net/unix)" = 0 ]; then
+                    setprop dji.glasses_service 0
+                    LD_PRELOAD=/vendor/mod_n3_menu.so /system/bin/dji_glasses -g -f \
+                        >/data/dji/glasses_menu.log 2>&1 </dev/null &
+                fi
+                launched=1
+            else
+                launched=0
+            fi
+            ;;
+        *)
+            # A supervisor running start-menu/synth-menu is blocked on us.
+            if [ -f "$RUN_DIR/menu_helper.pid" ] ||
+               { [ "$cmd" != start-menu ] && [ "$cmd" != synth-menu ] && [ -f "$RUN_DIR/menu_supervisor.pid" ]; }; then
+                echo 1 > "$RUN_DIR/glasses_start"
+            else
+                return 1
+            fi
+            launched=0
+            ;;
+    esac
+    i=0
+    while [ "$i" -lt 60 ]; do
+        if [ "$(grep -c 0x1c00 /proc/net/unix)" = 1 ]; then
+            [ "$launched" -eq 0 ] || rm -f "$LAUNCH_LOCK"
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    [ "$launched" -eq 0 ] || rm -f "$LAUNCH_LOCK"
+    rm -f "$RUN_DIR/glasses_start"
+    return 1
+}
+
 wait_rf_switch_lock() {
-    # Wait up to 15s if another s2_rf_switch.sh (e.g. an in-flight setup/revert) holds the lock
+    # Wait up to 30s if another s2_rf_switch.sh (e.g. an in-flight setup/revert) holds the lock
     w=0
-    while [ -d "$RUN_DIR/rf-switch.lock" ] && [ "$w" -lt 30 ]; do
+    while [ -d "$RUN_DIR/rf-switch.lock" ] && [ "$w" -lt 60 ]; do
         lpid="$(cat "$RUN_DIR/rf-switch.lock/pid" 2>/dev/null || true)"
         if [ -z "$lpid" ] || ! kill -0 "$lpid" 2>/dev/null; then
             rm -rf "$RUN_DIR/rf-switch.lock" 2>/dev/null
@@ -339,7 +550,7 @@ wait_rf_switch_lock() {
 }
 
 ensure_sparrow2_hook() {
-    if "$USB3_CTL" ping >/dev/null 2>&1; then
+    if hook_live; then
         return 0
     fi
     wait_rf_switch_lock
@@ -347,17 +558,10 @@ ensure_sparrow2_hook() {
 }
 
 restore_glasses_ui() {
-    if ([ -f "$RUN_DIR/menu_helper.pid" ] || [ -f "$RUN_DIR/menu_supervisor.pid" ]) && [ -f /vendor/mod_n3_menu.so ] && [ ! -f "$RUN_DIR/no_menu" ]; then
-        echo 1 > "$RUN_DIR/glasses_start"
-        # Verify helper/supervisor actually brought dji_glasses back; if PID was stale, fall back to stock UI!
-        i=0
-        while [ "$i" -lt 15 ]; do
-            [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != "0" ] && return 0
-            sleep 0.2
-            i=$((i + 1))
-        done
-        rm -f "$RUN_DIR/menu_helper.pid" "$RUN_DIR/glasses_start"
-    fi
+    guard_leave || return 1
+    [ "$(grep -c 0x1c00 /proc/net/unix)" != 1 ] || return 0
+    glasses_up_menu && return 0
+    # No menu helper answered: fall back to the stock UI.
     setprop dji.glasses_service 1
 }
 
@@ -372,40 +576,72 @@ do_recover() {
             --revert) force_revert=1 ;;
         esac
     done
+    # The detached display watcher and a PC Stop can arrive together.
+    # Only one of them may reset RF or restart the UI.
+    flock -x 9 || return 1
+    rc=0
+    if daemon_running || [ -f "$GFSK_MARK" ] || [ -d "$RUN_DIR/rf-switch.lock" ]; then
+        force_revert=1
+    fi
     stop_daemons
-    gfsk_restore
+    # sys_perf_log and the media server never touch Sparrow2: restore them
+    # before anything that can fail or take long, so no exit path leaves
+    # them paused.
     bg_services_restore
     wait_rf_switch_lock
-    if [ "$force_revert" -eq 1 ]; then
-        /system/bin/sh "$ANALOG_HOME/s2_rf_switch.sh" revert >/dev/null 2>&1 || true
-    else
-        if ! "$USB3_CTL" restore >/dev/null 2>&1; then
-            if "$USB3_CTL" ping >/dev/null 2>&1; then
-                /system/bin/sh "$ANALOG_HOME/s2_rf_switch.sh" revert >/dev/null 2>&1 || true
+    # A successful 'restore' command can leave the RAM image responding to ping.
+    if [ "$force_revert" -eq 1 ] || hook_live; then
+        # Never reset Sparrow2 under a live dji_glasses (AGENT_KT rule 6).
+        guard_leave || rc=1
+        if wait_glasses_stopped; then
+            /system/bin/sh "$ANALOG_HOME/s2_rf_switch.sh" revert || rc=1
+            if hook_live; then
+                echo "ERROR: Analog receiver still active after revert" >&2
+                rc=1
             fi
+            [ "$(getprop init.svc.dji_sdrs_agent)" = running ] || rc=1
+        else
+            echo "ERROR: dji_glasses did not stop; Sparrow2 left as is. Reboot restores stock RF." >&2
+            rc=1
         fi
     fi
-    if [ "$no_ui" -eq 0 ]; then
-        restore_glasses_ui
+    gfsk_restore || rc=1
+    bg_services_restore
+    [ ! -e "$MEDIA_MARK" ] && [ ! -e "$PERF_MARK" ] && [ ! -e "$GFSK_MARK" ] || rc=1
+    if [ "$no_ui" -eq 1 ]; then
+        guard_leave || rc=1
+    else
+        restore_glasses_ui || rc=1
         i=0
         while [ "$i" -lt 25 ]; do
             [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != "0" ] && break
             sleep 0.2
             i=$((i + 1))
         done
-        if [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ]; then
-            setprop dji.glasses_service 1
-        fi
+        [ "$(grep -c 0x1c00 /proc/net/unix)" = 1 ] || rc=1
     fi
-}
+    flock -u 9
+    return "$rc"
+} 9< "$RUN_DIR"
 
 do_stop() {
-    do_recover "$@"
+    do_recover "$@" || { echo "ERROR: Analog recovery incomplete"; return 1; }
     echo "ANALOG_STOPPED"
 }
 
 cmd="$1"
 shift 2>/dev/null || true
+case "$cmd" in
+    start|start-menu|synth|synth-menu|scan)
+        if disp_running || daemon_running || pgrep -x n3_avc >/dev/null 2>&1; then
+            echo "ERROR: Analog session already active"
+            exit 1
+        fi
+        if [ -e "$GFSK_MARK" ] || [ -e "$PERF_MARK" ] || [ -e "$MEDIA_MARK" ] || [ -e "$LEASE" ] || [ -e "$ACK" ]; then
+            do_recover || exit 1
+        fi
+        ;;
+esac
 
 case "$cmd" in
     start)
@@ -414,34 +650,37 @@ case "$cmd" in
         FREQ="${3:-5806}"
         DUR="${4:-0}"
         sync_runtime
-        stop_daemons
-        ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
-        wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; setprop dji.glasses_service 1; exit 1; }
+        trap 'trap "" INT TERM HUP; do_stop --revert; exit 130' INT TERM HUP
+        if ! prepare_live; then
+            echo "ERROR: Analog preparation failed"
+            do_stop --revert
+            exit 1
+        fi
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop"
-        boost_cpu_dvfs
-        gfsk_pause
-        bg_services_pause
-        trap 'trap "" INT TERM HUP; do_stop --revert >/dev/null 2>&1; exit 130' INT TERM HUP
         nohup "$DAEMON_BIN" </dev/null >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         echo "$!" > "$RUN_DIR/sdr_daemon.pid"
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
         if [ "$DUR" -gt 0 ] 2>/dev/null; then
             trap 'trap "" INT TERM HUP; do_stop; exit 130' INT TERM HUP
-            "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1
+            attach_guard_async
+            "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1 &
+            echo "$!" > "$DISP_PID"
+            wait "$!"
             trap - INT TERM HUP
             do_stop
         else
             # Supervised background session with all stdio detached so `adb shell` returns immediately!
-            nohup /system/bin/sh -c '"$1" --shm "$2" --band "$3" --ch "$4" >"$5" 2>&1; /system/bin/sh "$6" stop >/dev/null 2>&1' _ \
-                "$DISP_BIN" "$RUN_DIR/sdr-shm.bin" "$BAND" "$CH" "$RUN_DIR/analog_disp.log" "$ANALOG_HOME/n3_analog_launcher.sh" \
+            nohup /system/bin/sh -c '"$1" --shm "$2" --band "$3" --ch "$4" >"$5" 2>&1 & echo "$!" > "$7"; wait "$!"; /system/bin/sh "$6" stop >/dev/null 2>&1' _ \
+                "$DISP_BIN" "$RUN_DIR/sdr-shm.bin" "$BAND" "$CH" "$RUN_DIR/analog_disp.log" "$ANALOG_HOME/n3_analog_launcher.sh" "$DISP_PID" \
                 </dev/null >/dev/null 2>&1 &
+            attach_guard_async
             # Verify both display process and SHM came online before reporting success.
             # Allow up to 45s while s2_sdr_daemon or rf-switch recovery is still active.
             ok=0
             i=0
             while [ "$i" -lt 225 ]; do
-                if disp_running && [ -f "$RUN_DIR/sdr-shm.bin" ]; then
+                if disp_running && [ -s "$RUN_DIR/sdr-shm.bin" ]; then
                     ok=1
                     break
                 fi
@@ -457,9 +696,9 @@ case "$cmd" in
             if [ "$ok" -eq 1 ]; then
                 # The detached renderer supervisor invokes stop even after
                 # a crash. Cover a renderer that exited during startup checks.
-                if ! pgrep -x n3_analog_disp >/dev/null 2>&1; then
+                if ! disp_running; then
                     trap - INT TERM HUP
-                    do_recover --revert
+                    do_recover
                     echo "ERROR: Analog renderer exited during startup"
                     exit 1
                 fi
@@ -470,7 +709,9 @@ case "$cmd" in
                 tail -n 10 "$RUN_DIR/analog_disp.log" 2>/dev/null
                 tail -n 10 "$RUN_DIR/sdr_daemon.log" 2>/dev/null
                 trap - INT TERM HUP
-                do_stop --revert >/dev/null 2>&1
+                # The detached watcher may have finished recovery already.
+                # Recheck the daemon, markers and ping under the same lock.
+                do_stop >/dev/null 2>&1
                 exit 1
             fi
         fi
@@ -482,29 +723,48 @@ case "$cmd" in
         CH="${2:-5}"
         FREQ="${3:-5806}"
         sync_runtime
-        stop_daemons
-        ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
-        wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
-        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop"
-        boost_cpu_dvfs
         trap 'trap "" INT TERM HUP; do_recover --no-ui; exit 130' INT TERM HUP
-        gfsk_pause
-        bg_services_pause
+        if ! prepare_live; then
+            echo "ERROR: Analog preparation failed"
+            do_recover --no-ui
+            exit 1
+        fi
+        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop"
         "$DAEMON_BIN" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         echo "$!" > "$RUN_DIR/sdr_daemon.pid"
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
-        "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1
+        attach_guard_async
+        "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1 &
+        echo "$!" > "$DISP_PID"
+        wait "$!"
         trap - INT TERM HUP
-        do_recover --no-ui
+        do_recover --no-ui || exit 1
         echo "ANALOG_MENU_SESSION_ENDED"
         ;;
     stop)
         do_stop
         ;;
     recover)
-        do_recover "${1:-}"
+        do_recover "$@" || exit 1
         echo "ANALOG_RECOVERED"
+        ;;
+    cleanup-stale)
+        # Markers carry "<boot_id>:<pid>"; these restores only drop markers of
+        # other boots, because a reboot already restarted those services.
+        boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+        [ -n "$boot" ] || exit 1
+        for m in "$GFSK_MARK" "$PERF_MARK" "$MEDIA_MARK" "$LEASE" "$ACK"; do
+            [ -e "$m" ] || continue
+            owner="$(cat "$m" 2>/dev/null)"
+            [ "${owner%%:*}" = "$boot" ] || { rm -f "$m"; echo "Removed stale ${m##*/}"; }
+        done
+        for lock in "$LAUNCH_LOCK" "$RUN_DIR/menu_helper.lock"; do
+            [ -e "$lock" ] || continue
+            read lb _rest < "$lock" 2>/dev/null
+            [ "$lb" = "$boot" ] || { rm -f "$lock"; echo "Removed stale ${lock##*/}"; }
+        done
+        echo "STALE_CLEANUP_DONE"
         ;;
     tune)
         BAND="${1:-R}"
@@ -522,7 +782,7 @@ case "$cmd" in
         sync_runtime
         stop_daemons
         trap 'trap "" EXIT INT TERM; restore_glasses_ui' EXIT INT TERM
-        wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
+        guard_enter || wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
         "$DISP_BIN" --synth-test --duration "$DUR" 2>&1
         echo "SYNTH_DONE"
         ;;
@@ -531,14 +791,20 @@ case "$cmd" in
         DUR="${1:-6}"
         sync_runtime
         stop_daemons
-        wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
+        guard_enter || wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
         "$DISP_BIN" --synth-test --duration "$DUR" 2>&1
+        guard_leave
         echo "SYNTH_MENU_DONE"
         ;;
     scan)
         sync_runtime
         stop_daemons
-        ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
+        trap 'trap "" INT TERM HUP; do_recover --revert; exit 130' INT TERM HUP
+        gfsk_pause
+        if ! hook_live; then
+            wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; do_recover --revert; exit 1; }
+        fi
+        ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; do_recover --revert; exit 1; }
         /data/local/tmp/s2_usb3_ctl bw 4 >/dev/null 2>&1
         for pair in "R1:5658:0x09a8" "R2:5695:0x09cd" "R3:5732:0x09f2" "R4:5769:0x0a17" "R5:5806:0x0a3c" "R6:5843:0x0a61" "R7:5880:0x0a86" "R8:5917:0x0aab"; do
             ch="${pair%%:*}"
@@ -548,15 +814,17 @@ case "$cmd" in
             line="$(/data/local/tmp/s2_usb3_ctl scan "$nf" 2>&1 | head -n 1)"
             echo "$ch $mhz $line"
         done
-        /data/local/tmp/s2_usb3_ctl restore >/dev/null 2>&1
+        trap - INT TERM HUP
+        do_recover --revert || exit 1
         ;;
     status)
         sp_ok="NO"
         /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1 && sp_ok="YES"
         disp_ok="NO"
-        pgrep -x n3_analog_disp >/dev/null 2>&1 && disp_ok="YES"
+        disp_running && disp_ok="YES"
         echo "sparrow2_hook=$sp_ok"
         echo "analog_disp=$disp_ok"
+        [ ! -f "$RUN_DIR/avc.status" ] || cat "$RUN_DIR/avc.status"
         [ -f "$RUN_DIR/analog.status" ] && cat "$RUN_DIR/analog.status"
         ;;
     *)

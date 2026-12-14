@@ -270,17 +270,21 @@ static const char *k_std_names[3] = { "AUTO", "NTSC", "PAL" };
 static const char *k_ant_names[4] = { "AUTO", "ANT2", "ANT3", "DUAL" };
 static const char *k_ant_cmds[4]  = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n", "set-antenna dual\n" };
 
-/* Centered DJI-styled Analog Quick Menu (16 rows — works with 5D Center + Back GPIO keys!) */
-#define MENU_ROWS 16
+/* Centered DJI-styled Analog Quick Menu (18 rows — works with 5D Center + Back GPIO keys!) */
+#define MENU_ROWS 18
+#define FORMAT_ROW 13
+#define PLAY_ROW 14
+static int dvr_mode;
+static char replay_label[48]="DVR CLIPS   [OK TO BROWSE]";
 #define REC_ROW 2
 #define PRESET_ROW 5
 #define BW_ROW 6
 #define AUTOLEVEL_ROW 7
 #define SATURATION_ROW 11
 #define OSD_ROW 12
-#define SCAN_ROW 13
-#define EXIT_ROW 14
-#define CLOSE_ROW 15
+#define SCAN_ROW 15
+#define EXIT_ROW 16
+#define CLOSE_ROW 17
 #define MENU_TOP 30
 #define MENU_HEIGHT 300
 #define SATURATION_MIN 30
@@ -319,12 +323,15 @@ static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_i
     snprintf(lines[10], sizeof lines[10], "ASPECT      < %s >", aspect_16_9 ? "16:9 FULL" : "4:3 FPV");
     snprintf(lines[SATURATION_ROW], sizeof lines[SATURATION_ROW], "SATURATION  < %d%% >", saturation);
     snprintf(lines[OSD_ROW], sizeof lines[OSD_ROW], "OSD BANNER  < %s >", show_osd ? "ON" : "OFF");
+    snprintf(lines[FORMAT_ROW], sizeof lines[FORMAT_ROW], "DVR FORMAT  < %s >",
+             dvr_mode == 1 ? "AVI" : dvr_mode == 2 ? "MP4 + HUD / AVI" : "MP4 CLEAN / AVI");
+    snprintf(lines[PLAY_ROW], sizeof lines[PLAY_ROW], "%s", replay_label);
     snprintf(lines[SCAN_ROW], sizeof lines[SCAN_ROW], "AUTO SCAN   [PRESS OK]");
     snprintf(lines[EXIT_ROW], sizeof lines[EXIT_ROW], "EXIT TO O4  [PRESS OK]");
     snprintf(lines[CLOSE_ROW], sizeof lines[CLOSE_ROW], "CLOSE MENU  [PRESS OK]");
 
     for (int r = 0; r < MENU_ROWS; r++) {
-        int ry = my + 27 + r * 16;
+        int ry = my + 24 + r * 14;
         uint32_t fg = (r == REC_ROW && dvr_rec) ? 0xFFFF6B6Bu : 0xFF9CA3AFu;
         if (r == cursor) {
             draw_box(canvas, mx + 8, ry - 2, mw - 16, 14, 0xFF1F2937u, 0xFFF2C94Cu);
@@ -818,8 +825,26 @@ typedef struct {
     int saturation;
     uint64_t back_down_us;
     uint64_t last_back_tap_us;
+    uint64_t reopen_at;   /* next retry for missing input devices */
     const char *cmd_path;
 } input_ctl_t;
+
+/* event0 is gpio_keys (OK/Back). event1..3 (ext_touch, ext_key, omc_keys:
+ * the 5D joystick) are uinput devices that dji_glasses recreates on every
+ * start, so a guarded session gains them only after the UI attaches.
+ * Open whatever is missing; input_poll retries once a second. */
+static void input_open_missing(input_ctl_t *ic, int log)
+{
+    for (int i = 0; i < 4; i++) {
+        if (ic->fds[i] >= 0)
+            continue;
+        char path[32];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        ic->fds[i] = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (log && ic->fds[i] >= 0)
+            fprintf(stderr, "n3_analog_disp: input event%d opened\n", i);
+    }
+}
 
 static void send_analog_cmd(const char *cmd_path, const char *line)
 {
@@ -830,6 +855,8 @@ static void send_analog_cmd(const char *cmd_path, const char *line)
         close(fd);
     }
 }
+
+#include "n3_dvr.h"
 
 static void send_tune(const input_ctl_t *ic)
 {
@@ -861,11 +888,10 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->back_down_us = 0;
     ic->last_back_tap_us = 0;
     ic->cmd_path = cmd_path;
-    for (int i = 0; i < 4; i++) {
-        char path[32];
-        snprintf(path, sizeof path, "/dev/input/event%d", i);
-        ic->fds[i] = open(path, O_RDONLY | O_NONBLOCK);
-    }
+    for (int i = 0; i < 4; i++)
+        ic->fds[i] = -1;
+    input_open_missing(ic, 0);
+    ic->reopen_at = now_us() + 1000000ULL;
 }
 
 static void save_analog_conf(const input_ctl_t *ic)
@@ -875,10 +901,10 @@ static void save_analog_conf(const input_ctl_t *ic)
     if (!fp) return;
     fprintf(fp,
             "band=%c\nch=%d\nstd=%d\nfast_bw=%d\npreset=%d\nrf_bw=%d\nauto_level=%d\n"
-            "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\n",
+            "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\ndvr_mode=%d\n",
             k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
             ic->fast_bw, ic->preset, ic->rf_bw5 ? 5 : 4, ic->auto_level,
-            ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation);
+            ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation, dvr_mode);
     fclose(fp);
     (void)rename(tmp, ANALOG_CONF_PATH);
 }
@@ -919,6 +945,8 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             ic->aspect_16_9 = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "osd") == 0) {
             ic->show_osd = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "dvr_mode") == 0) {
+            if (atoi(v) >= 0 && atoi(v) <= 2) dvr_mode = atoi(v);
         } else if (strcmp(k, "saturation") == 0) {
             int value = atoi(v);
             if (value >= SATURATION_MIN && value <= SATURATION_MAX && value % SATURATION_STEP == 0)
@@ -952,7 +980,20 @@ static void apply_menu_change(input_ctl_t *ic, int delta)
         ic->ch_idx = (ic->ch_idx + 8 + delta) % 8;
         send_tune(ic);
     } else if (ic->menu_cursor == REC_ROW) {
-        send_analog_cmd(ic->cmd_path, "record-toggle\n");
+        record_control(ic, !worker && !avi_active, dvr_mode);
+        return;
+    } else if (ic->menu_cursor == FORMAT_ROW) {
+        if (!worker && !avi_active) dvr_mode = (dvr_mode + 3 + delta) % 3;
+    } else if (ic->menu_cursor == PLAY_ROW) {
+        if (worker || avi_active) return;
+        if (!clip_count) browse();
+        else if (!delta) { start_replay(ic); return; }
+        else selected = (selected + clip_count + delta) % clip_count;
+        if (clip_count)
+            snprintf(replay_label, sizeof replay_label, "PLAY %u/%u  %s  OK:PLAY", selected+1, clip_count,
+                     strrchr(clips[selected].path, '/')+1);
+        else strcpy(replay_label, "DVR CLIPS   NONE");
+
         return;
     } else if (ic->menu_cursor == 3) {
         ic->std_mode = (ic->std_mode + 3 + delta) % 3;
@@ -997,12 +1038,27 @@ static void apply_menu_change(input_ctl_t *ic, int delta)
 
 static void input_poll(input_ctl_t *ic)
 {
-    if (access(PATH_DISP_STOP, F_OK) == 0) {
+    if (!guard_alive() || access(PATH_DISP_STOP, F_OK) == 0) {
         g_stop = 1;
         return;
     }
     struct input_event ev;
     uint64_t now = now_us();
+    static int guard_inputs;
+    if (guard_on && !guard_inputs) {
+        /* The UI just attached: its event1..3 are new devices. */
+        guard_inputs = 1;
+        for (int i = 1; i < 4; i++) {
+            if (ic->fds[i] >= 0)
+                close(ic->fds[i]);
+            ic->fds[i] = -1;
+        }
+        ic->reopen_at = 0;
+    }
+    if (now >= ic->reopen_at) {
+        input_open_missing(ic, 1);
+        ic->reopen_at = now + 1000000ULL;
+    }
     if (ic->back_down_us > 0 && (now - ic->back_down_us) >= 1200000ULL) {
         fprintf(stderr, "n3_analog_disp: Back held >=1.2s -> exiting Analog to O4\n");
         g_stop = 1;
@@ -1010,8 +1066,16 @@ static void input_poll(input_ctl_t *ic)
     }
     for (int i = 0; i < 4; i++) {
         if (ic->fds[i] < 0) continue;
-        while (read(ic->fds[i], &ev, sizeof ev) == (ssize_t)sizeof ev) {
+        ssize_t got;
+        while ((got = read(ic->fds[i], &ev, sizeof ev)) == (ssize_t)sizeof ev) {
             if (ev.type != EV_KEY) continue;
+            if (ev.value == 1) fprintf(stderr,"Analog input event%d key=%u menu=%d row=%d\n",
+                                       i,ev.code,ic->menu_open,ic->menu_cursor);
+            if (playing && ev.value == 1) {
+                end_replay();
+                if (ev.code == KEY_BACK) ic->back_down_us = now;
+                continue;
+            }
             if (ev.code == KEY_BACK || ev.code == KEY_ESC) {
                 if (ev.value == 1) {
                     ic->back_down_us = now;
@@ -1041,7 +1105,9 @@ static void input_poll(input_ctl_t *ic)
                 } else if (ev.code == KEY_LEFT || ev.code == KEY_RIGHT) {
                     apply_menu_change(ic, (ev.code == KEY_RIGHT) ? 1 : -1);
                 } else if (ev.code == KEY_ENTER || ev.code == KEY_OK) {
-                    if (ic->menu_cursor < SCAN_ROW) {
+                    if (ic->menu_cursor == PLAY_ROW) {
+                        apply_menu_change(ic, 0);
+                    } else if (ic->menu_cursor < SCAN_ROW) {
                         apply_menu_change(ic, 1);
                     } else if (ic->menu_cursor == SCAN_ROW) {
                         send_analog_cmd(ic->cmd_path, "search common\n");
@@ -1060,6 +1126,8 @@ static void input_poll(input_ctl_t *ic)
             /* Direct quick-controls when menu is closed */
             if (ev.code == KEY_ENTER || ev.code == KEY_OK) {
                 ic->menu_open = 1;
+                clip_count = 0;
+                strcpy(replay_label, "DVR CLIPS   [OK TO BROWSE]");
             } else if (ev.code == KEY_RIGHT) {
                 ic->ch_idx = (ic->ch_idx + 1) % 8;
                 send_tune(ic);
@@ -1074,11 +1142,20 @@ static void input_poll(input_ctl_t *ic)
                 send_tune(ic);
             }
         }
+        /* A removed device (dji_glasses stopped or restarted) reads ENODEV. */
+        if (got < 0 && errno == ENODEV) {
+            close(ic->fds[i]);
+            ic->fds[i] = -1;
+        }
     }
 }
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--avc-test"))
+        _exit(avc_run(1, 1, 0, 1));
+    if (argc == 5 && !strcmp(argv[1], "--avc"))
+        _exit(avc_run(0, atoi(argv[2]), atoi(argv[3]), atoi(argv[4])));
     const char *shm_path = DEFAULT_SHM_PATH;
     const char *cmd_path = DEFAULT_CMD_PATH;
     int synth_test = 0;
@@ -1218,7 +1295,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "n3_analog_disp: plane=%d 1920x1080 NV12 ready (mode=%s)\n",
             plane, synth_test ? "synth-test" : shm_path);
 
-    input_ctl_t ic;
+    input_ctl_t ic = {0};
     input_init(&ic, cmd_path, init_band, init_ch, !no_osd);
     if (!synth_test) {
         load_and_apply_analog_conf(&ic, cli_band_set, cli_ch_set);
@@ -1322,7 +1399,37 @@ int main(int argc, char **argv)
     yuv_stage_t staged;
     memset(&staged, 0, sizeof staged);
     while (!g_stop) {
+        avi_active = !!(shm->hud_meta & (1u << 10));
+        int was_playing = playing;
         input_poll(&ic);
+        if (g_stop) break;
+        if (was_playing && !playing) {
+            t_report = now_us();
+            last_report_frames = frames;
+            blit_us = scale_us = prestage_us = 0;
+            staged.gen = 0;
+        }
+        dvr_poll(&ic);
+        if (playing) {
+            if (duration_sec > 0 && now_us() - t_start >= (uint64_t)duration_sec * 1000000ULL) break;
+            if (now_us() < next_frame) { usleep(5000); continue; }
+            unsigned delay = 0;
+            if (!replay_frame(&player,work_canvas,&delay)) {
+                end_replay();
+                staged.gen = 0;
+                t_report = now_us();
+                last_report_frames = frames;
+                blit_us = scale_us = prestage_us = 0;
+                continue;
+            }
+            next_frame += delay;
+            if (pending_slot < 0) pending_slot = next_surface(surf_seq++);
+            render_nv12(work_canvas,CANVAS_H,CANVAS_W,NULL,"DVR PLAYBACK | ANY KEY: LIVE",ion_va[pending_slot]);
+            if (disp_push(disp_inst,plane,desc[pending_slot])) break;
+            pending_slot = -1;
+            staged.gen = 0;
+            continue;
+        }
         if (pending_slot < 0) pending_slot = next_surface(surf_seq++);
         uint32_t cur_commit = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
         if (cur_commit == last_commit) {
@@ -1363,6 +1470,11 @@ int main(int argc, char **argv)
 
         int dvr_rec = (shm->hud_meta & (1u << 10)) ? 1 : 0;
         unsigned dvr_sec = (shm->hud_meta >> 11) & 0x1fffu;
+        if (worker) {
+            dvr_rec = 1;
+            dvr_sec = (unsigned)((now_us()-started)/1000000);
+            snprintf(osd, sizeof osd, "REC MP4 %02u:%02u | %uMHZ | OK:MENU", dvr_sec/60,dvr_sec%60,shm->freq_mhz);
+        }
         int slot = pending_slot;
         pending_slot = -1;
         uint64_t start_blit = now_us();
@@ -1382,7 +1494,7 @@ int main(int argc, char **argv)
                                 dvr_rec, dvr_sec);
                 overlay.rect[overlay.count++] = (overlay_rect){MENU_TOP, MENU_TOP + MENU_HEIGHT, 150, 490};
             }
-            if (ic.show_osd) {
+            if (ic.show_osd || worker) {
                 memset(work_canvas + (CANVAS_H-23) * CANVAS_W, 0, 15 * CANVAS_W * sizeof *work_canvas);
                 draw_osd_banner(work_canvas, osd);
                 unsigned right = 26 + 6 * strlen(osd);
@@ -1405,7 +1517,7 @@ int main(int argc, char **argv)
         } else {
             resample_shm3_to_640x360(shm->pixels[sidx], sw, sh, sstride, shm->ovl,
                                      ic.aspect_16_9, (sfmt & SHM3_FMT_UI), work_canvas);
-            if (ic.show_osd) {
+            if (ic.show_osd || worker) {
                 draw_osd_banner(work_canvas, osd);
             }
             if (ic.menu_open) {
@@ -1442,6 +1554,10 @@ int main(int argc, char **argv)
         }
     }
 
+    if (worker) {
+        unlink(AVC_REQUEST);
+        for (int i=0; i<150 && waitpid(worker,NULL,WNOHANG)==0; ++i) usleep(20000);
+    }
     fprintf(stderr, "n3_analog_disp: exiting cleanly after %u frames\n", frames);
     free(work_canvas);
     _exit(0);

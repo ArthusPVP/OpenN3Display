@@ -10,8 +10,11 @@ Contributions are welcome! Because this project interacts with consumer hardware
 5. **Measure before optimizing**: latency claims must be backed by glass-to-glass camera measurements (120/240 fps phone footage of a millisecond clock).
 
 ## Licensing & Clean-Room Policy
-- OpenN3Display is **MIT licensed**.
-- Do **not** copy AGPL-3.0 or GPL-3.0 code from external projects (`E420Z` reference mod, `tinkerglass`, `OpenG3`, `toolya`). Citing public MIT documentation or independent reverse-engineering findings is encouraged with attribution in `docs/REFERENCES.md`.
+- OpenN3Display's original codebase is **MIT licensed**, while prebuilt/source Analog SDR components (`device/analog-sdr/s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, `sdr/*`) are tracked under `GPL-3.0-or-later` — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Do **not** copy AGPL-3.0 code from external projects (`E420Z` reference mod, `tinkerglass`, `OpenG3`, `toolya`). Citing public documentation or independent hardware findings is encouraged with attribution in [docs/REFERENCES.md](docs/REFERENCES.md).
+
+## Knowledge Transfer & Architecture Docs
+- **New developers / AI agents:** Start with [docs/AGENT_KT.md](docs/AGENT_KT.md) (§0–§6) and [docs/ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md) for authorized receive-only project scope, N3 (`e3t_zv300`, `01.00.0900`) memory/IPC reference tables, forensic methodology, negative-result traps, and non-blocking PowerShell/ADB workflows.
 
 ## Development Setup
 ```powershell

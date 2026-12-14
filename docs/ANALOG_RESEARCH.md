@@ -163,6 +163,24 @@ All critical milestones for native 5.8 GHz Analog FPV on DJI Goggles N3 (`e3t_zv
 
 ---
 
+## 8. Discovery Methodology & Forensic Workflow (N3 `01.00.0900`)
+
+Every working address, patch, and pipeline optimization in §§5 and 9–19 followed a reproducible, strictly read-only-first workflow documented in full in [AGENT_KT.md](AGENT_KT.md):
+
+1. **Volatile Sparrow2 Dumping via BootROM → LK Fastboot UART (`n3_lk_probe.py`, `s2_usb3_ctl`, `s2_rf_switch.sh`):**
+   - `die_probe` loads `bootarea.img` into BootROM (`2ca3:0040`), bringing Sparrow2 into LK fastboot (`18d1:d00d`) with a `/dev/ttyS1` (`921600 8N1`) console (`]`).
+   - Before starting `dsp.img` / AP, LK exposes `dw <addr> [words]`, `mw <addr> <val>`, and `readmem <addr> <len>` to dump decrypted SRAM (`CP_ITCM` `0x70000000`, `L1C_BLLK` `0x7103c000`) cleanly to host files without modifying flash. Once hooked AP (`2ca3:1020`) boots, runtime reads (`s2_usb3_ctl read`) capture live `L1C2` (`0x73018000..0x73078000`) and SHARERAM (`0x731d8000..0x733bffff`).
+2. **Offline Thumb-2 Signature Matching & Disassembly:**
+   - Dumped binaries were disassembled with `llvm-objdump --triple=thumbv7em-none-eabi` and cross-checked with exact Thumb-2 word signatures and `b.w` branch encoding (`n3_lk_probe.py`) — mapping N3's 2-word `L1C2` Mute-Lock (`0x73029d94`/`0x73029db0`), `CP` idle loop (`0x70003bc6`), and all 4 `L1C2 → L1C` Eagle DSP IPC callers (`0x73052804..0x73052e50`).
+3. **Live Forensics (`readmem` + `stalllog` + `bbdump` + `[perf]` / `shm3:`):**
+   - **Horizontal stripe elimination (§11.4):** Single-antenna (`ANT3`, `word1 == 0`) page-scanning across `0x731d8000..0x733bffff` proved stock RXDFE actively writes `0x73202000..0x7323bfff`, isolating `0x73240000..0x7330bfff` as the clean zero-collision ring.
+   - **Zero-seize IPC hook (§11.3):** Capturing live IPC structs (`readmem 712866fc 60`) showed Eagle DSP `0xc44b` messages setting `[r0+0x17]=2` and RXDFE pointers `[r0+0x1c..+0x28]=0x7320f000..`. Because Eagle DSP asserts on skipped `0xc44b` SFNs, a 48-byte tail-call stub (`0x73068000`) guarded by uncached DTCM word `0x7124fff0` rewrites only `[r0+0x17]=0` and `[r0+0x1c..+0x28]=0x73200000`.
+   - **Long-run V-sync collapse (§11.5):** `bbdump` raw I/Q captures proved `FM_FLAG_DC_FIT` corrupted `-5.5 MHz` broad V-sync pulses on Sparrow2's 10 MHz skirt; switching default `g_dcfit = 0` restored `23/24` clean V-sync pulses.
+4. **Empirical A/B Negative-Result Discipline:**
+   - Every candidate patch was tested isolated on live `A1 5865 MHz` and reverted immediately when harmful: `0x73052e1e` NOP (oscillating RX), `0x71042104` unconditional branch (`0%` H-sync), `N3_FAST_GAIN_BENCH` (`holes=8 → 93`), and `-DCP_NO_IF_LPF` under `bw=5` (`0%` H-sync).
+
+---
+
 ## 9. v0.3.0 Field Report & AnalG3N v10 CVBS Upgrade
 
 Following the first live analog Betaflight quadcopter field test on DJI Goggles N3 (`R8 5917 MHz`, `RSSI -21 dB`, `~36 FPS`, Betaflight OSD visible but monochrome with diagonal chroma-carrier dot crawl), OpenN3Display `v0.3.0` upgraded the analog SDR stack to **AnalG3N v10 (`a6c8616`, GPL-3.0-or-later)**:
@@ -575,4 +593,94 @@ With Phase 4 deployed to `/data/dji/analog/*` and `/vendor/odji_*` on DJI Goggle
      - **`HYBRID` (`4:3`) while recording (`N3_0002.avi`, `380` frames, `7,208,906 B`):** OLED **`59.4–60.0 FPS`**, `hsync = 100%` (`hsync_on_time = 100%`), `dec_us = 6.46–6.62 ms`, `ren_us = 0.40–0.44 ms`, `scale_us = 2.89–2.99 ms` (`work_us = 8.78–8.82 ms`), `0` late, `0%` conc, `0` slips, followed by clean graceful flush on `n3_analog_launcher.sh stop`.
    - **End-to-End CLI + Strict RIFF/AVI Verification (`openn3display.cli analog-dvr`):** `analog-start --band A --ch 1` → `analog-dvr start` → `stop` → `list` → `pull` pulled a `10,267,902`-byte `.avi` (`LIST hdrl` @ `12` (`192`), `JUNK` @ `212` (`8`), `LIST movi` @ `228` (`10,262,874`), `idx1` @ `10,263,110` (`4,784`), `299` verified `FFD8..FFD9` `640×360` MJPEG frames at `44.00 FPS`); test clips removed leaving `/data` at `466M` free (`5%` used).
 
+
+
+## 20. N3 01.00.09.00 inspection and design (2026-12-13)
+
+Read-only inspection of 987654321ABCDEF reported e3t_zv300, one
+`@/duss/mb/0x1c00`, a read-only vendor mount and a preinstalled menu.
+The shell reported `u:r:su:s0`. getenforce and the menu process's fd
+directory returned permission denied. /proc/bus/input/devices lists
+gpio_keys on event0 and omc_keys on event3. Only emulated was mounted
+under /mnt/media_rw at inspection. /data had 456 MiB available. Local
+cali and cali_raw1 backup SHA-256 prefixes matched e274ce10a49f and
+0a0f834062fd. No modem or system changes are needed for this work.
+
+NDK llvm-readelf, llvm-nm and llvm-objdump on the pulled /system/bin
+and /system/lib64 files showed the following.
+
+* libew_gls.so has AArch64 JUMP_SLOT entries at 0x63284a8 and
+  0x63284b8. EwBspKeyEventProcess (0x6168b70) takes four arguments,
+  EwBspTouchEventProcess (0x6168c90) takes **five** including x4.
+  libewplatform_unity.so exports EwBspGetKeyCommand and EwBspGetTouchEvent.
+  Zero means a dequeued event. Drain during suppression and forward
+  untouched outside the session. No text patch or evdev grab is needed.
+* /system/etc/gui/zv90x_gui_disp.json selects LCDC, DSI, ARGB8_I32,
+  GRAP0, blend order 2, global alpha disabled, value 255. The N3
+  fb_disp_get_plane_name probe returned VIDEO0=4, GRAP0=5, GRAP1=6.
+  libdisp_eng.so calls duss_hal_display_plane_blending_set through
+  its PLT at 0x55bc with a 24-byte blend record. Preserve the actual
+  stock record, override global alpha only for GRAP0 and restore on
+  release. ds_set_lcd_power and ds_set_lcd_brightness call the HAL with
+  port 0x1b and value at +8. Physical dimming still needs a screen test.
+* libapp_util.so RecordManager::bgRecTask at 0x19c2f0 loads words
+  0x10,1 from 0x1241d0 and calls media_recorder_get_param at 0x19c558
+  via PLT (libMediaRecorderClient.so export 0xb170). At 0x19c6f8
+  ordinary nonzero results skip path consumption and the loop sleeps
+  one second. Only this query should be suppressed. No usb0bulk string
+  was found in dji_glasses or libapp_util.so. That cannot rule out
+  indirect IPC. Require GFSK stopped before guarded RF setup. The
+  existing RF script stops the SDR agent and restarts it after enumeration.
+* B2 has RecordManager::startRecord/stopRecord at 0x19d860/0x19daa0
+  and mInstance. No exact Record_Control or DJI_Recording export was
+  identified. recorder_cfg.json references the LCDC MDC channel and
+  container_muxer.mp4. Stock logs showed Graph11 LCDC writeback and
+  Graph1 OMXVC8000Enc 1920x1080 activity. Keeping that graph would
+  conflict with the current media-server pause and gives no verified
+  clean Analog source. libOmxRecorder.so and libOmxFFmuxer.so were
+  inspected alongside dji_media_server. The latter mux component
+  advertises OMX.dji.container_muxer.ffmuxer.
+* B1 worked in a standalone su probe with the media server paused.
+  duss_hal_initialize before OMX_Init was required for ION allocation.
+  libOmxVC8000Enc.so accepted OMX.dji.video_encoder.avc.vc8000e,
+  version 1.0, port size 112. Input 0 was NV12 (0x15), 1920x1080,
+  stride 2048, 3317760 bytes. Output 1 was AVC (7). At 60 << 16,
+  four synthetic inputs produced 404, 67, 67 and 66 bytes. The first
+  output started 00 00 00 01 65, flags 0x70, timestamp 16667. SPS/PPS
+  were in **extra data** type 0x7f000001 (39 payload bytes), outside
+  nFilledLen. The server returned to running and socket count to one.
+  /dev/hx280 and /dev/vc8000ej_pm exist. No /dev/vc8000e was found.
+
+Choose B1 with bounded buffers and an independent encoder process to
+isolate blocking driver calls, storage latency and encoder failure from
+VIDEO0 recycling. Use a small AVC MP4 writer and measured timestamps.
+Retain AVI for fallback and provide in-Analog AVI replay independently
+of Album indexing. No physical Album support is inferred from MP4 syntax.
+
+### 20.1 Uncommitted Guarded-Mode Live Test Findings (2026-12-13)
+- Initial uncommitted live testing of guarded mode (`n3_guard.h` + `analog.py` `_change_menu()`) revealed three bugs that must be resolved before guarded mode is enabled by default:
+  1. `_change_menu()` launched `n3_menu_supervisor.sh`, its `helper`, and `LD_PRELOAD=/vendor/mod_n3_menu.so /system/bin/dji_glasses -g -f` concurrently, leaving two `dji_glasses` processes (`n3_menu.log`: `N3 guard readyN3 guard ready`) fighting over plane 5 and `/data/local/tmp/odji/analog-ack`.
+  2. When `s2_sdr_daemon` hit `site=5` (`0xe0000005`, `ANT2 scores=4052,2476`) while `dji_glasses` remained alive, `s2_sdr_daemon` triggered a mid-session `s2_rf_switch.sh` Sparrow2 USB reset — dropping `2ca3:1020` while DJI's system stack was active, spawning `cp/l1c/dsp_crash_store` collectors and triggering a `ddr_trace_0` (`SW AP Panic`) kernel reboot alongside `UI guard lost; returning to O4`.
+  3. On abnormal exit, `sys_perf_log.saved` stayed behind in `/data/local/tmp/odji/` (`stop_daemons()` no longer called `gfsk_restore; bg_services_restore`). See [AGENT_KT.md](AGENT_KT.md) §4 for the required guard/reset isolation rules.
+
+### 20.2 Guarded-mode site=5 root cause and fix (2026-12-13)
+- **`site=5` at stream start is not caused by `dji_glasses`.** Legacy sessions (UI stopped) hit it too; there the daemon's in-session Sparrow2 reset-and-retry hides it ("Analog RF auto-recovered!"). In guarded mode that reset is now refused while `0x1c00` is bound (AGENT_KT rule 6), so the session ended instead.
+- **A live `dji_glasses` does not disturb an established stream.** Starting it 60 s into a legacy session (with `dji_sdrs_agent` running) left the stream at 60 fps, `hsync=100%`, with no `site=5` for the next 25 s.
+- **`0x09a4` is stock traffic.** DJI's own Sparrow2 UART capture (`/blackbox/flight*/sdrs/SDRUART-*.log`, written by `dji_sdrs_agent`; much more useful than `lk-uart.log`, which only covers RF setup) shows the guarded failure as sender `0x1C` (dji_glasses) issuing cmdset `0x09` cmd `0xa4`, routed to the CP (`local_cmd_get_cb_from_list find fail, cmdid: 0x45`), then `L1C assert errcode0=0x232 errcode1=0x2123` about 3 s later. The stock image logs the same `0x09a4` every session without harm, and a failed legacy attempt showed `site=5` with neither line. Treat the assert as a consequence of the failing stream, not the cause (§20.3 identifies it as the L1C message-backlog check and finds the real trigger).
+- **Fix:** a guarded session now starts exactly like a legacy one: UI stopped → RF setup → daemon + renderer. `attach_guard_async` (holding the recovery lock) waits until `analog.status` `frames=` has advanced for 4 consecutive seconds, then restarts `dji_glasses` with the menu once and enters the guard. `n3_analog_disp` becomes guarded only once `analog-on` and `analog-ack` match (no `N3_GUARDED` environment variable). If the stream never becomes healthy within 45 s, the session simply stays legacy.
+- **Verified 2026-12-13 20:18–20:21, A1:** 3 startup `site=5` lines while the UI was down, recovered; UI and guard attached about 12 s after start; then 1.5+ min at 59.9 fps, `hsync=100%`, lease/ack 0–1 s old, no further `site=5`. Stop restored stock RF, all services and the UI.
+- **Menu sessions need the renderer tracked by pid.** They run `/vendor/odji_n3_analog_disp`, whose 15-character process name never matches `pgrep -x n3_analog_disp`, so the attach concluded the session had ended. The launcher now records `disp.pid` and checks it with `kill -0`. The health wait also has no time limit now, and it holds no lock, so a stop is never delayed (one menu session needed five Sparrow2 resets, about 3 min).
+- **The 5D joystick is a uinput device owned by `dji_glasses`.** `event1` (`ext_touch`), `event2` (`ext_key`) and `event3` (`omc_keys`, the 5D joystick) are recreated on every UI start; only `event0` (`gpio_keys`: OK/Back) is physical. The renderer now retries missing input nodes every second, drops nodes that read `ENODEV`, and reopens `event1..3` when the guard attaches. **Verified 2026-12-13 21:4x from Settings > Analog:** 39 joystick presses received on `event3` (up/down/left/right), no `site=5`, and a clean exit to O4.
+- **Still open (resolved in §20.3):** a `site=5` later in a guarded session ends it (the reset stays refused). Some sessions also loop on `site=5` → reset → `site=5` with the UI down (seen once, 20:12); that radio instability predates guarded mode.
+- **Never `cp` the `/blackbox` sdrs logs into `/data`:** each `S2Whole-*.log` is about 100 MB and `/data` is 488 MB. Stream single files with `adb exec-out cat`.
+
+### 20.3 Startup `site=5` root cause: slot-hold re-applied mid slot switch (2026-12-14)
+- **Symptom.** About half of all starts (worse after many Sparrow2 resets since a power cycle) hit `site=5` (`rxdfe_arm_dma_wait`, `0xe0000005`) right after the first `[div] 4ms blitz` (stale `scores=4052`), then 1–4 Sparrow2 resets (up to ~3 min). In guarded mode the same failure later in a session ended it.
+- **What fails.** The L1C assert `errcode0=0x232 errcode1=0x2123` (L1C `0x37884`) is a producer/consumer backlog check on the L1C `0xc001` message queue: counters at L1C `0x200070a0` (AP `0x712070a0`; `+2` produced, `+4` consumed, u16) and `assert` when `produced - consumed > 100`. The producer (`0xbc8e`, `msg_alloc(1, 22, 0xc001)` → queue 10) runs at ~2 msgs/ms from boot. In a bad boot the consumer task (`0x446ac` loop) stops for good: the backlog jumps to 197, the message pool at `0x71248000` fills (108 records `0xffff001f,0x0000c001`), and RXDFE DMA never arms again. The blitz probe only exposes it.
+- **When.** Logging produced−consumed after every daemon command showed the lag at 0 through `CMD_SET_BW`/`CMD_TUNE_5G`, still 0 right after the daemon re-wrote the slot-hold word `0x73029db0` (`0x7320e040`), and 40 → 197 within 20 ms of it, in every bad boot. Releasing and re-holding again does not revive the consumer.
+- **Why.** With the hold released L1C2 switches slots on its own 480 ms schedule (`0x73029dae`: `ldrb r1,[r4,#13]` vs a time-derived slot index, `beq` = no switch). `n3_tune_and_clock` released the hold, tuned, toggled bw 5→4 and finally re-tuned to the **same** channel, which returns at once (`ms=0`, no switch); the re-hold then landed at a random point of the schedule, sometimes in the middle of a switch. The AP hook's `tune_5g_sync` re-holds safely only because it does so 35 ms after `CUR_NF` reaches a *new* channel, and it skips its own re-hold when it finds the hold already released.
+- **Fix (`s2_sdr_daemon_n3.c` `n3_tune_and_clock`).** Release the hold, write `g_rf_bw`, hop to a neighbour channel (`nf±1`) and back, and re-apply the hold only straight after a tune that reported a real switch (`status=0`, `cur==nf`, lock `ms>0`; up to 3 hops). The fine-tune and `set-nf` paths use the same helper. The bw 5→4 toggle is gone: while released, L1C can latch the transient bw. Leaving all hold handling to the hook (no outer release) also stopped the stalls (6/6, 8/8 boots), but then live retunes after a bw change never lock (`st=0003`, `ms=800`), so the daemon keeps the release.
+- **Verified 2026-12-14, A1, VTX at 5865 MHz:** before the fix 9 of 16 starts needed 1–4 resets (runs 115–118, 124–135); without the stray re-hold 0 resets in 22 instrumented starts across three variants of the fix (`produced == consumed` after every tune), then 8 of 8 clean starts on the final build: no `site=5`, video at `hsync=100%` 30–42 s after `analog-start` (BootROM/LK staging included), and live retunes to R1/A2 and back still move the LO (-88 dB off-channel).
+- **Still open: live 20 MHz (`set-bw 5`) switches.** A bw change still stalls the consumer about 1 switch in 3–5, with either sequence; the old one stayed stuck (backlog 197, no `site=5`, no video), the new one ends in `site=5` and a daemon reset. A 120 ms settle before the re-hold did not help. Startup at the default 10 MHz is unaffected (`set-bw 4` from the renderer is a no-op).
+- **Tools that made this tractable:** `readmem 712070a0 8` on `analog.cmd` reads the queue counters live; DJI's own `/blackbox/flight*/sdrs/SDRUART-*.log` shows the L1C assert; the L1C TCM can only be read from LK (`dw 0x71000000 0x80000` over the 921600-baud UART, ~35 s), never from the AP hook (bus fault).
 

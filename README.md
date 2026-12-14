@@ -45,20 +45,17 @@ flowchart LR
 - **Sleek Minimalistic Windows GUI (`OpenN3Display.exe`)** — 4 focused tabs (`Stream · Analog · Device · Logs`), obsidian dark theme, 83 FPS zero-jitter native Win32 resize:
   - **Interactive First-Time Setup Checklist & Animated Activity Loader:** Auto-scans USB/MI_04 driver, ADB, RNDIS/Plug-and-Play, and Persistent Root on launch with inline 1-click action buttons, auto-collapses once ready, and displays a live animated top progress bar + spinner whenever background commands are running.
   - **Stream:** One-click Start / Stop (`Ctrl+Alt+S` global hotkey works from inside fullscreen sims), `RNDIS USB (25–30 ms)` or `USB Plug-and-Play (No IP Setup)`, bitrate, monitor index, auto-detected GPU encoder (`dxgi-nvenc`, `d3d11-nvenc`, `qsv-zc`, `amf-d3d11`), native on-goggles **Battery % & SoC Temp `gfx0` OSD** (invisible on PC monitor), and live FPS / Mbps / TCP send cards.
-  - **Analog FPV on N3 firmware `01.00.0900`**
-    - Launch runs independently of the ADB connection. The app checks the session log for up to 60 seconds. Antenna selection starts in AUTO every time. Manual selection lasts until exit.
-    - To update an older tethered installation, stop Analog and run `.\OpenN3Display.exe analog-install` from the portable folder. Starting an existing installation reuses its on-device files. The optional standalone menu has separate vendor binaries.
-    - The NV12 VIDEO0 renderer averaged 59.84 FPS in a five-minute A1 test. See [test conditions and limitations](docs/ANALOG_RESEARCH.md#12-analog-userspace-update). The shipped radio still uses userspace AGC.
-    - After one minute of uptime, Analog temporarily pauses an enabled, running GFSK agent and restores it on exit. Set `N3_KEEP_GFSK=1` in the device launcher's environment to keep it running.
-    - Guided **Analog Setup Checklist** + 4 live KPI cards (**ANALOG STATUS**, **CHANNEL**, **SPARROW2 RF**, **NATIVE MENU**: `Persistent ✓` / `Session Only` / `Not Installed`) with smart Install/Remove button states.
-    - Volatile RAM-only Sparrow2 bring-up with **N3 `01.00.0900` 624 MHz CP `15.36 MSPS` DSP offload** (`s2_cp_hook_n3.bin`, L1D-cached SHARERAM), **2-word L1C2 Mute-Lock** (`0x73029d94`/`0x73029db0`), **48-byte zero-seize + SHARERAM ring-isolation stub** (`0x73052e1e → 0x73068000`, DTCM gate `0x7124fff0`, zeroes `0xc44b [r0+0x17]` → `0%` concealed, `640/640` lines, instant retune), **zero-collision `0x73240000..0x7330bfff` DMA ring** (`0` horizontal stripes), **24 KiB USB TX pool**, **44 dB hardware RFIC AGC**, and 3-line adaptive comb-filter color decoder (`sdr/cvbs/`, FP16 NEON, `640×480` weave default).
-    - Direct 1080p `/dev/dji_display` SHM v3 renderer (`n3_analog_disp`) with **AArch64 NEON conversion and scaling to NV12**, `SCHED_FIFO` core pinning, persistent `/data/dji/analog/analog.conf`, bottom-left OSD (zero Betaflight top-OSD overlap), and an 11-row **2-Button On-Screen Analog Settings Menu** (`Tap OK` = open / cycle `Band`, `Channel`, `Standard: AUTO/NTSC/PAL`, `Video Mode: Quality Color / Fast B/W`, `Antenna: AUTO/ANT2/ANT3/DUAL`, `NTSC V-Sign: -1/+1`, `Aspect: 4:3/16:9`, `Auto-Scan`, `OSD`, `Exit`; `Tap Back` = next row; `Hold Back 1.2s` = exit to Digital O4), live Raceband R1–R8 spectrum scanner, and 1080p60 synthetic color-bars test.
-    - Optional 1-click **Native DJI `Settings → Analog` Menu** (`mod_n3_menu.so` + 4 flat `/vendor/odji_*` helper binaries totaling ~420 KB for 100% untethered cold-boot standalone launch with Persistent Root), with `Analog Mode` (`Off` / `Launch Analog` / `Test Color Bars (6s)`), `Band` (`R/F/E/B/A`), `Channel` (`Ch 1–8` with live MHz), and 1-click removal.
+  - **Analog FPV on N3 firmware `01.00.0900` (`59.9–60.0 FPS` Full Color & SW MJPEG-in-AVI DVR)**
+    - Launch runs independently of the ADB connection (`compatibility.json` checked up front; fails closed on unsupported hardware/firmware). The app checks the session log for up to 60 seconds; antenna selection starts in `AUTO` every session and pauses `dji_gfsk_agent`, `sys_perf_log`, and `dji.media_server` cleanly (restoring all three on exit; `N3_KEEP_GFSK=1`, `N3_KEEP_PERF=1`, `N3_KEEP_MEDIA=1` opt-outs).
+    - Guided **Analog Setup Checklist** + 4 live KPI cards (**ANALOG STATUS**, **CHANNEL**, **SPARROW2 RF**, **NATIVE MENU**: `Persistent ✓` / `Session Only` / `Not Installed`), unified **`Uninstall Everything`** (`openn3display analog-uninstall-all`), and one-click `Record DVR` / `Stop DVR` / `Pull Last AVI`.
+    - Volatile RAM-only Sparrow2 bring-up with **N3 `01.00.0900` 624 MHz CP `15.36 MSPS` DSP offload** (`s2_cp_hook_n3.bin`, L1D-cached SHARERAM), **2-word L1C2 Mute-Lock** (`0x73029d94`/`0x73029db0`), **48-byte zero-seize + SHARERAM ring-isolation stub** (`0x73052e1e → 0x73068000`, DTCM gate `0x7124fff0`), **zero-collision `0x73240000..0x7330bfff` DMA ring** (`0` stripes), **24 KiB USB TX pool**, **44 dB hardware RFIC AGC**, runtime **`set-bw 4|5`** (`10 / 20 MHz`), **OpenGoggles 32-bin `p2/p98` `auto-level`**, **`set-vmode fast`** (`7.68 MSPS` monochrome, `dec_us = 3.29–3.31 ms`), and 3-line adaptive comb-filter color decoder (`sdr/cvbs/`, FP16 NEON, `640×480` weave default).
+    - Direct 1080p `/dev/dji_display` SHM v3 renderer (`n3_analog_disp`) supporting **`QUALITY` (`vst3q_u8`, `2.06–2.12 ms` blit)** and **`HYBRID` (`n3_scale_yuv.h` 4-tap Catmull-Rom NEON YUV + strip pre-staging, `0.86–0.87 ms` blit idle / `2.89–2.99 ms` during DVR)**, persistent `/data/dji/analog/analog.conf`, zero-stall **ARM64 `DVR_NEON` MJPEG-in-AVI DVR** (`640×360` with `SYS_statfs` reserve guard + `REC MM:SS` pill), and a **16-row Quick Menu** (`Band`, `Channel`, `Record DVR`, `Standard`, `Video Mode`, `Decoder`, `RF BW`, `Auto Level`, `Antenna`, `NTSC V-Sign`, `Aspect`, `Saturation`, `Auto-Scan`, `OSD`, `Exit`), Raceband R1–R8 spectrum scanner, and 1080p60 synthetic color-bars test.
+    - Optional transactional **Native DJI `Settings → Analog` Menu** (`mod_n3_menu.so` + `/vendor/odji_*` helpers verified with SHA-256 + ELF64 validation + verified vendor backups) for untethered cold-boot standalone launch with Persistent Root, and 1-click removal.
   - **Auto-Saved Rotating Logs & 1-Click Support Bundle (NEW in v0.3.0):** All session logs auto-save to `~/.openn3display/openn3display.log` (2 MiB rotating), and the **Logs** tab provides **`Export Support Bundle (.zip)`** to collect PC + goggles logs into a single ZIP for troubleshooting.
   - **1-Click Untethered Persistent Root (Zero `/vendor` Writes):** Installs self-rearming `/cache/upgrade_test/persist.sh` (`u:r:start_dji_system:s0`) so N3 (`01.00.0900`) boots with root ADB + `/data/dji/on_boot.sh` automatically — no Zadig needed on any other PC once installed, and 1-click uninstall back to 100% stock.
   - **1-Click `USB Driver (MI_04)` & `Auto-Setup RNDIS`:** Verifies `MI_04` WinUSB status (launches bundled official Zadig 2.9 only if needed) and auto-detects the DJI RNDIS adapter name.
   - **Safe Auto-Restore:** Stopping the stream, cancelling startup, closing the window, or hitting any error automatically restores the stock goggle UI (`setprop dji.glasses_service 1`) and verifies `init.svc.dji_glasses == running` + `@/duss/mb/0x1c00`.
-- **Headless CLI** (`openn3display stream | status | probe-gpu | enable-adb | install-persist | uninstall-persist | persist-status | restore | backup-vendor | verify-backups | analog-install | analog-start | analog-stop | analog-tune | analog-scan | analog-synth | analog-install-menu | analog-remove-menu`).
+- **Headless CLI** (`openn3display stream | status | probe-gpu | enable-adb | install-persist | uninstall-persist | persist-status | restore | backup-vendor | verify-backups | analog-install | analog-uninstall | analog-install-menu | analog-remove-menu | analog-uninstall-all | analog-start | analog-stop | analog-tune | analog-scan | analog-synth | analog-dvr`).
 - **Complete On-Device & Host Source:** Clean-room MIT C++ `host/dxgi-nvenc-sender/`, MIT C `device/video0-rx/`, MIT C `device/analog-sdr/` (`n3_analog_disp.c`, `mod_n3_menu.c`, `n3_menu_supervisor.sh`, `n3_analog_launcher.sh`), and legacy OMX `device/pc-display/`.
 - **GPL SDR components** include the N3 daemon, CVBS decoder and radio hooks. Run `.\device\analog-sdr\build_userspace.ps1` with NDK 26.1.10909125 to rebuild and strip the daemon and renderer, sync LF launchers and refresh checksums. The script leaves the AP and CP hooks unchanged.
 
@@ -92,21 +89,18 @@ python -m openn3display
 # Output: dist\OpenN3Display.exe
 ```
 
-### Upgrading from a Previous Version (e.g., `v0.1.x` / `v0.2.x` → `v0.3.0`)
+### Upgrading from a Previous Version
 1. **Replace the PC App:** Download and unzip the new `OpenN3Display-Portable-Windows-x64.zip` (your saved settings in `%USERPROFILE%\.openn3display\settings.json` are preserved automatically).
 2. **Connect your Goggles N3** over USB-C and open the new `OpenN3Display.exe`:
    - **Persistent Root:** No action needed — stays intact across upgrades.
    - **PC Streaming (`VIDEO0 Zero-Copy`):** Auto-updates automatically the next time you click **`▶ Start Streaming`**.
-   - **5.8 GHz Analog Bundle (Required for `v0.3.0` AnalG3N v10 Color CVBS upgrade):** Open the **Analog** tab → click **`Uninstall`** → then click **`Install Bundle`** to push the new `s2_sdr_daemon` (v10 comb filter) and `n3_analog_disp` (SHM v3 + 9-row menu) to `/data/dji/analog/`.
-   - **Native DJI `Settings → Analog` Menu (if installed):** On the **Analog** tab → click **`Remove Menu`** → then click **`Install Settings Menu`** so `/vendor/odji_*` helper binaries match the new `v0.3.0` binaries for cold-boot standalone launch.
+   - **5.8 GHz Analog Bundle & Native Menu:** Open the **Analog** tab → click **`Install Bundle / Menu`** (or `openn3display analog-install` / `analog-install-menu`). If upgrading from an older version or cleaning up completely, click **`Uninstall Everything`** (`openn3display analog-uninstall-all`) first, then disconnect/reboot if switching back to stock.
 3. **Reboot the goggles** once after updating the Native Menu.
 
 ### Full Uninstall (Restore 100% Stock)
-Connect goggles over USB-C and run in order:
-1. **Analog tab → `Remove Menu`** (removes `/vendor/mod_n3_menu.so` & `/vendor/odji_*` and restores stock UI).
-2. **Analog tab → `Uninstall`** (removes `/data/dji/analog/` & `/data/dji/on_boot.sh`).
-3. **Device tab → Persistent Root → `Uninstall`** (removes `/cache/upgrade_test/persist.sh`).
-4. Reboot goggles (optionally delete `%USERPROFILE%\.openn3display` on PC).
+Connect goggles over USB-C and run either:
+- **GUI:** **Analog tab → `Uninstall Everything`** (auto-stops active Analog, removes `/vendor/mod_n3_menu.so` & `/vendor/odji_*`, `/data/dji/analog/`, `/data/dji/on_boot.sh`, and `/cache/upgrade_test/persist.sh`), then disconnect and reboot; **or**
+- **CLI:** `openn3display analog-uninstall-all` followed by a goggles reboot (optionally delete `%USERPROFILE%\.openn3display` on PC).
 
 ---
 
@@ -115,7 +109,8 @@ Connect goggles over USB-C and run in order:
 - [Setup & Installation Guide](docs/SETUP.md) — Portable self-contained ZIP quickstart, RNDIS setup, CLI, and building from source.
 - [Research & Benchmark Notes](docs/RESEARCH.md) — Complete empirical findings, A–I test results, `VIDEO0 Zero-Copy` measurements, OMX behavior, SELinux/persistence proofs, and Optimus vs dedicated GPU findings.
 - [Hardware Census & Head-Tracking Research](docs/HARDWARE_AND_HEADTRACKING.md) — Live read-only N3 hardware proofs (`/proc/display/plane`, DUSS HAL ABI, no Wi-Fi/speakers, FunctionFS bulk, and 9-DOF M7 IMU head-tracking probe).
-- [5.8 GHz Native Analog FPV Research](docs/ANALOG_RESEARCH.md) — Deep technical dossier on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`) Sparrow2 SDR hardware, `AnalG3N` v9.1 (44–55 FPS dual-antenna MRC) & `free-visor` pipelines, and porting roadmap.
+- [5.8 GHz Native Analog FPV Research](docs/ANALOG_RESEARCH.md) — Deep technical dossier on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`) Sparrow2 SDR hardware, discovery workflow, `AnalG3N`/`free-visor`/`OpenGoggles`/`OpenDJI`/`tinkerglass` integrations, live Phase 1–4 bench/soak data, and DVR roadmap.
+- [Expert Agent Knowledge Transfer (`AGENT_KT.md`)](docs/AGENT_KT.md) — Complete engineering playbook, memory/symbol lookup tables, non-blocking ADB/build/test workflows, and negative-result traps for developers and AI agents.
 - [Safety & Recovery](docs/SAFETY.md) — Zero-`/vendor`-write default, ELF64 validation, fail-closed active-mapping guard, atomic backups, and exact recovery commands.
 - [References & Citations](docs/REFERENCES.md) — Full attribution and license matrix (`OpenDJI`, `AnalG3N`, `E420Z`, `tinkerglass`, `free-visor`, `OpenGoggles`, `OpenG3`, `toolya`, Khronos OpenMAX IL).
 

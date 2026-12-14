@@ -293,7 +293,21 @@ cmd_status() {
     return 1
 }
 
+# A Sparrow2 reset while dji_glasses is bound triggers DJI's cp/l1c/dsp
+# crash collectors; on 2026-12-13 that ended in a ddr_trace_0 kernel panic.
+# Every path that pulses gpio0 or reloads the radio must refuse here.
+ui_bound() {
+    [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != 0 ]
+}
+
+refuse_if_ui_bound() {
+    ui_bound || return 1
+    log_msg "REFUSED $1: dji_glasses is bound (0x1c00); stop the DJI UI before resetting Sparrow2"
+    return 0
+}
+
 cmd_revert() {
+    if refuse_if_ui_bound revert; then return 3; fi
     acquire_lock || return 1
     log_msg "=== REVERT to stock DJI O4 digital RF ==="
     popup_set "REVERT" "20" "REVERTING TO STOCK DIGITAL RF..." "STOPPING ANALOG RECEIVER"
@@ -349,6 +363,7 @@ cmd_setup() {
         popup_clear
         return 0
     fi
+    if refuse_if_ui_bound setup; then return 3; fi
 
     # Detect target goggles hardware profile & abort BEFORE touching RF if firmware is unsupported
     prod="$(getprop ro.product.device 2>/dev/null || true)"

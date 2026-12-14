@@ -174,7 +174,7 @@ struct __attribute__((packed)) odji_rsp {
 
 /* ---- IPC file paths (100% compatible with analog-menu v0.3.0 & menu-inject) ---- */
 #define ODJI_DIR         "/data/local/tmp/odji"
-#define PATH_ANALOG_ON   ODJI_DIR "/analog-on"
+/* ODJI_DIR "/analog-on" is the UI guard lease: launcher-owned, never touched here. */
 #define PATH_ANALOG_CMD  ODJI_DIR "/analog.cmd"
 #define PATH_ANALOG_ST   ODJI_DIR "/analog.status"
 #define PATH_ANALOG_TMP  ODJI_DIR "/analog.status.tmp"
@@ -627,22 +627,6 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
     return 0;
 }
 
-/* Unlock/re-lock N3 (01.00.0900) L1C2 slot-hold word (0x73029db0: b 0x73029e34 <-> beq 0x73029e34)
- * around CMD_TUNE_5G so live channel/band changes actually re-tune Sparrow2's RFIC LO!
- * Verified-safe: only writes if 0x73029db0 matches the known N3 01.00.0900 word. */
-static void n3_set_slot_hold(int fd, int hold)
-{
-    struct odji_rsp rsp;
-    u32 cur = 0u, rb = 0u;
-    if (fd < 0) return;
-    if (s2_cmd(fd, CMD_R32, 0x73029db0u, 1u, 0, 0, &rsp, &cur, 4u, 500) != 0) return;
-    if (cur != 0x7320e040u && cur != 0x7320d040u) return;
-    u32 want = hold ? 0x7320e040u : 0x7320d040u;
-    if (cur != want) {
-        s2_cmd(fd, CMD_W32, 0x73029db0u, want, 0, 0, &rsp, &rb, 4u, 1000);
-    }
-}
-
 /* Force a clean L1C RXDFE DMA clock transition (4u = 10 MHz default, 5u = 20 MHz).
  * Toggling through the opposite BW guarantees L1C executes a real slot transition
  * so dual-antenna DMA never stays stuck in 16 B/sample (dup=1) half-updated beats. */
@@ -656,15 +640,47 @@ static void set_bw4_clean(int fd)
     s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
 }
 
-/* Unlock N3 L1C2 slot-hold around tune + bw=5->4 clock reset, then re-lock cleanly. */
+/* Release/re-apply the N3 (01.00.0900) L1C2 slot hold (0x73029db0: b 0x73029e34 <-> beq 0x73029e34).
+ * Only writes if the word matches one of the two known values. */
+static void n3_set_slot_hold(int fd, int hold)
+{
+    struct odji_rsp rsp;
+    u32 cur = 0u, rb = 0u;
+    if (fd < 0) return;
+    if (s2_cmd(fd, CMD_R32, 0x73029db0u, 1u, 0, 0, &rsp, &cur, 4u, 500) != 0) return;
+    if (cur != 0x7320e040u && cur != 0x7320d040u) return;
+    u32 want = hold ? 0x7320e040u : 0x7320d040u;
+    if (cur != want) {
+        s2_cmd(fd, CMD_W32, 0x73029db0u, want, 0, 0, &rsp, &rb, 4u, 1000);
+    }
+}
+
+/* Tune to nf and re-clock the L1C RXDFE at g_rf_bw, then re-apply the slot hold.
+ * While the hold is released L1C2 switches slots on its own 480 ms schedule, and a
+ * hold written mid-switch freezes the L1C 0xc001 message consumer for good (backlog
+ * assert 0x232/0x2123 -> stream site=5 -> Sparrow2 reset, 2026-12-14). So the hold
+ * is re-applied only straight after a tune that saw a real channel switch: the AP
+ * hook's CMD_TUNE_5G returns 35 ms after CUR_NF reaches the target (lock ms > 0),
+ * the same point the hook itself re-holds at. Tuning to the channel already in use
+ * returns at once (ms = 0) without a switch, hence the hop through a neighbour.
+ * The bw write goes in while released: L1C applies a new bw only on a slot switch,
+ * and the hop provides two. No toggle through the other bw first: L1C can latch it. */
 static int n3_tune_and_clock(int fd, u32 nf)
 {
     struct odji_rsp rsp;
     u32 tres[2] = {0};
+    u32 rb = 0u;
+    u32 aux = (nf + 1u <= 0x0adfu) ? nf + 1u : nf - 1u;
+    int trc = -1;
     n3_set_slot_hold(fd, 0);
-    (void)s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
-    set_bw4_clean(fd);
-    int trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+    s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
+    for (u32 k = 0u; k < 3u; k++) {
+        (void)s2_cmd(fd, CMD_TUNE_5G, aux, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+        tres[0] = 0u; tres[1] = 0u;
+        trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+        if (trc == 0 && rsp.status == 0u && (tres[0] & 0xffffu) == nf && tres[1] > 0u) break;
+        if (trc != 0) break; /* USB gone: the caller's recovery takes over */
+    }
     n3_set_slot_hold(fd, 1);
     return trc;
 }
@@ -1146,7 +1162,7 @@ static volatile u32     g_dvr_frames = 0u;
 static int              g_dvr_thread_ok = 0;
 static char             g_dvr_clip_path[128] = {0};
 static char             g_dvr_clip_dir[96] = {0};
-static u64              g_dvr_min_free_mib = 150ULL;
+static u64              g_dvr_min_free_mib = 256ULL;
 
 /* ---- Live analog video publish (SHM v3) ----
  * The demod's native frame (640x480 NTSC / 640x576 PAL deinterlaced, or one field tagged
@@ -2030,9 +2046,50 @@ static u32 run_live_scan(int fd, int scan_all, u32 *out_best_b, u32 *out_best_c,
     return scanned;
 }
 
+/* True while dji_glasses holds @/duss/mb/0x1c00. A Sparrow2 reset in that
+ * state set off DJI's crash collectors and a ddr_trace_0 kernel panic
+ * (2026-12-13), so the daemon never resets the radio then. The launcher
+ * stops the UI first and owns every such reset. */
+static int ui_bound(void)
+{
+    static char buf[4096 + 8];
+    static const char needle[] = "0x1c00";
+    const u32 nl = sizeof(needle) - 1u;
+    s64 fd = sys_open("/proc/net/unix", O_RDONLY, 0);
+    if (fd < 0) return 1; /* unknown: fail closed */
+    u32 keep = 0u;
+    int found = 0;
+    for (;;) {
+        s64 n = sys_read((int)fd, buf + keep, 4096u);
+        if (n <= 0) break;
+        u32 len = keep + (u32)n;
+        for (u32 i = 0u; i + nl <= len && !found; i++) {
+            u32 k = 0u;
+            while (k < nl && buf[i + k] == needle[k]) k++;
+            found = (k == nl);
+        }
+        if (found) break;
+        keep = len < nl - 1u ? len : nl - 1u;
+        for (u32 i = 0u; i < keep; i++) buf[i] = buf[len - keep + i];
+    }
+    sys_close((int)fd);
+    return found;
+}
+
 /* ---- Run on-device volatile RF switcher script (/vendor/odji or /data/local/tmp/odji) ---- */
 static int run_rf_switch(const char *action)
 {
+    if (ui_bound()) {
+        err_str("s2_sdr_daemon: refusing Sparrow2 ");
+        err_str(action);
+        err_str(" while dji_glasses is bound; requesting Analog stop\n");
+        /* The renderer exits on disp_stop and its supervisor runs the launcher's recovery. */
+        if (action[0] != 'r' || action[1] != 'e' || action[2] != 'v') {
+            s64 sfd = sys_open(ODJI_DIR "/disp_stop", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (sfd >= 0) sys_close((int)sfd);
+        }
+        return -1;
+    }
     const char *script = PATH_RF_SWITCH;
     s64 vfd = sys_open(PATH_RF_SWITCH_V, O_RDONLY, 0);
     if (vfd >= 0) {
@@ -2100,8 +2157,6 @@ static int probe_hook_live(int *fdp)
 static int ensure_analog_rf(int *fdp)
 {
     if (probe_hook_live(fdp)) return 0;
-    /* Hide analog-menu overlay so user sees the centered volatile RF setup popup cleanly */
-    sys_unlink(PATH_ANALOG_ON);
     out_str("s2_sdr_daemon: running on-device volatile Analog RF setup...\n");
     int rc = run_rf_switch("setup");
     if (rc != 0) {
@@ -2120,7 +2175,6 @@ static int ensure_analog_rf(int *fdp)
 
 static void revert_to_stock_digital(int *fdp)
 {
-    sys_unlink(PATH_ANALOG_ON);
     shm_close_digital();
     if (*fdp >= 0) {
         close_sparrow2_bulk10(*fdp);
@@ -3396,12 +3450,12 @@ static int dvr_open_clip(char path_out[128])
     sys_mkdir(ODJI_DIR "/dvr", 0775);
     roots[n_roots] = ODJI_DIR "/dvr";
     parents[n_roots] = ODJI_DIR "/dvr";
-    min_mib[n_roots++] = 150ULL;
+    min_mib[n_roots++] = 256ULL;
 
     for (int ri = 0; ri < n_roots; ri++) {
         u64 avail = dvr_free_mib(roots[ri]);
         if (avail == 0ULL) avail = dvr_free_mib(parents[ri]);
-        if (avail < min_mib[ri]) continue;
+        if (avail < min_mib[ri] + 2ULL) continue;
         for (u32 num = 1u; num <= 9999u; num++) {
             char *p = path_out;
             p = buf_str(p, roots[ri]);
@@ -3584,9 +3638,9 @@ static void dvr_worker_main(void)
                 err_str("[dvr] failed to open recording clip\n");
             }
         } else if (!want && dfd >= 0) {
-            __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
             dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
             sys_close(dfd);
+            __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
             dfd = -1;
             char m[180], *mp = m;
             mp = buf_str(mp, "[dvr] recording saved: ");
@@ -3600,6 +3654,12 @@ static void dvr_worker_main(void)
             continue;
         }
 
+        /* Allow for a maximum JPEG, the complete idx1, and block rounding. */
+        if (dvr_free_mib(g_dvr_clip_dir) < g_dvr_min_free_mib + 2ULL) {
+            __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
+            err_str("[dvr] storage reserve reached; finalizing clip\n");
+            continue;
+        }
         u32 rd = __atomic_load_n(&g_dvr_rd, __ATOMIC_RELAXED);
         u32 wr = __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE);
         if (rd == wr) {
@@ -3632,15 +3692,6 @@ static void dvr_worker_main(void)
 
             if ((nframes % 60u) == 0u) {
                 dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 0);
-                if (g_dvr_clip_dir[0] && dvr_free_mib(g_dvr_clip_dir) < g_dvr_min_free_mib) {
-                    __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
-                    __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-                    dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
-                    sys_close(dfd);
-                    dfd = -1;
-                    err_str("[dvr] storage reserve reached; closed clip cleanly\n");
-                    continue;
-                }
             }
             if (nframes >= DVR_MAX_FRAMES || movi_bytes >= (1u << 30)) {
                 /* Auto-rotate to the next clip at ~15 min or 1 GB (u32 AVI offsets, FAT32) */
@@ -3776,12 +3827,9 @@ int c_main(int argc, char **argv)
                 sys_unlink(PATH_MENU_CMD);
                 if (mn > 0) {
                     mbuf[mn] = 0;
-                    if (starts_with(mbuf, "analog") || starts_with(mbuf, "open")) {
-                        s64 tfd = sys_open(PATH_ANALOG_ON, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-                        if (tfd >= 0) sys_close((int)tfd);
-                    } else if (starts_with(mbuf, "close")) {
-                        sys_unlink(PATH_ANALOG_ON);
-                    } else if (starts_with(mbuf, "status")) {
+                    /* analog-on is the N3 UI guard's lease, owned by the launcher.
+                     * The legacy overlay open/close commands no longer touch it. */
+                    if (starts_with(mbuf, "status")) {
                         write_analog_status(cur_mode && cur_dbm > -80, cur_dbm, frames,
                                             (u32)((now_us() - t_start) / 1000000ULL));
                     }
@@ -3905,10 +3953,6 @@ int c_main(int argc, char **argv)
                                         mset(g_psd_peak, 0, sizeof(g_psd_peak));
                                     }
                                     cur_mode = 1;
-                                    /* Only auto-close menu on fresh Digital -> Analog transition; keep open when tuning! */
-                                    if (!was_analog) {
-                                        sys_unlink(PATH_ANALOG_ON);
-                                    }
                                     write_analog_status(0, cur_dbm, frames, (u32)((now_us() - t_start) / 1000000ULL));
                                     char smsg[96], *sp = smsg;
                                     sp = buf_str(sp, "s2_sdr_daemon: analog RX streaming active on ");
@@ -3952,7 +3996,6 @@ int c_main(int argc, char **argv)
                                 if (g_rf_gain_mode == 0 && g_rf_gain_idx != 12) {
                                     apply_rf_gain_idx(fd, 12); /* full sensitivity during band scan */
                                 }
-                                sys_unlink(PATH_ANALOG_ON);
                                 int do_all = starts_with(line + 7, "all");
                                 u32 bb = cur_band, bc = cur_ch > 0 ? cur_ch - 1u : 0u;
                                 run_live_scan(fd, do_all, &bb, &bc, &cur_dbm);
@@ -4058,10 +4101,7 @@ int c_main(int argc, char **argv)
                                 u32 nf = mhz_to_nf(cur_freq);
                                 u32 fnf = (u32)((s32)nf + g_finetune_nf);
                                 if (fnf >= 0x08ecu && fnf <= 0x0adfu && fnf != last_tuned_nf) {
-                                    u32 tres[2] = {0};
-                                    n3_set_slot_hold(fd, 0);
-                                    int trc = s2_cmd(fd, CMD_TUNE_5G, fnf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
-                                    n3_set_slot_hold(fd, 1);
+                                    int trc = n3_tune_and_clock(fd, fnf);
                                     last_tuned_nf = fnf;
                                     pipe_pending_reset = 1;
                                     if (trc != 0) { /* link state unknown: recovery re-tunes to last_tuned_nf */
@@ -4149,10 +4189,7 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "set-nf ")) {
                             g_nf_override = parse_hex(line + 7);
                             if (cur_mode == 1 && fd >= 0 && g_nf_override) {
-                                u32 tres[2] = {0};
-                                n3_set_slot_hold(fd, 0);
-                                s2_cmd(fd, CMD_TUNE_5G, g_nf_override, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
-                                n3_set_slot_hold(fd, 1);
+                                n3_tune_and_clock(fd, g_nf_override);
                                 g_cv_inited = 0;
                             }
                         } else if (starts_with(line, "set-invert ")) {
@@ -4195,9 +4232,7 @@ int c_main(int argc, char **argv)
                                         n3_tune_and_clock(fd, nf);
                                         last_tuned_nf = nf;
                                     } else {
-                                        n3_set_slot_hold(fd, 0);
                                         set_bw4_clean(fd);
-                                        n3_set_slot_hold(fd, 1);
                                     }
                                     if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
                                         apply_rf_gain_idx(fd, g_rf_gain_idx);
@@ -4528,9 +4563,7 @@ int c_main(int argc, char **argv)
                             if (last_tuned_nf) {
                                 n3_tune_and_clock(fd, last_tuned_nf);
                             } else {
-                                n3_set_slot_hold(fd, 0);
                                 set_bw4_clean(fd);
-                                n3_set_slot_hold(fd, 1);
                             }
                             if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
                                 apply_rf_gain_idx(fd, g_rf_gain_idx);
@@ -4627,9 +4660,7 @@ int c_main(int argc, char **argv)
                             n3_tune_and_clock(fd, nf);
                             last_tuned_nf = nf;
                         } else {
-                            n3_set_slot_hold(fd, 0);
                             set_bw4_clean(fd);
-                            n3_set_slot_hold(fd, 1);
                         }
                         if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
                             apply_rf_gain_idx(fd, g_rf_gain_idx);
@@ -4688,7 +4719,6 @@ int c_main(int argc, char **argv)
                     out_str("s2_sdr_daemon: radio answers but won't stream -> direct Sparrow2 reset + Analog RF setup...\n");
                     dead_streak = 0u;
                     site5_reclock = 0;
-                    sys_unlink(PATH_ANALOG_ON);
                     ok_rec = (run_rf_switch("reset-setup") == 0) && probe_hook_live(&fd);
                     if (ok_rec) {
                         recov_fast_tries = 0u;

@@ -1,13 +1,13 @@
 #!/system/bin/sh
 # n3_menu_supervisor.sh — Supervises native Settings > Analog menu trigger
-# and bridges Settings > Analog > Launch Analog <-> 44-46 FPS Sparrow2 Analog FPV.
+# and bridges Settings > Analog > Launch Analog <-> Sparrow2 Analog FPV.
 #
 # Two-context SELinux-clean architecture (zero extra /vendor files):
 #   1. `n3_menu_supervisor.sh helper` runs in u:r:dji_services:s0 and ONLY stops/starts
 #      `LD_PRELOAD=/vendor/mod_n3_menu.so /system/bin/dji_glasses -g -f` on request.
 #   2. `n3_menu_supervisor.sh` (default) runs in u:r:su:s0, watches `menu_trigger`,
-#      signals the helper to stop dji_glasses, runs 44-46 FPS Sparrow2 Analog FPV in su,
-#      and signals the helper to restore dji_glasses with Settings > Analog when you exit.
+#      runs the launcher with a guarded UI when available, and asks the
+#      helper to restart the menu only when the UI is no longer bound.
 
 ANALOG_HOME="/data/dji/analog"
 RUN_DIR="/data/local/tmp/odji"
@@ -16,6 +16,8 @@ CMD_STOP="$RUN_DIR/glasses_stop"
 CMD_START="$RUN_DIR/glasses_start"
 NO_MENU="$RUN_DIR/no_menu"
 LOG="$RUN_DIR/menu_supervisor.log"
+LAUNCH_LOCK="$RUN_DIR/glasses_launch.lock"
+HELPER_LOCK="$RUN_DIR/menu_helper.lock"
 
 mkdir -p "$RUN_DIR" 2>/dev/null
 
@@ -64,6 +66,34 @@ launch_glasses_with_menu() {
     esac
 }
 
+# Create FILE holding "<boot_id> <stamp>" exactly once (O_EXCL via noclobber).
+# A command sent through the USB helper can execute twice; without this,
+# two dji_glasses were started within 1 ms on 2026-12-13.
+claim_once() {
+    (set -C; echo "$2" > "$1") 2>/dev/null
+}
+
+launch_glasses_with_menu_once() {
+    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+    now="$(date +%s 2>/dev/null || echo 0)"
+    if ! claim_once "$LAUNCH_LOCK" "$boot $now"; then
+        read lb lt < "$LAUNCH_LOCK" 2>/dev/null
+        if [ "$lb" = "$boot" ] && [ "$((now - ${lt:-0}))" -lt 20 ] 2>/dev/null; then
+            log "dji_glasses launch already in progress; skipping duplicate request"
+            return 0
+        fi
+        rm -f "$LAUNCH_LOCK"
+        claim_once "$LAUNCH_LOCK" "$boot $now" || return 0
+    fi
+    launch_glasses_with_menu
+    i=0
+    while [ "$i" -lt 50 ] && [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != 1 ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+    rm -f "$LAUNCH_LOCK"
+}
+
 pid_is_menu_sup() {
     p="$1"
     [ -n "$p" ] && [ "$p" != "$$" ] && kill -0 "$p" 2>/dev/null || return 1
@@ -77,15 +107,28 @@ pid_is_menu_sup() {
 # ---- Role 1: dji_services helper (owns ONLY dji_glasses stop/start) ----
 if [ "$1" = "helper" ]; then
     PIDFILE="$RUN_DIR/menu_helper.pid"
-    if [ -f "$PIDFILE" ]; then
-        old="$(cat "$PIDFILE" 2>/dev/null)"
-        if pid_is_menu_sup "$old"; then
+    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+    if ! claim_once "$HELPER_LOCK" "$boot $$"; then
+        read hb hp < "$HELPER_LOCK" 2>/dev/null
+        if [ "$hb" = "$boot" ] && pid_is_menu_sup "$hp"; then
             exit 0
         fi
+        rm -f "$HELPER_LOCK"
+        claim_once "$HELPER_LOCK" "$boot $$" || exit 0
     fi
+    sleep 0.2
+    read hb hp < "$HELPER_LOCK" 2>/dev/null
+    [ "$hp" = "$$" ] || exit 0
     echo "$$" > "$PIDFILE"
     log "Glasses helper online (pid=$$ ctx=$(cat /proc/self/attr/current 2>/dev/null))"
     while true; do
+        # The installer removes the pid file to retire helpers it cannot signal.
+        if [ "$(cat "$PIDFILE" 2>/dev/null)" != "$$" ]; then
+            log "Helper $$ replaced; exiting"
+            read hb hp < "$HELPER_LOCK" 2>/dev/null
+            [ "$hp" != "$$" ] || rm -f "$HELPER_LOCK"
+            exit 0
+        fi
         if [ -f "$CMD_STOP" ]; then
             rm -f "$CMD_STOP"
             log "Helper: stopping dji_glasses cleanly..."
@@ -93,7 +136,7 @@ if [ "$1" = "helper" ]; then
         elif [ -f "$CMD_START" ]; then
             rm -f "$CMD_START"
             log "Helper: launching dji_glasses with Settings > Analog menu..."
-            launch_glasses_with_menu
+            launch_glasses_with_menu_once
         fi
         sleep 0.25
     done
@@ -111,6 +154,8 @@ fi
 echo "$$" > "$PIDFILE"
 
 log "Supervisor online (pid=$$ ctx=$(cat /proc/self/attr/current 2>/dev/null))"
+# Drop service markers, leases and acks left by a session that ended in a reboot.
+/system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" cleanup-stale >> "$LOG" 2>&1
 
 # If started on cold boot inside start_dji_system, wait for stock UI to settle then attach menu
 ctx="$(cat /proc/self/attr/current 2>/dev/null || true)"
@@ -119,13 +164,19 @@ case "$ctx" in
         sleep 4
         if [ ! -f "$NO_MENU" ] && [ -f /vendor/mod_n3_menu.so ]; then
             log "Cold-boot attaching Settings > Analog menu..."
-            launch_glasses_with_menu
+            launch_glasses_with_menu_once
         fi
         ;;
 esac
 
 # Main trigger watch loop (~0% CPU)
 while true; do
+    # A newer supervisor (or the installer) owns the pid file: retire, because
+    # su cannot signal a start_dji_system supervisor (hidepid=2).
+    if [ "$(cat "$PIDFILE" 2>/dev/null)" != "$$" ]; then
+        log "Supervisor $$ replaced; exiting"
+        exit 0
+    fi
     # When running in start_dji_system (cold boot, no separate helper), handle glasses_stop/start directly!
     if [ ! -f "$RUN_DIR/menu_helper.pid" ]; then
         if [ -f "$CMD_STOP" ]; then
@@ -135,7 +186,7 @@ while true; do
         elif [ -f "$CMD_START" ]; then
             rm -f "$CMD_START"
             log "Cold-boot supervisor: launching dji_glasses with Settings > Analog menu..."
-            launch_glasses_with_menu
+            launch_glasses_with_menu_once
         fi
     fi
     if [ -f "$TRIGGER" ]; then
@@ -149,26 +200,20 @@ while true; do
             else
                 log "Menu triggered Test Color Bars (${band:-6}s)"
             fi
-            # Ask dji_services helper to stop dji_glasses cleanly (or stop directly if running in start_dji_system)
-            setprop dji.glasses_service 0
-            if [ -f "$RUN_DIR/menu_helper.pid" ]; then
-                echo 1 > "$CMD_STOP"
-            else
-                stop_glasses_clean
-            fi
-            i=0
-            while [ "$i" -lt 25 ]; do
-                [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ] && break
-                sleep 0.2
-                i=$((i + 1))
-            done
+            # The launcher owns both guarded and legacy UI entry.
             if [ "$act" = "start" ]; then
                 /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" start-menu "$band" "$ch" "$freq" >> "$LOG" 2>&1
             else
                 /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" synth-menu "${band:-6}" >> "$LOG" 2>&1
             fi
-            log "Analog session ended — running canonical recovery & restoring UI with Settings > Analog menu"
-            /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" recover --no-ui >> "$LOG" 2>&1
+            if [ -f "$RUN_DIR/gfsk.saved" ] || [ -f "$RUN_DIR/media_server.saved" ] ||
+               [ -f "$RUN_DIR/sys_perf_log.saved" ] || [ -f "$RUN_DIR/analog-on" ]; then
+                /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" recover --no-ui >> "$LOG" 2>&1
+            fi
+            if [ "$(grep -c 0x1c00 /proc/net/unix)" = 1 ] && [ ! -e "$RUN_DIR/analog-ack" ]; then
+                log "Analog session ended with UI still bound"
+                continue
+            fi
             rm -f "$CMD_STOP" "$CMD_START"
             sleep 0.6
             if [ -f "$RUN_DIR/menu_helper.pid" ]; then
@@ -186,7 +231,7 @@ while true; do
                     setprop dji.glasses_service 1
                 fi
             else
-                launch_glasses_with_menu
+                launch_glasses_with_menu_once
             fi
         fi
     fi

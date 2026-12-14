@@ -2,6 +2,14 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## Unreleased
+
+- Added a firmware-gated Analog UI guard to the N3 menu library. The launcher requires a matching acknowledgement before keeping DJI's UI alive. It retains the two-button path for existing installs. Physical 5D operation and screen isolation still need validation with the new menu installed.
+- Added a separate VC8000E AVC worker, front-indexed MP4 output and an Analog quick-menu clip player. Automatic mode uses MP4 on mounted SD and falls back to MJPEG AVI. Explicit PC MP4 presets also allow internal storage. Both writers check the 256 MiB reserve.
+- Added mixed AVI, MP4 and MOV listing and pulling, recording format in the desktop status, and CLI format and clip selection. Uninstall preserves internal recordings.
+- Added transaction backups, SHA-256 verification and rollback tests for the menu bundle. Serialized Analog cleanup and added an RF check after observing an Analog ping after a reported stop. See [the N3 test record](docs/ANALOG_RESEARCH.md#21-analog-guard-dvr-and-playback-verification) for hardware scope and open checks.
+- Fixed the startup `site=5` loop. About half of all Analog starts needed 1–4 Sparrow2 resets (up to ~3 min), and in guarded mode the same failure ended a session. The daemon re-applied the L1C2 slot hold after a no-op re-tune, which could land mid slot switch and freeze L1C's message consumer. It now re-holds only straight after a real channel switch. Live 20 MHz switches can still stall; see [the N3 notes](docs/ANALOG_RESEARCH.md#203-startup-site5-root-cause-slot-hold-re-applied-mid-slot-switch-2026-12-14).
+
 ## [0.3.6] — Phase 4: ARM64 NEON MJPEG-in-AVI Analog DVR, Quick-Menu Controls & Live Monochrome Verification
 
 - **ARM64 NEON MJPEG-in-AVI DVR (`sdr/dvr_mjpeg.h`, `s2_sdr_daemon_n3.c`):** Added `DVR_NEON` SIMD FDCT/quantization + 16-pixel `rgb2ycc` (`bit-identical` `7,817`-byte `test_dvr_mjpeg` match on N3 Cortex-A55 vs scalar `-DDVR_NO_NEON`), `1 MiB` JPEG cap (`DVR_JPEG_CAP`), `SYS_statfs` storage reserve guard (`>= 256 MiB` SD/DCIM, `>= 150 MiB` `/data/local/tmp/odji/dvr`), and strict RIFF `LIST 192 hdrl` / `LIST 116 strl` container alignment.

@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 import queue
 import subprocess
 import sys
@@ -575,7 +576,7 @@ class OpenN3DisplayApp(tk.Tk):
 
         self.btn_analog_pull_dvr = self._mk_button(
             hero,
-            text="Pull Last AVI",
+            text="Pull Last Clip",
             padx=10,
             pady=9,
             command=self._on_analog_pull_dvr,
@@ -1827,7 +1828,8 @@ class OpenN3DisplayApp(tk.Tk):
         else:
             if running and recording:
                 nfr = int(st.get("dvr_frames") or 0)
-                self.val_analog_state.configure(text=f"REC · {nfr}f", fg=ACCENT_RED)
+                kind = Path(str(st.get("dvr_file") or "")).suffix[1:].upper()
+                self.val_analog_state.configure(text=f"REC {kind} · {nfr}f", fg=ACCENT_RED)
                 if btn_dvr is not None:
                     btn_dvr.configure(text="■  Stop DVR", bg=ACCENT_RED, hover=ACCENT_RED_H)
             elif running:
@@ -2113,7 +2115,7 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog DVR", m))
 
         self._run_serialized_device_op(
-            "DVR...", work, "Toggling Analog MJPEG DVR recording...", refresh_after=True
+            "DVR...", work, "Toggling Analog DVR recording...", refresh_after=True
         )
 
     def _on_analog_pull_dvr(self) -> None:
@@ -2139,7 +2141,7 @@ class OpenN3DisplayApp(tk.Tk):
             if not pok:
                 self._safe_after(0, lambda m=pmsg: messagebox.showwarning("Pull DVR Clip", m))
 
-        self._run_serialized_device_op("PULLING AVI...", work, "Pulling latest DVR clip from goggles...")
+        self._run_serialized_device_op("PULLING CLIP...", work, "Pulling latest DVR clip from goggles...")
 
     def _on_analog_scan(self) -> None:
         cfg = self.cfg

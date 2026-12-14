@@ -12,8 +12,7 @@
  *     - Channel     : 1 .. 8 (shows live MHz)
  *
  * Selecting "Launch Analog" writes /data/local/tmp/odji/menu_trigger so the
- * background supervisor cleanly stops dji_glasses, starts 44-46 FPS Sparrow2
- * Analog FPV, and restarts dji_glasses with this menu intact when you exit.
+ * supervisor requests guarded Analog with legacy stop/start fallback.
  *
  * Safety:
  *   - Kill switch: /data/local/tmp/odji/no_menu disables all hooks immediately.
@@ -430,10 +429,13 @@ static int check_crash_guard(void)
     return ok ? 1 : 0;
 }
 
+#include "n3_guard.h"
+
 __attribute__((constructor))
 static void mod_n3_menu_init(void)
 {
     if (g_inited) return;
+    int resolved = guard_resolve();
     /* Only activate inside dji_glasses */
     char exe[128] = {0};
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
@@ -441,6 +443,7 @@ static void mod_n3_menu_init(void)
 
     g_inited = 1;
     if (!check_crash_guard()) return;
+    if (resolved) guard_arm();
     load_choice();
 
     g_ew_new_obj  = (fn_ew_new_obj_t)dlsym(RTLD_DEFAULT, "EwNewObjectIndirect");

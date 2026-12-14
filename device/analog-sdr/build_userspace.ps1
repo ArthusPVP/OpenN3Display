@@ -22,7 +22,7 @@ try {
         "$d/s2_sdr_daemon_n3.c" "$c/cvbs.c" "$c/cvbs_sync.c" "$c/cvbs_line.c" "$c/cvbs_field.c" "$c/cvbs_yuv.c"
     if ($LASTEXITCODE) { throw 'SDR daemon build failed' }
     & "$bin\aarch64-linux-android28-clang.cmd" -O3 -mcpu=cortex-a55 -mno-outline-atomics -Wall -Wextra `
-        -o build/n3_analog_disp "$d/n3_analog_disp.c" -ldl
+        -I device/pc-display/include -Wno-cpp -o build/n3_analog_disp "$d/n3_analog_disp.c" -ldl
     if ($LASTEXITCODE) { throw 'Renderer build failed' }
     & "$bin\aarch64-linux-android28-clang.cmd" -shared -fPIC -O2 -Wall -Wextra `
         -o build/mod_n3_menu.so "$d/mod_n3_menu.c" -ldl

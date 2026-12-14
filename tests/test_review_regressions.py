@@ -54,6 +54,12 @@ def test_accent_amber_defined_and_analog_status_ui_no_nameerror() -> None:
         {"adb_ok": True, "bundle_installed": True, "menu_installed": True, "menu_persistent": True}
     )
 
+    fake._apply_analog_status_ui({
+        "adb_ok": True, "analog_running": True, "recording": True,
+        "dvr_file": "/data/local/tmp/odji/dvr/N3_0003.MP4", "dvr_frames": 522,
+    })
+    assert fake.val_analog_state.configure.call_args.kwargs["text"] == "REC MP4 · 522f"
+
 
 def test_task_runner_rolls_back_on_thread_start_failure() -> None:
     fsm = StateMachine()
@@ -176,14 +182,17 @@ def test_analog_install_native_menu_fails_closed_on_helper_copy_error() -> None:
     ctl.dev.query_status = MagicMock(return_value=MagicMock(battery_percent=80))  # type: ignore[method-assign]
     ctl.dev.find_mapped_pids = MagicMock(return_value=(True, [], ""))  # type: ignore[method-assign]
     ctl.dev.adb = MagicMock(return_value=MagicMock(returncode=0, stdout="", stderr=""))  # type: ignore[method-assign]
-    ctl.dev.shell = MagicMock(
-        return_value=MagicMock(returncode=0, stdout="DEV=e3t_zv300\nFW1=01.00.0900\n", stderr="")
-    )  # type: ignore[method-assign]
+    def shell(cmd: str, *_a, **_k):
+        out = "IDLE\n" if "echo IDLE" in cmd else "DEV=e3t_zv300\nFW1=01.00.0900\n"
+        return MagicMock(returncode=0, stdout=out, stderr="")
+
+    ctl.dev.shell = MagicMock(side_effect=shell)  # type: ignore[method-assign]
     ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "restored"))  # type: ignore[method-assign]
     # Single transactional commit script call fails -> must remount ro and restore stock UI
     ctl.dev.run_in_dji_services = MagicMock(return_value=(1, "ENOSPC"))  # type: ignore[method-assign]
 
-    ok, msg = ctl.install_native_menu()
+    with patch("openn3display.mod_manager.verify_vendor_backups", return_value=(True, "ok")):
+        ok, msg = ctl.install_native_menu()
     assert not ok
     assert "Transactional /vendor menu commit failed" in msg
     ctl.dev.restore_stock_ui.assert_called_once()
@@ -542,3 +551,52 @@ def test_daemon_and_ap_hook_site5_recovery_hardening() -> None:
     assert "site5_reclock" in daemon_src
     assert "g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u && !site5_reclock" in daemon_src
     assert "PATH_DISP_STOP" in disp_src
+
+
+def test_analog_install_native_menu_requires_verified_vendor_backups() -> None:
+    ctl = AnalogController(StreamConfig())
+    ctl.install_bundle = MagicMock(return_value=(True, "ok"))  # type: ignore[method-assign]
+    ctl.dev.shell = MagicMock(
+        return_value=MagicMock(returncode=0, stdout="DEV=e3t_zv300\nFW1=01.00.0900\n", stderr="")
+    )  # type: ignore[method-assign]
+    ctl.dev.run_in_dji_services = MagicMock(return_value=(0, ""))  # type: ignore[method-assign]
+    ctl.dev.query_status = MagicMock(return_value=MagicMock(battery_percent=80))  # type: ignore[method-assign]
+    with patch("openn3display.mod_manager.verify_vendor_backups", return_value=(False, "missing vendor.img")):
+        ok, msg = ctl.install_native_menu()
+    assert not ok
+    assert "Verified vendor backups are required" in msg
+    ctl.dev.run_in_dji_services.assert_not_called()
+
+
+def _menu_ui_controller(counts: list[str]) -> AnalogController:
+    ctl = AnalogController(StreamConfig())
+    seen = iter(counts)
+
+    def shell(cmd: str, *_a, **_k):
+        if "menu_helper.pid" in cmd and cmd.startswith("cat"):
+            return MagicMock(returncode=0, stdout="123\n", stderr="")
+        if "grep -o 'N3 guard ready'" in cmd:
+            return MagicMock(returncode=0, stdout=next(seen), stderr="")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    ctl.dev.shell = MagicMock(side_effect=shell)  # type: ignore[method-assign]
+    ctl.dev.run_in_dji_services = MagicMock(return_value=(0, ""))  # type: ignore[method-assign]
+    return ctl
+
+
+def test_menu_ui_is_started_once_through_the_helper() -> None:
+    ctl = _menu_ui_controller(["0 0 0", "1 1 1", "1 1 1"])
+    with patch("openn3display.analog.time.sleep"):
+        ctl._start_single_menu_ui()
+    # The USB helper can run a payload twice: it may start the singleton
+    # helper, but never dji_glasses itself.
+    for call in ctl.dev.run_in_dji_services.call_args_list:
+        assert "dji_glasses" not in call.args[0] and "LD_PRELOAD" not in call.args[0]
+    commands = [c.args[0] for c in ctl.dev.shell.call_args_list]
+    assert sum("glasses_start" in c and c.startswith("echo 1") for c in commands) == 1
+
+
+def test_menu_ui_rejects_a_duplicate_instance() -> None:
+    ctl = _menu_ui_controller(["1 1 1", "1 2 2"])
+    with patch("openn3display.analog.time.sleep"), pytest.raises(RuntimeError, match="More than one"):
+        ctl._start_single_menu_ui()

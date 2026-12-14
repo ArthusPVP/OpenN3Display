@@ -12,8 +12,8 @@ OpenN3Display's original source code (Python host GUI/CLI in `src/openn3display/
 | **`bin/n3_dxgi_nvenc.exe`** | MIT | `host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp` (`nvEncodeAPI.h`: MIT) |
 | **`device/prebuilt/n3_video0_rx`** | MIT | `device/video0-rx/n3_video0_rx.c` |
 | **`device/prebuilt/mod_pc_display_exp.so`** | MIT | `device/pc-display/` (OpenDJI MIT + Khronos OMX headers) |
-| **`device/prebuilt/analog/n3_analog_disp`** | MIT | `device/analog-sdr/n3_analog_disp.c` |
-| **`device/prebuilt/analog/mod_n3_menu.so`** | MIT | `device/analog-sdr/mod_n3_menu.c` |
+| **`device/prebuilt/analog/n3_analog_disp`** | MIT | `device/analog-sdr/n3_analog_disp.c`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h`, `n3_scale_yuv.h` |
+| **`device/prebuilt/analog/mod_n3_menu.so`** | MIT | `device/analog-sdr/mod_n3_menu.c`, `n3_guard.h` |
 | **`device/prebuilt/analog/die_probe`, `s2_usb3_ctl`** | MIT | https://github.com/open-dji/OpenDJI (`sdr/`) |
 | **`device/prebuilt/analog/s2_sdr_daemon`, `s2_ap_hook.bin`, `s2_cp_hook_n3.bin`** | **GPL-3.0** | `device/analog-sdr/` (`s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, derived from `AnalG3N` GPL-3.0 + `OpenDJI` MIT) |
 | **`bin/ffmpeg.exe`** (Portable ZIP only, unmodified subprocess) | LGPL-2.1+ / GPL-3.0 (Gyan.dev full build) | https://ffmpeg.org · https://www.gyan.dev/ffmpeg/builds/ |
@@ -22,6 +22,17 @@ OpenN3Display's original source code (Python host GUI/CLI in `src/openn3display/
 | **PyUSB & `libusb-package` / `libusb-1.0.dll`** | BSD-3-Clause / LGPL-2.1 | https://github.com/pyusb/pyusb · https://libusb.info |
 
 For full research citations and prior-art attributions, see `docs/REFERENCES.md`.
+
+## N3 DVR and playback
+
+The Analog renderer adapts djAI sdr/dvr_mjdec.h (revision 82a186d),
+Copyright (c) 2026 LAP87, under the MIT license. The complete permission
+notice and IDCT attribution remain in device/analog-sdr/n3_mjdec.h.
+Changes restrict the decoder to the project's baseline JPEG format and
+add bounds checks. The OpenMAX IL declarations in device/pc-display/include
+retain their notices from The Khronos Group Inc. (2008). They are included
+with the portable sources. The N3's own OMX, HAL and libavcodec libraries
+are resolved at runtime and are not bundled with the renderer.
 
 ## N3 SDR sources
 

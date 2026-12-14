@@ -78,6 +78,20 @@ openn3display backup-vendor --backup-dir C:\n3-backup
 
 # Verify partition backup SHA-256 checksums
 openn3display verify-backups --backup-dir C:\n3-backup
+
+# Install / manage 5.8 GHz Analog FPV (/data/dji/analog/) & optional native Settings > Analog menu (/vendor)
+openn3display analog-install
+openn3display analog-install-menu
+openn3display analog-start --band A --ch 1
+openn3display analog-tune --band R --ch 5
+openn3display analog-scan
+openn3display analog-dvr start     # or: stop | toggle | list | pull [--out-dir DIR]
+openn3display analog-stop
+
+# Clean removal (removes menu, bundle, /data/dji/on_boot.sh, and persistent root cleanly)
+openn3display analog-remove-menu
+openn3display analog-uninstall
+openn3display analog-uninstall-all
 ```
 
 ---

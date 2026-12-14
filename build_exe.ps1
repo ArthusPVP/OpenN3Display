@@ -169,6 +169,9 @@ try {
         foreach ($pattern in @("*.c", "*.h", "*.ld", "*.sh", "build_userspace.ps1")) {
             Copy-Item (Join-Path $Root "device\analog-sdr\$pattern") $AnalogSource
         }
+        $OmxHeaders = Join-Path $DistDir "source\device\pc-display\include"
+        New-Item -ItemType Directory -Force -Path $OmxHeaders | Out-Null
+        Copy-Item (Join-Path $Root "device\pc-display\include\OMX_*.h") $OmxHeaders
         foreach ($part in @("sdr", "sdr\cvbs")) {
             $subdir = Join-Path $AnalogSource $part
             New-Item -ItemType Directory -Force -Path $subdir | Out-Null

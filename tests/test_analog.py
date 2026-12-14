@@ -138,3 +138,86 @@ def test_analog_dvr_controls_and_clip_listing(tmp_path, monkeypatch: pytest.Monk
     monkeypatch.setattr(ctrl.dev, "adb", fake_adb)
     ok_p, dest, _ = ctrl.pull_dvr_clip("/data/local/tmp/odji/dvr/N3_0001.avi", local_dir=tmp_path)
     assert ok_p and dest is not None and dest.exists()
+
+
+def test_mixed_dvr_media_and_safe_pull(tmp_path):
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    from openn3display.analog import AnalogController, DVR_ROOTS
+    from openn3display.config import StreamConfig
+
+    ctl = AnalogController(StreamConfig())
+    ctl._has_adb = MagicMock(return_value=True)
+    ctl.dev = MagicMock()
+    result = ctl.dev.shell.return_value
+    result.returncode = 0
+    first = f"{DVR_ROOTS[0]}/DJI_0051.Mp4"
+    result.stdout = (
+        f"101 456 {DVR_ROOTS[4]}/N3_0001.AVI\n"
+        f"103 571 {first}\n103 571 {first}\n"
+        f"102 222 {DVR_ROOTS[1]}/N3_0002.Mov\n"
+        f"110 0 {DVR_ROOTS[1]}/N3_0003.mp4\n"
+        "111 99 /elsewhere/N3_0011.mp4\n"
+    )
+    ok, clips, _ = ctl.list_dvr_clips()
+    assert ok and [c["name"] for c in clips] == ["DJI_0051.Mp4", "N3_0002.Mov", "N3_0001.AVI"]
+    assert "OpenN3Display" in ctl.dev.shell.call_args.args[0]
+    for path in ("/private/DJI_0051.mp4", first + ";echo", first + "/../N3_1234.avi"):
+        assert not ctl.pull_dvr_clip(path, tmp_path)[0]
+    ctl.dev.adb.assert_not_called()
+
+    def pull(action, remote, local, **kwargs):
+        assert action == "pull" and remote == first
+        Path(local).write_bytes(bytes(571))
+        return MagicMock(returncode=0)
+
+    ctl.dev.adb.side_effect = pull
+    original = tmp_path / "DJI_0051.Mp4"
+    original.write_bytes(b"keep")
+    ok, dest, _ = ctl.pull_dvr_clip(local_dir=tmp_path)
+    assert ok and dest != original and original.read_bytes() == b"keep"
+    result.stdout = f"DISP=1\nrecording=1\ndvr_frames=522\ndvr_file={first}\nrecording=0\n"
+    assert ctl.set_dvr("start", "mp4-osd")[0]
+    assert "start mp4-osd" in ctl.dev.shell.call_args.args[0]
+    assert not ctl.set_dvr("stop")[0]
+    assert not ctl.set_dvr("start", "bad;exit")[0]
+    st = ctl.query_analog_status(persist_armed=False)
+    assert st["recording"] and st["dvr_file"] == first and st["dvr_frames"] == 522
+    result.stdout = result.stdout.replace("DISP=1", "DISP=0")
+    assert not ctl.query_analog_status(persist_armed=False)["recording"]
+
+
+def test_cli_dvr_format_and_clip(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+    from openn3display import cli
+
+    ctor = MagicMock()
+    monkeypatch.setattr(cli, "AnalogController", ctor)
+    monkeypatch.setattr(cli, "load_settings", MagicMock())
+    ctor.return_value.set_dvr.return_value = (True, "OK")
+    assert cli.main(["analog-dvr", "start", "--format", "mp4-osd"]) == 0
+    ctor.return_value.set_dvr.assert_called_once_with("start", "mp4-osd")
+    clip = "/data/local/tmp/odji/dvr/N3_0003.MP4"
+    ctor.return_value.pull_dvr_clip.return_value = (True, tmp_path, "OK")
+    assert cli.main(["analog-dvr", "pull", "--clip", clip, "--out-dir", str(tmp_path)]) == 0
+    ctor.return_value.pull_dvr_clip.assert_called_once_with(clip, local_dir=tmp_path)
+
+
+def test_menu_phase_retries_ro_and_fails_closed():
+    from unittest.mock import MagicMock
+    from openn3display.analog import AnalogController
+    from openn3display.config import StreamConfig
+
+    ctl = AnalogController(StreamConfig())
+    ctl.dev = MagicMock()
+    ctl.dev.shell.return_value.returncode = 0
+    ctl._vendor_is_ro = MagicMock(side_effect=[True, False, True])
+    ctl.dev.run_in_dji_services.side_effect = RuntimeError("interrupted")
+    ok, detail = ctl._menu_phase("apply")
+    assert not ok and "interrupted" in detail
+    commands = [c.args[0] for c in ctl.dev.shell.call_args_list]
+    assert commands == ["mount -o remount,rw /vendor"] + ["mount -o remount,ro /vendor"] * 2
+    ctl._vendor_is_ro = MagicMock(return_value=False)
+    assert not ctl._menu_phase("finish")[0]
+    assert ctl.dev.shell.call_count == 3

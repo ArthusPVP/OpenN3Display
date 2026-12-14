@@ -104,7 +104,8 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 | Sparrow2 USB | `2ca3:0040` (BootROM) → `18d1:d00d` (LK) → `2ca3:1020` (`usb0bulk10`) | `iface 10` (`EP 0x0b` OUT / `0x8b` IN), 5000 Mbps USB3 |
 | Firmware Staging | `/vendor/modem_firmware/sparrow2/za530_lite` | Required (`ap` 298,688 B, `l1c` 547,616 B, `cp` 411,200 B, `dsp` 358,784 B) |
 | AP Hook | `0x00051000` (ITCM), `.bss` `0x61180000` (`g_diag` pinned) | `do_system_init` `0x890`: `0x00028781 → 0x00051001`, `USB_POOL_GET=0x279df` |
-| L1C2 Mute-Lock | `0x73029d94`, `0x73029db0` (`L1C_RF_RX_STATE=0x71238d7c`) | `0x09122217 → 0x22022217`, `0x7320d040 → 0x7320e040` |
+| L1C2 Mute-Lock | `0x73029d94`, `0x73029db0` (`L1C_RF_RX_STATE=0x71238d7c`) | `0x09122217 → 0x22022217`, `0x7320d040 → 0x7320e040`; while released (`d040`) L1C2 switches slots every 480 ms (`0x73029dae`), so re-hold only right after a tune with lock `ms>0` |
+| L1C `0xc001` message queue | Counters at AP `0x712070a0` (L1C `0x200070a0`): `+2` produced, `+4` consumed (u16); pool `0x71248000`; backlog assert at L1C `0x37884` | Healthy: `produced == consumed` after every tune. Stalled consumer: backlog 197, assert `0x232/0x2123`, `site=5`; only a Sparrow2 reset recovers it. Read live with `readmem 712070a0 8` on `analog.cmd` (ANALOG_RESEARCH §20.3) |
 | Zero-Seize Stub | `0x73052e1e → 0x73068000`, gate `0x7124fff0` | Zeroes `0xc44b [r0+0x17]`, redirects `[r0+0x1c..+0x28] → 0x73200000` |
 | CP 624 MHz Hook | `0x70003bc6 → 0x7006e500` (`MPU R10+R11`) | L1D-cached SHARERAM (`0x731d8000..0x733bffff`), `[1,1]/2 shadd16` on |
 | SHARERAM IQ Ring | `0x73240000..0x7330bfff` (`0x000cc000` B = `835,584 B`) | 100% zero-collision window above stock RXDFE (`0x73202000..0x7323bfff`) |

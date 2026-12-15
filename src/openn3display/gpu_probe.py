@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Hardware GPU encoder auto-detection for Windows (DXGI-NVENC, NVENC, QSV, AMF)."""
 
 from __future__ import annotations

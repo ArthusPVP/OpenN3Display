@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Offline analyzer & config generator for DJI Goggles N3 Sparrow2 LK dumps.
 
 Parses raw binary or LK ``dw`` text dumps of Sparrow2's decrypted memory

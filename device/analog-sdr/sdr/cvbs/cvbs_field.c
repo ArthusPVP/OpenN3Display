@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* cvbs_field.c - concealment, field history, native (deinterlaced) rows, 640x360 DVR canvas. */
 #include "cvbs_int.h"
 #include "cvbs_math.h"

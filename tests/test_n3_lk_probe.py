@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Tests for device/analog-sdr/n3_lk_probe.py (offline N3 LK dump analyzer)."""
 
 from __future__ import annotations

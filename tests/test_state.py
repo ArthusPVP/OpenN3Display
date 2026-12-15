@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Unit tests for the central AppState FSM and unified DeviceTaskRunner."""
 
 from __future__ import annotations

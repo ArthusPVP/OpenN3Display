@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* cvbs_int.h - decoder internals shared by the cvbs_*.c files (not for the daemon). */
 #ifndef CVBS_INT_H
 #define CVBS_INT_H

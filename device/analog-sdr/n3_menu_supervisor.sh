@@ -1,4 +1,5 @@
 #!/system/bin/sh
+# SPDX-License-Identifier: MIT
 # n3_menu_supervisor.sh — Supervises native Settings > Analog menu trigger
 # and bridges Settings > Analog > Launch Analog <-> Sparrow2 Analog FPV.
 #
@@ -17,15 +18,140 @@ CMD_START="$RUN_DIR/glasses_start"
 NO_MENU="$RUN_DIR/no_menu"
 LOG="$RUN_DIR/menu_supervisor.log"
 LAUNCH_LOCK="$RUN_DIR/glasses_launch.lock"
+# "<boot_id>:<pid>" from a menu start until the UI is back: `stop` from the PC waits for it.
+MENU_SESSION="$RUN_DIR/menu_session"
 HELPER_LOCK="$RUN_DIR/menu_helper.lock"
 
 mkdir -p "$RUN_DIR" 2>/dev/null
 
+# Epoch seconds with milliseconds in TS. EPOCHREALTIME is a shell builtin (no
+# fork); without it the stamp has whole seconds.
+now_ts() {
+    TS="${EPOCHREALTIME:-}"
+    if [ -n "$TS" ]; then TS="${TS%???}"; else TS="$(date +%s 2>/dev/null)"; fi
+}
+
 log() {
-    echo "[menu-sup] $1" >> "$LOG" 2>/dev/null
+    now_ts
+    echo "[menu-sup] $TS $1" >> "$LOG" 2>/dev/null
+}
+
+# dji_glasses must have been bound for GLASSES_SETTLE_SEC before it is stopped
+# again: stopping it while it is still bringing up its services and the
+# Sparrow2 link was not measured as safe (audit P0-8). GLASSES_UP holds
+# "<boot_id> <date +%s>" from the last time the UI was seen to bind.
+# /proc/uptime is denied on N3 (see gfsk_pause), so this uses the wall clock;
+# a stamp that is missing, unreadable or in the future counts as "just bound"
+# and gets the full wait rather than none.
+# The stamp is only as old as the first script that looked: on a cold boot the UI
+# was up 17 s before that, and the whole settle ran again (2026-12-14, kernel
+# log). dji_glasses creates its own uinput devices, so the /dev/input node of
+# omc_keys (the last one it adds) dates the instance that is running now.
+GLASSES_UP="$RUN_DIR/glasses_bound_at"
+GLASSES_SETTLE_SEC=15
+now_s() {
+    date +%s 2>/dev/null
+}
+# Seconds since boot: start time (ticks of 10 ms, field 22) of a process forked
+# now. Unlike the system-wide uptime file, every context can read its own entry.
+boot_age_s() {
+    set -- $(cat /proc/self/stat 2>/dev/null)
+    [ $# -ge 22 ] || return 0
+    shift 21
+    case "$1" in ''|*[!0-9]*) return 0 ;; esac
+    echo $(($1 / 100))
+}
+# Epoch second at which the first dji_glasses of this boot had its input devices,
+# for a node dated before the boot: N3 sets its clock from the gfsk RTC 0.5-1 s
+# after omc_keys is made (6 of 6 kernel logs, 2026-12-13..15), so every cold boot
+# looks like that. init's own start time is monotonic; the devices followed it
+# after 2.8 s, GLASSES_BRINGUP_SEC leaves some room. Early boot only: later the UI
+# may be another instance. The nanoseconds are cut as text (32-bit arithmetic).
+GLASSES_BRINGUP_SEC=4
+first_glasses_start_s() {
+    [ "$2" -lt 60 ] || return 0
+    bt="$(getprop ro.boottime.dji_glasses 2>/dev/null)"
+    bt="${bt%?????????}"
+    case "$bt" in ''|*[!0-9]*) return 0 ;; esac
+    up_at=$((bt + 1 + GLASSES_BRINGUP_SEC))
+    [ "$up_at" -le "$2" ] && echo $(($1 - $2 + up_at))
+    return 0
+}
+# Epoch second at which the running dji_glasses finished adding its input
+# devices, or empty if that cannot be told (UI not bound, sysfs unreadable, or a
+# time outside this boot that first_glasses_start_s cannot place). The device
+# nodes vanish with the process, so a node that exists while 0x1c00 is bound
+# belongs to the live instance; bound without omc_keys means it is still
+# starting, which counts as now. Sysfs mtimes are not used: they are set on first
+# lookup, not at creation.
+glasses_start_s() {
+    [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = 1 ] || return 0
+    newest=""; seen_any=0; seen_omc=0
+    for d in /sys/class/input/event*; do
+        nm=""
+        read nm 2>/dev/null < "$d/device/name" || continue
+        seen_any=1
+        case "$nm" in
+            omc_keys) seen_omc=1 ;;
+            ext_key|ext_touch) ;;
+            *) continue ;;
+        esac
+        mt="$(stat -c %Y "/dev/input/${d##*/}" 2>/dev/null)"
+        case "$mt" in ''|*[!0-9]*) return 0 ;; esac
+        [ -n "$newest" ] && [ "$newest" -ge "$mt" ] || newest="$mt"
+    done
+    [ "$seen_any" = 1 ] || return 0
+    if [ "$seen_omc" = 0 ]; then
+        now_s
+        return 0
+    fi
+    now="$(now_s)"
+    up_for="$(boot_age_s)"
+    case "$now$up_for" in ''|*[!0-9]*) return 0 ;; esac
+    [ -n "$up_for" ] || return 0
+    if [ "$newest" -lt $((now - up_for)) ]; then
+        first_glasses_start_s "$now" "$up_for"
+    elif [ "$now" -ge "$newest" ]; then
+        echo "$newest"
+    fi
+    return 0
+}
+note_glasses_bound() {
+    up="$(glasses_start_s)"
+    echo "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) ${up:-$(now_s)}" > "$GLASSES_UP.tmp" 2>/dev/null &&
+        mv -f "$GLASSES_UP.tmp" "$GLASSES_UP" 2>/dev/null
+}
+# Seconds since the UI came up, or empty if unknown: from its input device when
+# that can be read, else from the stamp of this boot.
+glasses_bound_age() {
+    up="$(glasses_start_s)"
+    if [ -n "$up" ]; then
+        echo $(($(now_s) - up))
+        return 0
+    fi
+    gb=""; gt=""
+    read gb gt 2>/dev/null < "$GLASSES_UP"
+    [ -n "$gb" ] && [ "$gb" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] || return 0
+    now="$(now_s)"
+    case "$now$gt" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$now" -ge "$gt" ] && echo $((now - gt))
+}
+wait_glasses_settled() {
+    [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = 0 ] && return 0
+    age="$(glasses_bound_age)"
+    if [ -z "$age" ]; then
+        note_glasses_bound
+        age=0
+    fi
+    if [ "$age" -lt "$GLASSES_SETTLE_SEC" ]; then
+        log "dji_glasses bound ${age}s ago; settling $((GLASSES_SETTLE_SEC - age))s before stopping it"
+        sleep $((GLASSES_SETTLE_SEC - age))
+    fi
+    return 0
 }
 
 stop_glasses_clean() {
+    wait_glasses_settled
     # Always setprop 0 FIRST so init never races to respawn a second dji_glasses
     setprop dji.glasses_service 0
     i=0
@@ -91,6 +217,7 @@ launch_glasses_with_menu_once() {
         sleep 0.2
         i=$((i + 1))
     done
+    [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != 1 ] || note_glasses_bound
     rm -f "$LAUNCH_LOCK"
 }
 
@@ -157,20 +284,58 @@ log "Supervisor online (pid=$$ ctx=$(cat /proc/self/attr/current 2>/dev/null))"
 # Drop service markers, leases and acks left by a session that ended in a reboot.
 /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" cleanup-stale >> "$LOG" 2>&1
 
-# If started on cold boot inside start_dji_system, wait for stock UI to settle then attach menu
+# DJI's charge-only boot (charger plugged in while off) never starts the UI or
+# its services, so there is nothing to attach a menu to.
+charge_only_boot() {
+    case "$(getprop ro.bootmode 2>/dev/null)" in
+        [Cc][Hh][Aa][Rr][Gg][Ee][Rr]*) return 0 ;;
+    esac
+    return 1
+}
+
+# Wait up to 10 s for the stock UI to bind, so the stop below never lands while
+# init is still starting it. It is normally up long before we run.
+wait_stock_ui() {
+    i=0
+    while [ "$i" -lt 50 ]; do
+        [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = 0 ] || return 0
+        sleep 0.2
+        i=$((i + 1))
+    done
+    log "Stock UI not bound after 10 s; attaching the menu anyway"
+    return 0
+}
+
+# Cold boot (start_dji_system): attach the menu as soon as the stock UI has been
+# up for GLASSES_SETTLE_SEC. The settle in stop_glasses_clean is the only fixed
+# wait; it used to run after another 4 s sleep and from a late start point.
 ctx="$(cat /proc/self/attr/current 2>/dev/null || true)"
 case "$ctx" in
     *start_dji_system*)
-        sleep 4
+        if charge_only_boot; then
+            log "Charge-only boot: not attaching the Analog menu"
+            [ "$(cat "$PIDFILE" 2>/dev/null)" != "$$" ] || rm -f "$PIDFILE"
+            exit 0
+        fi
         if [ ! -f "$NO_MENU" ] && [ -f /vendor/mod_n3_menu.so ]; then
-            log "Cold-boot attaching Settings > Analog menu..."
+            wait_stock_ui
+            log "Cold-boot attaching Settings > Analog menu (UI up $(glasses_bound_age)s)..."
             launch_glasses_with_menu_once
+            log "Cold-boot menu attach done"
         fi
         ;;
 esac
 
 # Main trigger watch loop (~0% CPU)
+SUP_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 while true; do
+    # Stamp a UI this boot has not seen bind yet (cold boot, init respawn), so the
+    # first Analog start after it settles from a known time.
+    sb=""
+    read sb _ < "$GLASSES_UP" 2>/dev/null
+    if [ "$sb" != "$SUP_BOOT_ID" ] && [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = 1 ]; then
+        note_glasses_bound
+    fi
     # A newer supervisor (or the installer) owns the pid file: retire, because
     # su cannot signal a start_dji_system supervisor (hidepid=2).
     if [ "$(cat "$PIDFILE" 2>/dev/null)" != "$$" ]; then
@@ -200,6 +365,7 @@ while true; do
             else
                 log "Menu triggered Test Color Bars (${band:-6}s)"
             fi
+            echo "$SUP_BOOT_ID:$$" > "$MENU_SESSION"
             # The launcher owns both guarded and legacy UI entry.
             if [ "$act" = "start" ]; then
                 /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" start-menu "$band" "$ch" "$freq" >> "$LOG" 2>&1
@@ -212,6 +378,7 @@ while true; do
             fi
             if [ "$(grep -c 0x1c00 /proc/net/unix)" = 1 ] && [ ! -e "$RUN_DIR/analog-ack" ]; then
                 log "Analog session ended with UI still bound"
+                rm -f "$MENU_SESSION"
                 continue
             fi
             rm -f "$CMD_STOP" "$CMD_START"
@@ -233,6 +400,7 @@ while true; do
             else
                 launch_glasses_with_menu_once
             fi
+            rm -f "$MENU_SESSION"
         fi
     fi
     sleep 0.4

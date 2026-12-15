@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * Sparrow2 AP ITCM volatile hook linker script (N3 fw 01.00.0900).
  * - Code + rodata live in unused AP ITCM (0x00051000..0x00056fff), mapped RX (AP=6, XN=0) by MPU R0.

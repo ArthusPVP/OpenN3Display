@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 param(
     [switch]$OneDir,
     [switch]$Portable,

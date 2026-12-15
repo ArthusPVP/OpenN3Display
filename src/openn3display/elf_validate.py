@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Bounded offline ELF64/AArch64 shared-library validator for OpenN3Display mods.
 
 Adapted from OpenDJI (`mods/host/elf_validate.py`, commit `f528130`, MIT License).

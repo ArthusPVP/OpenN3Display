@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * n3_dxgi_nvenc.cpp — Native zero-copy Windows DXGI Desktop Duplication ->
  * D3D11 VideoProcessor (GPU scale) -> NVENC H.264 ULL -> TCP [u32 LE len][AU]
@@ -5,6 +6,14 @@
  *
  * Eliminates FFmpeg's CPU readback (hwdownload/hwupload_cuda) and stdout pipe,
  * keeping frames 100% on the NVIDIA GPU from desktop capture to H.264 bitstream.
+ *
+ * Link behaviour (see device/video0-rx/v0_link.h for the shared wire protocol):
+ *   - encode rate capped at --max-fps (default: --fps), newest capture wins;
+ *   - infinite GOP with IDR on connect and on receiver request ('N3I?' back-channel);
+ *     receivers without a back-channel keep the periodic --gop IDR cadence;
+ *   - reconnects for up to --reconnect-sec after a send failure or peer close;
+ *   - retries a lost desktop duplication for up to --access-lost-sec while
+ *     re-sending the last frame so the receiver's dead-link timer never fires.
  *
  * License: MIT
  */
@@ -30,6 +39,9 @@
 #include <vector>
 
 #include "nvEncodeAPI.h"
+#include "../../device/video0-rx/v0_link.h"
+
+#define N3_SENDER_VERSION "0.4.0"
 
 namespace {
 
@@ -90,7 +102,11 @@ struct Config {
     int height = 1080;
     int fps = 60;
     int bitrate = 12000000;
-    int gop = 120;
+    int gop = 120;              // periodic IDR, only for receivers without a back-channel
+    int max_fps = -1;           // -1 = same as --fps, 0 = uncapped
+    double idr_refresh_sec = 30.0; // safety IDR with a back-channel receiver, 0 = off
+    double reconnect_sec = 10.0;   // 0 = exit on the first send failure
+    double access_lost_sec = 30.0;
     int output_idx = 0;
     double duration_sec = 0.0;
     bool dry_run = false;
@@ -445,7 +461,12 @@ struct DxgiNvenc {
 
         DXGI_OUTDUPL_DESC dd{};
         dupl->GetDesc(&dd);
-        if (dd.ModeDesc.Width != src_w || dd.ModeDesc.Height != src_h) {
+        // Rebuild on a size change, and also when an earlier attempt failed half-way
+        // and left a size-dependent resource released (a retry must never see the new
+        // size, skip the rebuild and hand a null texture to CopyResource).
+        const bool missing = (dual_adapter && (!cap_stage || !nv_upload)) ||
+                             (enc_fmt == DXGI_FORMAT_NV12 && vdev && vctx && enc_tex && !vp_out_view);
+        if (dd.ModeDesc.Width != src_w || dd.ModeDesc.Height != src_h || missing) {
             src_w = dd.ModeDesc.Width;
             src_h = dd.ModeDesc.Height;
             if (dual_adapter) {
@@ -455,13 +476,19 @@ struct DxgiNvenc {
                 sd.Width = src_w; sd.Height = src_h; sd.MipLevels = 1; sd.ArraySize = 1;
                 sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
                 sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                if (FAILED(cap_dev->CreateTexture2D(&sd, nullptr, &cap_stage))) return false;
+                if (FAILED(cap_dev->CreateTexture2D(&sd, nullptr, &cap_stage)) || !cap_stage) {
+                    safe_release(cap_stage);
+                    return false;
+                }
                 D3D11_TEXTURE2D_DESC ud{};
                 ud.Width = src_w; ud.Height = src_h; ud.MipLevels = 1; ud.ArraySize = 1;
                 ud.Format = DXGI_FORMAT_B8G8R8A8_UNORM; ud.SampleDesc.Count = 1;
                 ud.Usage = D3D11_USAGE_DEFAULT;
                 ud.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-                if (FAILED(dev->CreateTexture2D(&ud, nullptr, &nv_upload))) return false;
+                if (FAILED(dev->CreateTexture2D(&ud, nullptr, &nv_upload)) || !nv_upload) {
+                    safe_release(nv_upload);
+                    return false;
+                }
             }
             if (vdev && vctx && enc_tex) {
                 safe_release(vp_out_view);
@@ -546,14 +573,18 @@ struct DxgiNvenc {
 
         // Bounded-QP VBR + 2-frame VBV + BT.709 VUI eliminates 1-2s dark-screen IDR pumping
         // while preserving zero-reorder, zero-B-frame ultra-low latency.
+        // Rate control sees the real (capped) encode rate.
+        const int enc_fps = (cfg.max_fps > 0 && cfg.max_fps < cfg.fps) ? cfg.max_fps : cfg.fps;
         NV_ENC_CONFIG enc_cfg = preset_cfg.presetCfg;
         enc_cfg.version = NV_ENC_CONFIG_VER;
-        enc_cfg.gopLength = static_cast<uint32_t>(cfg.gop);
+        // Infinite GOP: every IDR is forced by the sender (connect, receiver
+        // request, legacy --gop cadence or safety refresh), never inserted by NVENC.
+        enc_cfg.gopLength = NVENC_INFINITE_GOPLENGTH;
         enc_cfg.frameIntervalP = 1; // IPPP only, zero B-frames
         enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         enc_cfg.rcParams.averageBitRate = static_cast<uint32_t>(cfg.bitrate);
         enc_cfg.rcParams.maxBitRate = static_cast<uint32_t>(cfg.bitrate);
-        enc_cfg.rcParams.vbvBufferSize = static_cast<uint32_t>((cfg.bitrate / cfg.fps) * 2);
+        enc_cfg.rcParams.vbvBufferSize = static_cast<uint32_t>((cfg.bitrate / enc_fps) * 2);
         enc_cfg.rcParams.vbvInitialDelay = enc_cfg.rcParams.vbvBufferSize;
         enc_cfg.rcParams.lowDelayKeyFrameScale = 2;
         enc_cfg.rcParams.enableMinQP = 1;
@@ -564,7 +595,7 @@ struct DxgiNvenc {
         enc_cfg.rcParams.maxQP.qpInterP = 36;
         enc_cfg.rcParams.maxQP.qpIntra = 34;
         enc_cfg.rcParams.maxQP.qpInterB = 36;
-        enc_cfg.encodeCodecConfig.h264Config.idrPeriod = static_cast<uint32_t>(cfg.gop);
+        enc_cfg.encodeCodecConfig.h264Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
         enc_cfg.encodeCodecConfig.h264Config.outputAUD = 1;
         enc_cfg.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
         enc_cfg.encodeCodecConfig.h264Config.disableSPSPPS = 0;
@@ -584,7 +615,7 @@ struct DxgiNvenc {
         init_p.encodeHeight = static_cast<uint32_t>(cfg.height);
         init_p.darWidth = static_cast<uint32_t>(cfg.width);
         init_p.darHeight = static_cast<uint32_t>(cfg.height);
-        init_p.frameRateNum = static_cast<uint32_t>(cfg.fps);
+        init_p.frameRateNum = static_cast<uint32_t>(enc_fps);
         init_p.frameRateDen = 1;
         init_p.enablePTD = 1;
         init_p.encodeConfig = &enc_cfg;
@@ -704,6 +735,10 @@ struct DxgiNvenc {
 
     bool convert_to_enc_tex(ID3D11Texture2D* desktop_tex) {
         ID3D11Texture2D* nv_src = desktop_tex;
+        // A failed reacquire_duplication can leave these released; never dereference them.
+        if (!desktop_tex || !enc_tex) return false;
+        if (dual_adapter && (!cap_stage || !nv_upload)) return false;
+        if (enc_fmt == DXGI_FORMAT_NV12 && !vp_out_view) return false;
         if (dual_adapter) {
             cap_ctx->CopyResource(cap_stage, desktop_tex);
             D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -905,6 +940,14 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             if (!parse_strict_int(v, cfg.bitrate)) return false;
         } else if (a == "--gop" && next(v)) {
             if (!parse_strict_int(v, cfg.gop)) return false;
+        } else if (a == "--max-fps" && next(v)) {
+            if (!parse_strict_int(v, cfg.max_fps)) return false;
+        } else if (a == "--idr-refresh-sec" && next(v)) {
+            if (!parse_strict_double(v, cfg.idr_refresh_sec)) return false;
+        } else if (a == "--reconnect-sec" && next(v)) {
+            if (!parse_strict_double(v, cfg.reconnect_sec)) return false;
+        } else if (a == "--access-lost-sec" && next(v)) {
+            if (!parse_strict_double(v, cfg.access_lost_sec)) return false;
         } else if (a == "--output" && next(v)) {
             if (!parse_strict_int(v, cfg.output_idx)) return false;
         } else if (a == "--duration" && next(v)) {
@@ -914,7 +957,12 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             return false;
         }
     }
+    if (cfg.max_fps < 0) cfg.max_fps = cfg.fps; // default cap: the requested frame rate
     return cfg.port >= 1 && cfg.port <= 65535 &&
+           (cfg.max_fps == 0 || (cfg.max_fps >= 15 && cfg.max_fps <= 240)) &&
+           cfg.idr_refresh_sec >= 0.0 && cfg.idr_refresh_sec <= 3600.0 &&
+           cfg.reconnect_sec >= 0.0 && cfg.reconnect_sec <= 300.0 &&
+           cfg.access_lost_sec >= 1.0 && cfg.access_lost_sec <= 600.0 &&
            cfg.width >= 320 && cfg.width <= 3840 && (cfg.width % 2) == 0 &&
            cfg.height >= 240 && cfg.height <= 2160 && (cfg.height % 2) == 0 &&
            cfg.fps >= 15 && cfg.fps <= 240 &&
@@ -922,6 +970,117 @@ bool parse_args(int argc, char** argv, Config& cfg) {
            cfg.gop >= 1 && cfg.gop <= 600 &&
            cfg.output_idx >= 0 && cfg.output_idx <= 16 &&
            cfg.duration_sec >= 0.0;
+}
+
+// Non-blocking connect bounded by timeout_ms so a dead USB/RNDIS link never hangs.
+SOCKET connect_tcp(const Config& cfg, long timeout_ms) {
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    std::string port_str = std::to_string(cfg.port);
+    if (getaddrinfo(cfg.host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+        std::fprintf(stderr, "getaddrinfo(%s:%d) failed\n", cfg.host.c_str(), cfg.port);
+        return INVALID_SOCKET;
+    }
+    SOCKET sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    bool connected = false;
+    if (sock != INVALID_SOCKET) {
+        u_long nb = 1;
+        ioctlsocket(sock, FIONBIO, &nb);
+        int crc = connect(sock, res->ai_addr, static_cast<int>(res->ai_addrlen));
+        if (crc == 0) {
+            connected = true;
+        } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set wfds, efds;
+            FD_ZERO(&wfds); FD_ZERO(&efds);
+            FD_SET(sock, &wfds); FD_SET(sock, &efds);
+            timeval tv{};
+            tv.tv_sec = timeout_ms / 1000;
+            tv.tv_usec = (timeout_ms % 1000) * 1000;
+            if (select(0, nullptr, &wfds, &efds, &tv) > 0 && FD_ISSET(sock, &wfds)) {
+                int so_err = 0;
+                int so_len = sizeof(so_err);
+                if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &so_len) == 0 && so_err == 0) {
+                    connected = true;
+                }
+            }
+        }
+        nb = 0;
+        ioctlsocket(sock, FIONBIO, &nb);
+    }
+    freeaddrinfo(res);
+    if (!connected) {
+        if (sock != INVALID_SOCKET) closesocket(sock);
+        return INVALID_SOCKET;
+    }
+    int one = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+    DWORD rw_timeout_ms = 5000;
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rw_timeout_ms), sizeof(rw_timeout_ms));
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rw_timeout_ms), sizeof(rw_timeout_ms));
+    return sock;
+}
+
+// Drain the receiver's back-channel without blocking. Returns false when the
+// peer closed the connection or the socket failed.
+bool poll_backchannel(SOCKET s, v0_bc_parser_t& parser, v0_idr_policy_t& idr) {
+    for (;;) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        timeval tv{};
+        int sr = select(0, &rfds, nullptr, nullptr, &tv);
+        if (sr == SOCKET_ERROR) return false;
+        if (sr == 0) return true;
+        uint8_t buf[256];
+        int r = recv(s, reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0);
+        if (r == 0) return false;
+        if (r < 0) return WSAGetLastError() == WSAEWOULDBLOCK;
+        const unsigned before_hello = parser.hello_version;
+        if (v0_bc_feed(&parser, buf, static_cast<size_t>(r)) > 0) {
+            v0_idr_on_request(&idr);
+        }
+        if (parser.hello_version && !before_hello) {
+            v0_idr_on_hello(&idr);
+            std::printf("LINK backchannel=%u\n", parser.hello_version);
+            std::fflush(stdout);
+        }
+    }
+}
+
+// Sleep in short slices so a stop request is honoured promptly.
+void sleep_cancellable(DWORD ms) {
+    while (ms > 0 && !g_stop.load(std::memory_order_relaxed)) {
+        DWORD step = ms < 50 ? ms : 50;
+        Sleep(step);
+        ms -= step;
+    }
+}
+
+// Reconnect for up to cfg.reconnect_sec. Returns INVALID_SOCKET on give-up/stop.
+SOCKET reconnect_tcp(const Config& cfg) {
+    using clock = std::chrono::steady_clock;
+    const auto deadline = clock::now() + std::chrono::milliseconds(static_cast<long long>(cfg.reconnect_sec * 1000.0));
+    unsigned attempt = 0;
+    std::printf("LINK state=reconnecting window_s=%.1f\n", cfg.reconnect_sec);
+    std::fflush(stdout);
+    while (!g_stop.load(std::memory_order_relaxed) && clock::now() < deadline) {
+        attempt++;
+        SOCKET s = connect_tcp(cfg, 1000);
+        if (s != INVALID_SOCKET) {
+            std::printf("LINK state=connected attempts=%u\n", attempt);
+            std::fflush(stdout);
+            return s;
+        }
+        sleep_cancellable(250);
+    }
+    return INVALID_SOCKET;
+}
+
+uint64_t mono_us() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 } // namespace
@@ -937,7 +1096,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (cfg.show_version) {
-        std::printf("n3_dxgi_nvenc 0.3.3 (built %s %s, max_res=3840x2160)\n", __DATE__, __TIME__);
+        // Fixed version string (no build date/time) so builds are reproducible.
+        std::printf("n3_dxgi_nvenc " N3_SENDER_VERSION " (max_res=3840x2160, link_proto=%d)\n", V0_BC_VERSION);
         std::fflush(stdout);
         return 0;
     }
@@ -1025,61 +1185,19 @@ int main(int argc, char** argv) {
 
     SOCKET sock = INVALID_SOCKET;
     WSADATA wsa{};
+    bool wsa_up = false;
     if (!cfg.dry_run) {
         if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
             std::fprintf(stderr, "WSAStartup failed\n");
             return 4;
         }
-        addrinfo hints{};
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        addrinfo* res = nullptr;
-        std::string port_str = std::to_string(cfg.port);
-        if (getaddrinfo(cfg.host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
-            std::fprintf(stderr, "getaddrinfo(%s:%d) failed\n", cfg.host.c_str(), cfg.port);
-            WSACleanup();
-            return 4;
-        }
-        sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-        bool connected = false;
-        if (sock != INVALID_SOCKET) {
-            // Non-blocking connect with 5s timeout so dead USB/RNDIS never hangs indefinitely
-            u_long nb = 1;
-            ioctlsocket(sock, FIONBIO, &nb);
-            int crc = connect(sock, res->ai_addr, static_cast<int>(res->ai_addrlen));
-            if (crc == 0) {
-                connected = true;
-            } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
-                fd_set wfds, efds;
-                FD_ZERO(&wfds); FD_ZERO(&efds);
-                FD_SET(sock, &wfds); FD_SET(sock, &efds);
-                timeval tv{};
-                tv.tv_sec = 5;
-                tv.tv_usec = 0;
-                if (select(0, nullptr, &wfds, &efds, &tv) > 0 && FD_ISSET(sock, &wfds)) {
-                    int so_err = 0;
-                    int so_len = sizeof(so_err);
-                    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &so_len) == 0 && so_err == 0) {
-                        connected = true;
-                    }
-                }
-            }
-            nb = 0;
-            ioctlsocket(sock, FIONBIO, &nb);
-        }
-        if (!connected) {
+        wsa_up = true;
+        sock = connect_tcp(cfg, 5000);
+        if (sock == INVALID_SOCKET) {
             std::fprintf(stderr, "TCP connect(%s:%d) failed or timed out: %d\n", cfg.host.c_str(), cfg.port, WSAGetLastError());
-            freeaddrinfo(res);
-            if (sock != INVALID_SOCKET) closesocket(sock);
             WSACleanup();
             return 5;
         }
-        freeaddrinfo(res);
-        int one = 1;
-        setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
-        DWORD rw_timeout_ms = 5000;
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rw_timeout_ms), sizeof(rw_timeout_ms));
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rw_timeout_ms), sizeof(rw_timeout_ms));
     }
 
     using clock = std::chrono::steady_clock;
@@ -1089,9 +1207,28 @@ int main(int argc, char** argv) {
     uint64_t idrs = 0;
     uint64_t win_frames = 0;
     uint64_t win_bytes = 0;
-    bool have_frame = false;
+    uint64_t reconnects = 0;
+    bool have_frame = false;   // enc_tex holds a converted desktop picture
+    bool fresh = false;        // a capture newer than the last encode is waiting
     int exit_code = 0;
-    const UINT frame_timeout_ms = static_cast<UINT>(1000 / cfg.fps);
+    const int enc_fps = (cfg.max_fps > 0 && cfg.max_fps < cfg.fps) ? cfg.max_fps : cfg.fps;
+    // Static desktop: re-send the last picture at the encode rate so the
+    // receiver's dead-link timer never fires.
+    const uint64_t idle_us = 1000000ULL / static_cast<uint64_t>(enc_fps);
+    const UINT idle_timeout_ms = static_cast<UINT>(1000 / enc_fps);
+    uint64_t last_encode_us = 0;
+
+    v0_pace_t pace;
+    v0_pace_init(&pace, cfg.max_fps);
+    v0_idr_policy_t idr;
+    v0_idr_init(&idr, static_cast<uint32_t>(cfg.gop), static_cast<uint32_t>(cfg.idr_refresh_sec * enc_fps));
+    v0_bc_parser_t bc;
+    v0_bc_parser_init(&bc);
+    bool link_down = false;
+    bool dupl_lost = false;
+    uint64_t lost_since_us = 0;
+    uint64_t next_retry_us = 0;
+    uint64_t retry_ms = 100;
 
     while (!g_stop.load(std::memory_order_relaxed)) {
         if (cfg.duration_sec > 0.0) {
@@ -1099,47 +1236,109 @@ int main(int argc, char** argv) {
             if (elapsed >= cfg.duration_sec) break;
         }
 
-        DXGI_OUTDUPL_FRAME_INFO fi{};
-        IDXGIResource* desk_res = nullptr;
-        HRESULT hr = pipe.dupl->AcquireNextFrame(frame_timeout_ms, &fi, &desk_res);
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-            if (!have_frame) continue;
-        } else if (hr == DXGI_ERROR_ACCESS_LOST) {
-            std::fprintf(stderr, "DXGI_ERROR_ACCESS_LOST (fullscreen/mode change) — re-acquiring...\n");
+        if (sock != INVALID_SOCKET && !link_down && !poll_backchannel(sock, bc, idr)) {
+            std::fprintf(stderr, "Receiver closed the connection\n");
             std::fflush(stderr);
-            bool recovered = false;
-            for (int attempt = 0; attempt < 25 && !g_stop.load(std::memory_order_relaxed); ++attempt) {
-                Sleep(100);
-                if (pipe.reacquire_duplication(cfg)) {
-                    recovered = true;
-                    break;
-                }
+            link_down = true;
+        }
+        if (link_down) {
+            if (sock != INVALID_SOCKET) {
+                closesocket(sock);
+                sock = INVALID_SOCKET;
             }
-            if (!recovered) {
-                std::fprintf(stderr, "Failed to re-acquire DXGI output duplication\n");
-                exit_code = 6;
+            if (cfg.reconnect_sec <= 0.0) {
+                exit_code = 7;
                 break;
             }
-            continue;
-        } else if (FAILED(hr)) {
-            std::fprintf(stderr, "AcquireNextFrame failed: 0x%08lx\n", static_cast<unsigned long>(hr));
-            exit_code = 6;
-            break;
-        } else {
-            pipe.update_pointer(fi);
-            if (desk_res) {
-                ID3D11Texture2D* desk_tex = nullptr;
-                if (SUCCEEDED(desk_res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&desk_tex))) && desk_tex) {
-                    if (pipe.convert_to_enc_tex(desk_tex)) {
-                        have_frame = true;
-                    }
-                    desk_tex->Release();
+            sock = reconnect_tcp(cfg);
+            if (sock == INVALID_SOCKET) {
+                if (!g_stop.load(std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "TCP reconnect window (%.1f s) expired\n", cfg.reconnect_sec);
+                    exit_code = 7;
                 }
-                desk_res->Release();
+                break;
             }
-            pipe.dupl->ReleaseFrame();
-            if (!have_frame) continue;
+            reconnects++;
+            link_down = false;
+            v0_bc_parser_init(&bc);
+            v0_idr_on_connect(&idr);       // the new session starts with an IDR
+            if (have_frame) fresh = true;  // send the current picture right away
+            continue;
         }
+
+        uint64_t now = mono_us();
+        bool encode_now = false;
+        if (dupl_lost) {
+            if (now >= next_retry_us) {
+                if (pipe.reacquire_duplication(cfg)) {
+                    dupl_lost = false;
+                    std::fprintf(stderr, "DXGI output duplication re-acquired after %.1f s\n",
+                                 static_cast<double>(now - lost_since_us) / 1e6);
+                    std::fflush(stderr);
+                    continue;
+                }
+                if (static_cast<double>(now - lost_since_us) >= cfg.access_lost_sec * 1e6) {
+                    std::fprintf(stderr, "Failed to re-acquire DXGI output duplication within %.0f s\n", cfg.access_lost_sec);
+                    exit_code = 6;
+                    break;
+                }
+                retry_ms = std::min<uint64_t>(retry_ms * 2, 1000);
+                next_retry_us = now + retry_ms * 1000ULL;
+            }
+            if (!have_frame || now - last_encode_us < idle_us) {
+                sleep_cancellable(5);
+                continue;
+            }
+            encode_now = true; // keepalive with the last picture
+        } else if (fresh && v0_pace_ready(&pace, now)) {
+            encode_now = true;
+        } else {
+            const UINT timeout = fresh ? v0_pace_wait_ms(&pace, now) : idle_timeout_ms;
+            DXGI_OUTDUPL_FRAME_INFO fi{};
+            IDXGIResource* desk_res = nullptr;
+            HRESULT hr = pipe.dupl->AcquireNextFrame(timeout, &fi, &desk_res);
+            if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+                if (!have_frame) continue;
+                now = mono_us();
+                encode_now = v0_pace_ready(&pace, now) && (fresh || now - last_encode_us >= idle_us);
+                if (!encode_now) continue;
+            } else if (hr == DXGI_ERROR_ACCESS_LOST) {
+                std::fprintf(stderr, "DXGI_ERROR_ACCESS_LOST (fullscreen/mode change/secure desktop) - re-acquiring for up to %.0f s...\n",
+                             cfg.access_lost_sec);
+                std::fflush(stderr);
+                dupl_lost = true;
+                lost_since_us = now;
+                retry_ms = 100;
+                next_retry_us = now + retry_ms * 1000ULL;
+                continue;
+            } else if (FAILED(hr)) {
+                std::fprintf(stderr, "AcquireNextFrame failed: 0x%08lx\n", static_cast<unsigned long>(hr));
+                exit_code = 6;
+                break;
+            } else {
+                pipe.update_pointer(fi);
+                if (desk_res) {
+                    ID3D11Texture2D* desk_tex = nullptr;
+                    if (SUCCEEDED(desk_res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&desk_tex))) && desk_tex) {
+                        if (pipe.convert_to_enc_tex(desk_tex)) {
+                            have_frame = true;
+                            fresh = true; // newest capture replaces any held one
+                        }
+                        desk_tex->Release();
+                    }
+                    desk_res->Release();
+                }
+                pipe.dupl->ReleaseFrame();
+                if (!have_frame) continue;
+                now = mono_us();
+                // Over the --max-fps cap: hold this picture; a newer capture
+                // replaces it, else it is encoded once the interval elapses.
+                encode_now = v0_pace_ready(&pace, now);
+                if (!encode_now) continue;
+            }
+        }
+        if (!encode_now) continue;
+        const uint64_t decided_us = now; // paces on this: the encode below takes milliseconds
 
         NV_ENC_MAP_INPUT_RESOURCE mr{};
         mr.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
@@ -1150,6 +1349,7 @@ int main(int argc, char** argv) {
             break;
         }
 
+        const bool force_idr = v0_idr_should_force(&idr) != 0;
         NV_ENC_PIC_PARAMS pic{};
         pic.version = NV_ENC_PIC_PARAMS_VER;
         pic.inputWidth = static_cast<uint32_t>(cfg.width);
@@ -1159,7 +1359,7 @@ int main(int argc, char** argv) {
         pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic.outputBitstream = pipe.bitstream;
         pic.inputTimeStamp = frames;
-        if (frames == 0) {
+        if (force_idr) {
             pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         }
 
@@ -1185,7 +1385,7 @@ int main(int argc, char** argv) {
         double send_ms = 0.0;
         bool send_ok = true;
 
-        if (!cfg.dry_run && au_len > 0) {
+        if (sock != INVALID_SOCKET && au_len > 0) {
             uint8_t hdr[4] = {
                 static_cast<uint8_t>(au_len & 0xFFu),
                 static_cast<uint8_t>((au_len >> 8) & 0xFFu),
@@ -1198,37 +1398,42 @@ int main(int argc, char** argv) {
         }
         pipe.nv.nvEncUnlockBitstream(pipe.enc, pipe.bitstream);
         if (!send_ok) {
-            if (!g_stop.load(std::memory_order_relaxed)) {
-                std::fprintf(stderr, "TCP send failed\n");
-                exit_code = 7;
-            }
-            break;
+            if (g_stop.load(std::memory_order_relaxed)) break;
+            std::fprintf(stderr, "TCP send failed\n");
+            std::fflush(stderr);
+            link_down = true; // reconnect (bounded by --reconnect-sec) on the next pass
+            continue;
         }
+
+        v0_pace_mark(&pace, decided_us);
+        last_encode_us = mono_us();
+        fresh = false;
+        v0_idr_on_encoded(&idr, force_idr ? 1 : 0, is_idr ? 1 : 0);
 
         frames++;
         if (is_idr) idrs++;
         win_frames++;
         win_bytes += au_len;
 
-        auto now = clock::now();
-        double dt = std::chrono::duration<double>(now - win_t0).count();
+        auto tnow = clock::now();
+        double dt = std::chrono::duration<double>(tnow - win_t0).count();
         if (dt >= 0.5 || frames == 1) {
             double fps_now = dt > 0.0 ? static_cast<double>(win_frames) / dt : 0.0;
             double mbps = dt > 0.0 ? (static_cast<double>(win_bytes) * 8.0) / (dt * 1e6) : 0.0;
-            std::printf("STATS frames=%llu idr=%llu fps=%.1f mbps=%.2f send_ms=%.2f au=%u\n",
+            std::printf("STATS frames=%llu idr=%llu fps=%.1f mbps=%.2f send_ms=%.2f au=%u reconnects=%llu idr_req=%u\n",
                         static_cast<unsigned long long>(frames),
                         static_cast<unsigned long long>(idrs),
-                        fps_now, mbps, send_ms, au_len);
+                        fps_now, mbps, send_ms, au_len,
+                        static_cast<unsigned long long>(reconnects),
+                        bc.idr_requests);
             std::fflush(stdout);
-            win_t0 = now;
+            win_t0 = tnow;
             win_frames = 0;
             win_bytes = 0;
         }
     }
 
-    if (sock != INVALID_SOCKET) {
-        closesocket(sock);
-        WSACleanup();
-    }
+    if (sock != INVALID_SOCKET) closesocket(sock);
+    if (wsa_up) WSACleanup();
     return exit_code;
 }

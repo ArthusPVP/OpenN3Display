@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Host test for the pc-display AU parser. */
 #include <stdint.h>
 #include <stdio.h>

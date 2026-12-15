@@ -35,7 +35,7 @@ Never bypass `src/openn3display/analog.py` preflight and rollback checks when to
 - When cloning `MxBindableMenuItemSelectorDataSource`, restore `+0x00` and `+0x18` VMT pointers **after** `EwNewObjectIndirect` because `__Init` resets them to base.
 - Maintain fallback flags cleanly:
   - `/data/local/tmp/odji/no_menu` stands down menu hooks cleanly.
-  - Crash guard stands down automatically if `dji_glasses` restarts twice within 45 s without clearing `menu_guard`.
+  - Crash guard (`check_crash_guard`): a `dji_glasses` start less than 30 s after the previous one is a quick restart, and the third quick restart in a row stands the hooks down. A start 30 s or more after the previous one resets the count.
 
 ## 4. Guarded Mode & 5D Joystick Lifecycle (`n3_guard.h`, `n3_dvr.h`, `n3_analog_launcher.sh`)
 

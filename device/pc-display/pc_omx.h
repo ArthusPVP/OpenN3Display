@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * pc_omx — OMX vc8000d -> extra_blending receive path (original MIT code).
  *

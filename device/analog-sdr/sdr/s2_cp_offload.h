@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * s2_cp_offload.h — Lock-free shared ABI between Sparrow2 AP (bank 0x00) and
  * Sparrow2 CP (bank 0x20, 624 MHz Cortex-M7 r1p2 with L1 I/D-Cache + FPU).
@@ -28,10 +29,19 @@
 
 /* CP job opcodes */
 #define CP_OP_NOP           0u
-#define CP_OP_BENCH         1u  /* Silicon cycle benchmark */
+#define CP_OP_BENCH         1u  /* Silicon cycle benchmark (only built with -DCP_WITH_BENCH) */
 #define CP_OP_DEMOD_15M     2u  /* Full 15.36 MSPS [1,1]/2 IF + 360-MRC + 42.3dB LUT + Click Blank */
 #define CP_OP_DEMOD_7M_BW   3u  /* 7.68 MSPS 2:1 anti-aliased B/W 360-MRC + Click Blank            */
 #define CP_OP_RESET_STATE   4u  /* Reset CP continuous discriminator / IF / DC state               */
+#define CP_OP_DEMOD_30M     5u  /* 30.72 MSPS 1-antenna ring, I/Q averaged 2:1, then as DEMOD_15M.
+                                 * n_samps counts 15.36 MSPS outputs (16 ring bytes each)          */
+
+/* Feature word: the CP hook sets bench[CP_CAPS_WORD] before cp_ready (older hooks leave 0). */
+#define CP_CAPS_WORD        7u
+#define CP_CAPS_30M         0x4d303343u   /* 'C30M' - CP_OP_DEMOD_30M present */
+
+/* CMD_PING status bits from the AP hook (older hooks answer 0). */
+#define ODJI_CAP_BW5        (1u << 0)     /* 20 MHz: separate ring, rate check, 30.72 -> 15.36 MSPS */
 
 /* Job flags (bitmask) */
 #define CP_FLG_DUAL_MRC     (1u << 0)  /* 2-antenna instantaneous 360-deg coherent MRC (ANT2+ANT3) */
@@ -58,7 +68,7 @@ typedef struct {
     volatile uint32_t out_nbytes;      /* +0x24: FM output bytes written                          */
     volatile uint32_t out_mean_abs;    /* +0x28: live envelope mean_abs (max of A/B)              */
     volatile uint32_t out_mrc_diag;    /* +0x2c: packed (maA<<16 | maB)                           */
-    volatile uint32_t bench[8];        /* +0x30..0x4f: CP_OP_BENCH cycle measurements             */
+    volatile uint32_t bench[8];        /* +0x30..0x4f: CP_OP_BENCH cycles; [7] = CP_CAPS_* word   */
 
     /* ---- AP-owned request block (0x50..0x7f) ---- */
     volatile uint32_t magic;           /* +0x50: CP_CTRL_MAGIC when AP has armed CP offload       */

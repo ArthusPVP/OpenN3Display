@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Host & ARM64 unit test for freestanding MJPEG-in-AVI Analog DVR encoder (sdr/dvr_mjpeg.h). */
 #include <stdio.h>
 #include <stdlib.h>

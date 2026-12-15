@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Central finite-state machine (AppState) and unified DeviceTaskRunner for OpenN3Display.
 
 Replaces scattered lifecycle booleans, locks, and ad-hoc threads with validated
@@ -129,6 +130,7 @@ class DeviceTaskRunner:
         self.fsm = fsm
         self._lock = threading.Lock()
         self._active_thread: threading.Thread | None = None
+        self._active_critical = False
         self._cancel_event = threading.Event()
         self._bg_running: set[str] = set()
 
@@ -141,6 +143,12 @@ class DeviceTaskRunner:
         with self._lock:
             return self._active_thread is not None and self._active_thread.is_alive()
 
+    @property
+    def has_active_critical(self) -> bool:
+        """True while a task that must not be abandoned (a /vendor transaction) is running."""
+        with self._lock:
+            return self._active_critical and self._active_thread is not None and self._active_thread.is_alive()
+
     def submit_exclusive(
         self,
         target_state: AppState,
@@ -149,10 +157,13 @@ class DeviceTaskRunner:
         *,
         on_error: Callable[[Exception], None] | None = None,
         on_finally: Callable[[], None] | None = None,
+        critical: bool = False,
     ) -> bool:
         """Start an exclusive device/stream task if currently IDLE.
 
         Returns False immediately if another exclusive task is active or app is closing.
+        ``critical`` tasks run on a non-daemon thread so interpreter exit waits for
+        them, and ``shutdown`` waits for them without a timeout.
         """
         with self._lock:
             if self._active_thread is not None and self._active_thread.is_alive():
@@ -171,17 +182,20 @@ class DeviceTaskRunner:
                 finally:
                     with self._lock:
                         self._active_thread = None
+                        self._active_critical = False
                     if not self.fsm.is_closing:
                         self.fsm.transition(AppState.IDLE, label=AppState.IDLE.value)
                     if on_finally is not None:
                         on_finally()
 
-            t = threading.Thread(target=_runner, name=f"odji-{target_state.name.lower()}", daemon=True)
+            t = threading.Thread(target=_runner, name=f"odji-{target_state.name.lower()}", daemon=not critical)
             self._active_thread = t
+            self._active_critical = critical
             try:
                 t.start()
             except Exception:
                 self._active_thread = None
+                self._active_critical = False
                 if not self.fsm.is_closing:
                     self.fsm.transition(AppState.IDLE, label=AppState.IDLE.value)
                 raise
@@ -220,7 +234,9 @@ class DeviceTaskRunner:
         with self._lock:
             self._cancel_event.set()
             t = self._active_thread
+            critical = self._active_critical
         if t is not None and t.is_alive():
-            t.join(timeout=timeout)
+            # Never abandon a /vendor transaction half-way: wait for it to finish.
+            t.join(timeout=None if critical else timeout)
             return not t.is_alive()
         return True

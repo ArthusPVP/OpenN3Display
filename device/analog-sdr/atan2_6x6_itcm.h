@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Auto-generated 4 KiB signed 6x6 atan2 LUT (0-wait-state Cortex-M7 ITCM, 1.00 LSB RMS) */
 static const int8_t g_atan2_6x6[4096] = {
        0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,

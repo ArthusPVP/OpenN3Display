@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Append-only command journal reader. Uses the daemon's sys_lseek/sys_read
  * wrappers so the same code is exercised by the host regression test. */
 #ifndef SDR_COMMAND_READER_H

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Sleek, minimalistic native dark desktop GUI for OpenN3Display (83 FPS Win32 resize).
 
 Focuses exclusively on the verified zero-/vendor-write VIDEO0 zero-copy pipeline
@@ -1437,15 +1438,19 @@ class OpenN3DisplayApp(tk.Tk):
                 if cancel_ev.is_set():
                     self._log("Startup cancelled right after receiver launch; restoring stock UI...")
                     return
-                start_cleared = True
-                self._safe_after(0, lambda t=start_busy: self._end_busy(t))
-                self._fsm.transition(AppState.STREAMING, label="LIVE")
                 worker = StreamWorker(
                     cfg,
                     on_stats=self._push_stats,
                     on_log=self._log,
                 )
+                # Publish the worker before the last cancel check: a Stop pressed
+                # from here on either sees the worker or is seen by this thread.
                 self._stream_worker = worker
+                if cancel_ev.is_set() or not self._fsm.transition(AppState.STREAMING, label="LIVE"):
+                    self._log("Startup cancelled before streaming began; restoring stock UI...")
+                    return
+                start_cleared = True
+                self._safe_after(0, lambda t=start_busy: self._end_busy(t))
                 stats = worker.run()
                 self._log(f"Stream ended after {stats.frames} frames ({stats.elapsed_sec:.1f}s).")
             except Exception as exc:
@@ -1503,6 +1508,7 @@ class OpenN3DisplayApp(tk.Tk):
         busy_label: str = "",
         *,
         refresh_after: bool = False,
+        critical: bool = False,
     ) -> None:
         busy_tok = self._begin_busy(busy_label or badge.title())
 
@@ -1528,6 +1534,7 @@ class OpenN3DisplayApp(tk.Tk):
             _work,
             on_error=_on_err,
             on_finally=_on_fin,
+            critical=critical,
         )
         if not started:
             self._end_busy(busy_tok)
@@ -1659,6 +1666,10 @@ class OpenN3DisplayApp(tk.Tk):
         if not self._tasks.submit_background("gpu_probe", work):
             self._end_busy(busy_tok)
 
+    def _adb_restart_unsafe(self) -> bool:
+        """True while a stream or exclusive device task depends on the running adb server."""
+        return (not self._fsm.is_idle) or self._tasks.has_active_exclusive or bool(self._streaming)
+
     def _refresh_all_status_async(self) -> None:
         """Refresh Stream, Device, Persistent Root, and Analog state in a single serialized snapshot."""
         try:
@@ -1676,8 +1687,18 @@ class OpenN3DisplayApp(tk.Tk):
                 mi04_state, mi04_str = dev.check_mi04_driver()
                 persist_ok = False
                 persist_str = "NOT INSTALLED (enable ADB first)"
+
+                def _probe_persist() -> tuple[bool, str]:
+                    # check_persistent_root runs through the USB helper, which restarts
+                    # the adb server: that drops `adb forward` under a usb-adb stream and
+                    # fails in-flight commands of an exclusive operation. Reuse the last
+                    # answer while anything else is talking to the goggles.
+                    if self._adb_restart_unsafe():
+                        return self._last_persist_ok, self._last_persist_str
+                    return dev.check_persistent_root()
+
                 if st.adb_ok:
-                    persist_ok, persist_str = dev.check_persistent_root()
+                    persist_ok, persist_str = _probe_persist()
 
                 analog_ctl = AnalogController(cfg, on_log=self._log)
                 analog_st = analog_ctl.query_analog_status(persist_armed=persist_ok if st.adb_ok else None)
@@ -1687,7 +1708,7 @@ class OpenN3DisplayApp(tk.Tk):
                 elif not st.adb_ok and analog_st.get("adb_ok"):
                     st = dev.query_status()
                     if st.adb_ok:
-                        persist_ok, persist_str = dev.check_persistent_root()
+                        persist_ok, persist_str = _probe_persist()
                         analog_st["persist_armed"] = bool(persist_ok)
                         analog_st["menu_persistent"] = bool(
                             analog_st.get("menu_installed") and persist_ok and analog_st.get("on_boot_menu_ok")
@@ -1999,6 +2020,7 @@ class OpenN3DisplayApp(tk.Tk):
             work,
             "Installing Analog bundle + native Settings menu...",
             refresh_after=True,
+            critical=True,
         )
 
     def _on_uninstall_everything(self) -> None:
@@ -2029,6 +2051,7 @@ class OpenN3DisplayApp(tk.Tk):
             work,
             "Detecting & removing all OpenN3Display files...",
             refresh_after=True,
+            critical=True,
         )
 
     def _on_analog_remove_menu(self) -> None:
@@ -2048,7 +2071,11 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Remove Menu", m))
 
         self._run_serialized_device_op(
-            "REMOVING MENU...", work, "Removing native Settings > Analog menu...", refresh_after=True
+            "REMOVING MENU...",
+            work,
+            "Removing native Settings > Analog menu...",
+            refresh_after=True,
+            critical=True,
         )
 
     def _on_analog_start(self) -> None:
@@ -2174,6 +2201,13 @@ class OpenN3DisplayApp(tk.Tk):
         widget.insert("1.0", text)
 
     def _on_close(self) -> None:
+        if self._tasks.has_active_critical:
+            messagebox.showwarning(
+                "Goggles Update In Progress",
+                "A /vendor menu change is running on the goggles.\n\n"
+                "Closing now could leave it half-applied. Wait for it to finish, then close.",
+            )
+            return
         if self._hotkey_registered and sys.platform == "win32":
             try:
                 ctypes.windll.user32.UnregisterHotKey(None, 0x4E33)

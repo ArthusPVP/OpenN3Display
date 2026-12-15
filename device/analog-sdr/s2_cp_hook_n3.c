@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * s2_cp_hook.c — Production Volatile Sparrow2 CP (bank 0x20, 624 MHz ARM Cortex-M7 r1p2)
  * Full-Rate 15.36 MSPS Exact Cross-Product FM Discriminator + 360-deg Coherent Dual MRC.
@@ -373,7 +374,9 @@ static __attribute__((noinline)) uint32_t cp_update_dc(
 
 /* Full 15.36 MSPS exact cross-product FM demodulator (+ Instantaneous 360-deg Coherent Dual MRC!)
  * mode: 0 = 1-ant (8 B/s), 1 = 2-ant 360-MRC (dup=0, 8 B/s), 2 = 2-ant 360-MRC (dup=1, 16 B/s),
- *       3 = 1-ant 7.68M B/W (2-trans), 4 = 2-ant 7.68M B/W dup=0, 5 = 2-ant 7.68M B/W dup=1 */
+ *       3 = 1-ant 7.68M B/W (2-trans), 4 = 2-ant 7.68M B/W dup=0, 5 = 2-ant 7.68M B/W dup=1,
+ *       6 = 1-ant 30.72M averaged 2:1 to 15.36M (16 B per output; n_groups4 = outputs / 2).
+ *           Equals mode 0 fed with the averaged stream (tests/test_batch2_rate30.py). */
 static __attribute__((naked, noinline)) void cp_demod_asm(
     const uint32_t *src, void *dst, uint32_t n_groups4,
     cp_dsp_state_t *st, const int8_t *lut64, uint32_t mode)
@@ -406,7 +409,7 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "cmp     r4, #0\n\t" "beq.w 20f\n\t" /* 1-ant has HW B=0 & dc_b=0 -> identical to Mode 1! */
         "cmp     r4, #1\n\t" "beq.w 20f\n\t"
         "cmp     r4, #2\n\t" "beq.w 30f\n\t"
-        "cmp     r4, #5\n\t" "beq.w 50f\n\t"
+        "cmp     r4, #5\n\t" "beq.w 50f\n\t" "bhi.w 60f\n\t"
         "b.w     40f\n\t"
 
         /* ==== MODE 0/1: 1-ANT & 2-ANT 360-DEG COHERENT MRC (dup=0, 8B/s) @ 15.36 MSPS (outw in r4!) ==== */
@@ -530,6 +533,28 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "strb    r2,  [r1], #1\n\t"
         "str     r7,  [sp, #12]\n\t" "str r10, [sp, #24]\n\t"
         "ldr     r2,  [sp, #16]\n\t" "cmp r1, r2\n\t" "bne.w 50b\n\t"
+        "b.w     90f\n\t"
+
+        /* ==== MODE 6: 1-ANT 30.72 -> 15.36 MSPS (2 outputs per 32 B line) ==== */
+        "60:\n\t"
+        "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* a0=r3, a1=r5, a2=r7, a3=r9 (words between: 0) */
+        "ldr     r2,  [sp, #28]\n\t"
+        "shadd16 r3, r3, r5\n\t" "shadd16 r7, r7, r9\n\t"  /* 2:1 average */
+        "shsub16 r3, r3, r2\n\t" "shsub16 r7, r7, r2\n\t"
+#ifndef CP_NO_IF_LPF
+        "ldr     r14, [sp, #36]\n\t" "str r7, [sp, #36]\n\t"
+        "shadd16 r7, r7, r3\n\t" "shadd16 r3, r3, r14\n\t"
+#endif
+        "ldr     r14, [sp, #12]\n\t"
+        "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
+        CP_STEP64("r4")
+        "mov     r5,  r2\n\t"
+        "smuad   r2,  r7,  r3\n\t"  "smusdx r12, r3, r7\n\t"
+        CP_STEP64("r4")
+        "orr.w   r5,  r5,  r2, lsl #8\n\t"
+        "strh    r5,  [r1], #2\n\t"
+        "str     r7,  [sp, #12]\n\t"
+        "ldr     r2,  [sp, #16]\n\t" "cmp r1, r2\n\t" "bne.w 60b\n\t"
 
         "90:\n\t"
         "ldr     r3, [sp, #20]\n\t"
@@ -545,10 +570,12 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
 }
 
 static __attribute__((noinline)) uint32_t cp_demod_block(
-    const uint32_t *src, void *dst, uint32_t n_samps, uint32_t flags, int bw_decim2,
+    const uint32_t *src, void *dst, uint32_t n_samps, uint32_t flags, uint32_t op,
     const cp_ctrl_t *seg)   /* != NULL with n_seg: DC per segment from the AP's circle fit */
 {
-    const int dual_mrc  = (flags & CP_FLG_DUAL_MRC) ? 1 : 0;
+    const int bw_decim2 = (op == CP_OP_DEMOD_7M_BW) ? 1 : 0;
+    const int in30      = (op == CP_OP_DEMOD_30M) ? 1 : 0;   /* 1 antenna, 2 ring samples per output */
+    const int dual_mrc  = (!in30 && (flags & CP_FLG_DUAL_MRC)) ? 1 : 0;
     const int dup2      = (dual_mrc && (flags & CP_FLG_DUP2)) ? 1 : 0;
     const int do_click  = (flags & CP_FLG_CLICK_BLANK) ? 1 : 0;
     const int cold_seed = ((flags & CP_FLG_SEED_DC) || !g_st.seeded) ? 1 : 0;
@@ -556,7 +583,9 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
     n_samps &= ~3u;
     if (n_samps == 0u) return 0u;
 
-    const uint32_t word_stride = dup2 ? 4u : 2u;
+    const uint32_t word_stride = (dup2 | in30) ? 4u : 2u;
+    const uint32_t grp_shift   = in30 ? 1u : 2u;
+    const uint32_t mode        = in30 ? 6u : ((!dual_mrc ? 0u : (dup2 ? 2u : 1u)) + (bw_decim2 ? 3u : 0u));
     const uint32_t b_off       = dup2 ? 3u : 1u;
 
     cp_mpu_r10_set(1);
@@ -571,7 +600,6 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
         uint32_t ma_m = (g_st.ma_a >= g_st.ma_b) ? g_st.ma_a : g_st.ma_b;
         if (ma_m > 2048u) ma_m = 2048u;
         g_st.click_thr = (do_click && ma_m >= 24u) ? ((ma_m * ma_m) >> 5) : 0u;
-        const uint32_t mode = (!dual_mrc ? 0u : (dup2 ? 2u : 1u)) + (bw_decim2 ? 3u : 0u);
         uint8_t *d = (uint8_t *)dst;
         uint32_t done = 0u;
         for (uint32_t i = 0u; i < n_seg && i < CP_MAX_SEG; i++) {
@@ -580,7 +608,7 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
             if (len == 0u) continue;
             g_st.dc_a = seg->seg[i][1];
             g_st.dc_b = dual_mrc ? seg->seg[i][2] : 0u;
-            cp_demod_asm(src + done * word_stride, d, len >> 2, &g_st, g_lut64, mode);
+            cp_demod_asm(src + done * word_stride, d, len >> grp_shift, &g_st, g_lut64, mode);
             d    += bw_decim2 ? (len >> 1) : len;
             done += len;
         }
@@ -603,12 +631,12 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
     uint32_t ma_c   = (ma_max > 2048u) ? 2048u : ma_max;
     g_st.click_thr  = (do_click && ma_c >= 24u) ? ((ma_c * ma_c) >> 5) : 0u;
 
-    uint32_t mode = (!dual_mrc ? 0u : (dup2 ? 2u : 1u)) + (bw_decim2 ? 3u : 0u);
-    cp_demod_asm(src, dst, n_samps >> 2, &g_st, g_lut64, mode);
+    cp_demod_asm(src, dst, n_samps >> grp_shift, &g_st, g_lut64, mode);
     cp_mpu_r10_set(0);
     return bw_decim2 ? (n_samps >> 1) : n_samps;
 }
 
+#ifdef CP_WITH_BENCH   /* nothing submits CP_OP_BENCH; left out so the 6,912 B ITCM budget fits mode 6 */
 static __attribute__((noinline)) void cp_run_bench(cp_ctrl_t *c)
 {
     static const uint8_t bf[5] = {
@@ -621,13 +649,14 @@ static __attribute__((noinline)) void cp_run_bench(cp_ctrl_t *c)
     const uint32_t *src = (const uint32_t *)(uintptr_t)(c->src_addr ? c->src_addr : 0x73280000u);
     void *dst = (void *)0x611e8000u;
     cp_reset_state();
-    (void)cp_demod_block(src, dst, 256u, CP_FLG_DUAL_MRC | CP_FLG_SEED_DC, 0, NULL);
+    (void)cp_demod_block(src, dst, 256u, CP_FLG_DUAL_MRC | CP_FLG_SEED_DC, CP_OP_DEMOD_15M, NULL);
     for (uint32_t i = 0u; i < 5u; i++) {
         uint32_t t0 = REG32(DWT_CYCCNT);
-        (void)cp_demod_block(src, dst, 4096u, bf[i], (i >= 3u) ? 1 : 0, NULL);
+        (void)cp_demod_block(src, dst, 4096u, bf[i], (i >= 3u) ? CP_OP_DEMOD_7M_BW : CP_OP_DEMOD_15M, NULL);
         c->bench[i] = REG32(DWT_CYCCNT) - t0;
     }
 }
+#endif
 
 __attribute__((section(".text.entry"), noreturn, used))
 void cp_hook_idle(void)
@@ -650,6 +679,7 @@ void cp_hook_idle(void)
     c->out_mean_abs    = 0u;
     c->out_mrc_diag    = 0u;
     for (uint32_t i = 0u; i < 8u; i++) c->bench[i] = 0u;
+    c->bench[CP_CAPS_WORD] = CP_CAPS_30M;
     c->cp_heartbeat    = 1u;
     __asm__ volatile("dsb sy" ::: "memory");
     c->cp_ready        = CP_READY_MAGIC;
@@ -665,17 +695,17 @@ void cp_hook_idle(void)
                 uint32_t t0 = REG32(DWT_CYCCNT);
                 uint32_t op = c->op;
                 uint32_t out_n = 0u;
-                if (op == CP_OP_BENCH) {
-                    cp_run_bench(c);
-                } else if (op == CP_OP_RESET_STATE) {
+#ifdef CP_WITH_BENCH
+                if (op == CP_OP_BENCH) cp_run_bench(c);
+#endif
+                if (op == CP_OP_RESET_STATE) {
                     cp_reset_state();
-                } else if (op == CP_OP_DEMOD_15M || op == CP_OP_DEMOD_7M_BW) {
+                } else if (op == CP_OP_DEMOD_15M || op == CP_OP_DEMOD_7M_BW || op == CP_OP_DEMOD_30M) {
                     const uint32_t *src = (const uint32_t *)(uintptr_t)c->src_addr;
                     void           *dst = (void *)(uintptr_t)c->dst_addr;
                     uint32_t        ns  = c->n_samps;
                     if (src && dst && ns > 0u) {
-                        out_n = cp_demod_block(src, dst, ns, c->flags,
-                                               (op == CP_OP_DEMOD_7M_BW) ? 1 : 0, c);
+                        out_n = cp_demod_block(src, dst, ns, c->flags, op, c);
                     }
                 }
                 uint32_t t1 = REG32(DWT_CYCCNT);

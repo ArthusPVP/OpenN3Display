@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* cvbs_math.h - freestanding math (the daemon links without libc/libm). */
 #ifndef CVBS_MATH_H
 #define CVBS_MATH_H

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* cvbs_render.inc - the row renderer, written once over the compute type CF and included twice by cvbs_line.c:
  * CF = float (any CPU), and CF = _Float16 on AArch64 CPUs with half-precision arithmetic (the G3's Cortex-A55),
  * where every vector op does 8 pixels instead of 4 (the renderer is compute-bound there). Lines stay float in

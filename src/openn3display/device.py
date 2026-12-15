@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Device control, ADB/RNDIS diagnostics, and safe stock-UI sequencing for DJI Goggles N3."""
 
 from __future__ import annotations
@@ -51,15 +52,37 @@ mkdir -p /data/local/tmp/odji || exit 1
 mkdir "/data/local/tmp/odji/persist_boot_${BOOT_ID}.done" 2>/dev/null || exit 0
 log "persist_ran_boot_${BOOT}_$(date +%s) ctx=${CTX}"
 
-# 1) Delayed self-rearm after upgrade_test removes UP_INFO_BLK_UP_TEST_SAVED_CMD
+# 1) Arm the next boot. upgrade_test clears the trigger just before it starts this
+# script, so a boot that ends before the trigger is written again loses ADB and the
+# menu (2026-12-15, boot 313, with the fixed 8 s wait used until then). Write it now
+# and check it once a second. After 3 boots in a row that ended within 20 s, wait 8 s
+# first: a start that keeps failing then ends in a stock boot.
 (
-  sleep 8
   CMD="/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"
   LEN=$(printf '%s' "$CMD" | busybox wc -c)
-  printf '%s' "$CMD" > /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD
-  printf 'upgrade_tag:client_saved_cmd_size\\nvalue:0x%x\\n' "$LEN" > /cache/upgrade_test/upgrade_info
+  EARLY=$(cat /cache/upgrade_test/early_boots 2>/dev/null)
+  case "$EARLY" in ''|*[!0-9]*) EARLY=0 ;; esac
+  echo $((EARLY + 1)) > /cache/upgrade_test/early_boots
   sync
-  log "rearmed_boot_${BOOT}_$(date +%s) len=${LEN}"
+  if [ "$EARLY" -ge 3 ]; then
+    log "rearm_delayed_boot_${BOOT} early_boots=${EARLY}"
+    sleep 8
+  fi
+  I=0
+  while [ $I -lt 20 ]; do
+    [ -f /cache/upgrade_test/persist.sh ] || exit 0
+    if [ "$(cat /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD 2>/dev/null)" != "$CMD" ] ||
+       ! grep -q client_saved_cmd_size /cache/upgrade_test/upgrade_info 2>/dev/null; then
+      printf '%s' "$CMD" > /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD
+      printf 'upgrade_tag:client_saved_cmd_size\\nvalue:0x%x\\n' "$LEN" > /cache/upgrade_test/upgrade_info
+      log "rearmed_boot_${BOOT}_$(date +%s) len=${LEN}"
+      sync
+    fi
+    sleep 1
+    I=$((I + 1))
+  done
+  echo 0 > /cache/upgrade_test/early_boots
+  sync
 ) >/dev/null 2>&1 </dev/null &
 
 # 2) Persistent root ADB after setup_usb.sh completes
@@ -475,7 +498,22 @@ class DeviceController:
             pass
 
     def start_receiver(self, cancel_event: threading.Event | None = None) -> tuple[bool, str]:
-        """Prepare device, launch receiver (`video0` or `omx`), and wait for port 5572 LISTEN."""
+        """Prepare device, launch receiver (`video0` or `omx`), and wait for port 5572 LISTEN.
+
+        Any exception (adb timeout, Ctrl+C, a lost USB link) after the stock UI may
+        have been stopped brings the stock UI back before it propagates, so the
+        goggles are never left without a UI by a failed start.
+        """
+        try:
+            return self._start_receiver_impl(cancel_event)
+        except BaseException:
+            try:
+                self.restore_stock_ui(stability_sec=0.0)
+            except Exception as exc:
+                self._log(f"Stock UI restore after failed start raised: {exc}")
+            raise
+
+    def _start_receiver_impl(self, cancel_event: threading.Event | None = None) -> tuple[bool, str]:
         if cancel_event is not None and cancel_event.is_set():
             return False, "Cancelled before start"
         if self.cfg.auto_enable_adb:
@@ -489,12 +527,13 @@ class DeviceController:
             ok, msg = self.sync_video0_binary()
             if not ok:
                 return False, msg
+            # Stop any old receiver (and its pending stock-UI restore helper) first,
+            # so nothing can bring the stock UI back after we stop it below.
+            if not self._stop_video0_receiver():
+                return False, "Existing n3_video0_rx process did not terminate after SIGKILL"
             ok, msg = self.stop_stock_ui()
             if not ok:
                 return False, msg
-            if not self._stop_video0_receiver():
-                self.restore_stock_ui(stability_sec=0.0)
-                return False, "Existing n3_video0_rx process did not terminate after SIGKILL"
             hud_flag = " --hud" if self.cfg.show_hud else ""
             launch = (
                 f"nohup {DEVICE_VIDEO0_RX} --port {self.cfg.port} "
@@ -572,8 +611,13 @@ class DeviceController:
         return False, f"Timed out after {self.cfg.listen_timeout_sec}s waiting for port {self.cfg.port} LISTEN"
 
     def _stop_video0_receiver(self) -> bool:
-        """Terminate any running `n3_video0_rx` process and verify exit (escalating to SIGKILL)."""
-        self.shell("pkill -x n3_video0_rx 2>/dev/null || true")
+        """Terminate any running `n3_video0_rx` process and verify exit (escalating to SIGKILL).
+
+        Also cancels a pending self-restore helper (`n3_v0_restore`) left by a
+        receiver whose client vanished, so it cannot bring the stock UI back in the
+        middle of a new start.
+        """
+        self.shell("pkill -f '[n]3_v0_restore' 2>/dev/null; pkill -x n3_video0_rx 2>/dev/null || true")
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             chk = self.shell("pgrep -x n3_video0_rx 2>/dev/null")
@@ -947,8 +991,9 @@ class DeviceController:
 
         self._log("Removing /cache/upgrade_test persistence files...")
         rc, err = self.run_in_dji_services(
-            f"rm -f {PERSIST_DIR}/UP_INFO_BLK_UP_TEST_SAVED_CMD "
-            f"{PERSIST_DIR}/upgrade_info {PERSIST_DIR}/persist.sh {PERSIST_DIR}/persist.log; sync"
+            # persist.sh goes first: its re-arm loop stops when the file is gone.
+            f"cd {PERSIST_DIR} || exit 0; rm -f persist.sh; "
+            "rm -f UP_INFO_BLK_UP_TEST_SAVED_CMD upgrade_info persist.log early_boots; sync"
         )
         if rc != 0:
             return False, f"Failed removing persistence files (rc={rc}): {err}"

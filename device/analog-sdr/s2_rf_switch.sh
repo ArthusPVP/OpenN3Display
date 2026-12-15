@@ -1,4 +1,5 @@
 #!/system/bin/sh
+# SPDX-License-Identifier: MIT
 # s2_rf_switch.sh — 100% On-Device Volatile Analog RF Setup & Stock Revert
 #
 # Runs completely standalone inside DJI Goggles 3 (e3t_zv902) or Goggles N3 (e3t_zv300)
@@ -32,8 +33,11 @@ case "$CUR_CTX" in
         else
             USB3_CTL="/data/local/tmp/s2_usb3_ctl"
         fi
+        LK_LOADER="$ANALOG_HOME/n3_lk_load"
         ;;
     *)
+        # After a power-on the menu's scripts may execute /vendor files but not /data.
+        LK_LOADER="/vendor/odji_n3_lk_load"
         if [ -x "/vendor/odji_die_probe" ]; then
             DIE_PROBE="/vendor/odji_die_probe"
         elif [ -x "$VENDOR_ODJI/die_probe" ]; then
@@ -66,8 +70,18 @@ RF_SETUP_DIRTY=0
 
 mkdir -p "$ODJI_DIR" 2>/dev/null || true
 
+# Epoch seconds with milliseconds in TS. EPOCHREALTIME is a shell builtin (no
+# fork); without it the stamp has whole seconds.
+now_ts() {
+    TS="${EPOCHREALTIME:-}"
+    if [ -n "$TS" ]; then TS="${TS%???}"; else TS="$(date +%s 2>/dev/null)"; fi
+}
+
+# The log file carries the time; stdout does not, because the PC app and the
+# launcher look for the bare text.
 log_msg() {
-    printf '[rf-switch] %s\n' "$1" >> "$LOG_FILE" 2>/dev/null || true
+    now_ts
+    printf '[rf-switch] %s %s\n' "$TS" "$1" >> "$LOG_FILE" 2>/dev/null || true
     printf '[rf-switch] %s\n' "$1"
 }
 
@@ -160,49 +174,178 @@ load_hex_conf() {
 trap 'cleanup_all' EXIT
 trap 'on_interrupt' INT TERM
 
-acquire_lock() {
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        echo "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
-        LOCK_HELD=1
+# Lock owner files are written whole (tmp + rename), so a reader never sees an
+# empty or partial pid. boot_id tells a lock left by a previous boot from a live
+# one. A lock with no pid yet is busy for 30 s (the owner is between mkdir and
+# rename), then stale (audit P0-8).
+lock_take() {
+    mkdir "$LOCK_DIR" 2>/dev/null || return 1
+    cat /proc/sys/kernel/random/boot_id > "$LOCK_DIR/boot_id.tmp" 2>/dev/null &&
+        mv -f "$LOCK_DIR/boot_id.tmp" "$LOCK_DIR/boot_id"
+    echo "$$" > "$LOCK_DIR/pid.tmp" && mv -f "$LOCK_DIR/pid.tmp" "$LOCK_DIR/pid"
+    LOCK_HELD=1
+    return 0
+}
+
+lock_is_stale() {
+    ob="$(cat "$LOCK_DIR/boot_id" 2>/dev/null || true)"
+    op="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    [ -d "$LOCK_DIR" ] || return 1
+    [ -n "$ob" ] && [ "$ob" != "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] && return 0
+    if [ -n "$op" ]; then
+        kill -0 "$op" 2>/dev/null && return 1
         return 0
     fi
-    # Check for stale lock
-    old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-    if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
+    age=$(( $(date +%s) - $(stat -c %Y "$LOCK_DIR" 2>/dev/null || date +%s) ))
+    [ "$age" -ge 30 ]
+}
+
+acquire_lock() {
+    lock_take && return 0
+    if lock_is_stale; then
         rm -rf "$LOCK_DIR" 2>/dev/null || true
-        if mkdir "$LOCK_DIR" 2>/dev/null; then
-            echo "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
-            LOCK_HELD=1
-            return 0
-        fi
+        lock_take && return 0
     fi
-    log_msg "another rf-switch operation is already running (pid=$old_pid)"
+    log_msg "another rf-switch operation is already running (pid=$(cat "$LOCK_DIR/pid" 2>/dev/null))"
     return 1
 }
 
-find_usb_devnode() {
-    want_v="$1"
-    want_p="$2"
-    tries="$3" # each try = 250 ms
-    i=0
-    while [ "$i" -lt "$tries" ]; do
-        for d in /sys/bus/usb/devices/*; do
-            [ -f "$d/idVendor" ] || continue
-            v="$(cat "$d/idVendor" 2>/dev/null || true)"
-            p="$(cat "$d/idProduct" 2>/dev/null || true)"
-            if [ "$v" = "$want_v" ] && [ "$p" = "$want_p" ]; then
-                b="$(cat "$d/busnum" 2>/dev/null || true)"
-                a="$(cat "$d/devnum" 2>/dev/null || true)"
-                if [ -n "$b" ] && [ -n "$a" ]; then
-                    printf '/dev/bus/usb/%03d/%03d\n' "$b" "$a"
-                    return 0
-                fi
+log_warn() {
+    now_ts
+    printf '[rf-switch] %s %s\n' "$TS" "$1" >> "$LOG_FILE" 2>/dev/null || true
+    printf '[rf-switch] %s\n' "$1" >&2
+}
+
+# Waits for an observable condition poll in short steps, up to the maximum the
+# old fixed sleep allowed (audit P1-1); toybox sleep on N3 takes fractions.
+POLL_STEP_MS=100
+poll_nap() {
+    sleep 0.1
+}
+
+# One sysfs scan: print the /dev/bus/usb node of $1:$2 if it is enumerated.
+usb_node() {
+    for d in /sys/bus/usb/devices/*; do
+        [ -f "$d/idVendor" ] || continue
+        v="$(cat "$d/idVendor" 2>/dev/null || true)"
+        p="$(cat "$d/idProduct" 2>/dev/null || true)"
+        if [ "$v" = "$1" ] && [ "$p" = "$2" ]; then
+            b="$(cat "$d/busnum" 2>/dev/null || true)"
+            a="$(cat "$d/devnum" 2>/dev/null || true)"
+            if [ -n "$b" ] && [ -n "$a" ]; then
+                printf '/dev/bus/usb/%03d/%03d\n' "$b" "$a"
+                return 0
             fi
-        done
-        usleep 250000 2>/dev/null || sleep 1
-        i=$((i + 1))
+        fi
     done
     return 1
+}
+
+# Wait up to $3 ms for $1:$2 to enumerate (0: look once, quietly).
+find_usb_devnode() {
+    waited=0
+    while :; do
+        usb_node "$1" "$2" && return 0
+        [ "$waited" -lt "$3" ] || break
+        poll_nap
+        waited=$((waited + POLL_STEP_MS))
+    done
+    [ "$3" -eq 0 ] || log_warn "timeout: USB $1:$2 not enumerated after $3 ms"
+    return 1
+}
+
+# Wait up to $3 ms for $1:$2 to leave the bus. USB_WAITED_MS holds the time spent.
+wait_usb_gone() {
+    USB_WAITED_MS=0
+    while usb_node "$1" "$2" >/dev/null; do
+        if [ "$USB_WAITED_MS" -ge "$3" ]; then
+            log_warn "timeout: USB $1:$2 still enumerated after $3 ms; continuing"
+            return 1
+        fi
+        poll_nap
+        USB_WAITED_MS=$((USB_WAITED_MS + POLL_STEP_MS))
+    done
+    return 0
+}
+
+# Which radio this script hooked: "<boot_id> <usb node>" of the AP that came up
+# from our own bring-up. Every reset re-enumerates the radio under a new device
+# number, so a marker that does not match says "not that radio any more". The
+# xHCI controller restarts its numbering after a suspend, so a match can be
+# accidental: a match only means a ping is worth sending, never that the hook is
+# there. A ping to a stock radio costs its full USB timeout (~2.5-3 s).
+HOOK_MARK="$ODJI_DIR/hook_live"
+hook_mark_set() {
+    echo "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) $1" > "$HOOK_MARK.tmp" 2>/dev/null &&
+        mv -f "$HOOK_MARK.tmp" "$HOOK_MARK" 2>/dev/null
+}
+# Prints absent (no marker of this boot), match, or other (a different device).
+hook_mark_state() {
+    hb=""; hn=""
+    read hb hn 2>/dev/null < "$HOOK_MARK"
+    if [ -z "$hb" ] || [ -z "$hn" ] || [ "$hb" != "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ]; then
+        echo absent
+    elif [ "$hn" = "$(usb_node 2ca3 1020)" ]; then
+        echo match
+    else
+        echo other
+    fi
+}
+
+# Wait for dji_sdrs_agent to finish claiming the hooked AP. init.svc goes
+# "running" at fork, but sysfs shows the kernel driver "usbfs" on an interface
+# once a process holds it, and the agent holds 4, 7, 8 and 9. Then allow
+# AGENT_SETTLE more. If the claims never show (other interface numbers, sysfs not
+# readable), this is the old fixed 3 s.
+AGENT_IFACES="4 7 8 9"
+AGENT_SETTLE=0.3
+agent_claimed() {
+    for d in /sys/bus/usb/devices/*; do
+        [ "$(cat "$d/idVendor" 2>/dev/null)" = 2ca3 ] && [ "$(cat "$d/idProduct" 2>/dev/null)" = 1020 ] || continue
+        for n in $AGENT_IFACES; do
+            [ -e "$d/${d##*/}:1.$n/driver" ] || return 1
+        done
+        return 0
+    done
+    return 1
+}
+wait_agent_claimed() {
+    waited=0
+    while [ "$waited" -lt 3000 ]; do
+        if agent_claimed; then
+            log_msg "dji_sdrs_agent holds the hooked AP after $waited ms"
+            sleep "$AGENT_SETTLE"
+            return 0
+        fi
+        poll_nap
+        waited=$((waited + POLL_STEP_MS))
+    done
+    log_warn "dji_sdrs_agent claims not seen after 3000 ms; continuing"
+    return 1
+}
+
+# Wait up to $2 ms for init service $1 to be stopped (or never started).
+wait_svc_stopped() {
+    waited=0
+    while :; do
+        case "$(getprop "init.svc.$1" 2>/dev/null)" in
+            stopped|"") return 0 ;;
+        esac
+        if [ "$waited" -ge "$2" ]; then
+            log_warn "timeout: $1 not stopped after $2 ms; continuing"
+            return 1
+        fi
+        poll_nap
+        waited=$((waited + POLL_STEP_MS))
+    done
+}
+
+# The rf-popup.txt modal is drawn only by mod_sdr_view.so inside a bound
+# dji_glasses (no N3 component reads it), and setup/revert refuse to reset
+# Sparrow2 under a bound UI. Hold a popup on screen only when someone can see it.
+popup_dwell() {
+    ui_bound || return 0
+    usleep "$(($1 * 1000))" 2>/dev/null || sleep 1
 }
 
 pulse_gpio0_reset() {
@@ -267,12 +410,15 @@ lk_sync_prompt() {
 do_hw_revert() {
     rm -f /data/local/tmp/odji/sdr-canvas.bin /data/local/tmp/odji/sdr-canvas.tmp 2>/dev/null || true
     setprop dji.sdrs_agent_service 0 2>/dev/null || true
-    usleep 400000 2>/dev/null || sleep 1
+    # The agent must have let go of Sparrow2 before the reset (was a fixed 400 ms).
+    wait_svc_stopped dji_sdrs_agent 400 || true
     pulse_gpio0_reset || true
+    # Post-reset settle before the agent restarts: no observable condition
+    # (the radio passes through BootROM on its way to stock), kept fixed.
     usleep 300000 2>/dev/null || sleep 1
     setprop dji.sdrs_agent_service 1 2>/dev/null || true
     # Wait up to 14s for stock 2ca3:1020
-    if node="$(find_usb_devnode 2ca3 1020 56)"; then
+    if node="$(find_usb_devnode 2ca3 1020 14000)"; then
         log_msg "stock Sparrow2 2ca3:1020 restored at $node"
         return 0
     fi
@@ -285,7 +431,7 @@ cmd_status() {
         echo "ANALOG_HOOKED"
         return 0
     fi
-    if find_usb_devnode 2ca3 1020 1 >/dev/null 2>&1; then
+    if find_usb_devnode 2ca3 1020 0 >/dev/null 2>&1; then
         echo "STOCK_DIGITAL"
         return 0
     fi
@@ -313,27 +459,27 @@ cmd_revert() {
     popup_set "REVERT" "20" "REVERTING TO STOCK DIGITAL RF..." "STOPPING ANALOG RECEIVER"
     rm -f /data/local/tmp/odji/sdr-canvas.bin /data/local/tmp/odji/sdr-canvas.tmp 2>/dev/null || true
     setprop dji.sdrs_agent_service 0 2>/dev/null || true
-    usleep 400000 2>/dev/null || sleep 1
+    wait_svc_stopped dji_sdrs_agent 400 || true
 
     popup_set "REVERT" "50" "REVERTING TO STOCK DIGITAL RF..." "WIPING VOLATILE RF RAM (HW RESET)"
     pulse_gpio0_reset || true
+    # Post-reset settle (no observable condition), as in do_hw_revert.
     usleep 300000 2>/dev/null || sleep 1
 
     popup_set "REVERT" "75" "REVERTING TO STOCK DIGITAL RF..." "RESTARTING STOCK DJI O4 DIGITAL LINK"
     setprop dji.sdrs_agent_service 1 2>/dev/null || true
 
-    if node="$(find_usb_devnode 2ca3 1020 56)"; then
+    if node="$(find_usb_devnode 2ca3 1020 14000)"; then
         log_msg "revert OK: stock 2ca3:1020 at $node"
         popup_set "DONE" "100" "STOCK DIGITAL RF RESTORED" "VOLATILE ANALOG IMAGE CLEARED"
-        sleep 1
-        usleep 500000 2>/dev/null || true
+        popup_dwell 1500
         popup_clear
         return 0
     fi
 
     log_msg "revert warning: 2ca3:1020 not seen within 14s"
     popup_set "ERROR" "0" "REVERT TIMEOUT" "REBOOT GOGGLES FOR STOCK DIGITAL RF"
-    sleep 2
+    popup_dwell 2000
     popup_clear
     return 1
 }
@@ -345,7 +491,7 @@ fail_and_revert() {
     stop_uart_reader
     popup_set "ERROR" "0" "ANALOG RF SETUP FAILED" "AUTO-REVERTING TO STOCK DIGITAL RF..."
     do_hw_revert || true
-    sleep 2
+    popup_dwell 2000
     popup_clear
     return 1
 }
@@ -355,11 +501,13 @@ cmd_setup() {
     acquire_lock || return 1
     log_msg "=== SETUP volatile Analog RF image ==="
 
-    # Fast path: hook already active in Sparrow2 RAM (unless force_reset requested)
-    if [ "$force_reset" != "1" ] && [ -x "$USB3_CTL" ] && "$USB3_CTL" ping >/dev/null 2>&1; then
+    # Fast path: hook already active in Sparrow2 RAM (unless force_reset requested).
+    # Only a radio this script hooked can answer, so only that one is asked.
+    if [ "$force_reset" != "1" ] && [ "$(hook_mark_state)" = match ] &&
+       [ -x "$USB3_CTL" ] && "$USB3_CTL" ping >/dev/null 2>&1; then
         log_msg "Sparrow2 analog RX hook already active"
         popup_set "DONE" "100" "ANALOG SOURCE READY" "VOLATILE RF IMAGE ALREADY ACTIVE"
-        [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ] || usleep 700000 2>/dev/null || sleep 1
+        popup_dwell 700
         popup_clear
         return 0
     fi
@@ -386,7 +534,7 @@ cmd_setup() {
             if [ -n "$fw_ver" ] && [ "$fw_ver" != "01.00.0900" ] && [ "${ALLOW_UNVERIFIED_FW:-0}" != "1" ]; then
                 log_msg "ABORT: unsupported N3 firmware '$fw_ver' (verified: 01.00.0900); refusing to touch Sparrow2 RF"
                 popup_set "ERROR" "0" "UNSUPPORTED FIRMWARE ($fw_ver)" "VERIFIED: N3 01.00.0900 ONLY"
-                sleep 2
+                popup_dwell 2000
                 popup_clear
                 return 1
             fi
@@ -432,11 +580,21 @@ cmd_setup() {
     popup_set "SETUP" "8" "SETTING UP ANALOG RF..." "STOPPING STOCK DIGITAL AGENT (RAM ONLY)"
     RF_SETUP_DIRTY=1
     setprop dji.sdrs_agent_service 0 2>/dev/null || true
-    usleep 600000 2>/dev/null || sleep 1
+    # The agent must have let go of Sparrow2 before the reset (was a fixed 600 ms).
+    wait_svc_stopped dji_sdrs_agent 600 || true
+    log_msg "dji_sdrs_agent stopped; resetting Sparrow2"
 
+    stage_radio || return 1
+    setup_finish && return 0
+    [ "$NATIVE_USED" = 0 ] || native_lk_mark_failed
+    return 1
+}
+
+# Reset Sparrow2 and bring it to LK fastboot. Sets lk_node.
+enter_lk() {
     popup_set "SETUP" "16" "SETTING UP ANALOG RF..." "RESETTING SPARROW2 TO BOOTROM"
     pulse_gpio0_reset || { fail_and_revert "gpio0 reset failed"; return 1; }
-    br_node="$(find_usb_devnode 2ca3 0040 32)" || { fail_and_revert "BootROM 2ca3:0040 timeout"; return 1; }
+    br_node="$(find_usb_devnode 2ca3 0040 8000)" || { fail_and_revert "BootROM 2ca3:0040 timeout"; return 1; }
     log_msg "BootROM at $br_node"
 
     popup_set "SETUP" "24" "SETTING UP ANALOG RF..." "LOADING SPARROW2 LK BOOTLOADER"
@@ -446,12 +604,79 @@ cmd_setup() {
         *) fail_and_revert "brload failed: $out"; return 1 ;;
     esac
 
-    lk_node="$(find_usb_devnode 18d1 d00d 32)" || { fail_and_revert "LK 18d1:d00d timeout"; return 1; }
+    lk_node="$(find_usb_devnode 18d1 d00d 8000)" || { fail_and_revert "LK 18d1:d00d timeout"; return 1; }
     log_msg "LK fastboot at $lk_node"
+}
 
+# Put the volatile Analog image on the radio and boot it with the compiled
+# loader. If it fails, the radio is reset once more (a half-staged LK
+# cannot be trusted) and the shell path does the same work in the same start.
+# Messages here must not contain the word the PC app takes for a failed start.
+NATIVE_USED=0
+stage_radio() {
+    enter_lk || return 1
+    if native_loader_wanted; then
+        NATIVE_USED=1
+        lk_stage_native && return 0
+        NATIVE_USED=0
+        native_lk_mark_failed
+        if ui_bound; then
+            fail_and_revert "dji_glasses came up during setup; no second radio reset"
+            return 1
+        fi
+        log_msg "resetting the radio and using the shell path instead"
+        enter_lk || return 1
+    fi
+    lk_stage_shell
+}
+
+# The compiled loader (LK_LOADER, set with CUR_CTX above) replaces ~55 shell round
+# trips and saves ~10 s.
+#   no_native_loader       create this file to always use the shell path
+#   native_loader.failed   boot_id of a failure; shell path until the next reboot
+#                          or bundle install
+NATIVE_LK_OFF="$ODJI_DIR/no_native_loader"
+NATIVE_LK_FAILED="$ODJI_DIR/native_loader.failed"
+native_loader_wanted() {
+    [ "$prod" = e3t_zv300 ] || return 1
+    if [ -e "$NATIVE_LK_OFF" ]; then
+        log_msg "native LK loader turned off (no_native_loader); using the shell path"
+        return 1
+    fi
+    if [ -e "$NATIVE_LK_FAILED" ] &&
+       [ "$(cat "$NATIVE_LK_FAILED" 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ]; then
+        log_msg "native LK loader failed earlier since power-on; using the shell path"
+        return 1
+    fi
+    [ -x "$LK_LOADER" ] && return 0
+    log_msg "native LK loader missing; using the shell path"
+    return 1
+}
+
+native_lk_mark_failed() {
+    cat /proc/sys/kernel/random/boot_id > "$NATIVE_LK_FAILED" 2>/dev/null
+    log_msg "the shell path is used until the next reboot or bundle install"
+}
+
+# The loader checks device, firmware, file sizes and hashes before it sends
+# anything, and reads back what it wrote before it lets the AP boot.
+lk_stage_native() {
+    popup_set "SETUP" "40" "SETTING UP ANALOG RF..." "STAGING VOLATILE FIRMWARE (NATIVE)"
+    log_msg "staging with $LK_LOADER"
+    out="$("$LK_LOADER" --node "$lk_node" --home "$ANALOG_HOME" --fw-base "$FW_BASE" 2>&1)"
+    rc=$?
+    printf '%s\n' "$out" | while IFS= read -r line; do log_msg "lk_load: $line"; done
+    [ "$rc" -ne 0 ] || return 0
+    log_msg "native LK loader failed (exit $rc)"
+    return 1
+}
+
+# The reference LK stage: n3_lk_load.h follows it step by step.
+lk_stage_shell() {
     popup_set "SETUP" "32" "SETTING UP ANALOG RF..." "SYNCING SPARROW2 LK CONSOLE"
     lk_start_uart
     lk_sync_prompt || { fail_and_revert "LK UART prompt sync failed"; return 1; }
+    log_msg "LK console ready"
     lk_send_cmd "mb 0x6110bcc9 0x57" 200000 >/dev/null
 
     # Stage all 12 stock images into volatile Sparrow2 RAM (using pinned $FW_SUB on N3)
@@ -542,11 +767,28 @@ cmd_setup() {
             lk_send_cmd "mw 0x7104b068 0x000001f4" 60000 >/dev/null
             # Lock N3 (01.00.0900) L1C2 idle scan state permanently in rx_state==2 (2-word Mute-Lock:
             # eliminates 320ms/480ms mute windows -> continuous 5.8 GHz RX!)
+            # Both words are checked against stock before either is written and read back
+            # afterwards (audit P0-12): a half-applied lock (hold set, scan word stock) is the
+            # state the slot-hold rules in AR section 20.3 were never measured in.
             pre_l1c2="$(lk_send_cmd "dw 0x73029d94 1" 200000)"
-            if printf '%s' "$pre_l1c2" | grep -qi "09122217"; then
+            pre_hold="$(lk_send_cmd "dw 0x73029db0 1" 200000)"
+            if printf '%s' "$pre_l1c2" | grep -qi "09122217" && printf '%s' "$pre_hold" | grep -qi "7320d040"; then
                 lk_send_cmd "mw 0x73029d94 0x22022217" 60000 >/dev/null
                 lk_send_cmd "mw 0x73029db0 0x7320e040" 60000 >/dev/null
-                log_msg "N3 L1C2 2-word Mute-Lock applied (rx_state=2 100%, 0% mute)"
+                post_l1c2="$(lk_send_cmd "dw 0x73029d94 1" 200000)"
+                post_hold="$(lk_send_cmd "dw 0x73029db0 1" 200000)"
+                if printf '%s' "$post_l1c2" | grep -qi "22022217" && printf '%s' "$post_hold" | grep -qi "7320e040"; then
+                    log_msg "N3 L1C2 2-word Mute-Lock applied and read back (rx_state=2 100%, 0% mute)"
+                else
+                    # Put both words back to stock rather than leave one of them patched.
+                    lk_send_cmd "mw 0x73029db0 0x7320d040" 60000 >/dev/null
+                    lk_send_cmd "mw 0x73029d94 0x09122217" 60000 >/dev/null
+                    log_msg "WARN: L1C2 Mute-Lock read-back mismatch; both words restored to stock"
+                fi
+            elif printf '%s' "$pre_l1c2" | grep -qi "22022217" && printf '%s' "$pre_hold" | grep -qi "7320e040"; then
+                log_msg "N3 L1C2 2-word Mute-Lock already present"
+            else
+                log_msg "WARN: L1C2 Mute-Lock words not stock (d94/db0 mismatch); leaving them unpatched"
             fi
             # Install 48B DTCM-gated zero-seize + SHARERAM ring-isolation stub (0x73068000) + DTCM flag (0x2004fff0 = AP 0x7124fff0):
             # Hooks only the final IPC send at 0x73052e1e (bl 0x7305bbf8) inside 0x730528ba.
@@ -651,31 +893,41 @@ cmd_setup() {
     done
 
     DIE_PROBE_ALLOW_SEND=1 "$DIE_PROBE" "$lk_node" fbflash modem-sparrow-dsp "$FW_SUB/dsp.img" >/dev/null 2>&1 || true
-    sleep 2
+    return 0
+}
+
+# The AP is booting: wait for it, hand it to the stock agent and check the hook.
+setup_finish() {
+    # LK hands the port to the booting AP: wait for fastboot 18d1:d00d to drop
+    # (was a fixed 2 s). The 2ca3:1020 budget keeps the old 2 s + 20 s total.
+    wait_usb_gone 18d1 d00d 2000 || true
     stop_uart_reader
 
-    node="$(find_usb_devnode 2ca3 1020 80)" || { fail_and_revert "hooked AP 2ca3:1020 timeout"; return 1; }
+    node="$(find_usb_devnode 2ca3 1020 $((22000 - USB_WAITED_MS)))" || { fail_and_revert "hooked AP 2ca3:1020 timeout"; return 1; }
+    hook_mark_set "$node"
     log_msg "hooked AP enumerated 2ca3:1020 at $node"
 
     popup_set "SETUP" "92" "SETTING UP ANALOG RF..." "STARTING 5.8 GHZ RF FRONT-END"
     setprop dji.sdrs_agent_service 1 2>/dev/null || true
-    sleep 3
+    wait_agent_claimed || true
 
     popup_set "SETUP" "96" "SETTING UP ANALOG RF..." "VERIFYING ANALOG RX LINK"
-    tries=0
-    while [ "$tries" -lt 40 ]; do
+    waited=0
+    while :; do
         if [ -x "$USB3_CTL" ] && "$USB3_CTL" ping >/dev/null 2>&1; then
             RF_SETUP_DIRTY=0
             log_msg "SETUP OK: Sparrow2 volatile Analog RX online!"
             popup_set "DONE" "100" "ANALOG SOURCE READY" "VOLATILE RAM ONLY - REBOOT RESTORES STOCK"
-            [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ] || usleep 700000 2>/dev/null || sleep 1
+            popup_dwell 700
             popup_clear
             return 0
         fi
-        usleep 250000 2>/dev/null || sleep 1
-        tries=$((tries + 1))
+        [ "$waited" -lt 10000 ] || break
+        sleep 0.2
+        waited=$((waited + 200))
     done
 
+    log_warn "timeout: hooked AP did not answer ping within 10 s"
     fail_and_revert "post-bringup ping failed"
     return 1
 }
@@ -685,8 +937,9 @@ case "${1:-status}" in
     reset-setup) cmd_setup 1 ;;
     revert)      cmd_revert ;;
     status)      cmd_status ;;
+    hook-mark)   hook_mark_state ;;
     *)
-        echo "Usage: $0 {setup|reset-setup|revert|status}" >&2
+        echo "Usage: $0 {setup|reset-setup|revert|status|hook-mark}" >&2
         exit 2
         ;;
 esac

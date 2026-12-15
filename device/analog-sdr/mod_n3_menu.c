@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * mod_n3_menu.c — Clean-room MIT Embedded Wizard Settings > Analog menu mod
  * for DJI Goggles N3 (e3t_zv300, fw 01.00.0900).
@@ -16,8 +17,10 @@
  *
  * Safety:
  *   - Kill switch: /data/local/tmp/odji/no_menu disables all hooks immediately.
- *   - Crash guard: if dji_glasses starts twice within 45s without clearing,
- *     hooks automatically stand down so stock UI always recovers.
+ *   - Crash guard (check_crash_guard): a dji_glasses start less than 30 s
+ *     after the previous recorded start counts as a quick restart. The third
+ *     consecutive quick restart stands the hooks down so the stock UI always
+ *     recovers. A start 30 s or more after the previous one resets the count.
  *
  * MIT License — OpenN3Display Contributors.
  */

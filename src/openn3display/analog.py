@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Native 5.8 GHz Sparrow2 Analog FPV controller for DJI Goggles N3 (01.00.0900).
 
 100% zero-/vendor-write architecture:
@@ -43,7 +44,18 @@ ANALOG_FILES = (
     "n3_analog_launcher.sh",
     "n3_menu_supervisor.sh",
     "mod_n3_menu.so",
+    "n3_lk_load",
+    "analog.stamp",
 )
+# Pushed next to the bundle so n3_lk_load can check the radio hooks before it loads them.
+SUMS_NAME = "SHA256SUMS.txt"
+
+# Bundle stamp (audit P2-3): identifies the set of binaries the native menu
+# copies to /vendor. build_userspace.ps1 writes it next to the binaries; the
+# launcher compares the /vendor copy with the /data one before every session.
+STAMP_NAME = "analog.stamp"
+VENDOR_STAMP_NAME = "odji_analog.stamp"
+STAMP_FORMAT = 1
 
 DEVICE_ANALOG_HOME = "/data/dji/analog"
 DEVICE_LAUNCHER = f"{DEVICE_ANALOG_HOME}/n3_analog_launcher.sh"
@@ -61,13 +73,94 @@ DVR_ROOTS = (
 )
 
 
-MENU_FILES = {
+MENU_BINARIES = {
     "die_probe": "odji_die_probe",
     "s2_usb3_ctl": "odji_s2_usb3_ctl",
     "s2_sdr_daemon": "odji_s2_sdr_daemon",
     "n3_analog_disp": "odji_n3_analog_disp",
+    "n3_lk_load": "odji_n3_lk_load",
     "mod_n3_menu.so": "mod_n3_menu.so",
 }
+# Everything the /vendor transaction stages, verifies, renames and removes.
+MENU_FILES = {**MENU_BINARIES, STAMP_NAME: VENDOR_STAMP_NAME}
+
+
+def analog_stamp_text(bundle_dir: Path | None = None) -> str:
+    """Return the stamp for the bundle's /vendor binaries.
+
+    Format (ASCII, LF): ``format=1``, ``set=<sha256 of the per-file lines>``,
+    then ``<name>=<sha256>`` for each binary in sorted order. build_userspace.ps1
+    produces the same bytes.
+    """
+    d = bundle_dir or bundled_analog_dir()
+    body = "".join(
+        f"{name}={hashlib.sha256((d / name).read_bytes()).hexdigest()}\n" for name in sorted(MENU_BINARIES)
+    )
+    digest = hashlib.sha256(body.encode("ascii")).hexdigest()
+    return f"format={STAMP_FORMAT}\nset={digest}\n{body}"
+
+
+MENU_COMMIT_SCRIPT = "/data/dji/.n3_menu_commit.sh"
+# Written by the host only after the new /vendor state passed its SHA-256 and UI
+# checks. Leftover backups with this marker are finished; without it, rolled back.
+MENU_VERIFIED_MARK = "/data/dji/.n3_menu_verified"
+VENDOR_GUARD_SCRIPT = "/data/dji/.n3_vendor_guard.sh"
+VENDOR_TXN_LOCK = "/data/local/tmp/odji/vendor_txn"
+VENDOR_RW_MAX_SEC = 180
+
+# Analog/DVR must be idle before /vendor changes. Menu sessions run the flat
+# /vendor/odji_* names (comm is cut to 15 chars, so `pgrep -x` misses them) and
+# under dji_services, which su may not see in /proc (hidepid=2): also check the
+# pid files and whether the daemon refreshed analog.status in the last 10 s.
+MENU_IDLE_CHECK = (
+    "cd /data/local/tmp/odji 2>/dev/null; busy=0; "
+    "pgrep -f '[n]3_analog_disp|[s]2_sdr_daemon|[n]3_avc' >/dev/null && busy=1; "
+    "[ -e analog-on ] && busy=1; "
+    "for f in disp.pid sdr_daemon.pid; do p=$(cat $f 2>/dev/null); "
+    '[ -n "$p" ] && [ -d "/proc/$p" ] && busy=1; done; '
+    "if [ -f analog.status ]; then "
+    "a=$(( $(date +%s) - $(stat -c %Y analog.status 2>/dev/null || echo 0) )); "
+    '[ "$a" -lt 10 ] && busy=1; fi; '
+    '[ "$busy" = 0 ] && echo IDLE'
+)
+
+# Device-owned /vendor rw window (runs as su). It takes a mkdir lock tagged with
+# boot_id and pid, remounts rw, and remounts ro when the host writes "done", when
+# the deadline passes, or on INT/TERM. It ignores SIGHUP so an adb kill-server,
+# PC sleep or USB unplug cannot leave /vendor writable until the next reboot.
+_VENDOR_GUARD = r"""#!/system/bin/sh
+L=""" + VENDOR_TXN_LOCK + r"""
+B=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+now=$(date +%s)
+if ! mkdir "$L" 2>/dev/null; then
+    ob=$(cat "$L/boot_id" 2>/dev/null); op=$(cat "$L/pid" 2>/dev/null)
+    age=$(( now - $(stat -c %Y "$L" 2>/dev/null || echo 0) ))
+    if [ "$ob" = "$B" ] && [ -n "$op" ] && kill -0 "$op" 2>/dev/null; then echo BUSY; exit 3; fi
+    if [ "$ob" = "$B" ] && [ -z "$op" ] && [ "$age" -lt 30 ]; then echo BUSY; exit 3; fi
+    rm -rf "$L"
+    mkdir "$L" 2>/dev/null || { echo BUSY; exit 3; }
+fi
+echo "$B" > "$L/boot_id"
+echo "$$" > "$L/pid"
+close_ro() {
+    trap - EXIT INT TERM
+    i=0
+    while [ "$i" -lt 3 ]; do
+        mount -o remount,ro /vendor 2>/dev/null
+        grep ' /vendor ' /proc/mounts | grep -q ' ro[ ,]' && break
+        sleep 1; i=$((i + 1))
+    done
+    rm -rf "$L"
+}
+trap '' HUP
+trap close_ro EXIT
+trap 'exit 1' INT TERM
+mount -o remount,rw /vendor || { echo FAIL; exit 1; }
+: > "$L/ready"
+i=0
+while [ ! -e "$L/done" ] && [ "$i" -lt "${1:-""" + str(VENDOR_RW_MAX_SEC) + r"""}" ]; do sleep 1; i=$((i + 1)); done
+exit 0
+"""
 
 
 def _menu_transaction(remove: bool = False) -> str:
@@ -114,7 +207,8 @@ trap 'rollback; exit 1' EXIT HUP INT TERM
     if not remove:
         for asset, name in MENU_FILES.items():
             digest = hashlib.sha256((bundled_analog_dir() / asset).read_bytes()).hexdigest()
-            script += f"cp {DEVICE_ANALOG_HOME}/{asset} .odji_stage_{name} && chmod 755 .odji_stage_{name} || exit 1\n"
+            mode = "755" if asset in MENU_BINARIES else "644"
+            script += f"cp {DEVICE_ANALOG_HOME}/{asset} .odji_stage_{name} && chmod {mode} .odji_stage_{name} || exit 1\n"
             check = f'[ "$(sha256sum {name} | cut -d " " -f1)" = {digest} ] || exit 1\n'
             checks.append(check)
             script += check.replace(f"sha256sum {name}", f"sha256sum .odji_stage_{name}")
@@ -149,7 +243,7 @@ def channel_freq_mhz(band: str, ch: int) -> int:
 def verify_analog_bundle(bundle_dir: Path | None = None) -> tuple[bool, str]:
     """Verify all bundled N3 analog binaries against SHA256SUMS.txt."""
     d = bundle_dir or bundled_analog_dir()
-    sums_file = d / "SHA256SUMS.txt"
+    sums_file = d / SUMS_NAME
     if not sums_file.is_file():
         return False, f"Analog SHA256SUMS.txt missing at {sums_file}"
     expected: dict[str, str] = {}
@@ -167,6 +261,8 @@ def verify_analog_bundle(bundle_dir: Path | None = None) -> tuple[bool, str]:
         got = hashlib.sha256(fp.read_bytes()).hexdigest().lower()
         if got != exp:
             return False, f"SHA-256 mismatch for {name}: expected {exp[:12]}, got {got[:12]}"
+    if (d / STAMP_NAME).read_bytes() != analog_stamp_text(d).encode("ascii"):
+        return False, f"{STAMP_NAME} does not describe the bundled binaries; rerun build_userspace.ps1"
     return True, f"All {len(ANALOG_FILES)} N3 analog assets verified"
 
 
@@ -208,7 +304,7 @@ class AnalogController:
         d = bundled_analog_dir()
         self.on_log("Staging N3 5.8 GHz Analog bundle to /data/dji/analog (zero /vendor writes)...")
         self.dev.shell(f"mkdir -p {DEVICE_ANALOG_HOME} /data/local/tmp/odji")
-        for name in ANALOG_FILES:
+        for name in (*ANALOG_FILES, SUMS_NAME):
             r = self.dev.adb("push", str(d / name), f"{DEVICE_ANALOG_HOME}/{name}", timeout=25.0)
             if r.returncode != 0:
                 return False, f"adb push {name} failed: {(r.stderr or r.stdout).strip()}"
@@ -218,11 +314,15 @@ class AnalogController:
             f"cp {DEVICE_ANALOG_HOME}/s2_usb3_ctl /data/local/tmp/s2_usb3_ctl; "
             f"for f in s2_ap_hook.bin s2_sdr_daemon n3_analog_disp s2_rf_switch.sh; do "
             f"cp {DEVICE_ANALOG_HOME}/$f /data/local/tmp/odji/$f; done; "
-            f"chmod 755 /data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl /data/local/tmp/odji/*"
+            f"chmod 755 /data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl /data/local/tmp/odji/*; "
+            # A new bundle gets a new try with n3_lk_load (s2_rf_switch.sh).
+            "rm -f /data/local/tmp/odji/native_loader.failed"
         )
         if enable_boot_sync:
             # Lightweight /data/dji/on_boot.sh sync so Persistent Root restores runtime copies,
             # clears stale pre-reboot PID/IPC files, and starts the Settings > Analog supervisor.
+            # glasses_bound_at and hook_live carry the boot ID, so a stale one is ignored and a valid
+            # one (the settle time of a UI that is already up) must survive.
             # NOTE: Must use `[ -f ... ]` (not `-x`) because u:r:start_dji_system:s0 may be denied
             # SELinux execute-check on system_data_file while `/system/bin/sh <script>` only needs read!
             self.dev.shell(
@@ -237,6 +337,11 @@ class AnalogController:
                 "/data/local/tmp/odji/menu_trigger /data/local/tmp/odji/menu_guard "
                 "/data/local/tmp/odji/analog-on /data/local/tmp/odji/analog-ack "
                 "/data/local/tmp/odji/avc.status /data/local/tmp/odji/avc.request /data/local/tmp/odji/dvr.request\n"
+                "rm -f /data/local/tmp/odji/sdr_daemon.pid /data/local/tmp/odji/disp.pid "
+                "/data/local/tmp/odji/sdr_daemon.ready "
+                "/data/local/tmp/odji/guard_reset /data/local/tmp/odji/guard_handoff\n"
+                "rm -rf /data/local/tmp/odji/vendor_txn /data/local/tmp/odji/rf-switch.lock "
+                "/data/local/tmp/odji/start.lock\n"
                 "for f in die_probe s2_usb3_ctl; do [ -f /data/dji/analog/$f ] && cp /data/dji/analog/$f /data/local/tmp/$f && chmod 755 /data/local/tmp/$f; done\n"
                 "for f in s2_ap_hook.bin s2_sdr_daemon n3_analog_disp s2_rf_switch.sh; do [ -f /data/dji/analog/$f ] && cp /data/dji/analog/$f /data/local/tmp/odji/$f && chmod 755 /data/local/tmp/odji/$f; done\n"
                 "if [ -f /vendor/mod_n3_menu.so ] && [ -f /data/dji/analog/n3_menu_supervisor.sh ]; then\n"
@@ -279,33 +384,131 @@ class AnalogController:
         out = self.dev.shell("grep ' /vendor ' /proc/mounts 2>/dev/null").stdout
         return any(" ro," in line or "(ro," in line or " ro " in line for line in out.splitlines())
 
+    def _open_vendor_window(self) -> tuple[bool, str]:
+        """Start the device-side guard that owns the /vendor rw window and wait until rw."""
+        stage = self.dev.shell(
+            f"cat > {VENDOR_GUARD_SCRIPT} << 'EOF'\n{_VENDOR_GUARD}EOF\nchmod 700 {VENDOR_GUARD_SCRIPT}"
+        )
+        if stage.returncode:
+            return False, "Failed staging the /vendor guard."
+        log = "/data/local/tmp/odji/vendor_txn.log"
+        r = self.dev.shell(
+            f"mkdir -p /data/local/tmp/odji; rm -f {log}; "
+            f"nohup /system/bin/sh {VENDOR_GUARD_SCRIPT} {VENDOR_RW_MAX_SEC} </dev/null >{log} 2>&1 & "
+            "i=0; while [ $i -lt 50 ]; do "
+            f"[ -e {VENDOR_TXN_LOCK}/ready ] && {{ echo VENDOR_RW_READY; exit 0; }}; "
+            f"grep -q -e BUSY -e FAIL {log} 2>/dev/null && {{ cat {log}; exit 1; }}; "
+            "usleep 100000 2>/dev/null || sleep 1; i=$((i + 1)); done; echo TIMEOUT; exit 1",
+            timeout=20.0,
+        )
+        if r.returncode == 0 and "VENDOR_RW_READY" in (r.stdout or ""):
+            return True, ""
+        why = (r.stdout or r.stderr or "").strip()
+        if "BUSY" in why:
+            return False, "Another /vendor transaction is still active on the goggles."
+        return False, f"Failed remounting /vendor read-write ({why or 'no answer'})."
+
+    def _close_vendor_window(self) -> bool:
+        """Tell the device guard to remount ro, then verify; fall back to a direct remount."""
+        try:
+            self.dev.shell(
+                f"[ -d {VENDOR_TXN_LOCK} ] && : > {VENDOR_TXN_LOCK}/done; "
+                f"i=0; while [ -d {VENDOR_TXN_LOCK} ] && [ $i -lt 40 ]; do usleep 100000 2>/dev/null || sleep 1; "
+                "i=$((i + 1)); done; true",
+                timeout=15.0,
+            )
+        except Exception:
+            pass
+        for _ in range(3):
+            try:
+                if self._vendor_is_ro():
+                    return True
+                self.dev.shell("mount -o remount,ro /vendor")
+            except Exception:
+                continue
+        try:
+            return self._vendor_is_ro()
+        except Exception:
+            return False
+
     def _menu_phase(self, phase: str) -> tuple[bool, str]:
         if phase not in ("apply", "finish", "rollback") or not self._vendor_is_ro():
             return False, "Unsafe transaction phase or /vendor not read-only."
         ok, detail = False, ""
         try:
-            rw = self.dev.shell("mount -o remount,rw /vendor")
-            if rw.returncode:
-                detail = f"Failed remounting /vendor: {rw.stderr}"
-            else:
-                rc, error = self.dev.run_in_dji_services(f"/system/bin/sh /data/dji/.n3_menu_commit.sh {phase}")
+            opened, detail = self._open_vendor_window()
+            if opened:
+                rc, error = self.dev.run_in_dji_services(f"/system/bin/sh {MENU_COMMIT_SCRIPT} {phase}")
                 ok = rc == 0
                 if not ok:
                     detail = f"Transactional /vendor menu commit failed ({phase}, rc={rc}): {error}"
         except Exception as exc:
             detail = f"Menu {phase} interrupted: {exc}"
         finally:
-            for _ in range(3):
-                try:
-                    self.dev.shell("mount -o remount,ro /vendor")
-                    if self._vendor_is_ro():
-                        break
-                except Exception:
-                    continue
-            else:
+            if not self._close_vendor_window():
                 ok = False
                 detail += " Could not verify /vendor read-only."
         return ok, detail
+
+    def _pending_menu_transaction(self) -> str | None:
+        """Return "finish", "rollback" or None for leftovers of an interrupted /vendor transaction."""
+        r = self.dev.shell(
+            "cd /vendor || exit 1; for f in .odji_prev_* .odji_absent_* .odji_stage_*; do "
+            '[ -e "$f" ] && { echo TXN_PENDING; break; }; done; '
+            f"[ -e {MENU_VERIFIED_MARK} ] && echo TXN_VERIFIED; true"
+        )
+        if r.returncode:
+            raise RuntimeError("Could not inspect /vendor for an interrupted menu transaction.")
+        out = r.stdout or ""
+        if "TXN_PENDING" not in out:
+            if "TXN_VERIFIED" in out:
+                self.dev.shell(f"rm -f {MENU_VERIFIED_MARK}")
+            return None
+        return "finish" if "TXN_VERIFIED" in out else "rollback"
+
+    def _stage_commit_script(self, remove: bool) -> bool:
+        stage = self.dev.shell(
+            f"cat > {MENU_COMMIT_SCRIPT} << 'EOF'\n" + _menu_transaction(remove) +
+            f"EOF\nchmod 700 {MENU_COMMIT_SCRIPT}"
+        )
+        return stage.returncode == 0
+
+    def _recover_menu_transaction(self) -> tuple[bool, str]:
+        """Finish a verified, or roll back an unverified, interrupted /vendor menu transaction.
+
+        Without this, leftover .odji_prev_* backups make the apply precheck refuse
+        every later install and removal. The commit script is regenerated: its
+        finish and rollback phases do not depend on the bundle.
+        """
+        phase = self._pending_menu_transaction()
+        if phase is None:
+            return True, ""
+        self.on_log(f"Found an interrupted /vendor menu transaction; running {phase}...")
+        if not self._stage_commit_script(remove=True):
+            return False, "Failed staging the menu recovery script."
+        if phase == "rollback":
+            # The old files come back under their live names; keep no UI mapped to them.
+            self._stop_glasses_clean()
+        ok, detail = self._menu_phase(phase)
+        if ok:
+            self.dev.shell(f"rm -f {MENU_VERIFIED_MARK} {MENU_COMMIT_SCRIPT}")
+        if phase == "rollback":
+            self.dev.restore_stock_ui()
+        if not ok:
+            return False, f"Interrupted menu transaction could not be {phase}ed. {detail}".strip()
+        return True, f"Interrupted menu transaction {phase}ed."
+
+    def recover_menu_transaction(self) -> tuple[bool, str]:
+        ok, msg = self._ensure_adb()
+        if not ok:
+            return False, msg
+        if not self._vendor_is_ro():
+            return False, "/vendor is not mounted read-only."
+        try:
+            ok, msg = self._recover_menu_transaction()
+        except Exception as exc:
+            return False, str(exc)
+        return ok, msg or "No interrupted menu transaction found."
 
     def _change_menu(self, remove: bool) -> tuple[bool, str]:
         compat = check_device_compatibility(self.dev, allow_unknown_firmware=False)
@@ -322,21 +525,19 @@ class AnalogController:
             return False, "Menu changes require a verified charge of at least 40%."
         if not self._vendor_is_ro():
             return False, "/vendor is not mounted read-only."
-        idle = self.dev.shell(
-            "if pgrep -x n3_analog_disp >/dev/null || pgrep -x n3_avc >/dev/null "
-            "|| pgrep -x s2_sdr_daemon >/dev/null || [ -e /data/local/tmp/odji/analog-on ]; "
-            "then exit 1; fi; echo IDLE"
-        )
+        idle = self.dev.shell(MENU_IDLE_CHECK)
         if idle.returncode or idle.stdout.strip() != "IDLE":
             return False, "Stop Analog and recording before changing the menu."
-        script = _menu_transaction(remove)
-        stage = self.dev.shell(
-            "cat > /data/dji/.n3_menu_commit.sh << 'EOF'\n" + script +
-            "EOF\nchmod 700 /data/dji/.n3_menu_commit.sh"
-        )
-        if stage.returncode:
+        try:
+            recovered, recover_msg = self._recover_menu_transaction()
+        except Exception as exc:
+            recovered, recover_msg = False, str(exc)
+        if not recovered:
+            return False, recover_msg
+        if not self._stage_commit_script(remove):
             return False, "Failed staging menu transaction."
-        applied = success = False
+        self.dev.shell(f"rm -f {MENU_VERIFIED_MARK}")
+        applied = verified = success = False
         error = ""
         try:
             self._stop_glasses_clean()
@@ -346,13 +547,13 @@ class AnalogController:
             applied, detail = self._menu_phase("apply")
             if not applied:
                 # A lost transport acknowledgement can follow successful renames.
-                # Preserve the recovery script if the actual state is unknown.
+                # Leftovers are rolled back automatically by the next menu change.
                 pending = self.dev.shell(
                     "for f in /vendor/.odji_prev_* /vendor/.odji_absent_*; do "
                     '[ ! -e "$f" ] || exit 1; done; echo CLEAR'
                 )
                 if pending.returncode or pending.stdout.strip() != "CLEAR":
-                    detail += " Rollback incomplete. Preserved transaction files for recovery."
+                    detail += " Rollback incomplete; it will be retried before the next menu change."
                 raise RuntimeError(detail)
             paths = " ".join(f"/vendor/{n}" for n in MENU_FILES.values())
             if remove:
@@ -371,24 +572,33 @@ class AnalogController:
                 if check.returncode or [line.split() for line in check.stdout.splitlines()] != expected:
                     raise RuntimeError("Menu SHA-256 verification failed.")
                 self._start_single_menu_ui()
-            success = True
+            # From here the new state is the one to keep: a failed cleanup is
+            # finished (never rolled back) by the next menu change or Recover.
+            if self.dev.shell(f": > {MENU_VERIFIED_MARK}").returncode:
+                raise RuntimeError("Could not record the verified menu state.")
+            verified = True
             ok, detail = self._menu_phase("finish")
             if not ok:
-                return False, f"Menu change verified but backup cleanup failed. {detail}"
+                error = (
+                    "Menu change verified and active, but backup cleanup failed; it will be "
+                    f"finished automatically before the next menu change. {detail}"
+                ).strip()
+            else:
+                self.dev.shell(f"rm -f {MENU_VERIFIED_MARK}")
+                success = True
         except Exception as exc:
             error = str(exc) or "Menu change failed."
-            if applied and not success:
+            if applied and not verified:
                 self._stop_glasses_clean()
                 rolled, detail = self._menu_phase("rollback")
                 if not rolled:
-                    error += f" Rollback incomplete. {detail}"
+                    error += f" Rollback incomplete; it will be retried before the next menu change. {detail}"
         finally:
-            if not success:
+            if not verified:
                 self.dev.restore_stock_ui()
-            if "Rollback incomplete" not in error:
-                self.dev.shell("rm -f /data/dji/.n3_menu_commit.sh /data/dji/.n3_menu_stage")
-        if error:
-            return False, error
+            self.dev.shell(f"rm -f {MENU_COMMIT_SCRIPT} /data/dji/.n3_menu_stage")
+        if error or not success:
+            return False, error or "Menu change failed."
         return True, "Removed Analog menu and restored stock UI." if remove else "Native Settings > Analog menu installed."
 
     def _menu_ui_counts(self) -> tuple[int, int, int]:
@@ -448,7 +658,7 @@ class AnalogController:
         from .elf_validate import validate_executable, validate_library
 
         try:
-            for asset in MENU_FILES:
+            for asset in MENU_BINARIES:
                 validator = validate_library if asset.endswith(".so") else validate_executable
                 validator(bundled_analog_dir() / asset)
         except Exception as exc:
@@ -499,8 +709,9 @@ class AnalogController:
             "pgrep -f '[n]3_video0_rx' >/dev/null 2>&1 && echo V0=1 || echo V0=0; "
             "pgrep -f '[n]3_menu_supervisor.sh' >/dev/null 2>&1 && echo SUP=1 || echo SUP=0; "
             "[ -e /vendor/mod_n3_menu.so ] && echo MENU=1 || echo MENU=0; "
-            "for f in /vendor/odji_n3_analog_disp /vendor/odji_s2_sdr_daemon /vendor/odji_die_probe "
-            '/vendor/odji_s2_usb3_ctl /vendor/.odji_stage_*; do [ ! -e "$f" ] || echo ODJI_V=1; done; '
+            "for f in "
+            + " ".join(f"/vendor/{n}" for n in MENU_FILES.values() if n != "mod_n3_menu.so")
+            + ' /vendor/.odji_stage_* /vendor/.odji_prev_* /vendor/.odji_absent_*; do [ ! -e "$f" ] || echo ODJI_V=1; done; '
             "[ -e /vendor/mod_pc_display_exp.so ] && echo EXP=1 || echo EXP=0; "
             "([ -d /data/dji/analog ] || [ -f /data/dji/on_boot.sh ] || [ -f /data/dji/.n3_menu_commit.sh ] "
             "|| [ -f /data/dji/.n3_menu_stage ] || [ -f /data/dji/glasses_menu.log ]) && echo BUNDLE=1 || echo BUNDLE=0; "
@@ -567,14 +778,16 @@ class AnalogController:
         if has_exp:
             self.on_log("Removing legacy /vendor/mod_pc_display_exp.so...")
             self._stop_glasses_clean()
-            rw_e = self.dev.shell("mount -o remount,rw /vendor")
-            if rw_e.returncode != 0:
-                errors.append(f"Remove legacy OMX mod: remount rw failed ({(rw_e.stderr or rw_e.stdout).strip()})")
+            opened_e, why_e = self._open_vendor_window()
+            if not opened_e:
+                self._close_vendor_window()
+                errors.append(f"Remove legacy OMX mod: {why_e}")
             else:
+                rc_e, err_e = 1, "interrupted"
                 try:
                     rc_e, err_e = self.dev.run_in_dji_services("rm -f /vendor/mod_pc_display_exp.so && sync")
                 finally:
-                    self.dev.shell("mount -o remount,ro /vendor")
+                    self._close_vendor_window()
                 still_exp = self.dev.shell("[ -e /vendor/mod_pc_display_exp.so ] && echo EXISTS || echo GONE").stdout
                 if rc_e == 0 and "EXISTS" not in still_exp and self._vendor_is_ro():
                     removed.append("Legacy OMX mod (/vendor/mod_pc_display_exp.so)")
@@ -597,6 +810,7 @@ class AnalogController:
                 "pkill -f '[n]3_video0_rx' 2>/dev/null || true; "
                 f"rm -rf {DEVICE_ANALOG_HOME} /data/dji/on_boot.sh /data/dji/glasses_menu.log "
                 "/data/dji/.n3_menu_stage /data/dji/.n3_menu_commit.sh "
+                f"{MENU_VERIFIED_MARK} {VENDOR_GUARD_SCRIPT} "
                 "/data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl "
                 "/data/local/tmp/run_pcd_exp.sh /data/local/tmp/pc-display* /data/local/tmp/ui.out "
                 "/data/local/tmp/v0.log /data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_* || exit 1; "
@@ -774,7 +988,7 @@ class AnalogController:
         if not adb_ok:
             return False, adb_msg
         self.on_log("Stopping Analog mode & restoring stock Digital O4 UI...")
-        r = self.dev.shell(f"/system/bin/sh {DEVICE_LAUNCHER} stop 2>&1", timeout=90.0)
+        r = self.dev.shell(f"/system/bin/sh {DEVICE_LAUNCHER} stop 2>&1", timeout=150.0)
         state = self.dev.shell(
             "cd /data/local/tmp/odji || exit 1; "
             "for f in analog-on analog-ack gfsk.saved media_server.saved sys_perf_log.saved avc.request; "
@@ -860,8 +1074,16 @@ class AnalogController:
             "i=0; while [ -e dvr.request ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; "
             "[ ! -e dvr.request ] || { rm -f dvr.request; exit 1; }; "
             f"else echo 'record-{act}' >> analog.cmd || exit 1; fi; "
-            "sleep 0.6; i=0; while [ ! -f avc.request ] && grep -q '^recording=1' avc.status 2>/dev/null "
-            "&& [ $i -lt 25 ]; do sleep 0.1; i=$((i+1)); done; "
+            "sleep 0.6; i=0; "
+            + (
+                # The MP4 worker reports only once the encoder is up, about a second in.
+                "while ! grep -q '^recording=1' avc.status analog.status 2>/dev/null "
+                "&& [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; "
+                if act == "start"
+                else "while [ ! -f avc.request ] && grep -q '^recording=1' avc.status 2>/dev/null "
+                "&& [ $i -lt 25 ]; do sleep 0.1; i=$((i+1)); done; "
+            )
+            +
             "if [ -f avc.status ]; then cat avc.status; else cat analog.status; fi",
             timeout=9.0,
         )

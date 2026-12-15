@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Reproducible Windows x64 build script for n3_dxgi_nvenc.exe (LLVM-MinGW UCRT)
 $ErrorActionPreference = "Stop"
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -12,7 +13,9 @@ if (-not $cc) {
     throw "x86_64-w64-mingw32-clang++.exe not found. Install via: winget install MartinStorsjo.LLVM-MinGW.UCRT"
 }
 
-& $cc -O2 -std=c++17 -D_WIN32_WINNT=0x0A00 -Wall -Wextra -static `
+# --no-insert-timestamp keeps the PE/debug-directory timestamps at zero so two
+# builds of the same source are byte-identical (the source has no __DATE__/__TIME__).
+& $cc -O2 -std=c++17 -D_WIN32_WINNT=0x0A00 -Wall -Wextra -static "-Wl,--no-insert-timestamp" `
     n3_dxgi_nvenc.cpp -o n3_dxgi_nvenc.exe -ld3d11 -ldxgi -lws2_32 -luser32
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * dvr_mjpeg.h — Freestanding zero-libc baseline MJPEG-in-AVI DVR encoder
  * for AnalG3N Analog FPV (640x360 ARGB8888 -> standard .avi on SD card).
@@ -28,7 +29,7 @@ typedef unsigned long long dvr_u64;
 
 #define DVR_W          640u
 #define DVR_H          360u
-#define DVR_MAX_FRAMES 36000u  /* ~15 min @ 40 fps per clip */
+#define DVR_MAX_FRAMES 54000u  /* 15 min @ 60 fps (18 min @ 50) per clip, placeholders included */
 #define DVR_JPEG_CAP   (1024u * 1024u)
 
 /* ---- Standard JPEG Annex K tables (Quality ~80, crisp FPV OSD text) ---- */
@@ -638,5 +639,87 @@ typedef struct {
     dvr_u32 offset; /* relative to 'movi' (starts at 4) */
     dvr_u32 size;
 } dvr_idx_entry_t;
+
+/* ---- Fixed-rate AVI timeline (audit P1-8) ------------------------------
+ * AVI has no per-frame timestamps: frame k plays at k / dwRate. Frames the
+ * worker could not take (ring busy, encoder behind, a short capture gap) used
+ * to vanish, so the clip played fast and drifted from real time. Every frame
+ * now lands on a fixed grid (50 Hz PAL, 60 Hz NTSC) by its capture time; empty
+ * grid slots become zero-length '00dc' chunks, which AVI players (and
+ * n3_play.h) show as "repeat the previous frame". */
+#define DVR_GAP_FILL_S 10u /* longer gaps restart the grid instead of padding */
+
+typedef int (*dvr_write_fn)(void *ctx, const void *buf, dvr_u32 len); /* 0 = ok */
+
+typedef struct {
+    dvr_u32 fps;        /* grid rate; 0 = not started */
+    dvr_u64 base_us;    /* capture time of grid slot 0 */
+    dvr_u32 nframes;    /* grid slots written, placeholders included */
+    dvr_u32 movi_bytes; /* bytes after 'movi' */
+    dvr_u32 placeholders, dropped;
+} dvr_grid_t;
+
+/* PAL has >= 540 visible lines per frame (>= 270 per field). */
+static inline dvr_u32 dvr_grid_fps(dvr_u32 rows, int field)
+{
+    return (field ? rows * 2u : rows) >= 540u ? 50u : 60u;
+}
+
+/* Grid slot of a frame captured at ts_us. Returns the number of empty slots
+ * to fill before it, or -1 if its slot is already taken (drop the frame). */
+static int dvr_grid_place(dvr_grid_t *g, dvr_u32 fps, dvr_u64 ts_us)
+{
+    if (!g->fps) {
+        g->fps = fps;
+        g->base_us = ts_us;
+    }
+    if (ts_us < g->base_us) {
+        g->dropped++;
+        return -1;
+    }
+    dvr_u64 k = ((ts_us - g->base_us) * g->fps + 500000ULL) / 1000000ULL;
+    if (k < g->nframes) {
+        g->dropped++;
+        return -1;
+    }
+    dvr_u64 gap = k - g->nframes, cap = (dvr_u64)g->fps * DVR_GAP_FILL_S;
+    if (gap > cap) { /* long outage: pad DVR_GAP_FILL_S, then restart the grid here */
+        gap = cap;
+        g->base_us = ts_us - ((dvr_u64)(g->nframes + gap) * 1000000ULL) / g->fps;
+    }
+    return (int)gap;
+}
+
+/* One '00dc' chunk (jsz == 0: placeholder) plus its idx1 entry. Returns 0, or
+ * -1 when the write failed; the caller then stops the clip and keeps it. */
+static int dvr_avi_put(dvr_grid_t *g, dvr_idx_entry_t *idx, dvr_u32 idx_cap,
+                       const dvr_u8 *jpg, dvr_u32 jsz, dvr_write_fn wr, void *ctx)
+{
+    dvr_u8 chdr[8];
+    dvr_fourcc(chdr, '0','0','d','c');
+    dvr_le32(chdr + 4, jsz);
+    if (g->nframes < idx_cap) {
+        idx[g->nframes].offset = 4u + g->movi_bytes;
+        idx[g->nframes].size = jsz;
+    }
+    if (wr(ctx, chdr, 8u) || (jsz && wr(ctx, jpg, jsz)))
+        return -1;
+    if (jsz & 1u) {
+        dvr_u8 z = 0u;
+        if (wr(ctx, &z, 1u))
+            return -1;
+    }
+    g->movi_bytes += 8u + ((jsz + 1u) & ~1u);
+    g->nframes++;
+    if (!jsz)
+        g->placeholders++;
+    return 0;
+}
+
+/* idx1 flags: a real JPEG is a keyframe, a placeholder is not. */
+static inline dvr_u32 dvr_idx_flags(const dvr_idx_entry_t *e)
+{
+    return e->size ? 0x10u /* AVIIF_KEYFRAME */ : 0u;
+}
 
 #endif /* AG3N_DVR_MJPEG_H */

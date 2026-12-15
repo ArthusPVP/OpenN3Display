@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* cvbs_sync.c - stream access, H edges + levels, line grid, V-sync/parity, acquisition. */
 #include "cvbs_int.h"
 #include "cvbs_math.h"

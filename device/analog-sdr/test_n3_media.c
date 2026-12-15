@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Offline ABI/queue and mux/replay tests. No device libraries are loaded. */
 #include <assert.h>
 #include <stdint.h>
@@ -54,7 +55,127 @@ static int release(void *h, int8_t plane) {
     (void)h;
     return plane;
 }
+/* Lazy RTLD_NEXT resolution (audit P0-11): a wrapper called before
+ * guard_resolve() must still reach the next definition. */
+static int lookups, stock_suspends, stock_alarms, stock_sleeps, stock_savers;
+static void lazy_suspend(void *a, void *b) {
+    (void)a;
+    (void)b;
+    stock_suspends++;
+}
+static void lazy_alarm(void *a, void *b) {
+    (void)a;
+    (void)b;
+    stock_alarms++;
+}
+static void lazy_sleep(void *a, void *b) {
+    (void)a;
+    (void)b;
+    stock_sleeps++;
+}
+static int stock_motion_calls, stock_motion_last = -1;
+static void lazy_motion(void *a, int v) {
+    (void)a;
+    stock_motion_calls++;
+    stock_motion_last = v;
+}
+static void lazy_saver(void *a, void *b) {
+    (void)a;
+    (void)b;
+    stock_savers++;
+}
+static int lazy_param(void *a, void *b) {
+    (void)a;
+    (void)b;
+    return 11;
+}
+static void *guard_lookup(const char *name) {
+    lookups++;
+    if (!strcmp(name, "media_recorder_get_param"))
+        return (void *)lazy_param;
+    if (!strcmp(name, "DuPowerManagementIdleManager_onSuspendTimeOut"))
+        return (void *)lazy_suspend;
+    if (!strcmp(name, "MxPowerManagementIdleManager_onSleepAlarmTimeOut"))
+        return (void *)lazy_alarm;
+    if (!strcmp(name, "MxPowerManagementIdleManager_onSleepTimeOut"))
+        return (void *)lazy_sleep;
+    if (!strcmp(name, "MxPowerManagementIdleManager_onScreenSaverTimeout"))
+        return (void *)lazy_saver;
+    if (!strcmp(name, "MxPowerManagementIdleManager_OnSetGlassMotionState"))
+        return (void *)lazy_motion;
+    return NULL;
+}
+static void lazy_resolve_test(void) {
+    uint32_t q[] = {16, 1}, power[] = {27, 0, 0};
+    assert(!stock_param && media_recorder_get_param(q, q) == 11 && stock_param == lazy_param);
+    int before = lookups;
+    assert(media_recorder_get_param(q, q) == 11 && lookups == before); /* resolved once, cached */
+    /* Unresolvable: stock answer is -1, exactly as before, and lookup retries later. */
+    assert(duss_hal_display_panel_set_power(q, power) == -1 && !stock_power);
+    assert(duss_hal_display_release_plane(q, 5) == -1);
+    EwBspKeyEventProcess(NULL, NULL, NULL, NULL); /* no stock, not active: no crash */
+    active = 1;
+    EwBspKeyEventProcess(NULL, NULL, NULL, NULL); /* active but no drain symbol: no NULL call */
+    active = 0;
+    stock_param = NULL;
+    /* IdleManager suspend timeout: stock outside guarded mode, skipped inside it. */
+    DuPowerManagementIdleManager_onSuspendTimeOut(q, NULL);
+    assert(stock_suspends == 1 && suspends == 0);
+    active = 1;
+    DuPowerManagementIdleManager_onSuspendTimeOut(q, NULL);
+    assert(stock_suspends == 1 && suspends == 1);
+    active = 0;
+    DuPowerManagementIdleManager_onSuspendTimeOut(q, NULL);
+    assert(stock_suspends == 2);
+    suspends = 0;
+    /* Screen-saver, sleep-alarm (-> 5) and deep-sleep (5 -> 6) timers: same rule. */
+    MxPowerManagementIdleManager_onScreenSaverTimeout(q, NULL);
+    MxPowerManagementIdleManager_onSleepAlarmTimeOut(q, NULL);
+    MxPowerManagementIdleManager_onSleepTimeOut(q, NULL);
+    assert(stock_savers == 1 && stock_alarms == 1 && stock_sleeps == 1);
+    assert(savers == 0 && sleep_alarms == 0 && sleeps == 0);
+    active = 1;
+    MxPowerManagementIdleManager_onScreenSaverTimeout(q, NULL);
+    MxPowerManagementIdleManager_onSleepAlarmTimeOut(q, NULL);
+    MxPowerManagementIdleManager_onSleepTimeOut(q, NULL);
+    MxPowerManagementIdleManager_onSleepTimeOut(q, NULL);
+    assert(stock_savers == 1 && stock_alarms == 1 && stock_sleeps == 1);
+    assert(savers == 1 && sleep_alarms == 1 && sleeps == 2);
+    active = 0;
+    MxPowerManagementIdleManager_onSleepTimeOut(q, NULL);
+    assert(stock_sleeps == 2);
+    savers = sleep_alarms = sleeps = 0;
+    /* Glass motion: 1 = keep static (-> PM: suspend), 2 = keep shaky (-> deep sleep). */
+    MxPowerManagementIdleManager_OnSetGlassMotionState(q, 1);
+    assert(stock_motion_calls == 1 && stock_motion_last == 1 && motions == 0);
+    active = 1;
+    MxPowerManagementIdleManager_OnSetGlassMotionState(q, 1);
+    MxPowerManagementIdleManager_OnSetGlassMotionState(q, 2);
+    assert(stock_motion_calls == 1 && motions == 2);
+    MxPowerManagementIdleManager_OnSetGlassMotionState(q, 0); /* reset passes */
+    assert(stock_motion_calls == 2 && stock_motion_last == 0 && motions == 2);
+    active = 0;
+    MxPowerManagementIdleManager_OnSetGlassMotionState(q, 2);
+    assert(stock_motion_calls == 3 && stock_motion_last == 2);
+    motions = 0;
+}
+/* Lease liveness (audit P0-11): the renderer's flock ends a session at once
+ * when it is seen free for a lease it was seen holding. */
+static void lease_test(void) {
+    lease_seen seen = {{0}, 0};
+    assert(lease_want(LEASE_UNKNOWN, 5, "b:1", 7, &seen));   /* no lock info: mtime rule */
+    assert(lease_want(LEASE_FREE, 5, "b:1", 7, &seen));      /* never seen held: mtime rule */
+    assert(!lease_want(LEASE_HELD, 70, "b:1", 7, &seen));    /* too old even if held */
+    assert(lease_want(LEASE_HELD, 5, "b:1", 7, &seen));
+    assert(!lease_want(LEASE_FREE, 5, "b:1", 7, &seen));     /* renderer exited */
+    assert(lease_want(LEASE_UNKNOWN, 5, "b:1", 7, &seen));   /* probe failed: keep */
+    assert(lease_want(LEASE_FREE, 5, "b:1", 8, &seen));      /* re-attach wrote a new lease file */
+    assert(lease_want(LEASE_FREE, 5, "b:2", 7, &seen));      /* another session's token */
+    assert(!lease_want(LEASE_FREE, -5, "b:1", 7, &seen));    /* clock went back */
+}
 static void guard_test(void) {
+    lazy_resolve_test();
+    lease_test();
     stock_key = key;
     stock_touch = tap;
     get_key = drain;
@@ -153,16 +274,256 @@ static void avc_test(void) {
     assert(enc.movie.keys == 1 && enc.movie.count == 2 && !mp4_finish(&enc.movie));
     rewind(f);
     replay r;
-    assert(replay_open(&r, f) && r.frames == 2);
+    assert(replay_open(&r, f) && r.frames == 2 && r.timescale == MP4_TIMESCALE);
     unsigned delay;
     uint8_t dst[128];
-    assert(replay_next(&r, dst, sizeof dst, &delay) == 23 && delay == 18000 && dst[4] == 0x67 &&
-           dst[19] == 0x65);
+    /* IDR sample: SPS + PPS in band (P0-10), then the slice; the player also
+     * prepends avcC's copy to the first sample. 90 kHz: 1620 ticks = 18 ms. */
+    assert(replay_next(&r, dst, sizeof dst, &delay) == 15 + 23 && delay == 18000);
+    assert(dst[4] == 0x67 && dst[13] == 0x68 && dst[19] == 0x67 && dst[28] == 0x68 && dst[34] == 0x65);
     assert(replay_next(&r, dst, sizeof dst, &delay) == 8 && dst[4] == 0x61);
     assert(!replay_next(&r, dst, sizeof dst, &delay));
     free(r.meta);
     fclose(f);
 }
+
+/* ---- Crash-safe MP4 (audit P0-10) ---- */
+static const uint8_t T_SPS[] = {0x67, 100, 0, 52, 1};
+static const uint8_t T_PPS[] = {0x68, 1};
+/* One Annex B access unit; frame index i is stored in the slice payload. */
+static size_t t_au(uint8_t *p, int key, int with_sets, unsigned i) {
+    size_t n = 0;
+    if (with_sets) {
+        memcpy(p + n, "\0\0\0\1", 4), n += 4, memcpy(p + n, T_SPS, sizeof T_SPS), n += sizeof T_SPS;
+        memcpy(p + n, "\0\0\0\1", 4), n += 4, memcpy(p + n, T_PPS, sizeof T_PPS), n += sizeof T_PPS;
+    }
+    memcpy(p + n, "\0\0\0\1", 4), n += 4;
+    p[n++] = key ? 0x65 : 0x41;
+    p[n++] = 0x88;
+    p[n++] = (uint8_t)(i >> 8);
+    p[n++] = (uint8_t)i;
+    p[n++] = 0x80;
+    return n;
+}
+static n3_mp4 mov;
+static int t_frame(n3_mp4 *m, unsigned i, int key) {
+    uint8_t au[64];
+    size_t n = t_au(au, key, key, i);
+    return mp4_nals(m, au, n, 1500u * (i + 1), 0);
+}
+static long t_size(FILE *f) {
+    fflush(f);
+    fseek(f, 0, SEEK_END);
+    return ftell(f);
+}
+/* Copy of the first n bytes of src: what a power cut leaves on the card. */
+static FILE *t_cut(FILE *src, long n, const char *name) {
+    static uint8_t buf[1 << 16];
+    FILE *d = fopen(name, "wb+");
+    assert(d);
+    fflush(src);
+    fseek(src, 0, SEEK_SET);
+    while (n > 0) {
+        size_t k = n > (long)sizeof buf ? sizeof buf : (size_t)n;
+        k = fread(buf, 1, k, src);
+        assert(k > 0 && fwrite(buf, 1, k, d) == k);
+        n -= (long)k;
+    }
+    fflush(d);
+    rewind(d);
+    return d;
+}
+/* Plays every frame of a clip; each sample's slice carries its index. */
+static unsigned t_play(FILE *f, unsigned expect) {
+    replay r;
+    if (!replay_open(&r, f)) {
+        free(r.meta);
+        return 0;
+    }
+    assert(r.frames == expect);
+    static uint8_t dst[4096];
+    unsigned delay, played = 0;
+    int n;
+    while ((n = replay_next(&r, dst, sizeof dst, &delay)) > 0) {
+        assert(n >= 9 && dst[n - 5] == (played % 10 ? 0x41 : 0x65));
+        assert(((unsigned)dst[n - 3] << 8 | dst[n - 2]) == played);
+        assert(delay == 16666);
+        played++;
+    }
+    assert(n == 0);
+    free(r.meta);
+    return played;
+}
+static void mp4_crash_test(void) {
+    FILE *f = fopen("cut.mp4", "wb+");
+    assert(f && !mp4_begin(&mov, f));
+    uint8_t head[36];
+    fflush(f);
+    rewind(f);
+    assert(fread(head, 1, 36, f) == 36);
+    assert(avc_orphan(head, 36, (uint64_t)t_size(f), 0)); /* no moov yet: removable */
+    assert(fseek(f, MP4_FRONT + 8, SEEK_SET) == 0);
+    /* No checkpoint yet: nothing playable, and nothing is lost but this. */
+    uint8_t au[64];
+    assert(mp4_nals(&mov, au, t_au(au, 0, 0, 0), 1500, 0) == -1); /* no SPS/PPS seen */
+    assert(t_frame(&mov, 0, 1) == 0);
+    FILE *c = t_cut(f, t_size(f), "cut0.mp4");
+    assert(!t_play(c, 0));
+    fclose(c);
+    for (unsigned i = 1; i < 30; i++)
+        assert(t_frame(&mov, i, i % 10 == 0) == 0);
+    assert(!mp4_checkpoint(&mov) && mov.slot == 0 && mov.saved == 30);
+    fflush(f);
+    rewind(f);
+    assert(fread(head, 1, 36, f) == 36 && !avc_orphan(head, 36, (uint64_t)t_size(f), 0));
+    unsigned at30 = mov.bytes;
+    for (unsigned i = 30; i < 50; i++)
+        assert(t_frame(&mov, i, i % 10 == 0) == 0);
+    /* Cut after 50 frames, last checkpoint at 30: the first 30 play. */
+    c = t_cut(f, t_size(f), "cut1.mp4");
+    assert(t_play(c, 30) == 30);
+    fclose(c);
+    /* Cut in the middle of sample 31: still the first 30. */
+    c = t_cut(f, (long)MP4_FRONT + 8 + at30 + 5, "cut2.mp4");
+    assert(t_play(c, 30) == 30);
+    fclose(c);
+    /* Cut after the new moov reached slot B but before the selector moved. */
+    long pos = ftell(f);
+    assert(!fseek(f, MP4_SLOT_B, SEEK_SET) && !mp4_moov(&mov, mov.count));
+    c = t_cut(f, t_size(f), "cut3.mp4");
+    assert(t_play(c, 30) == 30);
+    fclose(c);
+    assert(!fseek(f, pos, SEEK_SET));
+    assert(!mp4_checkpoint(&mov) && mov.slot == 1 && mov.saved == 50);
+    c = t_cut(f, t_size(f), "cut4.mp4");
+    assert(t_play(c, 50) == 50);
+    fclose(c);
+    /* The next checkpoint goes back to slot A, never over the live slot B. */
+    for (unsigned i = 50; i < 60; i++)
+        assert(t_frame(&mov, i, i % 10 == 0) == 0);
+    assert(!mp4_checkpoint(&mov) && mov.slot == 0 && !mp4_checkpoint(&mov));
+    /* Finalised: exact mdat size, plays the same way. */
+    assert(!mp4_finish(&mov));
+    c = t_cut(f, (long)MP4_FRONT + 8 + mov.bytes, "final.mp4");
+    uint8_t m8[8];
+    assert(!fseek(c, MP4_FRONT, SEEK_SET) && fread(m8, 1, 8, c) == 8 && !memcmp(m8 + 4, "mdat", 4) &&
+           mp4_be(m8) == 8 + mov.bytes);
+    rewind(c);
+    assert(t_play(c, 60) == 60);
+    fclose(c);
+    /* Browse marker: found behind the selector. */
+    uint32_t size = 0;
+    long moov = mp4_locate(f, &size);
+    char mark[13];
+    assert(moov == MP4_SLOT_B && mov.slot == 1 && size > 256 && !fseek(f, moov + 16, SEEK_SET) && fread(mark, 1, 13, f) == 13 &&
+           !memcmp(mark, "OpenN3Display", 13));
+
+    /* Rollover: same SPS/PPS; the new file drops frames until its first IDR. */
+    unsigned keep_sps = mov.nsps;
+    FILE *g = fopen("next.mp4", "wb+");
+    assert(g && !mp4_next(&mov, g) && mov.count == 0 && mov.nsps == keep_sps && mov.slot == -1);
+    assert(!fseek(g, MP4_FRONT + 8, SEEK_SET));
+    assert(mp4_nals(&mov, au, t_au(au, 0, 0, 0), 1500, 0) == MP4_SKIP && mov.count == 0);
+    assert(mp4_nals(&mov, au, t_au(au, 1, 0, 0), 3000, 0) == 0); /* IDR without its own SPS/PPS */
+    assert(mov.sizes[0] == 4 + sizeof T_SPS + 4 + sizeof T_PPS + 4 + 5 && mov.sync[0] == 1);
+    assert(!mp4_finish(&mov));
+    rewind(g);
+    replay r;
+    assert(replay_open(&r, g) && r.frames == 1);
+    free(r.meta);
+    fclose(g);
+    /* Timestamps must increase; a repeat is an error, never a broken file. */
+    assert(mp4_nals(&mov, au, t_au(au, 0, 0, 1), 3000, 0) == -1);
+    fclose(f);
+}
+/* The full 54,000-sample table fits each moov slot even with every frame a key. */
+static void mp4_worst_case_test(void) {
+    FILE *f = fopen("worst.mp4", "wb+");
+    assert(f && !mp4_begin(&mov, f));
+    memcpy(mov.sps, T_SPS, sizeof T_SPS), mov.nsps = sizeof T_SPS;
+    memcpy(mov.pps, T_PPS, sizeof T_PPS), mov.npps = sizeof T_PPS;
+    for (unsigned i = 0; i < MP4_MAX; i++) {
+        mov.times[i] = 1500u * i;
+        mov.sizes[i] = 100;
+        mov.sync[i] = i + 1;
+    }
+    mov.count = mov.keys = MP4_MAX;
+    mov.bytes = 100u * MP4_MAX;
+    assert(!mp4_checkpoint(&mov) && mov.slot == 0);
+    long end_a = ftell(f);
+    mov.saved = 0;
+    assert(!mp4_checkpoint(&mov) && mov.slot == 1);
+    uint32_t size = 0;
+    assert(mp4_locate(f, &size) == MP4_SLOT_B && size < MP4_FRONT - MP4_SLOT_B - 8);
+    assert(end_a > 0 && size < MP4_SLOT_B - MP4_SLOT_A - 8);
+    rewind(f);
+    replay r;
+    assert(replay_open(&r, f) && r.frames == MP4_MAX);
+    free(r.meta);
+    fclose(f);
+    printf("worst-case moov %u bytes of %u per slot\n", size, MP4_SLOT_B - MP4_SLOT_A);
+}
+/* Clips from builds before the selector: moov at 28, millisecond timescale. */
+static void mp4_old_layout_test(void) {
+    FILE *f = fopen("old.mp4", "wb+");
+    assert(f && !mp4_begin(&mov, f));
+    assert(!fseek(f, MP4_FRONT + 8, SEEK_SET));
+    assert(t_frame(&mov, 0, 1) == 0 && t_frame(&mov, 1, 0) == 0);
+    assert(!fseek(f, 28, SEEK_SET) && !mp4_moov(&mov, 2));
+    fflush(f);
+    static uint8_t buf[4096];
+    assert(!fseek(f, 0, SEEK_SET) && fread(buf, 1, sizeof buf, f) == sizeof buf);
+    uint8_t *mdhd = NULL;
+    for (unsigned i = 0; i + 4 < sizeof buf; i++)
+        if (!memcmp(buf + i, "mdhd", 4)) {
+            mdhd = buf + i - 4;
+            break;
+        }
+    assert(mdhd && mp4_be(mdhd + 20) == MP4_TIMESCALE);
+    mdhd[20] = 0, mdhd[21] = 0, mdhd[22] = 0x03, mdhd[23] = 0xe8; /* 1000 */
+    assert(!fseek(f, 0, SEEK_SET) && fwrite(buf, 1, sizeof buf, f) == sizeof buf);
+    rewind(f);
+    replay r;
+    unsigned delay;
+    static uint8_t dst[256];
+    assert(replay_open(&r, f) && r.frames == 2 && r.timescale == 1000);
+    assert(replay_next(&r, dst, sizeof dst, &delay) > 0 && delay == 1500000); /* 1500 ticks of 1 ms */
+    free(r.meta);
+    fclose(f);
+}
+static void avc_policy_test(void) {
+    assert(avc_ticks(0) == 0 && avc_ticks(1000000) == 90000 && avc_ticks(16667) == 1500);
+    avc_rate pal = avc_frame_rate(576, 0), pal_f = avc_frame_rate(288, SHM3_FMT_FIELD);
+    avc_rate ntsc = avc_frame_rate(480, 0), ntsc_f = avc_frame_rate(240, SHM3_FMT_FIELD);
+    assert(pal.q16 == 50u << 16 && pal.ticks == 1800 && pal_f.q16 == pal.q16);
+    assert(ntsc.q16 == 3928227u && ntsc.ticks == 1502 && ntsc_f.q16 == ntsc.q16);
+    assert(avc_capture_us(5000000, 4000000) == 5000000);
+    assert(avc_capture_us(4000000, 4000000) == 4001000); /* repeated timestamp */
+    assert(avc_capture_us(3000000, 4000000) == 4001000); /* went back */
+    /* A 2 s (or 20 s) capture gap is no stall: nothing is waiting in the encoder. */
+    assert(!avc_stalled(0, 20000000, 0) && !avc_stalled(2, 4000000, 0) && avc_stalled(1, 5000001, 0));
+    assert(!avc_keep(0) && avc_keep(1));
+    static n3_mp4 m;
+    memset(&m, 0, sizeof m);
+    assert(avc_roll_due(&m, 1, 1000) == 0);
+    m.count = AVC_ROLL_FRAMES - 1;
+    assert(avc_roll_due(&m, 1, 1000) == 0);
+    m.count = AVC_ROLL_FRAMES;
+    assert(avc_roll_due(&m, 0, 1000) == 0 && avc_roll_due(&m, 1, 1000) == 1);
+    m.count = MP4_MAX;
+    assert(avc_roll_due(&m, 0, 1000) == 2);
+    m.count = 10, m.bytes = AVC_ROLL_BYTES;
+    assert(avc_roll_due(&m, 0, 1000) == 0 && avc_roll_due(&m, 1, 1000) == 1);
+    m.bytes = MP4_BYTES_MAX - 9000;
+    assert(avc_roll_due(&m, 0, 1000) == 2);
+    /* Orphans: only our own never-checkpointed layout, or an empty bench file. */
+    uint8_t head[36] = {0};
+    assert(avc_orphan(head, 36, 0, 1) && !avc_orphan(head, 36, 0, 0));
+    assert(!avc_orphan(head, 36, 4096, 1));
+    uint8_t dji[36] = {0, 0, 0, 24, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'};
+    assert(!avc_orphan(dji, 36, 1 << 20, 0));
+}
+
 static void avi_test(void) {
     static uint32_t pixels[640 * 360];
     static uint8_t jpg[DVR_JPEG_CAP];
@@ -188,10 +549,76 @@ static void avi_test(void) {
     assert(mjd_decode(bad, sizeof bad, pixels, 640, 360) < 0);
     fclose(f);
 }
+/* ---- AVI timeline and write errors (audit P1-8) ---- */
+static int fail_after = -1;
+static int t_write(void *ctx, const void *buf, dvr_u32 len) {
+    if (fail_after >= 0 && (dvr_u32)fail_after < len)
+        return -1;
+    if (fail_after >= 0)
+        fail_after -= (int)len;
+    return fwrite(buf, 1, len, (FILE *)ctx) == len ? 0 : -1;
+}
+static void avi_grid_test(void) {
+    assert(DVR_MAX_FRAMES == 54000u);
+    assert(dvr_grid_fps(576, 0) == 50 && dvr_grid_fps(288, 1) == 50 && dvr_grid_fps(480, 0) == 60 &&
+           dvr_grid_fps(240, 1) == 60);
+    dvr_grid_t g = {0};
+    assert(dvr_grid_place(&g, 50, 1000000) == 0 && g.base_us == 1000000);
+    g.nframes = 1;
+    assert(dvr_grid_place(&g, 50, 1020000) == 0); /* on time */
+    g.nframes = 2;
+    assert(dvr_grid_place(&g, 50, 1100000) == 3); /* slots 2, 3, 4 empty */
+    g.nframes = 6;
+    assert(dvr_grid_place(&g, 50, 1105000) == -1 && g.dropped == 1); /* slot 5 already filled */
+    assert(dvr_grid_place(&g, 50, 900000) == -1 && g.dropped == 2);
+    /* 100 s outage: padded 10 s, then the grid restarts at the next frame. */
+    assert(dvr_grid_place(&g, 50, 101000000) == 500);
+    g.nframes = 507;
+    assert(dvr_grid_place(&g, 50, 101020000) == 0);
+
+    /* A clip with dropped frames still plays in real time: zero-size chunks hold. */
+    static uint32_t pixels[640 * 360];
+    static uint8_t jpg[DVR_JPEG_CAP], dst[DVR_JPEG_CAP];
+    static dvr_idx_entry_t idx[8];
+    unsigned n = dvr_encode_jpeg_argb(pixels, 640, 360, jpg, sizeof jpg);
+    FILE *f = fopen("grid.avi", "wb+");
+    uint8_t hdr[240];
+    assert(f && fwrite(hdr, 1, 240, f) == 240);
+    dvr_grid_t w = {.fps = 50};
+    assert(!dvr_avi_put(&w, idx, 8, jpg, n, t_write, f));
+    assert(!dvr_avi_put(&w, idx, 8, NULL, 0, t_write, f) && !dvr_avi_put(&w, idx, 8, NULL, 0, t_write, f));
+    assert(!dvr_avi_put(&w, idx, 8, jpg, n, t_write, f));
+    assert(w.nframes == 4 && w.placeholders == 2 && idx[1].size == 0 && idx[1].offset == 4 + 8 + ((n + 1) & ~1u));
+    assert(dvr_idx_flags(&idx[0]) == 0x10 && dvr_idx_flags(&idx[1]) == 0);
+    dvr_build_avi_header(hdr, 640, 360, w.fps, w.nframes, w.movi_bytes, 0);
+    assert(!fseek(f, 0, SEEK_SET) && fwrite(hdr, 1, 240, f) == 240);
+    rewind(f);
+    replay r;
+    unsigned delay;
+    assert(replay_open(&r, f) && r.frames == 4 && r.fps == 50);
+    assert(replay_next(&r, dst, sizeof dst, &delay) == (int)n && delay == 20000);
+    assert(replay_next(&r, dst, sizeof dst, &delay) == REPLAY_HOLD && delay == 20000);
+    assert(replay_next(&r, dst, sizeof dst, &delay) == REPLAY_HOLD);
+    assert(replay_next(&r, dst, sizeof dst, &delay) == (int)n);
+    assert(!replay_next(&r, dst, sizeof dst, &delay));
+    /* A failed write is reported and does not count the frame. */
+    fail_after = 4;
+    assert(dvr_avi_put(&w, idx, 8, jpg, n, t_write, f) == -1 && w.nframes == 4);
+    fail_after = 8;
+    assert(dvr_avi_put(&w, idx, 8, jpg, n, t_write, f) == -1 && w.nframes == 4);
+    fail_after = -1;
+    fclose(f);
+}
 int main(void) {
     guard_test();
     guard_lease_test();
     avc_test();
+    mp4_crash_test();
+    mp4_worst_case_test();
+    mp4_old_layout_test();
+    avc_policy_test();
     avi_test();
+    avi_grid_test();
+    printf("n3_media: all tests passed\n");
     return 0;
 }

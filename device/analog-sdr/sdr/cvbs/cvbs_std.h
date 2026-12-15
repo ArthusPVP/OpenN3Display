@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* cvbs_std.h - composite video standards as analog FPV cameras emit them (SMPTE 170M, ITU-R BT.470/1700).
  *
  * Field geometry (one convention for both standards, checked on a real Mobula8 525i capture):

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Headless CLI for OpenN3Display (scripting, automation, and diagnostics)."""
 
 from __future__ import annotations
@@ -26,6 +27,10 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.add_argument("--mode", choices=VALID_ENCODER_MODES, default=None, help="Encoder pipeline (default: saved setting or auto)")
     p_stream.add_argument("--backend", choices=("video0", "omx"), default=None, help="Goggles receiver backend (video0=zero /vendor writes, omx=/vendor mod; defaults to saved setting)")
     p_stream.add_argument("--fps", type=int, default=None, help="Target FPS (default: saved setting)")
+    p_stream.add_argument("--max-fps", type=int, default=None,
+                          help="Native sender encode-rate cap for 144 Hz+ desktops (0 = same as --fps; default: saved setting)")
+    p_stream.add_argument("--reconnect-sec", type=float, default=None,
+                          help="Native sender reconnect window after a link drop (0 = stop at once; default: saved setting)")
     p_stream.add_argument("--output", type=int, default=None, help="Monitor index to capture (0=primary, 1=secondary, ...)")
     p_stream.add_argument("--bitrate", default=None, help="Target bitrate e.g. 12M (default: saved setting)")
     p_stream.add_argument("--bufsize", default=None, help="VBV buffer size e.g. 400K (default: saved setting)")
@@ -216,6 +221,10 @@ def main(argv: list[str] | None = None) -> int:
             cfg.receiver_backend = args.backend
         if args.fps is not None:
             cfg.fps = args.fps
+        if args.max_fps is not None:
+            cfg.max_fps = args.max_fps
+        if args.reconnect_sec is not None:
+            cfg.reconnect_sec = args.reconnect_sec
         if args.output is not None:
             cfg.output_idx = args.output
         if args.bitrate is not None:
@@ -242,20 +251,22 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             started_device = True
 
-        worker = StreamWorker(
-            cfg,
-            on_log=print,
-            on_stats=lambda s: print(
-                f"[{s.elapsed_sec:5.1f}s] frames={s.frames} fps={s.fps:5.1f} "
-                f"bitrate={s.bitrate_mbps:4.1f} Mbps send={s.last_send_ms:.2f}ms",
-                flush=True,
-            ),
-            dry_run_enc=args.dry_run_enc,
-        )
+        worker: StreamWorker | None = None
         try:
+            worker = StreamWorker(
+                cfg,
+                on_log=print,
+                on_stats=lambda s: print(
+                    f"[{s.elapsed_sec:5.1f}s] frames={s.frames} fps={s.fps:5.1f} "
+                    f"bitrate={s.bitrate_mbps:4.1f} Mbps send={s.last_send_ms:.2f}ms",
+                    flush=True,
+                ),
+                dry_run_enc=args.dry_run_enc,
+            )
             stats = worker.run()
         except KeyboardInterrupt:
-            worker.stop()
+            if worker is not None:
+                worker.stop()
             stats = None
         except Exception as exc:
             print(f"ERROR: stream failed: {exc}", file=sys.stderr)

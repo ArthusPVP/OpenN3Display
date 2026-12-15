@@ -1,4 +1,5 @@
 #!/system/bin/sh
+# SPDX-License-Identifier: MIT
 if [ "$(getprop init.svc.dji_glasses)" != "stopped" ]; then
     setprop dji.glasses_service 0
     i=0

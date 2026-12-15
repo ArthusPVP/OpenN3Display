@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * s2_sdr_daemon.c — Freestanding aarch64 Sparrow2 Internal SDR Engine for DJI Goggles N3.
  *
@@ -36,6 +37,7 @@ static int fast_fault, fast_active;
 #include "dvr_mjpeg.h"
 #include "sdr_gain.h"
 #include "video_lock.h"
+#include "n3_agc_step.h"
 #include "sdr_shm3.h"
 #include "analg3n_version.h"
 
@@ -95,6 +97,8 @@ static int fast_fault, fast_active;
 #define USBDEVFS_REAPURBNDELAY    0x4008550dUL
 #define USBDEVFS_CLAIMINTERFACE   0x8004550fUL
 #define USBDEVFS_RELEASEINTERFACE 0x80045510UL
+#define USBDEVFS_CLEAR_HALT       0x80045515UL /* _IOR('U', 21, unsigned int) */
+static u32 g_usb_halt_clears; /* bulk IN halts cleared in place (site=16 -EPROTO/-EPIPE) */
 #define USBDEVFS_URB_TYPE_BULK    3u
 
 struct usbdevfs_bulktransfer {
@@ -163,6 +167,7 @@ struct linux_dirent64 {
 #define CMD_IQ_FIELD_FM      15u
 #define CMD_SET_RX_GAIN      16u
 #define CP_CTRL_ADDR         0x611ff000u  /* Sparrow2 AP<->CP control block (s2_cp_offload.h) */
+#define ODJI_CAP_BW5         (1u << 0)    /* CMD_PING status: the hooks support 20 MHz (s2_cp_offload.h) */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
 
 struct __attribute__((packed)) odji_req {
@@ -627,17 +632,53 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
     return 0;
 }
 
-/* Force a clean L1C RXDFE DMA clock transition (4u = 10 MHz default, 5u = 20 MHz).
- * Toggling through the opposite BW guarantees L1C executes a real slot transition
- * so dual-antenna DMA never stays stuck in 16 B/sample (dup=1) half-updated beats. */
+/* RX bandwidth code: 4u = 10 MHz (default), 5u = 20 MHz (experimental). It is chosen
+ * once, when Analog starts (pick_startup_bw), and never changed while streaming.
+ * There is deliberately no "toggle through the other bw" helper any more: a bw
+ * write is a live L1C switch, the 2026-12-14 site=5 trigger, and toggling never
+ * fixed the DUAL 16 B/sample layout (AG/AN3 night report 2026-12-10 section 5).
+ * A re-clock happens only through n3_tune_and_clock on a known channel. */
 static u32 g_rf_bw = 4u;
-static void set_bw4_clean(int fd)
+
+/* 20 MHz is opt-in for bench work only: the flag file must exist, and it is
+ * refused in guarded (Settings > Analog) sessions, where a stalled switch ends
+ * the session. The launcher in turn never attaches the guard while the flag exists. */
+#define PATH_BW5_EXPERIMENTAL ODJI_DIR "/bw5_experimental"
+#define PATH_BW5_ACTIVE       ODJI_DIR "/bw5_active"   /* for the renderer's RF BW row */
+#define PATH_GUARD_ACK        ODJI_DIR "/analog-ack"
+static int path_exists(const char *p)
 {
-    struct odji_rsp rsp;
-    u32 rb = 0;
-    u32 pre = (g_rf_bw == 5u) ? 4u : 5u;
-    s2_cmd(fd, CMD_SET_BW, pre,     0, 0, 0, &rsp, &rb, 4u, 3000);
-    s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
+    s64 fd = sys_open(p, O_RDONLY, 0);
+    if (fd < 0) return 0;
+    sys_close((int)fd);
+    return 1;
+}
+static int bw5_allowed(void)
+{
+    return path_exists(PATH_BW5_EXPERIMENTAL) && !path_exists(PATH_GUARD_ACK);
+}
+
+/* PING status of the AP hook (ODJI_CAP_*, 0 from hooks without the 20 MHz ring and
+ * rate check: those would put the capture ring on L1C's own buffers at bw=5). */
+static u32 g_hook_caps;
+static int g_bw5_refused;   /* 1 = stay at 10 MHz (set-bw 4, or the hook could not decode the rate) */
+
+/* Called once per fresh Analog entry, before the first bandwidth write. */
+static void pick_startup_bw(void)
+{
+    g_rf_bw = 4u;
+    sys_unlink(PATH_BW5_ACTIVE);
+    if (!path_exists(PATH_BW5_EXPERIMENTAL)) return;
+    if (bw5_allowed() && !g_bw5_refused && (g_hook_caps & ODJI_CAP_BW5)) {
+        s64 fd = sys_open(PATH_BW5_ACTIVE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) sys_close((int)fd);
+        g_rf_bw = 5u;
+        out_str("[sdr] RF bandwidth: 20 MHz (bw=5, experimental)\n");
+    } else {
+        out_str(!(g_hook_caps & ODJI_CAP_BW5)
+                ? "[sdr] RF bandwidth: 10 MHz (these radio hooks have no 20 MHz support)\n"
+                : "[sdr] RF bandwidth: 10 MHz (20 MHz refused: guarded mode or turned off)\n");
+    }
 }
 
 /* Release/re-apply the N3 (01.00.0900) L1C2 slot hold (0x73029db0: b 0x73029e34 <-> beq 0x73029e34).
@@ -665,6 +706,13 @@ static void n3_set_slot_hold(int fd, int hold)
  * returns at once (ms = 0) without a switch, hence the hop through a neighbour.
  * The bw write goes in while released: L1C applies a new bw only on a slot switch,
  * and the hop provides two. No toggle through the other bw first: L1C can latch it. */
+/* Returns 0 only when a hop to nf was confirmed (CUR_NF == nf and lock ms > 0) and
+ * the hold was re-applied. Otherwise the hold stays released (L1C2 keeps switching
+ * slots on its own schedule, which is safe) and a non-zero value is returned so the
+ * caller escalates: a hold written blind, at an unknown slot phase, is exactly the
+ * write that froze the 0xc001 consumer (AR section 20.3, audit P0-4).
+ *   -1  USB transport failure
+ *   -2  no confirmed switch after three hops */
 static int n3_tune_and_clock(int fd, u32 nf)
 {
     struct odji_rsp rsp;
@@ -672,17 +720,25 @@ static int n3_tune_and_clock(int fd, u32 nf)
     u32 rb = 0u;
     u32 aux = (nf + 1u <= 0x0adfu) ? nf + 1u : nf - 1u;
     int trc = -1;
+    int switched = 0;
     n3_set_slot_hold(fd, 0);
     s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
     for (u32 k = 0u; k < 3u; k++) {
         (void)s2_cmd(fd, CMD_TUNE_5G, aux, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
         tres[0] = 0u; tres[1] = 0u;
         trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
-        if (trc == 0 && rsp.status == 0u && (tres[0] & 0xffffu) == nf && tres[1] > 0u) break;
+        if (trc == 0 && rsp.status == 0u && (tres[0] & 0xffffu) == nf && tres[1] > 0u) {
+            switched = 1;
+            break;
+        }
         if (trc != 0) break; /* USB gone: the caller's recovery takes over */
     }
+    if (!switched) {
+        out_str("[sdr] tune: no confirmed channel switch; slot hold left released\n");
+        return trc != 0 ? -1 : -2;
+    }
     n3_set_slot_hold(fd, 1);
-    return trc;
+    return 0;
 }
 
 /* ---- Read E3T CPU/SoC temperature in Celsius ---- */
@@ -804,7 +860,7 @@ static int g_sat_pct = 60;            /* analog.cmd set-sat: colour saturation, 
 static int g_auto_level = 0;          /* analog.cmd set-auto-level 0|1: OpenGoggles 32-bin p2/p98 stretch */
 /* Legacy renderers use ARGB. The YUV-capable renderer advertises support. */
 static int g_renderer_yuv;
-static int g_cvbs_preset = CVBS_PRESET_QUALITY;
+static int g_cvbs_preset = CVBS_PRESET_HYBRID; /* matches the renderer default (audit P1-2) */
 static int g_fp16_on = 1;             /* analog.cmd set-fp16 0|1: half-precision decode where the CPU has it (A/B) */
 static int g_ntsc_vflip = 1;          /* analog.cmd set-ntsc-vflip: 1 = +1 (SMPTE 170M), 0 = -1 */
 static int g_aspect_16_9  = 0;        /* 0 = 4:3 native FPV (480x360), 1 = 16:9 widescreen (640x360) */
@@ -1145,6 +1201,7 @@ typedef struct {
     int  show_banner;
     int  rec_pill;
     u64  dvr_sec;
+    u64  ts_us;  /* capture (submit) time: places the frame on the AVI grid */
 } dvr_job_t;
 
 static u8               g_dvr_raw[2][SHM3_MAX_H * SHM3_MAX_W * 4u] __attribute__((aligned(64)));
@@ -1159,6 +1216,9 @@ static volatile int     g_dvr_want = 0;
 static volatile int     g_dvr_recording = 0;
 static volatile u64     g_dvr_start_us = 0ULL;
 static volatile u32     g_dvr_frames = 0u;
+/* Set when a clip stopped on a write error (SD removed, I/O error): shown by
+ * the renderer as hud_meta bit 28, cleared by the next record start. */
+static volatile int     g_dvr_error = 0;
 static int              g_dvr_thread_ok = 0;
 static char             g_dvr_clip_path[128] = {0};
 static char             g_dvr_clip_dir[96] = {0};
@@ -1334,6 +1394,7 @@ static void dvr_submit_shm_video(const void *src_pixels, u32 rows, u32 src_fmt,
     j->show_banner = show_banner;
     j->rec_pill    = rec_pill;
     j->dvr_sec     = dvr_sec;
+    j->ts_us       = now_us();
     __atomic_store_n(&g_dvr_wr, wr + 1u, __ATOMIC_RELEASE);
     sc6(SYS_futex, (u64)&g_dvr_wr, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
 }
@@ -1412,7 +1473,8 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
                     ((dvr_clamp & 0x1fffu) << 11) |
                     (((u32)hud_side & 3u) << 24) |
                     ((show_banner ? 1u : 0u) << 26) |
-                    (1u << 27); /* G3H_META_VALID_BIT */
+                    (1u << 27) | /* G3H_META_VALID_BIT */
+                    ((__atomic_load_n(&g_dvr_error, __ATOMIC_RELAXED) ? 1u : 0u) << 28);
 
     if (shm_ensure_mapped() != 0 || !g_shm) {
         if (cvbs_ok) {
@@ -1643,6 +1705,7 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
     p = buf_str(p, "temp_c=");    p = buf_s64(p, tc);                  p = buf_str(p, "\n");
     p = buf_str(p, "frames=");    p = buf_u64(p, frames);              p = buf_str(p, "\n");
     p = buf_str(p, "uptime_s=");  p = buf_u64(p, uptime_s);            p = buf_str(p, "\n");
+    p = buf_str(p, "usb_halt_clears="); p = buf_u64(p, (u64)g_usb_halt_clears); p = buf_str(p, "\n");
     p = buf_str(p, "recording="); p = buf_u64(p, (u64)(__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) ? 1 : 0)); p = buf_str(p, "\n");
     p = buf_str(p, "dvr_frames="); p = buf_u64(p, (u64)__atomic_load_n(&g_dvr_frames, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
     if (g_dvr_clip_path[0]) {
@@ -1708,15 +1771,16 @@ static u32 g_poor_streak   = 0;
 static volatile s32 g_rf_gain_mode = 0;  /* 0=AUTO, 1=LOW, 2=MED, 3=HIGH, 4=MAX, 100..113=exact idx */
 static volatile s32 g_rf_gain_idx  = 12; /* 0..13 (12 = stock 0 dB: r21=0x7c, r25=0x16) */
 static int          g_rfic_gain_unsupported = 0; /* N3: tpls=0 rb=0x0000 -> disable no-op USB AGC stalls */
-static u32          g_agc_hi_streak  = 0u;
-static u32          g_agc_low_streak = 0u;
+static struct n3_agc g_agc;
 
-static void apply_rf_gain_idx(int fd, s32 idx)
+static void apply_rf_gain_idx_ex(int fd, s32 idx, int force)
 {
     if (g_rfic_gain_unsupported) return;
     if (idx < 0) idx = 0;
     if (idx > 13) idx = 13;
-    if (idx == g_rf_gain_idx) return; /* OpenGoggles e9cc748: suppress repeated same-value writes */
+    /* OpenGoggles e9cc748: suppress repeated same-value writes, except after a tune
+     * or a radio reset, where the radio's copy of the gain is no longer ours. */
+    if (idx == g_rf_gain_idx && !force) return;
     if (fd >= 0) {
         struct odji_rsp rsp;
         u32 res[4] = {0};
@@ -1736,6 +1800,40 @@ static void apply_rf_gain_idx(int fd, s32 idx)
             sys_write(1, lbuf, (size_t)(lp - lbuf));
         }
     }
+}
+static void apply_rf_gain_idx(int fd, s32 idx) { apply_rf_gain_idx_ex(fd, idx, 0); }
+/* Re-apply the current gain after a tune or reset (audit P0-7: the plain call
+ * returned early because the index had not changed, so the gain was lost). */
+static void reapply_rf_gain(int fd) { apply_rf_gain_idx_ex(fd, g_rf_gain_idx, 1); }
+
+/* L1C 0xc001 message queue (AP 0x712070a0, L1C DTCM, readable at runtime like
+ * `readmem 712070a0 8`; never the 0x710xxxxx ITCM): u16 produced at +2, consumed
+ * at +4. AR section 20.3: in a bad state the consumer stops for good and only a
+ * Sparrow2 reset recovers; in-place re-clocks never do (FV TRIED.md section 1).
+ * Returns 1 = consumer frozen, 0 = consumer moving, -1 = could not read. */
+static int l1c_c001_queue_frozen(int fd)
+{
+    struct odji_rsp rsp;
+    u32 a[2] = {0}, b[2] = {0};
+    if (fd < 0) return -1;
+    if (s2_cmd(fd, CMD_R32, 0x712070a0u, 2u, 0, 0, &rsp, a, sizeof(a), 1000) != 0 || rsp.len != 8u) return -1;
+    sleep_ms(20);
+    if (s2_cmd(fd, CMD_R32, 0x712070a0u, 2u, 0, 0, &rsp, b, sizeof(b), 1000) != 0 || rsp.len != 8u) return -1;
+    u32 prod_a = a[0] >> 16, cons_a = a[1] & 0xffffu;
+    u32 prod_b = b[0] >> 16, cons_b = b[1] & 0xffffu;
+    u32 backlog = (prod_b - cons_b) & 0xffffu;
+    char qb[128], *qp = qb;
+    qp = buf_str(qp, "[sdr] L1C 0xc001 queue: produced=");
+    qp = buf_u64(qp, prod_b);
+    qp = buf_str(qp, " consumed=");
+    qp = buf_u64(qp, cons_b);
+    qp = buf_str(qp, " backlog=");
+    qp = buf_u64(qp, backlog);
+    *qp++ = '\n';
+    sys_write(1, qb, (size_t)(qp - qb));
+    if (backlog > 100u) return 1;
+    if (cons_b == cons_a && prod_b != prod_a) return 1;
+    return 0;
 }
 static int g_pol_locked    = 0;
 static u64 g_last_good_us  = 0;
@@ -1946,8 +2044,10 @@ static u32 run_live_scan(int fd, int scan_all, u32 *out_best_b, u32 *out_best_c,
 {
     struct odji_rsp rsp;
     u32 rb = 0;
-    /* Set 10 MHz BW (bw=4, 15.36 MSPS) for optimal 8 MHz analog channel selectivity */
-    s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
+    /* The session's bandwidth (10 MHz unless the 20 MHz bench flag is set), never another one:
+     * the scan's first tune would make it a live L1C bandwidth switch, and the tune after the
+     * scan a second one. */
+    s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
 
     mset(g_scan_rms, 0, sizeof(g_scan_rms));
     mset(g_scan_db,  0, sizeof(g_scan_db));
@@ -2077,19 +2177,41 @@ static int ui_bound(void)
 }
 
 /* ---- Run on-device volatile RF switcher script (/vendor/odji or /data/local/tmp/odji) ---- */
+/* Guarded reset handoff. A Sparrow2 reset is never run while dji_glasses is bound
+ * (AGENT_KT rule 6). In guarded mode the daemon asks the launcher's attach watcher
+ * to take the UI down (guard_reset); the renderer stays up meanwhile. Once the UI
+ * is unbound the next recovery attempt resets, and the watcher re-attaches the UI
+ * when the stream is healthy again. If nobody takes the UI down within
+ * GUARD_RESET_WAIT_US, fall back to ending the session (disp_stop) as before. */
+#define PATH_GUARD_RESET    ODJI_DIR "/guard_reset"
+#define GUARD_RESET_WAIT_US 30000000ULL
+static u64 g_guard_reset_us;
+static void touch_file(const char *path)
+{
+    s64 fd = sys_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) sys_close((int)fd);
+}
 static int run_rf_switch(const char *action)
 {
+    const int revert = (action[0] == 'r' && action[1] == 'e' && action[2] == 'v');
     if (ui_bound()) {
         err_str("s2_sdr_daemon: refusing Sparrow2 ");
         err_str(action);
-        err_str(" while dji_glasses is bound; requesting Analog stop\n");
-        /* The renderer exits on disp_stop and its supervisor runs the launcher's recovery. */
-        if (action[0] != 'r' || action[1] != 'e' || action[2] != 'v') {
-            s64 sfd = sys_open(ODJI_DIR "/disp_stop", O_WRONLY | O_CREAT | O_TRUNC, 0600);
-            if (sfd >= 0) sys_close((int)sfd);
+        err_str(" while dji_glasses is bound\n");
+        if (revert) return -1;
+        u64 tnow = now_us();
+        if (g_guard_reset_us == 0ULL) {
+            g_guard_reset_us = tnow;
+            touch_file(PATH_GUARD_RESET);
+            err_str("s2_sdr_daemon: asking the launcher to take the UI down for a reset\n");
+        } else if (tnow - g_guard_reset_us >= GUARD_RESET_WAIT_US) {
+            /* The renderer exits on disp_stop and its supervisor runs the launcher's recovery. */
+            err_str("s2_sdr_daemon: UI still bound after the handoff wait; requesting Analog stop\n");
+            touch_file(ODJI_DIR "/disp_stop");
         }
         return -1;
     }
+    g_guard_reset_us = 0ULL;
     const char *script = PATH_RF_SWITCH;
     s64 vfd = sys_open(PATH_RF_SWITCH_V, O_RDONLY, 0);
     if (vfd >= 0) {
@@ -2137,6 +2259,7 @@ static int probe_hook_live(int *fdp)
     }
     if (s2_cmd(*fdp, CMD_PING, 0, 0, 0, 0, &rsp, pinfo, sizeof(pinfo), 1000) == 0) {
         g_rf_hooked = 1;
+        g_hook_caps = rsp.status;
         u32 cp_rdy = 0u;
         if (s2_cmd(*fdp, CMD_R32, CP_CTRL_ADDR, 1u, 0, 0, &rsp, &cp_rdy, 4u, 500) == 0 &&
             rsp.len >= 4u && cp_rdy == CP_READY_MAGIC) {
@@ -2619,6 +2742,7 @@ static void bb_ring_push(const u8 *src, u32 n)
 static void bb_signal_epoch(int reset_demod)
 {
     if (reset_demod) {
+        n3_agc_retune(&g_agc); /* stream thread only, like n3_agc_step */
         u32 re = __atomic_load_n(&g_bb_reset_epoch, __ATOMIC_RELAXED) + 1u;
         __atomic_store_n(&g_bb_reset_epoch, re, __ATOMIC_RELEASE);
     }
@@ -2794,11 +2918,22 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const str
     }
     /* Fallback for non-2048 B USB framing (e.g. N3): 16 KiB (1.07 ms) live streaming reads */
     static u8 s_fb_chunk[16384u] __attribute__((aligned(64)));
-    u32 zlp_n = 0u;
+    u32 zlp_n = 0u, halt_clears = 0u;
     while (got < total) {
         u32 rem = total - got;
         u32 chunk = rem > sizeof(s_fb_chunk) ? (u32)sizeof(s_fb_chunk) : rem;
         s64 n = bulk_xfer(fd, EP_IN, s_fb_chunk, chunk, timeout_ms);
+        /* -EPROTO (-71) / -EPIPE (-32) on the bulk IN: a protocol error or stall on
+         * the endpoint, not a dead radio (2026-12-14 flight logs: site=16 rc=-71).
+         * Clear the halt and read again a few times before declaring the stream
+         * failed; the lost chunk is a short gap the decoder re-syncs over. */
+        if ((n == -71 || n == -32) && halt_clears < 3u) {
+            u32 ep = EP_IN;
+            halt_clears++;
+            g_usb_halt_clears++;
+            (void)sys_ioctl(fd, USBDEVFS_CLEAR_HALT, &ep);
+            continue;
+        }
         if (n < 0) { STREAM_FAIL(16u, n); g_stream_err_got = got; return -1; }
         if (n == 0) {
             if (++zlp_n > 16u) { STREAM_FAIL(17u, 0); g_stream_err_got = got; return -1; }
@@ -2832,7 +2967,7 @@ static void gain_status(struct odji_rsp *r, u32 flags)
     }
     fast_active = 1;
     g_rf_gain_idx = (s32)code;
-    g_agc_hi_streak = g_agc_low_streak = 0;
+    n3_agc_reset_streaks(&g_agc);
 }
 #endif
 
@@ -3393,16 +3528,23 @@ static void pipe_drain(void)
     bb_pause_worker();
 }
 
-static void dvr_write_all(int fd, const void *buf, size_t len)
+/* 0, or -1 when the data did not all reach the file (EIO, ENOSPC, card gone). */
+static int dvr_write_all(int fd, const void *buf, size_t len)
 {
     const u8 *p = (const u8 *)buf;
     size_t rem = len;
     while (rem > 0u) {
         s64 n = sys_write(fd, p, rem);
-        if (n <= 0) break;
+        if (n == -4) continue; /* EINTR */
+        if (n <= 0) return -1;
         p += (size_t)n;
         rem -= (size_t)n;
     }
+    return 0;
+}
+static int dvr_write_cb(void *ctx, const void *buf, dvr_u32 len)
+{
+    return dvr_write_all((int)(s64)ctx, buf, len);
 }
 
 static int dir_exists(const char *path)
@@ -3468,8 +3610,12 @@ static int dvr_open_clip(char path_out[128])
             s64 fd = sys_open(path_out, O_WRONLY | O_CREAT | O_EXCL, 0664);
             if (fd >= 0) {
                 dvr_u8 hdr[DVR_AVI_HDR_SIZE];
-                dvr_build_avi_header(hdr, CANVAS_W, CANVAS_H, 38u, 0u, 0u, 0u);
-                dvr_write_all((int)fd, hdr, sizeof(hdr));
+                dvr_build_avi_header(hdr, CANVAS_W, CANVAS_H, 60u, 0u, 0u, 0u);
+                if (dvr_write_all((int)fd, hdr, sizeof(hdr))) {
+                    sys_close((int)fd);
+                    sys_unlink(path_out); /* header only: nothing recorded yet */
+                    break;
+                }
                 buf_str(g_dvr_clip_dir, roots[ri]);
                 g_dvr_min_free_mib = min_mib[ri];
                 return (int)fd;
@@ -3481,40 +3627,37 @@ static int dvr_open_clip(char path_out[128])
     return -1;
 }
 
-static void dvr_flush_clip(int fd, u32 nframes, u32 movi_bytes, u64 start_us, int write_idx1)
+/* Header (and on close the idx1) for the grid written so far. 0 or -1. */
+static int dvr_flush_clip(int fd, const dvr_grid_t *g, int write_idx1)
 {
-    if (fd < 0) return;
-    u64 dt_us = (now_us() > start_us) ? (now_us() - start_us) : 1000000ULL;
-    u32 fps = (nframes > 4u && dt_us > 250000ULL)
-                  ? (u32)(((u64)nframes * 1000000ULL + (dt_us >> 1)) / dt_us)
-                  : 38u;
-    if (fps < 10u) fps = 10u;
-    if (fps > 60u) fps = 60u;
-
+    if (fd < 0) return 0;
+    u32 nframes = g->nframes < DVR_MAX_FRAMES ? g->nframes : DVR_MAX_FRAMES;
+    int rc = 0;
     u32 idx1_total = 0u;
     if (write_idx1 && nframes > 0u) {
         u32 idx_payload = nframes * 16u;
         dvr_u8 ih[8];
         dvr_fourcc(ih, 'i','d','x','1');
         dvr_le32(ih + 4, idx_payload);
-        sys_lseek(fd, 0, SEEK_END);
-        dvr_write_all(fd, ih, 8u);
-        for (u32 i = 0u; i < nframes; i++) {
+        sys_lseek(fd, (s64)(DVR_AVI_HDR_SIZE + g->movi_bytes), SEEK_SET);
+        rc |= dvr_write_all(fd, ih, 8u);
+        for (u32 i = 0u; i < nframes && !rc; i++) {
             dvr_u8 e[16];
             dvr_fourcc(e, '0','0','d','c');
-            dvr_le32(e + 4, 0x10u); /* AVIIF_KEYFRAME */
+            dvr_le32(e + 4, dvr_idx_flags(&g_dvr_idx[i]));
             dvr_le32(e + 8, g_dvr_idx[i].offset);
             dvr_le32(e + 12, g_dvr_idx[i].size);
-            dvr_write_all(fd, e, 16u);
+            rc |= dvr_write_all(fd, e, 16u);
         }
-        idx1_total = 8u + idx_payload;
+        idx1_total = rc ? 0u : 8u + idx_payload;
     }
 
     dvr_u8 hdr[DVR_AVI_HDR_SIZE];
-    dvr_build_avi_header(hdr, CANVAS_W, CANVAS_H, fps, nframes, movi_bytes, idx1_total);
+    dvr_build_avi_header(hdr, CANVAS_W, CANVAS_H, g->fps ? g->fps : 60u, nframes, g->movi_bytes, idx1_total);
     sys_lseek(fd, 0, SEEK_SET);
-    dvr_write_all(fd, hdr, sizeof(hdr));
-    sys_lseek(fd, 0, SEEK_END);
+    rc |= dvr_write_all(fd, hdr, sizeof(hdr));
+    sys_lseek(fd, (s64)(DVR_AVI_HDR_SIZE + g->movi_bytes), SEEK_SET);
+    return rc;
 }
 
 static inline u32 dvr_mix_argb(u32 a, u32 b, int w)
@@ -3604,26 +3747,37 @@ static void dvr_compose_canvas(const u8 *raw, const dvr_job_t *j, u32 *dst)
                  j->sig_db, j->ant_sel, j->show_banner, j->rec_pill, j->dvr_sec);
 }
 
+static void dvr_log_clip(const char *what, const char *path, const dvr_grid_t *g)
+{
+    char m[220], *mp = m;
+    mp = buf_str(mp, what);
+    mp = buf_str(mp, path);
+    mp = buf_str(mp, " frames="); mp = buf_u64(mp, g->nframes);
+    mp = buf_str(mp, " placeholders="); mp = buf_u64(mp, g->placeholders);
+    mp = buf_str(mp, " dropped="); mp = buf_u64(mp, g->dropped);
+    mp = buf_str(mp, " fps="); mp = buf_u64(mp, g->fps);
+    *mp++ = '\n';
+    sys_write(1, m, (size_t)(mp - m));
+}
+
 static void dvr_worker_main(void)
 {
     set_cpu_affinity(0x0eu); /* Cores 1-3: never compete with USB3 bulk reaper on Core 0 */
     sc6(SYS_setpriority, 0, 0, (u64)(s64)10, 0, 0, 0); /* pure background CFS: never preempt disp/demod */
     int dfd = -1;
-    u32 nframes = 0u;
-    u32 movi_bytes = 0u;
-    u64 clip_start = 0ULL;
+    dvr_grid_t grid;
     char clip_path[128];
     clip_path[0] = 0;
+    for (u32 i = 0; i < sizeof grid; i++) ((u8 *)&grid)[i] = 0;
 
     for (;;) {
         int want = __atomic_load_n(&g_dvr_want, __ATOMIC_ACQUIRE);
         if (want && dfd < 0) {
             dfd = dvr_open_clip(clip_path);
             if (dfd >= 0) {
-                nframes = 0u;
-                movi_bytes = 0u;
-                clip_start = now_us();
-                g_dvr_start_us = clip_start;
+                for (u32 i = 0; i < sizeof grid; i++) ((u8 *)&grid)[i] = 0;
+                if (!__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE))
+                    g_dvr_start_us = now_us(); /* a rollover keeps the session clock */
                 g_dvr_frames = 0u;
                 buf_str(g_dvr_clip_path, clip_path);
                 __atomic_store_n(&g_dvr_rd, __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
@@ -3635,18 +3789,15 @@ static void dvr_worker_main(void)
             } else {
                 __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_dvr_error, 1, __ATOMIC_RELEASE);
                 err_str("[dvr] failed to open recording clip\n");
             }
         } else if (!want && dfd >= 0) {
-            dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
+            if (dvr_flush_clip(dfd, &grid, 1)) __atomic_store_n(&g_dvr_error, 1, __ATOMIC_RELEASE);
             sys_close(dfd);
             __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
             dfd = -1;
-            char m[180], *mp = m;
-            mp = buf_str(mp, "[dvr] recording saved: ");
-            mp = buf_str(mp, clip_path);
-            mp = buf_str(mp, " frames="); mp = buf_u64(mp, nframes); *mp++ = '\n';
-            sys_write(1, m, (size_t)(mp - m));
+            dvr_log_clip("[dvr] recording saved: ", clip_path, &grid);
         }
 
         if (dfd < 0) {
@@ -3668,37 +3819,42 @@ static void dvr_worker_main(void)
         }
 
         u32 slot_idx = rd & 1u;
-        dvr_compose_canvas(g_dvr_raw[slot_idx], &g_dvr_jobs[slot_idx], g_dvr_canvas);
+        const dvr_job_t *job = &g_dvr_jobs[slot_idx];
+        u64 ts = job->ts_us;
+        u32 fps = dvr_grid_fps(job->rows, (job->src_fmt & SHM3_FMT_FIELD) ? 1 : 0);
+        dvr_compose_canvas(g_dvr_raw[slot_idx], job, g_dvr_canvas);
         __atomic_store_n(&g_dvr_rd, rd + 1u, __ATOMIC_RELEASE);
+        int gap = dvr_grid_place(&grid, fps, ts);
+        if (gap < 0) continue; /* its grid slot is already filled */
         dvr_u32 jsz = dvr_encode_jpeg_argb(g_dvr_canvas, CANVAS_W, CANVAS_H,
                                            g_dvr_jpg, DVR_JPEG_CAP);
-        if (jsz > 0u) {
-            dvr_u8 chdr[8];
-            dvr_fourcc(chdr, '0','0','d','c');
-            dvr_le32(chdr + 4, jsz);
-            if (nframes < DVR_MAX_FRAMES) {
-                g_dvr_idx[nframes].offset = 4u + movi_bytes;
-                g_dvr_idx[nframes].size   = jsz;
-            }
-            dvr_write_all(dfd, chdr, 8u);
-            dvr_write_all(dfd, g_dvr_jpg, jsz);
-            if (jsz & 1u) {
-                dvr_u8 z = 0u;
-                dvr_write_all(dfd, &z, 1u);
-            }
-            movi_bytes += 8u + ((jsz + 1u) & ~1u);
-            nframes++;
-            g_dvr_frames = nframes;
-
-            if ((nframes % 60u) == 0u) {
-                dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 0);
-            }
-            if (nframes >= DVR_MAX_FRAMES || movi_bytes >= (1u << 30)) {
-                /* Auto-rotate to the next clip at ~15 min or 1 GB (u32 AVI offsets, FAT32) */
-                dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
-                sys_close(dfd);
-                dfd = -1;
-            }
+        if (jsz == 0u) continue;
+        int werr = 0;
+        for (int i = 0; i < gap && !werr && grid.nframes + 1u < DVR_MAX_FRAMES; i++)
+            werr = dvr_avi_put(&grid, g_dvr_idx, DVR_MAX_FRAMES, NULL, 0u, dvr_write_cb, (void *)(s64)dfd);
+        if (!werr)
+            werr = dvr_avi_put(&grid, g_dvr_idx, DVR_MAX_FRAMES, g_dvr_jpg, jsz, dvr_write_cb, (void *)(s64)dfd);
+        g_dvr_frames = grid.nframes;
+        if (!werr && (grid.nframes % 60u) < (u32)gap + 1u)
+            werr = dvr_flush_clip(dfd, &grid, 0); /* header checkpoint about once a second */
+        if (werr) {
+            /* Keep what is on the card: best-effort header/idx1, never unlink. */
+            (void)dvr_flush_clip(dfd, &grid, 1);
+            sys_close(dfd);
+            dfd = -1;
+            __atomic_store_n(&g_dvr_error, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
+            dvr_log_clip("[dvr] write error; recording stopped, clip kept: ", clip_path, &grid);
+            continue;
+        }
+        if (grid.nframes >= DVR_MAX_FRAMES || grid.movi_bytes >= (1u << 30)) {
+            /* Roll over to the next clip at 15 min or 1 GiB (u32 AVI offsets, FAT32);
+             * g_dvr_want stays set, so the next loop opens N3_<n+1>.avi. */
+            if (dvr_flush_clip(dfd, &grid, 1)) __atomic_store_n(&g_dvr_error, 1, __ATOMIC_RELEASE);
+            sys_close(dfd);
+            dfd = -1;
+            dvr_log_clip("[dvr] clip full; continuing in a new file: ", clip_path, &grid);
         }
     }
 }
@@ -3743,6 +3899,13 @@ int c_main(int argc, char **argv)
             sdr_cmd_tail((int)cfd, &cmd_cur);
             sys_close((int)cfd);
         }
+    }
+    /* Tell the launcher the snapshot is taken: it appends set-mode only after this
+     * (n3_analog_launcher.sh start_daemon_and_tune), so the first tune is never
+     * skipped as "old" by a slow daemon start. */
+    {
+        s64 rfd = sys_open(ODJI_DIR "/sdr_daemon.ready", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (rfd >= 0) sys_close((int)rfd);
     }
 
     int fd = -1;
@@ -3904,7 +4067,10 @@ int c_main(int argc, char **argv)
                                 u32 rb = 0;
                                 /* Already analog (menu apply re-sends this line): SET_BW stops the
                                  * warm DMA on the M7, a sample gap the worker is never told about. */
-                                if (fresh) s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
+                                if (fresh) {
+                                    if (!was_analog) pick_startup_bw();
+                                    s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
+                                }
                                 /* On fresh Switch-Aircraft / Analog entry without explicit freq,
                                  * check if current channel has carrier; if empty, auto-lock R1-R8 (~0.35s)! */
                                 if (!was_analog && !had_freq && !g_nf_override) {
@@ -3929,13 +4095,14 @@ int c_main(int argc, char **argv)
                                     if (fresh || nf != last_tuned_nf) {
                                         if (!fresh) pipe_drain();
                                         int trc = n3_tune_and_clock(fd, nf);
+                                        if (trc == -2) trc = 0; /* hold left released; stream on */
                                         dup_streak = 0u;
                                         dup_fix_tries = 0u;
                                         dead_streak = 0u;
                                         site5_reclock = 0;
                                         g_dual_fallback = g_dual_crashed;
                                         if (g_rf_gain_mode != 0 && g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
-                                            apply_rf_gain_idx(fd, g_rf_gain_idx);
+                                            reapply_rf_gain(fd);
                                         }
                                         last_tuned_nf = nf;
                                         if (trc != 0) {
@@ -3982,8 +4149,7 @@ int c_main(int argc, char **argv)
                             g_cv_inited = 0;
                             g_nf_override = 0u;
                             g_rf_gain_idx = 12;
-                            g_agc_hi_streak = 0u;
-                            g_agc_low_streak = 0u;
+                            n3_agc_reset_streaks(&g_agc);
                             if (was_active) {
                                 revert_to_stock_digital(&fd);
                             } else {
@@ -4025,8 +4191,7 @@ int c_main(int argc, char **argv)
                                     g_cv_inited = 0;
                                     g_nf_override = 0u;
                                     g_rf_gain_idx = 12;
-                                    g_agc_hi_streak = 0u;
-                                    g_agc_low_streak = 0u;
+                                    n3_agc_reset_streaks(&g_agc);
                                     revert_to_stock_digital(&fd);
                                     write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
                                     break;
@@ -4079,8 +4244,7 @@ int c_main(int argc, char **argv)
                             if (sdr_gain_parse(line + 9, &gidx)) {
                                 if (gidx < 0) {
                                     g_rf_gain_mode = 0;
-                                    g_agc_hi_streak = 0u;
-                                    g_agc_low_streak = 0u;
+                                    n3_agc_reset_streaks(&g_agc);
                                 } else {
                                     g_rf_gain_mode = 100 + gidx;
                                     /* Menu Apply re-sends this: an unchanged gain must not reseed DC/envelope. */
@@ -4102,6 +4266,7 @@ int c_main(int argc, char **argv)
                                 u32 fnf = (u32)((s32)nf + g_finetune_nf);
                                 if (fnf >= 0x08ecu && fnf <= 0x0adfu && fnf != last_tuned_nf) {
                                     int trc = n3_tune_and_clock(fd, fnf);
+                                    if (trc == -2) trc = 0; /* hold left released; stream on */
                                     last_tuned_nf = fnf;
                                     pipe_pending_reset = 1;
                                     if (trc != 0) { /* link state unknown: recovery re-tunes to last_tuned_nf */
@@ -4219,37 +4384,25 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "set-auto-level ")) {
                             g_auto_level = parse_dec(line + 15) ? 1 : 0;
                         } else if (starts_with(line, "set-bw ")) {
-                            u32 nbw = (parse_dec(line + 7) == 5) ? 5u : 4u;
-                            if (nbw != g_rf_bw) {
-                                g_rf_bw = nbw;
-                                if (cur_mode == 1 && fd >= 0) {
-                                    if (g_spec_pending) spec_consume(fd, 3000);
-                                    bb_pause_worker();
-                                    pipe_drain();
-                                    u32 nf = last_tuned_nf ? last_tuned_nf
-                                                           : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
-                                    if (nf) {
-                                        n3_tune_and_clock(fd, nf);
-                                        last_tuned_nf = nf;
-                                    } else {
-                                        set_bw4_clean(fd);
-                                    }
-                                    if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
-                                        apply_rf_gain_idx(fd, g_rf_gain_idx);
-                                    }
-                                    pipe_pending_reset = 1;
-                                    out_str(g_rf_bw == 5u ? "[sdr] RF BW set to 20 MHz (bw=5)\n"
-                                                          : "[sdr] RF BW set to 10 MHz (bw=4)\n");
-                                }
-                            }
+                            /* Startup only: a live bw change stalls the L1C 0xc001 consumer about once
+                             * in 3-5 switches (AR section 20.3). This picks the next Analog start. */
+                            g_bw5_refused = (parse_dec(line + 7) != 5);
+                            out_str(g_bw5_refused
+                                    ? "[sdr] set-bw: 10 MHz from the next Analog start\n"
+                                    : "[sdr] set-bw: 20 MHz from the next Analog start, if bw5_experimental is set "
+                                      "and the session is not guarded\n");
                         } else if (starts_with(line, "record-toggle")) {
                             int nw = __atomic_load_n(&g_dvr_want, __ATOMIC_ACQUIRE) ? 0 : 1;
                             if (nw && cur_mode != 1) nw = 0; /* only record active analog feed */
+                            if (nw) __atomic_store_n(&g_dvr_error, 0, __ATOMIC_RELEASE);
                             __atomic_store_n(&g_dvr_want, nw, __ATOMIC_RELEASE);
                             write_analog_status(cur_mode && cur_dbm > -80, cur_dbm, frames,
                                                 (u32)((now_us() - t_start) / 1000000ULL));
                         } else if (starts_with(line, "record-start")) {
-                            if (cur_mode == 1) __atomic_store_n(&g_dvr_want, 1, __ATOMIC_RELEASE);
+                            if (cur_mode == 1) {
+                                __atomic_store_n(&g_dvr_error, 0, __ATOMIC_RELEASE);
+                                __atomic_store_n(&g_dvr_want, 1, __ATOMIC_RELEASE);
+                            }
                         } else if (starts_with(line, "record-stop")) {
                             __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                         } else if (starts_with(line, "bbdump ")) {
@@ -4561,15 +4714,16 @@ int c_main(int argc, char **argv)
                             if (g_spec_pending) spec_consume(fd, 3000); /* decode it before pausing */
                             bb_pause_worker();
                             if (last_tuned_nf) {
-                                n3_tune_and_clock(fd, last_tuned_nf);
+                                (void)n3_tune_and_clock(fd, last_tuned_nf);
+                                out_str("[sdr] dup=1 detected -> re-clocking on the current channel\n");
                             } else {
-                                set_bw4_clean(fd);
+                                /* No bw toggle: it never fixed dup=1 and is a site=5 trigger. */
+                                out_str("[sdr] dup=1 detected, no channel to re-clock on\n");
                             }
                             if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
-                                apply_rf_gain_idx(fd, g_rf_gain_idx);
+                                reapply_rf_gain(fd);
                             }
                             pipe_pending_reset = 1;
-                            out_str("[sdr] dup=1 detected -> re-clocking bw=5->4\n");
                         } else if (dup_streak >= 2u && dup_fix_tries >= 1u && !g_dual_fallback) {
                             g_dual_fallback = 1;
                             g_ant_probe_idx = 0u;
@@ -4581,42 +4735,18 @@ int c_main(int argc, char **argv)
                         dup_streak = 0u;
                     }
 
-                    /* LNA-aware Closed-loop Hardware RFIC AGC (now unlocks idx=13 +4.9 dB boost for long range!):
-                     * epoch is 4 fields (~82 ms PAL / ~68 ms NTSC), so streaks are 2-5 epochs */
+                    /* LNA-aware closed-loop hardware RFIC AGC, one decision per epoch of 4 fields
+                     * (~82 ms PAL / ~68 ms NTSC). Quick steps down while there is no
+                     * picture or the overload after a tune has not cleared; see n3_agc_step.h. */
                     if (g_rf_gain_mode == 0
 #ifdef N3_FAST_GAIN_BENCH
                         && !fast_active
 #endif
                     ) {
-                        static u64 g_agc_last_step_us = 0u;
                         u64 agc_now_us = now_us();
-                        int agc_cool = (agc_now_us >= g_agc_last_step_us + 2500000ULL) ? 1 : 0;
-                        u32 up_thr = (g_rf_gain_idx <= 6) ? 70u : ((g_rf_gain_idx == 12) ? 90u : 115u);
-                        u32 up_cnt = (g_rf_gain_idx <= 6) ? 8u : 5u;
-                        u32 dn_thr = (g_rf_gain_idx >= 13) ? 750u : 850u;
-                        if (cur_pk_iq >= 1200u && g_rf_gain_idx >= 7) {
-                            g_agc_hi_streak = 0u;
-                            g_agc_low_streak = 0u;
-                            g_agc_last_step_us = agc_now_us;
-                            apply_rf_gain_idx(fd, g_rf_gain_idx - 2);
-                        } else if (agc_cool && cur_pk_iq >= dn_thr && g_rf_gain_idx > 0) {
-                            g_agc_low_streak = 0u;
-                            if (++g_agc_hi_streak >= 4u) {
-                                g_agc_hi_streak = 0u;
-                                g_agc_last_step_us = agc_now_us;
-                                apply_rf_gain_idx(fd, g_rf_gain_idx - 1);
-                            }
-                        } else if (agc_cool && cur_pk_iq < up_thr && g_rf_gain_idx < 13) {
-                            g_agc_hi_streak = 0u;
-                            if (++g_agc_low_streak >= up_cnt) {
-                                g_agc_low_streak = 0u;
-                                g_agc_last_step_us = agc_now_us;
-                                apply_rf_gain_idx(fd, g_rf_gain_idx + 1);
-                            }
-                        } else {
-                            g_agc_hi_streak = 0u;
-                            g_agc_low_streak = 0u;
-                        }
+                        int agc_locked = n3_agc_locked(__atomic_load_n(&g_last_good_us, __ATOMIC_RELAXED), agc_now_us);
+                        s32 agc_idx = n3_agc_step(&g_agc, agc_now_us, cur_pk_iq, g_rf_gain_idx, agc_locked);
+                        if (agc_idx != g_rf_gain_idx) apply_rf_gain_idx(fd, agc_idx);
                     }
                     frames  = g_pipe_frames;
                     cur_dbm = g_pipe_dbm;
@@ -4638,18 +4768,55 @@ int c_main(int argc, char **argv)
                     /* DUAL (both chains, 8-16 B/sample) runs the M7 at its throughput limit and
                      * was measured to drop the radio off USB (POLLHUP) every ~20 s, while a single
                      * chain ran clean. Come back on the best single antenna instead of looping. */
-                    if (cur_ant >= 5u && !g_dual_fallback) {
+                    /* Latch DUAL off only when the radio actually dropped off USB (site 13 =
+                     * POLLHUP), not on every stream error (audit P0-7). */
+                    if (cur_ant >= 5u && !g_dual_fallback && g_stream_err_site == 13u) {
                         g_dual_fallback = 1;
                         g_dual_crashed = 1;
                         g_ant_probe_idx = 0u;
                         g_ant_probe_rem = 1u;
                         out_str("[sdr] DUAL lost the radio -> best single antenna until antenna/mode change\n");
                     }
-                    if (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u && !site5_reclock) {
+                    int site5 = (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u);
+                    int q_frozen = (site5 && !site5_reclock) ? l1c_c001_queue_frozen(fd) : 0;
+                    if (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000006u) {
+                        /* The hook measured a ring rate at bw=5 that it cannot decode and did not start.
+                         * Back to 10 MHz through a full radio reset, not a live bandwidth switch. */
+                        out_str("[sdr] 20 MHz: ring rate not decodable -> Sparrow2 reset, back to 10 MHz\n");
+                        g_bw5_refused = 1;
+                        g_rf_bw = 4u;
+                        sys_unlink(PATH_BW5_ACTIVE);
+                        g_ant_probe_rem = 0u;
+                        bb_pause_worker();
+                        bb_signal_epoch(0);
+                        close_sparrow2_bulk10(fd);
+                        fd = -1;
+                        g_usb_2k_framing = 0;
+                        site5_reclock = 1;
+                        dead_streak = 1u;
+                        recov_fast_tries = 2u;
+                        last_recov_us = 0ULL;
+                    } else if (site5 && !site5_reclock && q_frozen != 0) {
+                        /* Frozen (or unreadable) 0xc001 consumer: no in-place cure exists, so
+                         * go straight to an orderly reset. In guarded mode run_rf_switch refuses
+                         * and asks the launcher to leave the guard, reset and re-attach. */
+                        out_str(q_frozen > 0 ? "[sdr] site=5 with a frozen L1C 0xc001 consumer -> Sparrow2 reset\n"
+                                             : "[sdr] site=5, L1C queue unreadable -> Sparrow2 reset\n");
+                        site5_reclock = 1;
+                        g_ant_probe_rem = 0u;
+                        bb_pause_worker();
+                        bb_signal_epoch(0);
+                        close_sparrow2_bulk10(fd);
+                        fd = -1;
+                        g_usb_2k_framing = 0;
+                        dead_streak = 1u;      /* with site5_reclock: the recovery goes to reset-setup */
+                        recov_fast_tries = 2u; /* skip fast re-probes of a radio that won't stream */
+                        last_recov_us = 0ULL;
+                    } else if (site5 && !site5_reclock) {
                         if (cur_ant == 0u) {
                             g_auto_ant_idx ^= 1u; /* avoid chain-specific Sparrow2 slow-start (ANT2 <-> ANT3) */
                         }
-                        out_str("[sdr] DMA arm timeout (site=5 0xe0000005) -> switching chain & re-clocking in place...\n");
+                        out_str("[sdr] DMA arm timeout (site=5 0xe0000005), L1C queue healthy -> re-arming in place...\n");
                         site5_reclock = 1;
                         g_ant_probe_rem = 0u;
                         bb_pause_worker();
@@ -4657,13 +4824,10 @@ int c_main(int argc, char **argv)
                         u32 nf = last_tuned_nf ? last_tuned_nf
                                                : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
                         if (nf) {
-                            n3_tune_and_clock(fd, nf);
-                            last_tuned_nf = nf;
-                        } else {
-                            set_bw4_clean(fd);
+                            if (n3_tune_and_clock(fd, nf) != -1) last_tuned_nf = nf;
                         }
                         if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
-                            apply_rf_gain_idx(fd, g_rf_gain_idx);
+                            reapply_rf_gain(fd);
                         }
                         sleep_ms(15);
                         pipe_pending_reset = 1;
@@ -4741,7 +4905,7 @@ int c_main(int argc, char **argv)
                     dup_streak = 0u;
                     dup_fix_tries = 0u; /* g_dual_fallback stays: recovery must not re-enter DUAL */
                     if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
-                        apply_rf_gain_idx(fd, g_rf_gain_idx);
+                        reapply_rf_gain(fd);
                     }
                     pipe_pending_reset = 1;
                     g_usb_2k_framing = 0;

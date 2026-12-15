@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * mod_pc_display — PC -> N3 H.264 receiver + OMX tunnel (original MIT code).
  *

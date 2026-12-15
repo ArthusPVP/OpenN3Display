@@ -1,9 +1,13 @@
+/* SPDX-License-Identifier: MIT */
 /* MIT. Read only the two layouts produced by this project. */
 #include "n3_mjdec.h"
 #include "n3_mp4.h"
+#define REPLAY_AVI_MAX 54000u /* 15 min on the 60 fps AVI grid */
+#define REPLAY_HOLD (-2)       /* AVI placeholder: keep the previous picture for *delay */
+#define REPLAY_MAX_DELAY 3000000u
 typedef struct {
     FILE *f;
-    unsigned frames, index, fps;
+    unsigned frames, index, fps, timescale;
     uint8_t *meta, *sizes, *timing;
     uint8_t config[528];
     unsigned config_size;
@@ -20,24 +24,28 @@ static int replay_open(replay *r, FILE *f) {
         !memcmp(h + 236, "movi", 4) && mp4_le(h + 176) == 640 && mp4_le(h + 180) == 360) {
         r->fps = mp4_le(h + 132);
         r->frames = mp4_le(h + 140);
-        return r->frames && r->frames <= 36000 && r->fps && r->fps <= 120;
+        return r->frames && r->frames <= REPLAY_AVI_MAX && r->fps && r->fps <= 120;
     }
-    if (memcmp(h + 4, "ftypisom", 8) || memcmp(h + 32, "moov", 4))
-        return 0;
-    unsigned bytes = read_be(h + 28);
-    if (bytes < 256 || bytes > MP4_FRONT - 36)
+    /* moov at 28 (older builds) or behind the checkpoint selector (n3_mp4.h). A clip
+     * cut by a power loss plays up to its last checkpoint. */
+    uint32_t bytes = 0;
+    long at = memcmp(h + 4, "ftypisom", 8) ? 0 : mp4_locate(f, &bytes);
+    if (!at || bytes < 256 || bytes > MP4_FRONT)
         return 0;
     r->meta = malloc(bytes);
-    if (!r->meta || fseek(f, 28, SEEK_SET) || fread(r->meta, 1, bytes, f) != bytes)
+    if (!r->meta || fseek(f, at, SEEK_SET) || fread(r->meta, 1, bytes, f) != bytes)
         return 0;
     uint8_t *p = r->meta, *end = p + bytes;
     /* Descend the single video track. Reject foreign sample layouts. */
     const char *path[] = {"moov", "trak", "mdia", "minf", "stbl"};
+    r->timescale = 1000; /* builds before n3_mp4.h's 90 kHz clips */
     for (unsigned i = 0; i < 5; i++) {
         while (end - p >= 8 && memcmp(p + 4, path[i], 4)) {
             unsigned n = read_be(p);
             if (n < 8 || n > end - p)
                 return 0;
+            if (i == 3 && !memcmp(p + 4, "mdhd", 4) && n >= 24 && !p[8])
+                r->timescale = read_be(p + 20);
             p += n;
         }
         if (end - p < 8 || read_be(p) < 8 || read_be(p) > end - p)
@@ -45,7 +53,9 @@ static int replay_open(replay *r, FILE *f) {
         end = p + read_be(p);
         p += 8;
     }
-    unsigned times = 0;
+    unsigned times = 0, data = 0;
+    if (!r->timescale || r->timescale > 1000000)
+        return 0;
     while (end - p >= 8) {
         unsigned n = read_be(p);
         if (n < 8 || n > end - p)
@@ -64,6 +74,10 @@ static int replay_open(replay *r, FILE *f) {
             if (!times || times > MP4_MAX || n != 16 + times * 8)
                 return 0;
             r->timing = p + 16;
+        } else if (!memcmp(p + 4, "stco", 4)) {
+            if (n != 20 || read_be(p + 12) != 1)
+                return 0;
+            data = read_be(p + 16);
         } else if (!memcmp(p + 4, "stsd", 4)) {
             if (n < 120 || memcmp(p + 20, "avc1", 4) || memcmp(p + 106, "avcC", 4))
                 return 0;
@@ -85,7 +99,8 @@ static int replay_open(replay *r, FILE *f) {
         }
         p += n;
     }
-    return r->frames && times == r->frames && r->config_size && !fseek(f, MP4_FRONT + 8, SEEK_SET);
+    return r->frames && times == r->frames && r->config_size && data >= 36 &&
+           !fseek(f, (long)data, SEEK_SET);
 }
 static int replay_next(replay *r, uint8_t *dst, unsigned cap, unsigned *delay) {
     if (r->index >= r->frames)
@@ -96,19 +111,24 @@ static int replay_next(replay *r, uint8_t *dst, unsigned cap, unsigned *delay) {
         if (fread(header, 1, 8, r->f) != 8 || memcmp(header, "00dc", 4))
             return -1;
         unsigned n = mp4_le(header + 4);
+        *delay = 1000000 / r->fps;
+        if (!n) /* placeholder for a frame the recorder dropped: hold the picture */
+            return REPLAY_HOLD;
         if (n < 4 || n > cap || fread(dst, 1, n, r->f) != n || dst[0] != 255 || dst[1] != 216 ||
             dst[n - 2] != 255 || dst[n - 1] != 217)
             return -1;
         if (n & 1)
             fgetc(r->f);
-        *delay = 1000000 / r->fps;
         return n;
     }
     unsigned n = read_be(r->sizes + i * 4), skip = i ? 0 : r->config_size;
-    unsigned ms = read_be(r->timing + i * 8 + 4);
-    if (!ms || ms > 3000 || n < 5 || skip > cap || n > cap - skip)
+    uint64_t ticks = read_be(r->timing + i * 8 + 4);
+    if (!ticks || n < 5 || skip > cap || n > cap - skip)
         return -1;
-    *delay = ms * 1000;
+    /* A long capture gap (scan, retune, radio recovery) is real time in the clip; the
+     * player waits at most 3 s on it. */
+    uint64_t us = ticks * 1000000u / r->timescale;
+    *delay = us > REPLAY_MAX_DELAY ? REPLAY_MAX_DELAY : us ? (unsigned)us : 1;
     memcpy(dst, r->config, skip);
     dst += skip;
     if (fread(dst, 1, n, r->f) != n)
@@ -175,6 +195,8 @@ static int h264_open(void) {
 static int replay_frame(replay *r, uint32_t *canvas, unsigned *delay) {
     static uint8_t data[2097152 + 64];
     int len = replay_next(r, data, sizeof data - 64, delay);
+    if (len == REPLAY_HOLD)
+        return 1;
     if (len <= 0)
         return 0;
     if (r->fps)

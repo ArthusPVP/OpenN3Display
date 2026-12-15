@@ -1,9 +1,11 @@
+# SPDX-License-Identifier: MIT
 """Regression tests for code-review defects fixed across Python host and Analog tooling."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 from pathlib import Path
 import threading
@@ -188,6 +190,9 @@ def test_analog_install_native_menu_fails_closed_on_helper_copy_error() -> None:
 
     ctl.dev.shell = MagicMock(side_effect=shell)  # type: ignore[method-assign]
     ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "restored"))  # type: ignore[method-assign]
+    # The device-side /vendor guard (rw window) is covered in test_wave1_hardening.py.
+    ctl._open_vendor_window = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
+    ctl._close_vendor_window = MagicMock(return_value=True)  # type: ignore[method-assign]
     # Single transactional commit script call fails -> must remount ro and restore stock UI
     ctl.dev.run_in_dji_services = MagicMock(return_value=(1, "ENOSPC"))  # type: ignore[method-assign]
 
@@ -313,7 +318,7 @@ def test_analog_shell_scripts_hardening() -> None:
     assert "RF_SETUP_DIRTY=1" in rf_sh
 
     launch_sh = (root / "n3_analog_launcher.sh").read_text(encoding="utf-8")
-    assert "trap 'trap \"\" EXIT INT TERM; restore_glasses_ui' EXIT INT TERM" in launch_sh
+    assert "trap 'trap \"\" EXIT INT TERM; restore_glasses_ui; start_lock_release' EXIT INT TERM" in launch_sh
     assert 'while [ -d "$RUN_DIR/rf-switch.lock" ]' in launch_sh
     assert "do_recover()" in launch_sh
 
@@ -438,6 +443,8 @@ def test_uninstall_everything_handles_legacy_partial_installs() -> None:
     ctl.remove_native_menu = MagicMock(return_value=(True, "Removed menu"))  # type: ignore[method-assign]
     ctl.dev.run_in_dji_services = MagicMock(return_value=(0, ""))  # type: ignore[method-assign]
     ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "Stock UI running"))  # type: ignore[method-assign]
+    ctl._open_vendor_window = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
+    ctl._close_vendor_window = MagicMock(return_value=True)  # type: ignore[method-assign]
 
     ok, msg = ctl.uninstall_everything()
     assert ok is True
@@ -549,7 +556,9 @@ def test_daemon_and_ap_hook_site5_recovery_hardening() -> None:
     disp_src = (root / "n3_analog_disp.c").read_text(encoding="utf-8")
     assert "static int n3_tune_and_clock(int fd, u32 nf)" in daemon_src
     assert "site5_reclock" in daemon_src
-    assert "g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u && !site5_reclock" in daemon_src
+    assert "int site5 = (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u);" in daemon_src
+    # The in-place re-arm runs only when the L1C 0xc001 consumer is moving.
+    assert "site5 && !site5_reclock && q_frozen != 0" in daemon_src
     assert "PATH_DISP_STOP" in disp_src
 
 
@@ -600,3 +609,13 @@ def test_menu_ui_rejects_a_duplicate_instance() -> None:
     ctl = _menu_ui_controller(["1 1 1", "1 2 2"])
     with patch("openn3display.analog.time.sleep"), pytest.raises(RuntimeError, match="More than one"):
         ctl._start_single_menu_ui()
+
+
+def test_packaged_entry_point_routes_every_cli_command() -> None:
+    """A command missing here opened the GUI from OpenN3Display.exe (analog-dvr, 2026-12-14)."""
+    src = Path(__file__).resolve().parents[1] / "src" / "openn3display"
+    commands = set(re.findall(r'sub\.add_parser\(\s*"([^"]+)"', (src / "cli.py").read_text(encoding="utf-8")))
+    entry = (src / "__main__.py").read_text(encoding="utf-8")
+    routed = set(re.findall(r'^ {8}"([^"]+)",$', entry, re.MULTILINE))
+    assert "analog-dvr" in commands
+    assert routed - {"--help", "-h", "--version"} == commands

@@ -73,7 +73,7 @@ This document records the complete engineering investigation conducted on **DJI 
 - Although `qsv-zc` (`ddagrab → hwmap=derive_device=qsv → vpp_qsv → h264_qsv`) runs 100% zero-copy on Adapter 0, `h264_qsv` introduced ~70 ms of extra internal latency (`120+ ms` total) compared to NVIDIA `h264_nvenc` ULL (`38–52 ms` total).
 
 ### 3.5 Direct DUSS HAL `VDEC → VIDEO0` Zero-Copy Receiver (`n3_video0_rx`, PROVEN)
-- Clean-room MIT standalone AArch64 binary ([n3_video0_rx.c](file:///C:/Development/OpenN3Display/device/video0-rx/n3_video0_rx.c)) that bypasses OpenMAX IL `extra_blending` completely by driving `/dev/ion0`, `/dev/vdec0` (`no_reorder=1`, `stride_align=256`), and `/dev/dji_display` (`VOP 0`, `plane 4` `VIDEO0`) directly via `libduml_hal.so` and `libduml_vcodec.so`.
+- Clean-room MIT standalone AArch64 binary ([n3_video0_rx.c](../device/video0-rx/n3_video0_rx.c)) that bypasses OpenMAX IL `extra_blending` completely by driving `/dev/ion0`, `/dev/vdec0` (`no_reorder=1`, `stride_align=256`), and `/dev/dji_display` (`VOP 0`, `plane 4` `VIDEO0`) directly via `libduml_hal.so` and `libduml_vcodec.so`.
 - **Live N3 Measurements:**
   - **Throughput & Stability:** `1,141 / 1,141` frames decoded and scanned out at **`60.26 fps`**, **`0` errors**, **`2–5 ms`** VC8000D hardware decode time per 1080p frame.
   - **FIFO Backlog Control (`--max-queued`):** With `--max-queued 2`, `v0.log` confirmed `push=643, pop=642` (**only 1 frame in flight**, 0 frames of extra display queue); default `--max-queued 3` maintains smooth 60 fps while capping startup bursts.
@@ -81,7 +81,7 @@ This document records the complete engineering investigation conducted on **DJI 
   - **Key Architectural Advantage:** Runs purely from `/data/local/tmp/odji/n3_video0_rx` (`22 KB`) with **ZERO `/vendor` writes**, **ZERO `LD_PRELOAD`**, and **ZERO brick risk** — making it the default receiver backend in `OpenN3Display`.
 
 ### 3.6 Native C++ DXGI → D3D11 NVENC → TCP Sender (`n3_dxgi_nvenc.exe`, PROVEN: 25–30 ms)
-- Clean-room MIT C++17 Windows sender ([n3_dxgi_nvenc.cpp](file:///C:/Development/OpenN3Display/host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp) + MIT [nvEncodeAPI.h](file:///C:/Development/OpenN3Display/host/dxgi-nvenc-sender/nvEncodeAPI.h), compiled statically via LLVM-MinGW UCRT) that completely replaces FFmpeg and Python frame piping.
+- Clean-room MIT C++17 Windows sender ([n3_dxgi_nvenc.cpp](../host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp) + MIT [nvEncodeAPI.h](../host/dxgi-nvenc-sender/nvEncodeAPI.h), compiled statically via LLVM-MinGW UCRT) that completely replaces FFmpeg and Python frame piping.
 - **Pipeline:** `IDXGIOutputDuplication` → `ID3D11VideoProcessor` (GPU BGRA→NV12 + 1080p scale) → `nvEncodeAPI64.dll` (`NV_ENC_PRESET_P1_GUID`, `NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY`, `frameIntervalP=1` IPPP-only, `outputAUD=1`) → direct Winsock2 `TCP_NODELAY` (`[u32 LE len][AU]`).
 - **Live Measurements (RTX 5050 Laptop GPU + DJI Goggles N3 `VIDEO0`):**
   - **Self-test GPU encode latency (`--self-test`):** `60/60` 1080p frames, **`1.49–2.02 ms`** average per frame (~500–660 FPS encode capacity).
@@ -96,11 +96,34 @@ This document records the complete engineering investigation conducted on **DJI 
   7. **Windows 11 GUI Resize Performance (PROVEN):** CustomTkinter's per-widget `tk.Canvas` hierarchy + Win32 DWM synchronous child-HWND reflow (`115 HWNDs`) caused `73.3 ms/resize` (`13.6 FPS` jitter). Switching to native dark Win32 `tk`/`ttk` widgets (with DWM dark titlebar `DwmSetWindowAttribute`) + debounced resize reflow dropped resize time to **`12.1 ms/resize` (`83 FPS`, 6× faster)** and removed the `customtkinter` dependency completely.
   8. **Windows `MI_04` USB Driver Discovery (PROVEN):** N3's `MI_04` (`VID_2CA3&PID_0020&MI_04`, `Class_ff&SubClass_43&Prot_01`) has no MS OS `WINUSB` descriptor, so stock goggles on a fresh Windows PC need `WinUSB` on `MI_04` once (automated via our `USB Driver (MI_04)` checker + bundled official Zadig 2.9). Once **Persistent Root** is installed on the goggles, **no Zadig is needed on any other PC** because Windows binds inbox ADB + RNDIS automatically.
 
+### 3.7 Link Behaviour: Newest Frame, Keyframes on Request and Reconnect (2026-12-14)
+
+The wire format from sender to receiver is unchanged. The receiver can now send 4-byte messages back on the same socket: `N3H` + protocol version (hello) and `N3I` + reason (send an IDR). The shared logic is in `device/video0-rx/v0_link.h`. Old and new senders and receivers work together in both directions.
+
+| Part | Behaviour | Setting |
+|---|---|---|
+| Newest frame wins | A decoded frame that finds the display queue full waits in a one-frame mailbox and is replaced by the next one. Before, the newest frame was dropped. | `--max-queued` (receiver, default 3) |
+| Encode cap | 144 Hz desktops no longer encode more frames than the panel shows. | `--max-fps` (default: same as `--fps`) |
+| Keyframes | IDR on connect and on request, plus a safety IDR every 30 s. Receivers that send no hello still get the periodic `--gop` IDR. | `--idr-refresh-sec` (sender) |
+| Lost frame | The receiver discards frames until the next IDR and asks for one, so a broken picture is never shown. | none |
+| Link drop, sender | Tries to reconnect. | `--reconnect-sec` (default 10, 0 = stop at once) |
+| Link drop, receiver | Keeps listening for 3 s, then exits and restores the stock UI. A link that goes silent counts as dead after 10 s. | none |
+| Lost desktop capture | Retries for 30 s and keeps sending the last frame meanwhile. | `--access-lost-sec` (sender) |
+
+`openn3display stream` accepts `--max-fps` and `--reconnect-sec`; both are also saved settings.
+
+**Live results (2026-12-14, no cable pulled, drops simulated in software):**
+- 60 FPS with 0 skips, errors or drops. On a 144 Hz desktop a cap of 60, 90 or 120 gave 60.0, 90 and 120 FPS.
+- A 1.5 s drop resumed after 1.8 s on the same receiver.
+- With the link closed for good, the stock UI came back in 4.6 s. With a silent link it took 14.8 s.
+
+**Known limits:** once the stock UI is back, streaming needs a new start from the PC. The stock UI also comes back without the Settings > Analog menu until Analog is started and stopped from the PC or the goggles reboot.
+
 ---
 
 ## 4. Future Direction (Phase 2)
 
 The PC-to-goggles streaming path is now at its **25–30 ms** 60 Hz floor with zero `/vendor` writes. Remaining Phase-2 exploration targets are documented in dedicated guides:
-- **Analog FPV Input on N3:** [ANALOG_RESEARCH.md](file:///C:/Development/OpenN3Display/docs/ANALOG_RESEARCH.md)
-- **Head-Tracking (9-DOF M7 IMU → PC OpenTrack UDP) & Hardware Census:** [HARDWARE_AND_HEADTRACKING.md](file:///C:/Development/OpenN3Display/docs/HARDWARE_AND_HEADTRACKING.md)
+- **Analog FPV Input on N3:** [ANALOG_RESEARCH.md](ANALOG_RESEARCH.md)
+- **Head-Tracking (9-DOF M7 IMU → PC OpenTrack UDP) & Hardware Census:** [HARDWARE_AND_HEADTRACKING.md](HARDWARE_AND_HEADTRACKING.md)
 - **On-Goggles Live OSD Plane:** Rendering PC FPS / bitrate / battery % onto a secondary DUSS display plane above `VIDEO0`.

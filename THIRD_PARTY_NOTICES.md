@@ -1,51 +1,227 @@
 # Third-Party Notices & Binary-to-Source Correspondence
 
-OpenN3Display's original source code (Python host GUI/CLI in `src/openn3display/`, native DXGI→NVENC sender in `host/dxgi-nvenc-sender/`, `VIDEO0` zero-copy receiver in `device/video0-rx/`, `n3_analog_disp.c`, `mod_n3_menu.c`, `n3_lk_probe.py`, and shell launchers) is licensed under the **MIT License** (see `LICENSE`).
+OpenN3Display contains code under two licences, separated by path (section 1).
+Every first-party source file carries an `SPDX-License-Identifier` line that
+matches this table. The MIT text is in `LICENSE`; the GPL-3.0 text is in
+`device/analog-sdr/sdr/LICENSE`.
 
-**Important Licensing Distinction:** While the OpenN3Display application source is MIT-licensed, the **repository's prebuilt Analog SDR binaries** (`device/prebuilt/analog/s2_*`) and the **Portable Windows ZIP (`OpenN3Display-Portable-Windows-x64.zip`)** include **GPL-3.0**, **LGPL-2.1+**, and **Apache-2.0** components invoked as separate executables/firmware hooks. Those components are **not** relicensed under MIT and remain governed by their respective upstream licenses.
+Binaries built from GPL-3.0-or-later sources (`s2_sdr_daemon`, `s2_ap_hook.bin`,
+`s2_cp_hook_n3.bin`) are **not** relicensed under MIT. Every artifact that
+contains them must carry the GPL text and the corresponding source or a written
+offer for it (section 5).
 
-## Binary-to-Source Correspondence
+## 1. Licences by path
 
-| Shipped Binary / Artifact | License | Source Location / Upstream |
+### MIT (`LICENSE`, Copyright (c) 2026 OpenN3Display Contributors)
+
+- `src/openn3display/` (`elf_validate.py` is adapted from OpenDJI
+  `mods/host/elf_validate.py`, commit `f528130`, MIT)
+- `host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp`, `build.ps1`
+- `device/video0-rx/`
+- `device/pc-display/` (except `include/OMX_*.h`, see below), `device/api.h`,
+  `device/scripts/`
+- `device/analog-sdr/`: `n3_analog_disp.c`, `n3_overlay_yuv.h`, `n3_guard.h`,
+  `n3_avc.h`, `n3_mp4.h`, `n3_dvr.h`, `n3_play.h`, `mod_n3_menu.c`,
+  `n3_lk_probe.py`, `n3_lk_load.c`, `n3_lk_load.h`, `*.sh`,
+  `build_userspace.ps1`, `build_hooks.ps1`, `test_n3_media.c`,
+  `test_n3_overlay_yuv.c`, `test_n3_lk_load.c`
+- `device/analog-sdr/n3_mjdec.h`: MIT, adapted from djAI (section 3.1; the
+  upstream notice is kept in the file)
+- `device/analog-sdr/n3_scale_yuv.h`, `test_n3_scale_yuv.c`: MIT (clean-room
+  implementation from the mathematical specification in section 3.2)
+- `tests/`, `build_exe.ps1`
+
+### GPL-3.0-or-later (`device/analog-sdr/sdr/LICENSE`)
+
+- `device/analog-sdr/s2_sdr_daemon_n3.c`
+- `device/analog-sdr/s2_ap_hook.c`, `s2_ap_hook.ld`, `s2_ring_snap.h`,
+  `test_ring_snap.c`, `atan2_6x6_itcm.h`
+- `device/analog-sdr/s2_cp_hook_n3.c`, `s2_cp_hook_n3.ld`
+- everything under `device/analog-sdr/sdr/` (`cvbs/*`, `dvr_mjpeg.h`,
+  `s2_cp_offload.h`, `s2_dcf.h`, `sdr_gain.h`, `sdr_shm3.h`, `video_lock.h`,
+  `sdr_command_reader.h`, `analg3n_version.h`, `n3_fast_gain.h`,
+  `n3_agc_step.h`, `s2_rate.h`, and the tests)
+
+These files descend from the AnalG3N `sdr/` tree after its relicensing to
+GPL-3.0-or-later (AnalG3N commit `2365b05`, 2026-12-09), which itself grew from
+the MIT OpenDJI `sdr/` code. `sdr/s2_dcf.h` contains a circle-fit DC tracker
+that AnalG3N ported from djAI `73dd169` (MIT); the djAI notice is reproduced in
+section 4.2.
+
+### Third-party files kept in the repository
+
+| File | Licence | Notice |
 |---|---|---|
-| **`OpenN3Display.exe`** | MIT (app) + PSF / PyInstaller GPL-2.0-with-bootloader-exception | `src/openn3display/` |
-| **`bin/n3_dxgi_nvenc.exe`** | MIT | `host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp` (`nvEncodeAPI.h`: MIT) |
-| **`device/prebuilt/n3_video0_rx`** | MIT | `device/video0-rx/n3_video0_rx.c` |
-| **`device/prebuilt/mod_pc_display_exp.so`** | MIT | `device/pc-display/` (OpenDJI MIT + Khronos OMX headers) |
-| **`device/prebuilt/analog/n3_analog_disp`** | MIT | `device/analog-sdr/n3_analog_disp.c`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h`, `n3_scale_yuv.h` |
-| **`device/prebuilt/analog/mod_n3_menu.so`** | MIT | `device/analog-sdr/mod_n3_menu.c`, `n3_guard.h` |
-| **`device/prebuilt/analog/die_probe`, `s2_usb3_ctl`** | MIT | https://github.com/open-dji/OpenDJI (`sdr/`) |
-| **`device/prebuilt/analog/s2_sdr_daemon`, `s2_ap_hook.bin`, `s2_cp_hook_n3.bin`** | **GPL-3.0** | `device/analog-sdr/` (`s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, derived from `AnalG3N` GPL-3.0 + `OpenDJI` MIT) |
-| **`bin/ffmpeg.exe`** (Portable ZIP only, unmodified subprocess) | LGPL-2.1+ / GPL-3.0 (Gyan.dev full build) | https://ffmpeg.org · https://www.gyan.dev/ffmpeg/builds/ |
-| **`bin/adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`** (Portable ZIP only) | Apache-2.0 | https://developer.android.com/tools/releases/platform-tools |
-| **`bin/zadig-2.9.exe`** (Portable ZIP only, SHA-256 verified subprocess) | **GPL-3.0** (`pbatard/libwdi v1.5.1`) | https://github.com/pbatard/libwdi/releases/tag/v1.5.1 |
-| **PyUSB & `libusb-package` / `libusb-1.0.dll`** | BSD-3-Clause / LGPL-2.1 | https://github.com/pyusb/pyusb · https://libusb.info |
+| `host/dxgi-nvenc-sender/nvEncodeAPI.h` (NVENC API 13.1) | MIT-style, NVIDIA | Reproduced in section 4.1 and kept in the header |
+| `device/pc-display/include/OMX_*.h` | MIT-style, The Khronos Group Inc. (2008) | Kept in each header |
+| `host/tools/zadig-2.9.exe` | GPL-3.0 | Section 2 |
 
-For full research citations and prior-art attributions, see `docs/REFERENCES.md`.
+## 2. Binary-to-source correspondence
 
-## N3 DVR and playback
+| Shipped binary / artifact | Licence | Source / upstream |
+|---|---|---|
+| `OpenN3Display.exe` (PyInstaller one-file) | MIT app + PSF Python runtime + PyInstaller bootloader (GPL-2.0 with bootloader exception). **Also embeds** every file under `device/prebuilt/analog/` (including the GPL-3.0-or-later daemon and hooks), `device/prebuilt/n3_video0_rx`, `device/prebuilt/mod_pc_display_exp.so`, `n3_dxgi_nvenc.exe`, PyUSB and `libusb-package` (with `libusb-1.0.dll`) | `src/openn3display/`; `build_exe.ps1` |
+| `bin/n3_dxgi_nvenc.exe` | MIT (includes the NVIDIA header, section 4.1) | `host/dxgi-nvenc-sender/` |
+| `device/prebuilt/n3_video0_rx` | MIT | `device/video0-rx/n3_video0_rx.c` |
+| `device/prebuilt/mod_pc_display_exp.so` | MIT | `device/pc-display/` (OpenDJI MIT + Khronos OMX headers) |
+| `device/prebuilt/analog/n3_analog_disp` | MIT | `n3_analog_disp.c`, `n3_overlay_yuv.h`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h`, `n3_scale_yuv.h` |
+| `device/prebuilt/analog/mod_n3_menu.so` | MIT | `mod_n3_menu.c`, `n3_guard.h` |
+| `device/prebuilt/analog/n3_lk_load` | MIT | `n3_lk_load.c`, `n3_lk_load.h`; `build_userspace.ps1` |
+| `device/prebuilt/analog/die_probe`, `s2_usb3_ctl` | MIT | OpenDJI `sdr/` (https://github.com/open-dji/OpenDJI); no source or build script in this repository |
+| `device/prebuilt/analog/s2_sdr_daemon` | **GPL-3.0-or-later** | `s2_sdr_daemon_n3.c` + `sdr/**`; `build_userspace.ps1` |
+| `device/prebuilt/analog/s2_ap_hook.bin`, `s2_cp_hook_n3.bin` | **GPL-3.0-or-later** | `s2_ap_hook.c`/`.ld`, `s2_cp_hook_n3.c`/`.ld` + `sdr/` headers; `build_hooks.ps1` |
+| `bin/ffmpeg.exe` (Portable ZIP only) | See section 2.1 | https://ffmpeg.org |
+| `bin/adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `libwinpthread-1.dll` (Portable ZIP only) | See section 2.1 | https://developer.android.com/tools/releases/platform-tools |
+| `bin/zadig-2.9.exe` (Portable ZIP only) | GPL-3.0 | Zadig 2.9 from libwdi `v1.5.1`: https://github.com/pbatard/libwdi/releases/tag/v1.5.1 |
+| PyUSB (`usb/`), `libusb-package`, `libusb-1.0.dll` (inside `OpenN3Display.exe`) | PyUSB: BSD-3-Clause. `libusb-package`: Apache-2.0. `libusb-1.0.dll`: LGPL-2.1-or-later | https://github.com/pyusb/pyusb · https://github.com/pyocd/libusb-package · https://libusb.info |
 
-The Analog renderer adapts djAI sdr/dvr_mjdec.h (revision 82a186d),
-Copyright (c) 2026 LAP87, under the MIT license. The complete permission
-notice and IDCT attribution remain in device/analog-sdr/n3_mjdec.h.
-Changes restrict the decoder to the project's baseline JPEG format and
-add bounds checks. The OpenMAX IL declarations in device/pc-display/include
-retain their notices from The Khronos Group Inc. (2008). They are included
-with the portable sources. The N3's own OMX, HAL and libavcodec libraries
-are resolved at runtime and are not bundled with the renderer.
+### 2.1 Redistributed third-party binaries
 
-## N3 SDR sources
+All of these are copied unmodified and run as separate processes or loaded as a
+shared library; none is statically linked into OpenN3Display code.
 
-The daemon and CVBS decoder in `device/analog-sdr/` use the GPL-3.0-or-later
-AnalG3N source baseline (`a6c8616`, upstream `sdr/`) with recovered N3
-adaptations and OpenN3Display changes. The accompanying headers retain their
-upstream notices. See `device/analog-sdr/sdr/LICENSE` for the GPL text and
-`device/analog-sdr/build_userspace.ps1` for the stripped userspace build.
-The portable archive includes these sources under `source/device/analog-sdr/`.
-The experimental fast-gain code is disabled in the bundled executables.
+- **FFmpeg** (`ffmpeg.exe`). `build_exe.ps1 -Portable` copies whichever
+  `ffmpeg.exe` `paths.find_ffmpeg()` finds on the packaging machine (portable
+  `bin/`, `PATH` or WinGet). The build and version are not pinned in this
+  repository; record them at packaging time (`ffmpeg -version`). FFmpeg is
+  LGPL-2.1-or-later; a build configured with `--enable-gpl` is
+  GPL-2.0-or-later, and with `--enable-version3` as well it is
+  GPL-3.0-or-later (for example the Gyan.dev "full" builds). Ship the licence
+  text that matches the configuration printed by `ffmpeg -version`, and the
+  source for that exact build.
+- **Android SDK Platform-Tools** (`adb.exe`, `AdbWinApi.dll`,
+  `AdbWinUsbApi.dll`, and `libwinpthread-1.dll` when present beside
+  `adb.exe`). Copied from whatever `paths.find_adb()` finds (portable `bin/`,
+  `PATH` or the Android SDK). Version recorded at packaging time
+  (`adb version`). adb is built from AOSP sources under Apache-2.0; Google's
+  prebuilt Platform-Tools package carries its own `NOTICE.txt`, which should be
+  shipped with these files. `libwinpthread-1.dll` is the MinGW-w64 winpthreads
+  runtime; take its notice from the same package.
+- **Zadig 2.9** (`host/tools/zadig-2.9.exe`, bundled only when present and its
+  SHA-256 equals `4ECAA95DF3DA3621486A043AEF8B3050B8BAFE7C901402871E816229EF82039B`).
+  GPL-3.0; corresponding source is the libwdi `v1.5.1` release.
+- **libusb** (`libusb-1.0.dll`, supplied by the `libusb-package` wheel pinned
+  as `libusb-package==1.0.30.1` in `requirements.txt`; PyUSB pinned as
+  `pyusb==1.3.1`). LGPL-2.1-or-later; it is loaded as a separate DLL
+  (`ctypes`), not linked into OpenN3Display code. Exact DLL version recorded
+  at packaging time.
 
-The HYBRID YUV decoder and temporal grain filter use the GPL-3.0-or-later
-CVBS changes from AnalG3N `7122be1`. The MIT N3 renderer uses its own
-Catmull-Rom scaler with the same planar YUV row layout. The decoder's
-porch-noise check follows the method documented by OpenGoggles `40ad796`.
-The line-sync gate implements the timing described in Tinkerglass PR #145.
+## 3. Provenance notes
+
+### 3.1 `n3_mjdec.h` (MIT, adapted from djAI)
+
+- Upstream: djAI `sdr/dvr_mjdec.h`, created in djAI commit `435054c`
+  (2026-12-10) and unchanged at `82a186d`, the revision used here. The upstream
+  file header says `License: MIT`; djAI's `LICENSE` is MIT,
+  `Copyright (c) 2026 LAP87`.
+- The file does not exist anywhere in AnalG3N's history (checked with
+  `git log --all -- '*dvr_mjdec*'`), so it was never under AnalG3N's
+  GPL-3.0-or-later licence.
+- `n3_mjdec.h` is a close copy (a diff against the upstream file shows about
+  24 added or removed lines out of ~400): it limits
+  the decoder to this project's baseline 4:2:0 AVI frames and adds bounds
+  checks. The full MIT permission notice and the stb_image / IJG IDCT
+  attribution stay at the top of the file.
+
+### 3.2 `n3_scale_yuv.h` (MIT, clean-room rewrite)
+
+Earlier revisions of `n3_scale_yuv.h` (added in `37c4f19`) shared implementation
+structure with AnalG3N's `sdr_scale_nv12.h` (GPL-3.0-or-later at `7122be1`). That
+file was replaced in full by a clean-room MIT implementation written solely from
+the public caller API and fixed-point Catmull-Rom / bilinear / OSD-mask math
+specification verified in `test_n3_scale_yuv.c`, without referencing AnalG3N's
+code. Both `n3_scale_yuv.h`, `test_n3_scale_yuv.c`, and the compiled renderer
+`device/prebuilt/analog/n3_analog_disp` are MIT-licensed.
+
+### 3.3 Other attributions
+
+The HYBRID YUV decoder and temporal grain filter (`sdr/cvbs/cvbs_yuv.c`) are
+GPL-3.0-or-later code from AnalG3N `7122be1`. The daemon and CVBS decoder use
+the AnalG3N source baseline (`a6c8616`, upstream `sdr/`) with recovered N3
+adaptations and OpenN3Display changes. The decoder's porch-noise check follows
+the method documented by OpenGoggles `40ad796`. The line-sync gate implements
+the timing described in Tinkerglass PR #145 (concept only). No file from
+AnalG3N's `sdr/tg/` directory (AGPL-3.0, added in `7122be1`) is used. The
+experimental fast-gain code is disabled in the bundled executables. The N3's own
+OMX, HAL and libavcodec libraries are resolved at runtime and are not bundled.
+
+For research citations and prior-art attributions see `docs/REFERENCES.md`.
+
+## 4. Reproduced notices
+
+### 4.1 NVIDIA Video Codec SDK header (`host/dxgi-nvenc-sender/nvEncodeAPI.h`)
+
+```
+This copyright notice applies to this header file only:
+
+Copyright (c) 2010-2026 NVIDIA Corporation
+
+Permission is hereby granted, free of charge, to any person
+obtaining a copy of this software and associated documentation
+files (the "Software"), to deal in the Software without
+restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the software, and to permit persons to whom the
+software is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+```
+
+The NVENC runtime (`nvEncodeAPI64.dll`) is part of the NVIDIA display driver,
+is loaded at runtime and is not redistributed.
+
+### 4.2 djAI (`n3_mjdec.h`; the DC tracker in `sdr/s2_dcf.h`)
+
+```
+MIT License
+
+Copyright (c) 2026 LAP87
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## 5. Distribution obligations for the GPL components
+
+Any artifact that contains `s2_sdr_daemon`, `s2_ap_hook.bin` or
+`s2_cp_hook_n3.bin` (the repository's `device/prebuilt/analog/`,
+`OpenN3Display.exe`, the Portable ZIP, and the CI artifact
+`OpenN3Display-windows-x64`) must ship with:
+
+- `LICENSE` (MIT), this file, and the GPL-3.0 text
+  (`device/analog-sdr/sdr/LICENSE`);
+- the corresponding source, or a written offer for it. The source is the
+  repository commit the artifact was built from.
+
+Status: the Portable ZIP copies `LICENSE`, this file and
+`source/device/analog-sdr/` (including `sdr/LICENSE`). The CI artifact
+`OpenN3Display-windows-x64` uploads `OpenN3Display.exe` with `LICENSE` and this
+file, but **not** the GPL text and no source pointer. Add
+`device/analog-sdr/sdr/LICENSE` and the commit URL (or the sources) to that
+artifact before distributing it.

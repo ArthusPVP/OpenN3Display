@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* SHM v3: native-resolution analog video shared between s2_sdr_daemon (writer) and
  * mod_sdr_view (reader) at /tmp/odji-sdr-shm.bin.
  *
@@ -40,7 +41,7 @@
 #define SHM3_PRESENT_FIELD 0u   /* tear-free: flip once per complete field (default) */
 #define SHM3_PRESENT_STRIP 1u   /* lowest latency: flip after every strip, may tear */
 #define SHM3_SCALER_SMOOTH 0u   /* bilinear */
-#define SHM3_SCALER_SHARP  1u   /* Catmull-Rom horizontal + bilinear vertical */
+#define SHM3_SCALER_SHARP  1u   /* Catmull-Rom horizontal + 4-tap Catmull-Rom vertical */
 #define SHM3_SCALER_NATIVE2X 2u /* 4:3 NTSC: exact 2x2 pixels, 1280x960 centred (PAL / other sizes: smooth) */
 
 typedef struct {

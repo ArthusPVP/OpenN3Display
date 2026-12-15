@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * n3_analog_disp.c ? zero-/vendor-write VIDEO0 NV12 renderer + 5D controls.
  * Scale native ARGB SHM3 directly into 1080p ION, including OSD and menu.
@@ -21,6 +22,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -49,6 +51,9 @@
 #define DEFAULT_CMD_PATH  "/data/local/tmp/odji/analog.cmd"
 #define PATH_DISP_STOP    "/data/local/tmp/odji/disp_stop"
 #define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"
+#define ANALOG_CONF_VERSION 2 /* 2: HYBRID default, rf_bw no longer saved */
+/* Bench opt-in for the experimental 20 MHz (bw=5) row; s2_sdr_daemon checks the same file. */
+#define BW5_ACTIVE_PATH "/data/local/tmp/odji/bw5_active" /* written by the daemon */
 
 #define PUT_U32(p, off, val) (*(uint32_t *)((uint8_t *)(p) + (off)) = (uint32_t)(val))
 #define PUT_PTR(p, off, val) (*(void **)((uint8_t *)(p) + (off)) = (void *)(val))
@@ -316,7 +321,7 @@ static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_i
     snprintf(lines[3],  sizeof lines[3],  "STANDARD    < %s >", k_std_names[std_mode]);
     snprintf(lines[4],  sizeof lines[4],  "VIDEO MODE  < %s >", fast_bw ? "FAST B/W (7.68M)" : "QUALITY COLOR");
     snprintf(lines[PRESET_ROW], sizeof lines[PRESET_ROW], "DECODER     < %s >", preset ? "HYBRID (YUV)" : "QUALITY (ARGB)");
-    snprintf(lines[BW_ROW], sizeof lines[BW_ROW], "RF BW       < %s >", rf_bw5 ? "20 MHZ (BW5)" : "10 MHZ (BW4)");
+    snprintf(lines[BW_ROW], sizeof lines[BW_ROW], "RF BW         %s", rf_bw5 ? "20 MHZ EXPERIMENTAL" : "10 MHZ");
     snprintf(lines[AUTOLEVEL_ROW], sizeof lines[AUTOLEVEL_ROW], "AUTO LEVEL  < %s >", auto_level ? "ON (P2/P98)" : "OFF");
     snprintf(lines[8],  sizeof lines[8],  "ANTENNA     < %s >", k_ant_names[ant_mode]);
     snprintf(lines[9],  sizeof lines[9],  "NTSC V-SIGN < %s >", vsign_pos ? "+1 (SMPTE)" : "-1");
@@ -492,62 +497,12 @@ static void render_rows(const uint32_t *src, unsigned height, unsigned stride,
 static cubic_geometry yuv_geom[2];
 static cubic_rows yuv_cache, yuv_cache_bot[2];
 
-typedef struct {
-    unsigned first, end, left, right;
-} overlay_rect;
-typedef struct {
-    const uint32_t *canvas;
-    overlay_rect rect[3];
-    unsigned count;
-} yuv_overlay;
+#include "n3_overlay_yuv.h"
 
 typedef struct {
     uint32_t gen, slot, w, h, stride, fmt;
     int aspect, done_y;
 } yuv_stage_t;
-
-/* Compose onto the cached output row before copying to uncached ION. */
-static void compose_yuv_row(uint8_t *out, int y, int chroma, const void *context)
-{
-    const yuv_overlay *overlay = context;
-    const unsigned r0 = (unsigned)y / 3, r1 = ((unsigned)y + (unsigned)chroma) / 3;
-    for (unsigned ri = 0; ri < overlay->count; ++ri) {
-        const overlay_rect *r = &overlay->rect[ri];
-        if (r0 >= r->end || r1 < r->first) continue;
-        if (!chroma) {
-            const uint32_t *row = overlay->canvas + r0 * CANVAS_W;
-            for (unsigned x = r->left; x < r->right; ++x) {
-                uint32_t p = row[x];
-                if (!(p >> 24)) continue;
-                unsigned red = (p >> 16) & 255, green = (p >> 8) & 255, blue = p & 255;
-                unsigned luma = 16 + ((47*red + 157*green + 16*blue + 128) >> 8);
-                out[3*x] = out[3*x + 1] = out[3*x + 2] = (uint8_t)luma;
-            }
-            continue;
-        }
-        for (unsigned x = (3*r->left) & ~1u; x < 3*r->right; x += 2) {
-            int cb = 0, cr = 0, count = 0;
-            for (unsigned vy = 0; vy < 2; ++vy) {
-                unsigned row = vy ? r1 : r0;
-                if (row < r->first || row >= r->end) continue;
-                for (unsigned vx = 0; vx < 2; ++vx) {
-                    unsigned col = (x + vx)/3;
-                    if (col < r->left || col >= r->right) continue;
-                    uint32_t p = overlay->canvas[row * CANVAS_W + col];
-                    if (!(p >> 24)) continue;
-                    int red = (p >> 16) & 255, green = (p >> 8) & 255, blue = p & 255;
-                    cb += 128 + ((112*blue - 26*red - 86*green + 128) >> 8);
-                    cr += 128 + ((112*red - 102*green - 10*blue + 128) >> 8);
-                    ++count;
-                }
-            }
-            if (count) {
-                out[x] = (uint8_t)((cb + (4-count)*out[x] + 2) / 4);
-                out[x+1] = (uint8_t)((cr + (4-count)*out[x+1] + 2) / 4);
-            }
-        }
-    }
-}
 
 /* Dispatch half the rows to a persistent helper below the decoder's RT
  * priority. Each half starts on a UV boundary and writes disjoint bytes. */
@@ -564,25 +519,43 @@ typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t changed;
 } render_job_t;
+#define RENDER_HELPER_NICE (-10)
 static render_job_t jobs[2] = {
     { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER },
     { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER }
 };
 static int parallel_count;
+/* Set in the MP4 worker process (n3_avc.h) before it starts its helpers: they keep
+ * the priority and cores they inherit from it instead of the live renderer's. */
+static int render_background;
 
 static void *render_lower(void *arg)
 {
     int idx = (int)(intptr_t)arg;
     render_job_t *j = &jobs[idx];
     cpu_set_t cores;
+    if (render_background)
+        goto ready;
     CPU_ZERO(&cores);
     CPU_SET(idx == 0 ? 2 : 1, &cores);
     if (sched_setaffinity(0, sizeof cores, &cores))
         fprintf(stderr, "NV12 helper %d using inherited CPU affinity\n", idx);
     {
-        struct sched_param sp = { .sched_priority = 20 };
-        (void)sched_setscheduler(0, SCHED_FIFO, &sp);
+        /* Not SCHED_FIFO. Cores 1-2 carry s2_sdr_daemon's FIFO 30 CVBS threads
+         * (USB reaper FIFO 45 on core 0), and RT throttling (950 ms per 1000 ms)
+         * counts every RT task on a core: with the quick menu open this helper
+         * (FIFO 20, inherited from the core-3 display thread) took 610 ms/s of
+         * CPU 2 next to the demod's 331 ms and tripped it, which pauses the demod
+         * as well (kmsg, 2026-12-14). A strongly favoured CFS task still runs ahead
+         * of ordinary work, stays outside the RT budget, and the FIFO demod
+         * preempts it exactly as before. */
+        struct sched_param sp = { .sched_priority = 0 };
+        int rc = sched_setscheduler(0, SCHED_OTHER, &sp);
+        if (rc == 0) rc = setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), RENDER_HELPER_NICE);
+        fprintf(stderr, "NV12 helper %d: core %d SCHED_OTHER nice %d (rc=%d)\n",
+                idx, idx == 0 ? 2 : 1, RENDER_HELPER_NICE, rc);
     }
+ready:
     pthread_mutex_lock(&j->lock);
     for (;;) {
         while (!j->busy) pthread_cond_wait(&j->changed, &j->lock);
@@ -599,6 +572,18 @@ static void *render_lower(void *arg)
         j->busy = 0;
         pthread_cond_signal(&j->changed);
     }
+}
+
+static int render_helpers_start(void)
+{
+    pthread_t t;
+    parallel_count = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (pthread_create(&t, NULL, render_lower, (void *)(intptr_t)i)) break;
+        pthread_detach(t);
+        parallel_count++;
+    }
+    return parallel_count;
 }
 
 static void render_nv12(const uint32_t *src, unsigned height, unsigned stride,
@@ -625,8 +610,17 @@ static void render_nv12(const uint32_t *src, unsigned height, unsigned stride,
     pthread_mutex_unlock(&j->lock);
 }
 
+/* Output rows that may be pre-staged: everything above the first row the commit
+ * composes an overlay onto. That is the bottom OSD band (1010..1056), or the quick
+ * menu while it is open. Rows staged under the menu had to be scaled a second time
+ * with it, on one thread: scale_us 12.1 ms against 1.4 ms with it closed, 16.0 of
+ * the 16.7 ms frame in all (bench, 2026-12-14). */
+#define PRESTAGE_ROWS 1010
+#define PRESTAGE_ROWS_MENU ((MENU_TOP * 3) & ~1)
+
 /* Pre-stage ready YUV rows of shm->build_slot onto pending ION buffer while s2_sdr_daemon decodes. */
-static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int aspect_16_9, uint8_t *dst, yuv_stage_t *st)
+static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int aspect_16_9, int max_rows,
+                                 uint8_t *dst, yuv_stage_t *st)
 {
     if (!shm || shm->magic != SDR_SHM3_MAGIC || !dst) return 0;
     uint32_t b = __atomic_load_n(&shm->build_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
@@ -652,7 +646,7 @@ static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int aspect_16_9, uint8_t
 
     int rr = (int)__atomic_load_n(&sl->rows_ready, __ATOMIC_ACQUIRE);
     int upto = cubic_out_rows_ready(g, rr);
-    if (upto > 1010) upto = 1010; /* Leave bottom OSD band (1010..1056) for single-pass commit composition. */
+    if (upto > max_rows) upto = max_rows;
     if (upto <= st->done_y) return 0;
 
     uint64_t t0 = now_us();
@@ -678,6 +672,8 @@ static void render_yuv_finish(const uint32_t *src, unsigned height, unsigned str
     if (fresh_cache) cubic_cache_reset(&yuv_cache);
     const int pitch = (int)(2u * stride);
     cubic_overlay ov_fn = overlay->count ? compose_yuv_row : NULL;
+    /* Convert the changed canvas pixels once, here, before any helper reads them. */
+    if (ov_fn) overlay_yuv_prepare(overlay);
 
     if (y_from < DISP_H) {
         int rem = DISP_H - y_from;
@@ -814,7 +810,6 @@ typedef struct {
     int std_mode;     /* 0=AUTO, 1=NTSC, 2=PAL */
     int fast_bw;      /* 0=QUALITY COLOR, 1=FAST B/W */
     int preset;       /* 0=QUALITY, 1=HYBRID */
-    int rf_bw5;       /* 0=10 MHz (bw=4), 1=20 MHz (bw=5) */
     int auto_level;   /* 0=OFF, 1=OpenGoggles p2/p98 */
     int ant_mode;     /* 0=AUTO, 1=ANT2, 2=ANT3, 3=DUAL */
     int vsign_pos;    /* 1=+1 (SMPTE 170M default), 0=-1 */
@@ -875,8 +870,7 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->ch_idx = ch_idx;
     ic->std_mode = 0;     /* AUTO */
     ic->fast_bw = 0;      /* QUALITY COLOR */
-    ic->preset = 0;       /* QUALITY ARGB default */
-    ic->rf_bw5 = 0;       /* 10 MHz default */
+    ic->preset = 1;       /* HYBRID (YUV) default: full-height live picture and MP4 (audit P1-2) */
     ic->auto_level = 0;   /* OFF default */
     ic->ant_mode = 0;     /* Ignore legacy ant= entries. Manual selection lasts one session. */
     ic->vsign_pos = 1;    /* +1 (SMPTE 170M) */
@@ -900,10 +894,10 @@ static void save_analog_conf(const input_ctl_t *ic)
     FILE *fp = fopen(tmp, "w");
     if (!fp) return;
     fprintf(fp,
-            "band=%c\nch=%d\nstd=%d\nfast_bw=%d\npreset=%d\nrf_bw=%d\nauto_level=%d\n"
+            "conf_v=%d\nband=%c\nch=%d\nstd=%d\nfast_bw=%d\npreset=%d\nauto_level=%d\n"
             "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\ndvr_mode=%d\n",
-            k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
-            ic->fast_bw, ic->preset, ic->rf_bw5 ? 5 : 4, ic->auto_level,
+            ANALOG_CONF_VERSION, k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
+            ic->fast_bw, ic->preset, ic->auto_level,
             ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation, dvr_mode);
     fclose(fp);
     (void)rename(tmp, ANALOG_CONF_PATH);
@@ -913,9 +907,10 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
 {
     send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
     FILE *fp = fopen(ANALOG_CONF_PATH, "r");
-    if (!fp) return;
+    const int have_conf = fp != NULL;
+    int conf_v = 0, saved_preset = -1;
     char line[64];
-    while (fgets(line, sizeof line, fp)) {
+    while (fp && fgets(line, sizeof line, fp)) {
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq = '\0';
@@ -933,10 +928,13 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             if (x >= 0 && x <= 2) ic->std_mode = x;
         } else if (strcmp(k, "fast_bw") == 0) {
             ic->fast_bw = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "conf_v") == 0) {
+            conf_v = atoi(v);
         } else if (strcmp(k, "preset") == 0) {
-            ic->preset = atoi(v) ? 1 : 0;
+            saved_preset = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "rf_bw") == 0) {
-            ic->rf_bw5 = (atoi(v) == 5) ? 1 : 0;
+            /* Never replayed: a bw change on a live radio is a site=5 trigger and
+             * 20 MHz is experimental (audit P0-5). Each session starts at 10 MHz. */
         } else if (strcmp(k, "auto_level") == 0) {
             ic->auto_level = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "vsign") == 0) {
@@ -953,21 +951,26 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
                 ic->saturation = value;
         }
     }
-    fclose(fp);
-    /* Push saved decoder preferences straight to analog.cmd so Analog boots locked! */
+    if (fp) fclose(fp);
+    /* Confs written before conf_v=2 saved the old QUALITY default, not a choice:
+     * move them to HYBRID once; the next save records conf_v=2. */
+    if (saved_preset >= 0 && conf_v >= ANALOG_CONF_VERSION) ic->preset = saved_preset;
+    /* Always push the decoder preferences (defaults when there is no conf), so the
+     * daemon and this renderer agree from the first frame. Never set-bw here. */
     char cmd[256];
     snprintf(cmd, sizeof cmd,
-             "set-standard %d\n%sset-preset %d\nset-bw %d\nset-auto-level %d\n"
+             "set-standard %d\n%sset-preset %d\nset-auto-level %d\n"
              "%sset-ntsc-vflip %d\n%sset-sat %d\n",
              ic->std_mode,
              ic->fast_bw ? "set-vmode fast\n" : "set-vmode quality\n",
-             ic->preset, ic->rf_bw5 ? 5 : 4, ic->auto_level,
+             ic->preset, ic->auto_level,
              k_ant_cmds[ic->ant_mode],
              ic->vsign_pos,
              ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n", ic->saturation);
     send_analog_cmd(ic->cmd_path, cmd);
-    fprintf(stderr, "n3_analog_disp: loaded %s (std=%d fast=%d ant=%s vsign=%d)\n",
-            ANALOG_CONF_PATH, ic->std_mode, ic->fast_bw, k_ant_names[ic->ant_mode], ic->vsign_pos);
+    fprintf(stderr, "n3_analog_disp: %s %s (std=%d fast=%d preset=%d ant=%s vsign=%d)\n",
+            !have_conf ? "defaults, no" : (conf_v >= ANALOG_CONF_VERSION ? "loaded" : "migrated"), ANALOG_CONF_PATH,
+            ic->std_mode, ic->fast_bw, ic->preset, k_ant_names[ic->ant_mode], ic->vsign_pos);
 }
 
 static void apply_menu_change(input_ctl_t *ic, int delta)
@@ -985,15 +988,12 @@ static void apply_menu_change(input_ctl_t *ic, int delta)
     } else if (ic->menu_cursor == FORMAT_ROW) {
         if (!worker && !avi_active) dvr_mode = (dvr_mode + 3 + delta) % 3;
     } else if (ic->menu_cursor == PLAY_ROW) {
-        if (worker || avi_active) return;
-        if (!clip_count) browse();
-        else if (!delta) { start_replay(ic); return; }
-        else selected = (selected + clip_count + delta) % clip_count;
-        if (clip_count)
-            snprintf(replay_label, sizeof replay_label, "PLAY %u/%u  %s  OK:PLAY", selected+1, clip_count,
-                     strrchr(clips[selected].path, '/')+1);
-        else strcpy(replay_label, "DVR CLIPS   NONE");
-
+        /* SD scans and clip opens run on the DVR service thread (n3_dvr.h). */
+        if (worker || avi_active || svc_busy()) return;
+        if (!clip_count) { dvr_browse(); return; }
+        if (!delta) { start_replay(ic); return; }
+        selected = (selected + clip_count + delta) % clip_count;
+        replay_label_update();
         return;
     } else if (ic->menu_cursor == 3) {
         ic->std_mode = (ic->std_mode + 3 + delta) % 3;
@@ -1007,9 +1007,9 @@ static void apply_menu_change(input_ctl_t *ic, int delta)
         snprintf(cmd, sizeof cmd, "set-preset %d\n", ic->preset);
         send_analog_cmd(ic->cmd_path, cmd);
     } else if (ic->menu_cursor == BW_ROW) {
-        ic->rf_bw5 = !ic->rf_bw5;
-        snprintf(cmd, sizeof cmd, "set-bw %d\n", ic->rf_bw5 ? 5 : 4);
-        send_analog_cmd(ic->cmd_path, cmd);
+        /* Read-only: the bandwidth is chosen when Analog starts (bench flag bw5_experimental).
+         * A live switch can stall the radio (site=5), so nothing is sent from here. */
+        return;
     } else if (ic->menu_cursor == AUTOLEVEL_ROW) {
         ic->auto_level = !ic->auto_level;
         snprintf(cmd, sizeof cmd, "set-auto-level %d\n", ic->auto_level);
@@ -1126,8 +1126,10 @@ static void input_poll(input_ctl_t *ic)
             /* Direct quick-controls when menu is closed */
             if (ev.code == KEY_ENTER || ev.code == KEY_OK) {
                 ic->menu_open = 1;
-                clip_count = 0;
-                strcpy(replay_label, "DVR CLIPS   [OK TO BROWSE]");
+                if (!svc_busy()) {
+                    clip_count = 0;
+                    strcpy(replay_label, "DVR CLIPS   [OK TO BROWSE]");
+                }
             } else if (ev.code == KEY_RIGHT) {
                 ic->ch_idx = (ic->ch_idx + 1) % 8;
                 send_tune(ic);
@@ -1195,8 +1197,7 @@ int main(int argc, char **argv)
         CPU_ZERO(&cpuset);
         CPU_SET(3, &cpuset);
         int aff_rc = sched_setaffinity(0, sizeof cpuset, &cpuset);
-        struct sched_param sp = { .sched_priority = 20 };
-        int rt_rc = sched_setscheduler(0, SCHED_FIFO, &sp);
+        int rt_rc = display_thread_sched(1);
         fprintf(stderr, "n3_analog_disp: RT pin core=3 (aff=%d fifo20=%d)\n", aff_rc, rt_rc);
     }
 
@@ -1306,13 +1307,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "malloc(work_canvas) failed\n");
         _exit(1);
     }
-    pthread_t helpers[2];
-    parallel_count = 0;
-    for (int i = 0; i < 2; ++i) {
-        if (pthread_create(&helpers[i], NULL, render_lower, (void *)(intptr_t)i) == 0)
-            parallel_count++;
-    }
-    if (!parallel_count) fprintf(stderr, "NV12 using single-thread fallback\n");
+    if (!render_helpers_start()) fprintf(stderr, "NV12 using single-thread fallback\n");
     uint64_t t_start = now_us();
     uint64_t t_report = t_start;
     uint32_t frames = 0;
@@ -1392,6 +1387,14 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "n3_analog_disp: mapped SHM3 %s (magic=0x%08x commit=%u)\n",
             shm_path, shm->magic, shm->commit_seq);
+    struct stat mapped_st;
+    if (fstat(fd, &mapped_st) != 0) memset(&mapped_st, 0, sizeof mapped_st);
+    /* A stream that stops committing (radio reset, daemon restart) must not leave the
+     * last field frozen on VIDEO0 as if it were live: after STALE_FRAME_US without a
+     * new frame, show NO SIGNAL (with the quick menu, which stays usable), and check
+     * whether the daemon re-created the SHM file under a new inode (audit P0-9). */
+    const uint64_t STALE_FRAME_US = 150000ULL;
+    uint64_t last_frame_us = now_us(), last_stale_draw_us = 0, last_inode_check_us = 0;
 
     uint32_t last_commit = 0;
     uint32_t last_report_frames = 0;
@@ -1400,6 +1403,7 @@ int main(int argc, char **argv)
     memset(&staged, 0, sizeof staged);
     while (!g_stop) {
         avi_active = !!(shm->hud_meta & (1u << 10));
+        avi_error = !!(shm->hud_meta & (1u << 28));
         int was_playing = playing;
         input_poll(&ic);
         if (g_stop) break;
@@ -1434,7 +1438,9 @@ int main(int argc, char **argv)
         uint32_t cur_commit = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
         if (cur_commit == last_commit) {
             uint32_t cur_pub = __atomic_load_n(&shm->pub_seq, __ATOMIC_ACQUIRE);
-            prestage_us += try_prestage_yuv(shm, ic.aspect_16_9, ion_va[pending_slot], &staged);
+            prestage_us += try_prestage_yuv(shm, ic.aspect_16_9,
+                                            ic.menu_open ? PRESTAGE_ROWS_MENU : PRESTAGE_ROWS,
+                                            ion_va[pending_slot], &staged);
             cur_commit = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
             if (cur_commit == last_commit &&
                 __atomic_load_n(&shm->pub_seq, __ATOMIC_ACQUIRE) == cur_pub) {
@@ -1442,12 +1448,54 @@ int main(int argc, char **argv)
                 syscall(SYS_futex, (uint32_t *)&shm->pub_seq, FUTEX_WAIT, cur_pub, &ts, NULL, 0);
                 uint64_t now = now_us();
                 if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) break;
+                if (now - last_inode_check_us >= 500000ULL) {
+                    last_inode_check_us = now;
+                    struct stat path_st;
+                    if (stat(shm_path, &path_st) == 0 && (path_st.st_ino != mapped_st.st_ino ||
+                                                          path_st.st_dev != mapped_st.st_dev) &&
+                        (size_t)path_st.st_size >= sizeof(sdr_shm3_t)) {
+                        int nfd = open(shm_path, O_RDONLY | O_CLOEXEC);
+                        sdr_shm3_t *nshm = nfd >= 0 ? mmap(NULL, sizeof(sdr_shm3_t), PROT_READ, MAP_SHARED, nfd, 0)
+                                                    : MAP_FAILED;
+                        if (nshm != MAP_FAILED && fstat(nfd, &mapped_st) == 0) {
+                            munmap(shm, sizeof(sdr_shm3_t));
+                            close(fd);
+                            shm = nshm;
+                            fd = nfd;
+                            last_commit = 0;
+                            staged.gen = 0; staged.done_y = 0;
+                            fprintf(stderr, "n3_analog_disp: SHM3 re-created; re-mapped %s\n", shm_path);
+                            continue;
+                        }
+                        if (nshm != MAP_FAILED) munmap(nshm, sizeof(sdr_shm3_t));
+                        if (nfd >= 0) close(nfd);
+                    }
+                }
+                if (now - last_frame_us >= STALE_FRAME_US && now - last_stale_draw_us >= 100000ULL) {
+                    last_stale_draw_us = now;
+                    staged.gen = 0; staged.done_y = 0;
+                    for (unsigned i = 0; i < CANVAS_W * CANVAS_H; i++) work_canvas[i] = 0xff101010u;
+                    char msg[96];
+                    snprintf(msg, sizeof msg, "NO SIGNAL | %c%d %u MHZ | RECOVERING STREAM... | OK:MENU",
+                             k_band_names[ic.band_idx], ic.ch_idx + 1, k_band_freqs[ic.band_idx][ic.ch_idx]);
+                    draw_osd_banner(work_canvas, msg);
+                    if (ic.menu_open)
+                        draw_quick_menu(work_canvas, ic.menu_cursor, ic.band_idx, ic.ch_idx,
+                                        ic.std_mode, ic.fast_bw, ic.preset, access(BW5_ACTIVE_PATH, F_OK) == 0,
+                                        ic.auto_level, ic.ant_mode, ic.vsign_pos,
+                                        ic.aspect_16_9, ic.show_osd, ic.saturation,
+                                        worker || avi_active, 0);
+                    render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, NULL, ion_va[pending_slot]);
+                    if (disp_push(disp_inst, plane, desc[pending_slot])) break;
+                    pending_slot = -1;
+                }
                 continue;
             }
             if (cur_commit == last_commit) continue;
         }
         last_commit = cur_commit;
         if (shm->magic != SDR_SHM3_MAGIC) { staged.gen = 0; staged.done_y = 0; continue; }
+        last_frame_us = now_us();
         uint32_t sidx = __atomic_load_n(&shm->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
         const sdr_shm3_slot_t *sl = &shm->slot[sidx];
         uint32_t sgen = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
@@ -1475,6 +1523,11 @@ int main(int argc, char **argv)
             dvr_sec = (unsigned)((now_us()-started)/1000000);
             snprintf(osd, sizeof osd, "REC MP4 %02u:%02u | %uMHZ | OK:MENU", dvr_sec/60,dvr_sec%60,shm->freq_mhz);
         }
+        /* Recording stopped, rolled over or failed: always shown, OSD on or off. */
+        const char *notice = dvr_notice_text();
+        if (notice)
+            snprintf(osd, sizeof osd, "%s", notice);
+        int banner = ic.show_osd || worker || notice;
         int slot = pending_slot;
         pending_slot = -1;
         uint64_t start_blit = now_us();
@@ -1488,13 +1541,13 @@ int main(int argc, char **argv)
             if (ic.menu_open) {
                 memset(work_canvas + MENU_TOP * CANVAS_W, 0, MENU_HEIGHT * CANVAS_W * sizeof *work_canvas);
                 draw_quick_menu(work_canvas, ic.menu_cursor, ic.band_idx, ic.ch_idx,
-                                ic.std_mode, ic.fast_bw, ic.preset, ic.rf_bw5,
+                                ic.std_mode, ic.fast_bw, ic.preset, access(BW5_ACTIVE_PATH, F_OK) == 0,
                                 ic.auto_level, ic.ant_mode, ic.vsign_pos,
                                 ic.aspect_16_9, ic.show_osd, ic.saturation,
                                 dvr_rec, dvr_sec);
                 overlay.rect[overlay.count++] = (overlay_rect){MENU_TOP, MENU_TOP + MENU_HEIGHT, 150, 490};
             }
-            if (ic.show_osd || worker) {
+            if (banner) {
                 memset(work_canvas + (CANVAS_H-23) * CANVAS_W, 0, 15 * CANVAS_W * sizeof *work_canvas);
                 draw_osd_banner(work_canvas, osd);
                 unsigned right = 26 + 6 * strlen(osd);
@@ -1517,12 +1570,12 @@ int main(int argc, char **argv)
         } else {
             resample_shm3_to_640x360(shm->pixels[sidx], sw, sh, sstride, shm->ovl,
                                      ic.aspect_16_9, (sfmt & SHM3_FMT_UI), work_canvas);
-            if (ic.show_osd || worker) {
+            if (banner) {
                 draw_osd_banner(work_canvas, osd);
             }
             if (ic.menu_open) {
                 draw_quick_menu(work_canvas, ic.menu_cursor, ic.band_idx, ic.ch_idx,
-                                ic.std_mode, ic.fast_bw, ic.preset, ic.rf_bw5,
+                                ic.std_mode, ic.fast_bw, ic.preset, access(BW5_ACTIVE_PATH, F_OK) == 0,
                                 ic.auto_level, ic.ant_mode, ic.vsign_pos,
                                 ic.aspect_16_9, ic.show_osd, ic.saturation,
                                 dvr_rec, dvr_sec);
@@ -1554,6 +1607,9 @@ int main(int argc, char **argv)
         }
     }
 
+    /* A worker spawn still in flight on the service thread: collect its pid. */
+    for (int i = 0; i < 100 && svc_busy() && !atomic_load(&svc.done); ++i) usleep(10000);
+    if (atomic_load(&svc.done) == SVC_SPAWN && svc.spawn_pid > 0) worker = svc.spawn_pid;
     if (worker) {
         unlink(AVC_REQUEST);
         for (int i=0; i<150 && waitpid(worker,NULL,WNOHANG)==0; ++i) usleep(20000);

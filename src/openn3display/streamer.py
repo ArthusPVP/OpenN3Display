@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Low-latency GPU capture, H.264 Annex-B AU framing, and TCP streamer."""
 
 from __future__ import annotations
@@ -268,6 +269,45 @@ def parse_bitrate_bps(rate: str) -> int:
 _NATIVE_STATS_RE = re.compile(
     r"STATS\s+frames=(\d+)\s+idr=(\d+)\s+fps=([0-9.]+)\s+mbps=([0-9.]+)\s+send_ms=([0-9.]+)(?:\s+au=(\d+))?"
 )
+_NATIVE_LINK_RE = re.compile(r"^LINK\s+\S")
+
+
+def build_native_sender_cmd(cfg: StreamConfig, exe: str, dry_run: bool = False) -> list[str]:
+    """Build the `n3_dxgi_nvenc.exe` command line.
+
+    `--gop` is only the periodic-IDR fallback for receivers without the IDR
+    back-channel; a current receiver gets an IDR on connect and on request.
+    `--max-fps` caps the encode rate (144 Hz+ desktops) and defaults to `fps`.
+    """
+    cfg.validate()
+    cmd = [
+        exe,
+        "--host",
+        cfg.effective_host(),
+        "--port",
+        str(cfg.port),
+        "--fps",
+        str(cfg.fps),
+        "--max-fps",
+        str(cfg.effective_max_fps()),
+        "--width",
+        str(cfg.width),
+        "--height",
+        str(cfg.height),
+        "--bitrate",
+        str(parse_bitrate_bps(cfg.bitrate)),
+        "--gop",
+        str(cfg.gop),
+        "--reconnect-sec",
+        f"{cfg.reconnect_sec:g}",
+        "--output",
+        str(cfg.output_idx),
+    ]
+    if cfg.duration_sec > 0:
+        cmd.extend(["--duration", f"{cfg.duration_sec:.3f}"])
+    if dry_run:
+        cmd.append("--dry-run")
+    return cmd
 
 
 class StreamWorker:
@@ -317,33 +357,13 @@ class StreamWorker:
         if not exe:
             raise RuntimeError("Native n3_dxgi_nvenc.exe not found; switch encoder mode to auto or d3d11-nvenc")
         target_host = resolved_cfg.effective_host()
-        cmd = [
-            exe,
-            "--host",
-            target_host,
-            "--port",
-            str(resolved_cfg.port),
-            "--fps",
-            str(resolved_cfg.fps),
-            "--width",
-            str(resolved_cfg.width),
-            "--height",
-            str(resolved_cfg.height),
-            "--bitrate",
-            str(parse_bitrate_bps(resolved_cfg.bitrate)),
-            "--gop",
-            str(resolved_cfg.gop),
-            "--output",
-            str(resolved_cfg.output_idx),
-        ]
-        if resolved_cfg.duration_sec > 0:
-            cmd.extend(["--duration", f"{resolved_cfg.duration_sec:.3f}"])
-        if self.dry_run_enc:
-            cmd.append("--dry-run")
+        cmd = build_native_sender_cmd(resolved_cfg, exe, dry_run=self.dry_run_enc)
 
         self._log(
             f"Starting native DXGI->D3D11 NVENC sender -> {target_host}:{resolved_cfg.port} "
-            f"({resolved_cfg.width}x{resolved_cfg.height}@{resolved_cfg.fps}fps {resolved_cfg.bitrate})"
+            f"({resolved_cfg.width}x{resolved_cfg.height}@{resolved_cfg.fps}fps "
+            f"cap={resolved_cfg.effective_max_fps()}fps {resolved_cfg.bitrate}, "
+            f"reconnect {resolved_cfg.reconnect_sec:g}s)"
         )
         stats = StreamStats()
         t0_ns = time.perf_counter_ns()
@@ -380,6 +400,10 @@ class StreamWorker:
             for line in proc.stdout:
                 if self._stop.is_set():
                     break
+                if _NATIVE_LINK_RE.match(line):
+                    # Link events (back-channel up, reconnecting, reconnected).
+                    self._log(f"sender: {line.strip()}")
+                    continue
                 m = _NATIVE_STATS_RE.search(line)
                 if m:
                     stats.frames = int(m.group(1))

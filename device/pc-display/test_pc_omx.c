@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Host test for pc_omx with a fake OMX core (x86-64, no device).
  *

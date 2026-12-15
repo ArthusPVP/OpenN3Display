@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Build mod_pc_display.so for aarch64/bionic (TCP receiver + OMX tunnel).
 set -eu
 cd "$(dirname "$0")"

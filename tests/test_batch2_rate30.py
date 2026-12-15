@@ -1,0 +1,337 @@
+"""30.72 MSPS preparation (non-shipped hook builds): the CP 2:1 kernel, the AP
+rate handling, and the daemon's startup-only bandwidth rule.
+
+The kernel tests run the Thumb-2 text of s2_cp_hook_n3.c in a small interpreter,
+so the checked instructions are the ones that get assembled. They prove the
+arithmetic, not the timing: cycle cost and the rate the N3 really delivers at
+bw=5 need the bench."""
+from __future__ import annotations
+
+import random
+import re
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1] / "device" / "analog-sdr"
+M32 = 0xFFFFFFFF
+
+
+def _read(name: str) -> str:
+    return (ROOT / name).read_text(encoding="utf-8").replace("\r\n", "\n")
+
+
+def _kernel() -> tuple[list[tuple[str, list[str]]], dict[str, list[int]]]:
+    """(instructions, label -> positions) of cp_demod_asm, CP_NO_IF_LPF undefined."""
+    src = _read("s2_cp_hook_n3.c")
+    step = re.search(r"#define CP_STEP64\(TMP\) \\\n((?:.*\\\n)*.*)\n", src).group(1)
+    body = src[src.index('"push    {r4-r11, lr}'):src.index('"pop     {r4-r11, pc}')] + '"pop     {r4-r11, pc}\\n\\t"'
+    assert "#else" not in body
+    body = re.sub(r"^#.*$", "", body, flags=re.M)
+    body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
+    body = re.sub(r'CP_STEP64\("(r\d+)"\)', lambda m: step.replace("\\\n", "\n").replace('" TMP "', m.group(1)), body)
+    text = "".join(re.findall(r'"([^"]*)"', body)).replace("\\t", " ").replace("\\n", "\n")
+    code: list[tuple[str, list[str]]] = []
+    labels: dict[str, list[int]] = {}
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        if re.fullmatch(r"\d+:", line):
+            labels.setdefault(line[:-1], []).append(len(code))
+            continue
+        op, _, rest = line.partition(" ")
+        code.append((op, [a.strip() for a in re.findall(r"\{[^}]*\}|\[[^\]]*\]|[^,\s][^,]*", rest)]))
+    return code, labels
+
+
+CODE, LABELS = _kernel()
+LUT = [int(v) for v in re.findall(
+    r"-?\d+", _read("s2_cp_hook_n3.c").split("g_lut64[4096] = {")[1].split("};")[0])]
+REGS = {**{f"r{i}": i for i in range(13)}, "sp": 13, "lr": 14, "r14": 14, "pc": 15}
+
+
+def s32(v: int) -> int:
+    v &= M32
+    return v - (1 << 32) if v >> 31 else v
+
+
+def s16(v: int) -> int:
+    v &= 0xFFFF
+    return v - 0x10000 if v >> 15 else v
+
+
+def lanes(v: int) -> tuple[int, int]:
+    return s16(v), s16(v >> 16)
+
+
+def pack(i: int, q: int) -> int:
+    return (i & 0xFFFF) | ((q & 0xFFFF) << 16)
+
+
+SRC, DST, STATE, LUTA, STACK = 0x1000, 0x400000, 0x800000, 0x900000, 0xA00000
+
+
+def run_kernel(words: list[int], groups: int, state: list[int], mode: int) -> tuple[bytes, list[int], int]:
+    """Runs cp_demod_asm; returns (output bytes, state words, executed instructions)."""
+    r = [0] * 16
+    mem: dict[int, int] = {}
+    out: dict[int, int] = {}
+
+    def ld(a: int) -> int:
+        if SRC <= a < SRC + 4 * len(words):
+            return words[(a - SRC) >> 2]
+        return mem[a]
+
+    def st(a: int, v: int) -> None:
+        mem[a] = v & M32
+
+    for k, v in enumerate(state):
+        st(STATE + 4 * k, v)
+    r[0], r[1], r[2], r[3], r[13] = SRC, DST, groups, STATE, STACK
+    st(STACK, LUTA)
+    st(STACK + 4, mode)
+    for k in range(4, 12):
+        r[k] = 0xDEAD0000 + k
+    lt = eq = False   # unsigned lower, equal
+    it: list[bool] = []
+    pc = steps = 0
+
+    def val(args: list[str]) -> int:
+        """Register or immediate with an optional shift."""
+        a = args[0]
+        v = int(a[1:], 0) if a[0] == "#" else r[REGS[a]]
+        if len(args) > 1:
+            kind, amt = args[1].split()
+            n = int(amt[1:])
+            v = (s32(v) >> n if kind == "asr" else v << n) & M32
+        return v
+
+    while True:
+        op, a = CODE[pc]
+        steps += 1
+        assert steps < 20_000_000
+        base = op[:-2] if op.endswith(".w") else op
+        here, pc = pc, pc + 1
+        if base in ("it", "ite"):
+            assert a == ["lo"]
+            it = [lt] + ([not lt] if base == "ite" else [])
+            continue
+        run = it.pop(0) if it else True
+        if base in ("addlo", "addhs", "ldrlo"):
+            base = base[:3]
+        if not run:
+            continue
+        if base == "push":
+            r[13] -= 36
+            for k, reg in enumerate([*range(4, 12), 14]):
+                st(r[13] + 4 * k, r[reg])
+        elif base == "pop":
+            for k in range(4, 12):
+                r[k] = ld(r[13] + 4 * (k - 4))
+                assert r[k] == 0xDEAD0000 + k, f"r{k} not preserved"
+            assert r[13] + 36 == STACK
+            n = max(out) - DST + 1 if out else 0
+            return bytes(out[DST + k] for k in range(n)), [ld(STATE + 4 * k) for k in range(len(state))], steps
+        elif base in ("b", "beq", "bne", "bhi"):
+            taken = {"b": True, "beq": eq, "bne": not eq, "bhi": not lt and not eq}[base]
+            if taken:
+                pos = LABELS[a[0][:-1]]
+                pc = min(p for p in pos if p > here) if a[0][-1] == "f" else max(p for p in pos if p <= here)
+        elif base == "cmp":
+            x, y = r[REGS[a[0]]], val(a[1:])
+            lt, eq = x < y, x == y
+        elif base in ("ldr", "str", "strh", "strb", "ldrb"):
+            m = re.fullmatch(r"\[(\w+)(?:,\s*(#?\w+))?\]", a[1])
+            off = 0 if not m[2] else int(m[2][1:]) if m[2][0] == "#" else r[REGS[m[2]]]
+            addr = r[REGS[m[1]]] + off
+            t = REGS[a[0]]
+            if base == "ldr":
+                r[t] = ld(addr)
+            elif base == "ldrb":
+                r[t] = LUT[addr - LUTA] & 0xFF
+            elif addr >= DST and addr < STATE:
+                for k in range({"str": 4, "strh": 2, "strb": 1}[base]):
+                    out[addr + k] = r[t] >> (8 * k) & 0xFF
+            else:
+                assert base == "str"
+                st(addr, r[t])
+            if len(a) > 2:
+                r[REGS[m[1]]] += int(a[2][1:])
+        elif base == "ldmia":
+            regs = [REGS[x.strip()] for x in a[1].strip("{}").split(",")]
+            p = REGS[a[0].rstrip("!")]
+            for k, reg in enumerate(regs):
+                r[reg] = ld(r[p] + 4 * k)
+            r[p] += 4 * len(regs)
+        elif base in ("shadd16", "shsub16"):
+            x, y = lanes(r[REGS[a[1]]]), lanes(r[REGS[a[2]]])
+            g = 1 if base == "shadd16" else -1
+            r[REGS[a[0]]] = pack((x[0] + g * y[0]) >> 1, (x[1] + g * y[1]) >> 1)
+        elif base in ("smuad", "smusdx", "smlad", "smlsdx"):
+            x, y = lanes(r[REGS[a[1]]]), lanes(r[REGS[a[2]]])
+            v = x[0] * y[0] + x[1] * y[1] if base in ("smuad", "smlad") else x[0] * y[1] - x[1] * y[0]
+            r[REGS[a[0]]] = (v + (r[REGS[a[3]]] if len(a) > 3 else 0)) & M32
+        elif base == "bfi":
+            lsb, w = int(a[2][1:]), int(a[3][1:])
+            mask = ((1 << w) - 1) << lsb
+            r[REGS[a[0]]] = r[REGS[a[0]]] & ~mask | (r[REGS[a[1]]] << lsb) & mask
+        elif base == "clz":
+            r[REGS[a[0]]] = 32 - r[REGS[a[1]]].bit_length()
+        elif base == "mov":
+            r[REGS[a[0]]] = val(a[1:])
+        elif base == "asr" and a[2][0] != "#":
+            n = r[REGS[a[2]]] & 0xFF
+            r[REGS[a[0]]] = (s32(r[REGS[a[1]]]) >> min(n, 31)) & M32
+        else:
+            x, y = r[REGS[a[1]]], val(a[2:])
+            r[REGS[a[0]]] = {"add": x + y, "sub": x - y, "rsb": y - x,
+                             "eor": x ^ y, "orr": x | y, "and": x & y}[base] & M32
+
+
+def avg(a: int, b: int) -> int:
+    (ai, aq), (bi, bq) = lanes(a), lanes(b)
+    return pack((ai + bi) >> 1, (aq + bq) >> 1)
+
+
+def ring(samples: list[int]) -> list[int]:
+    """One-antenna DMA layout: [IQ, 0] per 8 B beat."""
+    return [w for s in samples for w in (s, 0)]
+
+
+# prev_za, prev_zb, prev_ang, dc_a, dc_b, click_thr, raw_prev_a, raw_prev_b
+RESET = [1, 1, 0, 0, 0, 0, 0, 0]
+
+
+def fm_signal(n: int, amp: int, seed: int) -> list[int]:
+    import math
+    rng, ph, res = random.Random(seed), 0.0, []
+    for k in range(n):
+        ph += 0.25 * math.sin(k / 37) + 0.1 * math.sin(k / 5)
+        res.append(pack(int(amp * math.cos(ph)) + rng.randint(-9, 9) + 40,
+                        int(amp * math.sin(ph)) + rng.randint(-9, 9) - 25))
+    return res
+
+
+@pytest.mark.parametrize("amp,thr", [(1500, 0), (300, 2000), (30000, 131072), (6, 100)])
+def test_mode6_equals_mode0_on_the_averaged_stream(amp: int, thr: int) -> None:
+    raw = fm_signal(2048, amp, amp)
+    state = list(RESET)
+    state[3], state[5] = pack(40, -25), thr
+    dec = [avg(raw[2 * k], raw[2 * k + 1]) for k in range(1024)]
+    ref, ref_state, _ = run_kernel(ring(dec), 1024 // 4, state, 0)
+    got, got_state, _ = run_kernel(ring(raw), 1024 // 2, state, 6)
+    assert len(got) == 1024 and got == ref
+    # prev_za, prev_ang and raw_prev_a carry over exactly; the B lane is unused.
+    assert [got_state[i] for i in (0, 2, 6)] == [ref_state[i] for i in (0, 2, 6)]
+
+
+def test_mode6_on_extreme_and_random_words() -> None:
+    rng = random.Random(7)
+    raw = [rng.choice([0x7FFF7FFF, 0x80008000, 0x7FFF8000, 0, rng.getrandbits(32)]) for _ in range(512)]
+    state = list(RESET)
+    state[3] = pack(-300, 211)
+    dec = [avg(raw[2 * k], raw[2 * k + 1]) for k in range(256)]
+    assert run_kernel(ring(raw), 128, state, 6)[0] == run_kernel(ring(dec), 64, state, 0)[0]
+
+
+def test_mode6_state_is_continuous_across_jobs() -> None:
+    raw = fm_signal(1024, 900, 3)
+    whole, st_whole, _ = run_kernel(ring(raw), 256, RESET, 6)
+    a, mid, _ = run_kernel(ring(raw[:392]), 98, RESET, 6)
+    b, st_split, _ = run_kernel(ring(raw[392:]), 158, mid, 6)
+    assert a + b == whole and st_split == st_whole
+
+
+def test_mode6_demodulates_a_constant_offset() -> None:
+    """A steady tone must come out as its phase step, independent of mode 0."""
+    import math
+    for step in (0.2, -0.35, 0.8):   # radians per 30.72 MSPS sample
+        raw = [pack(round(4000 * math.cos(step * k)), round(4000 * math.sin(step * k))) for k in range(256)]
+        out = run_kernel(ring(raw), 64, RESET, 6)[0]
+        want = 2 * step * 128 / math.pi        # one 15.36 MSPS output spans two input steps
+        vals = [v - 256 if v > 127 else v for v in out[4:]]
+        assert all(abs(v - want) <= 2.5 for v in vals), (step, want, vals[:8])
+
+
+def test_mode6_is_lighter_than_the_dual_kernel() -> None:
+    """Same bytes per output as mode 2 (dup=1 dual), which already runs on hardware.
+    This bounds the instruction count only; stalls need the bench."""
+    n = 64
+    words = ring(fm_signal(2 * n, 900, 1))
+    m6 = run_kernel(words, n // 2, RESET, 6)[2]
+    m2 = run_kernel(words, n // 4, RESET, 2)[2]   # groups = outputs / 4
+    assert m6 < m2
+
+
+def test_kernel_modes_below_6_still_dispatch() -> None:
+    words = ring(fm_signal(64, 900, 2))
+    for mode, groups, nbytes in ((0, 16, 64), (1, 16, 64), (2, 8, 32), (3, 16, 32), (4, 16, 32), (5, 8, 16)):
+        assert len(run_kernel(words, groups, RESET, mode)[0]) == nbytes, mode
+
+
+def _c_func(src: str, sig: str) -> str:
+    body = src[src.index(sig):]
+    return body[:body.index("\n}\n")]
+
+
+def test_cp_hook_advertises_30m_before_ready() -> None:
+    hook = _read("s2_cp_hook_n3.c")
+    idle = hook[hook.index("void cp_hook_idle(void)"):]
+    assert (idle.index("c->bench[i] = 0u") < idle.index("c->bench[CP_CAPS_WORD] = CP_CAPS_30M")
+            < idle.index("c->cp_ready        = CP_READY_MAGIC"))
+    assert "#ifdef CP_WITH_BENCH" in hook
+    assert "CP_WITH_BENCH" not in _read("build_hooks.ps1")
+
+
+def test_ap_hook_uses_the_bandwidth_ring_everywhere() -> None:
+    hook = _read("s2_ap_hook.c")
+    assert "#define IQ_BW5_DST         0x73280000u" in hook and "#define IQ_BW5_MAX         0x0008a000u" in hook
+    # Only the G3 paths, the selectors and READ_MEM's length cap may name the fixed 10 MHz ring.
+    for m in re.finditer(r"\bIQ_DUMP_(DST|MAX)\b", hook):
+        line = hook[hook.rindex("\n", 0, m.start()) + 1:hook.index("\n", m.start())]
+        guard = [g for g in re.findall(r"^#(?:ifdef TARGET_G3_1400|ifndef TARGET_G3_1400|else|endif).*$",
+                                       hook[:m.start()], flags=re.M)]
+        ok = ("#define" in line or "iq_bw5() ?" in line or "if (len > IQ_DUMP_MAX) len = IQ_DUMP_MAX;" in line
+              or guard[-1] == "#ifdef TARGET_G3_1400")
+        assert ok, line
+
+
+def test_ap_hook_classifies_the_rate_before_streaming() -> None:
+    hook = _read("s2_ap_hook.c")
+    fn = hook[hook.rindex("void run_iq_field_fm("):]
+    fn = fn[:fn.index("\n}\n")]
+    arm, probe = fn.index("rxdfe_arm_dma_wait("), fn.index("iq_probe_rate(")
+    refuse = fn.index("0xe0000006u")
+    assert arm < probe < refuse < fn.index("CP_OP_RESET_STATE") < fn.index("CMD_IQ_FIELD_FM;")
+    gate = fn[probe:refuse]
+    assert "dual_mrc || decim2_bw || hook_caps() == 0u" in gate
+    assert "rxdfe_stop_dma(base);" in gate and "n3_set_seize_suppress(0);" in gate
+    # The meter publishes the unfiltered reading and can no longer clamp on 2x nominal.
+    assert "g_diag[7] = meas;" in fn and "rate_nom_q20 << 1" not in fn
+    assert "!rate_changed" in fn
+
+
+def test_daemon_bandwidth_is_startup_only() -> None:
+    d = _read("s2_sdr_daemon_n3.c")
+    setbw = d[d.index('starts_with(line, "set-bw ")'):]
+    setbw = setbw[:setbw.index("} else if (starts_with")]
+    assert "n3_tune_and_clock" not in setbw and "CMD_SET_BW" not in setbw and "g_rf_bw =" not in setbw
+    pick = _c_func(d, "static void pick_startup_bw(void)")
+    assert "bw5_allowed()" in pick and "g_hook_caps & ODJI_CAP_BW5" in pick and "g_bw5_refused" in pick
+    # Chosen on a fresh Analog entry only, before the first bandwidth write.
+    entry = d[d.index('starts_with(line, "set-mode analog")'):]
+    assert entry.index("if (fresh) {") < entry.index("pick_startup_bw();") < entry.index("CMD_SET_BW, g_rf_bw")
+    # The scan no longer forces another bandwidth under a running session.
+    scan = _c_func(d, "static u32 run_live_scan(")
+    assert "CMD_SET_BW, g_rf_bw" in scan and "CMD_SET_BW, 4u" not in scan
+    # A hook that cannot decode the delivered rate: back to 10 MHz through a full reset.
+    err = d[d.index("0xe0000006u"):][:1200]
+    assert "g_bw5_refused = 1" in err and "recov_fast_tries = 2u" in err and "n3_tune_and_clock" not in err
+
+
+def test_capability_bit_matches_in_hook_and_daemon() -> None:
+    pat = r"#define ODJI_CAP_BW5\s+\((1u << \d+)\)"
+    assert re.search(pat, _read("sdr/s2_cp_offload.h"))[1] == re.search(pat, _read("s2_sdr_daemon_n3.c"))[1]
+    hook = _read("s2_ap_hook.c")
+    assert "send_rsp(opened, CMD_PING, hook_caps(), info" in hook

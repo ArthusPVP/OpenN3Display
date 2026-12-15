@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Adapted for fixed 4:2:0 N3 AVI replay. Upstream license follows.
 MIT License
 

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* cvbs.h - analog FPV composite video decoder for the int8 FM-baseband stream (v10).
  *
  * Input: one signed byte per sample, FM discriminator output (127 codes = pi rad/sample) at 15.36, 10.24 or

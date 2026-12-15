@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Unit tests for configuration models, presets, backup verification, and bundled assets."""
 
 from __future__ import annotations

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Reproducible Android NDK build script for device/prebuilt/n3_video0_rx
 set -euo pipefail
 

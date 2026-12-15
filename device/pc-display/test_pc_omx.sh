@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Host test for the OMX tunnel client with a fake OMX core (x86-64).
 set -eu
 cd "$(dirname "$0")"

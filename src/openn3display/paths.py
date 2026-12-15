@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Resource and external binary path discovery (source tree + PyInstaller .exe)."""
 
 from __future__ import annotations

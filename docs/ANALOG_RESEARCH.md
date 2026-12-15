@@ -10,7 +10,7 @@ This document consolidates all verified hardware, firmware, RF/SDR, and display-
 - The N3's internal **Sparrow2 ("C5")** radio die (`2ca3:1020`, USB 3.0 SuperSpeed `5000 Mbps`, bus `2-1`) is hardware-shared with Goggles 3 (`e3t_zv902`), using the same BootROM (`2ca3:0040`), Little Kernel fastboot (`18d1:d00d`), UART console (`/dev/ttyS1`, `921600 8N1`), 12-stage RAM load order, and `0x731d8000` SHARERAM I/Q DMA ring.
 - **OpenDJI** has already live-verified on **N3 `01.00.0900`**: volatile AP hook bring-up, Band 4 expansion (`5470.5–5969.5 MHz`), 2x2 MIMO `RXDFE2/3` I/Q capture over `usb0bulk10` (`25.6–27.4 MB/s`), 47-channel spectrum scanner, `<100 ms` digital O4 restore, and `30/30` route/antenna matrix.
 - **free-visor** has pushed the same Sparrow2 architecture on G3 (`01.00.1600`) from `6.4` to **`~22 locked fields/s` (`99.3%` lock, `0` stalls over 40 min)** via four key improvements: **L1C2 mute-lock**, **settle-gap stall fix**, **on-M7 fast FM discriminator (`m7pick-fa`)**, and **chase-ring overlapped capture (`m7pick-ov` + `fix33`)**.
-- **AnalG3N (`v9.1`, MIT)** pushes the same Sparrow2 architecture even further to **`~44 FPS NTSC` (`QUALITY COLOR`) / `~52–55 FPS NTSC` (`FAST B/W`)** using hand-written Thumb-2 **dual-antenna coherent MRC (`0x0c` = `ANT2+ANT3`)**, a `32 × 8 KiB` async M7 USB3 TX ring, **4-strip quarter-field beam-racing TBC**, double-buffered `/tmp/odji-sdr-shm.bin` + `<30 µs` `SYS_futex`, **O(1) active DMA-BUF surface resolution**, and background MJPEG-in-AVI DVR. Most of `AnalG3N`'s M7 hook (`s2_ap_hook.c`) and ARM64 daemon already compile for **N3 `01.00.0900`** (`s2_ap_hook.bin`, `14,433 B`), leaving only **L1C2 mute-lock** and **RFIC manual gain control** to port from G3 (`#ifdef TARGET_G3_1400`) to N3's `l1c.img` (`547,616 B`).
+- **AnalG3N (`v9.1`, MIT)** pushes the same Sparrow2 architecture even further to **`~44 FPS NTSC` (`QUALITY COLOR`) / `~52–55 FPS NTSC` (`FAST B/W`)** using hand-written Thumb-2 **dual-antenna coherent MRC (`0x0c` = `ANT2+ANT3`)**, a `32 × 8 KiB` async M7 USB3 TX ring, **4-strip quarter-field beam-racing TBC**, double-buffered `/tmp/odji-sdr-shm.bin` + `<30 µs` `SYS_futex`, **O(1) active DMA-BUF surface resolution**, and background MJPEG-in-AVI DVR. Most of `AnalG3N`'s M7 hook (`s2_ap_hook.c`) and ARM64 daemon already compile for **N3 `01.00.0900`** (`s2_ap_hook.bin`, `14,433 B`), leaving only **L1C2 mute-lock** and **RFIC manual gain control** to port from G3 (`#ifdef TARGET_G3_1400`) to N3's `l1c.img` (`620,640 B`).
 
 ---
 
@@ -35,7 +35,7 @@ This document consolidates all verified hardware, firmware, RF/SDR, and display-
 |---|---|---|
 | Active RX Chains | `za530_lite` / `wa520`: **2 active chains** (`RXDFE2` `0x04`, `RXDFE3` `0x08` @ 1000 Hz; `RXDFE0/1` idle) | `wa521`: **4 active chains** (`RXDFE0..3` `0x01/0x02/0x04/0x08`; ANT1 has dead Q) |
 | Antennas | Integrated **LHCP** (use linear or LHCP VTX antenna; RHCP loses 20–30 dB) | Integrated LHCP |
-| Modem Firmware Sizes | `ap` 298,688 B, `l1c` **547,616 B**, `cp` 411,200 B, `dsp` 358,784 B | `ap` 317,344 B, `l1c` **644,736 B**, `cp` 509,312 B, `dsp` 255,648 B |
+| Modem Firmware Sizes | `ap` 330,848 B, `l1c` **620,640 B**, `cp` 441,440 B, `dsp` 245,408 B (corrected 2026-12-15 from the `vendor.img` backup and 26 logged starts) | `ap` 317,344 B, `l1c` **644,736 B**, `cp` 509,312 B, `dsp` 255,648 B |
 | `do_system_init` Hook | `0x00000890` (`0x00028781` -> `0x00051001`) | `0x00000898` (`0x0000a625` -> `0x00051001`) |
 | AP Thumb-2 Symbols | `AP_LOG=0x587d`, `KAL_TASK_CREATE=0x23391`, `VTASK_DELAY=0x3a7d9`, `XTASK_GET_TICK=0x3f6e9`, `DEV_FIND/OPEN/READ/WRITE=0xe4cd/e529/e555/e5e1` | `AP_LOG=0x6409`, `KAL_TASK_CREATE=0x1e3d1`, `VTASK_DELAY=0x31809`, `XTASK_GET_TICK=0x350ed`, `DEV_FIND/OPEN/READ/WRITE=0xe311/e36d/e399/e425` |
 | L1C DTCM Symbols | `DUMP_BASE_PTR=0x71201ddc`, `RXDFE_DUMP_CTL=0x71202e64`, `SCAN_BW=0x7125331c`, `SCAN_SLOT0/1=0x71253324/28`, `RF_CUR_NF=0x71238dac` | `DUMP_BASE_PTR=0x71202780`, `RXDFE_DUMP_CTL=0x71203634`, `SCAN_SLOT0_A..1_B=0x71286ab0..c8`, `RF_CUR_NF=0x71248f7c` |
@@ -64,6 +64,7 @@ Measured progression on Sparrow2 (`bw=4`, `15.36 MSPS`, `AMASK=0x04`):
    - Trade-off: disables digital O4 search until power-cycle or re-bringup.
 2. **Settle-Gap Stall Fix (`03-m7pick-settle-gap-stall-fix.patch`)**
    - Prevents 2–4 min DMA pointer freezes (`+0x5c` stuck at `0`) by recording `g_freeze_tick = XTASK_GET_TICK()` on freeze and calling `VTASK_DELAY(2 - d)` if `tick - g_freeze_tick < 2` before clearing stop latch `+0x38`.
+   - **N3 hook status:** `s2_ap_hook.c` does not use the `g_freeze_tick` bookkeeping. `rxdfe_arm_dma_nowait()` stops capture and then always waits `VTASK_DELAY(2)` (at least one full 1 ms tick) before clearing `+0x38`. Commits up to `fe8e841` waited only `VTASK_DELAY(1)`, which can return almost at once; the 2-tick wait is in the current source (audit G6 / P1-5), so check that `device/prebuilt/analog/s2_ap_hook.bin` was rebuilt from it (`build_hooks.ps1`) before crediting it in a measurement. Still missing on N3: a receive-window gate before a cold arm (`wait_g3_rx_active()` does nothing outside `TARGET_G3_1400`) and any re-assert after a failed arm. `set_bw_code()` waits 2 ticks after a bandwidth write.
 3. **On-M7 Fast FM Discriminator (`m7pick-fa`, `CMD_FM_DEMOD = 16`, fast single-ant `cmd 18`)**
    - Runs integer `atan` FM discriminator directly on Sparrow2's Cortex-M7 using fast LDM reads (`fmd_run_fast2`), shrinking USB3 payload ~12x (`1.97 MiB` raw int16 I/Q -> `162 KiB` int8 baseband).
 4. **Chase-Ring Overlapped Capture (`m7pick-ov` + `fix33`)**
@@ -83,7 +84,7 @@ Measured progression on Sparrow2 (`bw=4`, `15.36 MSPS`, `AMASK=0x04`):
 | CVBS Decoder | 4-strip quarter-field beam-racing TBC (`fm_cvbs_decode_strip_tbc_i8`, 2-line overlap, 6.000 ms DMA pause tracking), 3-tap median click despiker, 2D PAL comb, 3-core AArch64 NEON | **Ready** (target-agnostic ARM64) |
 | Display Blit | Double-buffered `/tmp/odji-sdr-shm.bin` + `<30 µs` `SYS_futex` wakeup -> `dh_resolve_active_surface_locked()` O(1) DMA-BUF inode match -> `odji_display_hook_push_sync()` 3-core NEON 3× upscale (`640×360 -> 1920×1080`) | **Ready** (needs live N3 verification) |
 | Backlight & DVR | Interposes `DeviceDisplayBackLightControlMode_set_func` (`libew_gls.so`) for clean keep-awake; background MJPEG-in-AVI DVR (`sdr/dvr_mjpeg.h`) | **Ready** (verify symbol on N3 `libew_gls.so`) |
-| L1C2 Mute-Lock & RFIC Gain | `g3_set_continuous_rx()` (`0x7302a710..a890`) & `g3_set_rx_gain()` (SHARERAM LUT `0x73002e34`, SPI CH0/CH1 `0x52008800/9000`) | **G3-only (`#ifdef TARGET_G3_1400`)** — must be ported to N3 `l1c.img` (`547,616 B`) |
+| L1C2 Mute-Lock & RFIC Gain | `g3_set_continuous_rx()` (`0x7302a710..a890`) & `g3_set_rx_gain()` (SHARERAM LUT `0x73002e34`, SPI CH0/CH1 `0x52008800/9000`) | **G3-only (`#ifdef TARGET_G3_1400`)** — must be ported to N3 `l1c.img` (`620,640 B`) |
 | Cold-Boot Persistence | 18-byte `DT_NEEDED` patch in `/vendor/lib64/gps.default.so` (`libandroid_net.so\0` -> `/vendor/odji/b.so\0`) + `-nostdlib` `odji_boot.c` (`3,600 B`, zero deps, kill switch, `boot_id` guard) | **PROVEN NOT directly applicable on N3 `01.00.0900`:** live read-only check of N3's `/vendor/lib64/gps.default.so` (`130,936 B`) shows **no `libandroid_net.so` `DT_NEEDED` entry** (only 10 core libs: `libc`, `liblog`, `libcutils`, `libhardware`, `libutils`, `libz`, `libduml_util`, `libc++`, `libm`, `libdl`). Furthermore, N3 Enforcing SELinux blocks `mkdir /vendor/odji` and patching a `dji_sys`-loaded library carries high brick risk (no recovery partition). |
 
 ---
@@ -220,12 +221,12 @@ Dumping N3's live decrypted `L1C2` (`0x73018000..0x73078000`, `393,216 B` via `s
 3. **`OpenGoggles` (`e9cc748`, `938a80d`, `14e545b`, MIT) Hardening:**
    - Frozen-scan diversity guard (`2s` cooldown on identical `CMD_SCAN_CH` buffers) + RFIC gain write suppression (`if (idx == g_rf_gain_idx) return;`) + **30s locked diversity backoff** (prevents 4 ms blitz stalls during locked `60 FPS` video).
    - Widened hooked-AP enumeration window (`32 → 80` = 20s) and post-bringup ping retries (`10 → 20`).
-   - SMPTE-calibrated NTSC chroma V-sign default (`-1`), live-toggleable via `set-ntsc-vflip 0|1`.
+   - NTSC chroma V-sign default `+1` (SMPTE 170M), live-toggleable via `set-ntsc-vflip 0|1` (`1` = `+1`, `0` = `-1`). Code: daemon `g_ntsc_vflip = 1` and `ntsc_vsign = g_ntsc_vflip ? 1 : -1`; `cvbs.c` treats an unset `ntsc_vsign` as `+1`; renderer default `vsign_pos = 1`.
 4. **Cold-Boot Lifecycle Fixes (`n3_analog_launcher.sh` & `n3_menu_supervisor.sh`):**
    - Tracks `sdr_daemon.pid` and uses `pkill -f` so cold-boot `/vendor/odji_s2_sdr_daemon` and `/vendor/odji_n3_analog_disp` always terminate cleanly on exit (preventing hidden `hidepid=2` zombie daemons from stealing `usb0bulk10`).
    - Clears stale `glasses_stop`/`glasses_start` flags after `n3_analog_launcher.sh` exits so `dji_glasses` restores cleanly without a black screen.
 5. **SHM3 Frame-Drop Fix & 11-Row On-Screen Menu (`n3_analog_disp.c`):**
-   - Removed strict `gen1 != gen0` rejection that dropped locked 60–89 FPS fields down to 1.5 FPS, switched OSD FPS to a rolling 2-second window, and added **`ANTENNA` (`AUTO / ANT2 / ANT3 / DUAL`)** and **`NTSC V-SIGN` (`-1 (SMPTE) / +1`)** rows.
+   - Removed strict `gen1 != gen0` rejection that dropped locked 60–89 FPS fields down to 1.5 FPS, switched OSD FPS to a rolling 2-second window, and added **`ANTENNA` (`AUTO / ANT2 / ANT3 / DUAL`)** and **`NTSC V-SIGN` (`+1 (SMPTE)` default / `-1`)** rows.
 6. **v0.3.2 Flyability Overhaul (1-Pass NEON, RT Core Pinning, DVFS Floor, Persistent Settings):**
    - **1-Pass AArch64 NEON Scaler (`n3_analog_disp.c`):** `expand_640_to_1920_neon()` (`vld1q_u32` + `vorrq_u32` + `vst3q_u32`) writes `SHM3 → ION` directly with an L1-cached 24-row bottom-left OSD strip, eliminating the intermediate `work_canvas` pass during live flight.
    - **CPU Core Pinning + `SCHED_FIFO` Ladder:** USB3 ingest pinned to **Core 0** (`SCHED_FIFO` 45), CVBS decode + workers pinned to **Cores 1–2** (`SCHED_FIFO` 30), `n3_analog_disp` pinned to **Core 3** (`SCHED_FIFO` 20).
@@ -258,7 +259,7 @@ Following the initial `cp=1` (`15.36 MSPS`) bring-up in `v0.3.2`, deep live-hard
   - `RFIC_LUT_PTR = 0x71273d84` (L1C DTCM pointer to `0x73002e34`)
   - `RFIC_TPL_START..END = 0x71266000..0x71273fc0` (**26 full SPI sequencer templates** verified live across CH0 `0x52008800` & CH1 `0x52009000`, `tpls=4121..4125`, SPI readback `rb=0x1313 → 0x0808 → 0x0606`)
   - **N3-specific guard:** Do **not** write G3's `RFIC_SHADOW0/1` (`0x71273e20/24`) on N3.
-- **Anti-Hunting Hysteresis (`s2_sdr_daemon`):** Widened AGC thresholds (`up_thr=70, dn_thr=850`) + `2.5 s` step cooldown (`now_us()`) to eliminate `idx 4 ↔ 5 ↔ 6` oscillation on close-range VTXs.
+- **Anti-Hunting Hysteresis (`s2_sdr_daemon`):** Widened AGC thresholds (`up_thr=70, dn_thr=850`) + `2.5 s` step cooldown (`now_us()`) to eliminate `idx 4 ↔ 5 ↔ 6` oscillation on close-range VTXs. *(Since 2026-12-15 this applies only with a locked picture; see §22.1.)*
 - **Result:** Eliminated close-range ADC saturation (`CVBS_E_WEAK: 458 → 1`) and FM clicks (`clk: 84 → 0`).
 
 ### 11.3 Eagle DSP `0xc44b` Zero-Seize + SHARERAM Ring-Isolation Stub (`0x73052e1e → 0x73068000`)
@@ -424,7 +425,8 @@ missed the continuous 60 FPS and decode-time targets during signal loss.
 
 The device reported `dji.gfsk_agent_service=1` and
 `init.svc.dji_gfsk_agent=running` before launch. The launcher requires
-the tested model and firmware, at least one whole minute of uptime and
+the tested model and firmware, at least one whole minute of uptime
+(20 s since 2026-12-15, see §22.7) and
 a running, enabled agent. It records ownership for the current boot,
 pauses the service and verifies the state. The launcher and renderer
 supervisor route exits through recovery. A live start produced `0/stopped`.
@@ -544,6 +546,8 @@ persists a 30–120% setting in ten-point increments. The decoder reports
 accepted line timing as `hsync_on_time`, separate from the renderer's
 concealment-based H-sync score.
 
+> **Historical (Phase 2).** This table and the next paragraphs describe the earlier scaler (2-tap vertical) and `Quality` as the default. The shipped scaler is a clean-room 4-tap one and HYBRID is the default; current figures are in §21.6.
+
 | Tethered A1 mode | Post-commit blit (`scale_us`) | Total scaler CPU (`work_us`) | Median renderer FPS |
 |---|---:|---:|---:|
 | Quality (`4:3`, default) | `2.07–2.35 ms` | — | `59.9–60.0` |
@@ -566,7 +570,7 @@ With `Arm.GnuArmEmbeddedToolchain` (`arm-none-eabi-gcc 14.2.1`) and NDK Clang (`
    - Added boot-ID-guarded `bg_services_pause()` / `bg_services_restore()` (`PERF_MARK`, `MEDIA_MARK`, opt-out `N3_KEEP_PERF=1` / `N3_KEEP_MEDIA=1`) pausing `sys_perf_log` (`ctl.stop`/`ctl.start`) and `dji.media_server` (`0`/`1`) alongside `dji.gfsk_agent_service`.
    - Verified clean pause (`perf=stopped media=stopped/0 gfsk=stopped`) during Analog and clean restoration back to stock O4 (`perf=running media=running/1 gfsk=running`, `0x1c00 = 1`, markers removed) on `stop`.
    - With `sys_perf_log` and `dji_media_server` paused on `A1 5865 MHz`, **HYBRID post-commit blit latency dropped from `2.43–2.82 ms` (`~7.29–8.94 ms` `work_us` in Phase 2) to `0.86–0.87 ms` (`6.72–6.80 ms` `work_us`)** at **`59.9–60.0 FPS`**, `dec_us = 6.48–6.60 ms`, `0` late fields, `0%` concealment, and `Quality` improved to `2.08–2.11 ms` blit at `60.0 FPS`.
-2. **20 MHz Channel Bandwidth Runtime Toggle (`set-bw 4|5` in `device/analog-sdr/s2_sdr_daemon_n3.c`):**
+2. **20 MHz Channel Bandwidth Runtime Toggle (`set-bw 4|5` in `device/analog-sdr/s2_sdr_daemon_n3.c`; startup-only since 2026-12-15, §22.3):**
    - Parameterized `set_bw4_clean()` / `n3_tune_and_clock()` (`4 ↔ 5` slot transition) behind `g_rf_bw` (`4u` = 10 MHz default) and `analog.cmd` `set-bw 4|5`.
    - Live switch on `A1 5865 MHz` (`bw=4 → bw=5`, `HYBRID`) held **`59.9–60.5 FPS`, `100%` H-sync, `dec_us = 6.51–6.57 ms`, `0` late, `0%` conc, `0` slips, `0` holes, `m7lag_us = 500–1250 µs`**, and `burst% = 35–40%`.
 3. **OpenGoggles (`2e4def9`) 32-Bin p2/p98 `auto-level` (`device/analog-sdr/sdr/cvbs/*`, `s2_sdr_daemon_n3.c`):**
@@ -575,7 +579,7 @@ With `Arm.GnuArmEmbeddedToolchain` (`arm-none-eabi-gcc 14.2.1`) and NDK Clang (`
 4. **M7 Firmware Bench A/B Results (`s2_cp_hook_n3.c`, `s2_ap_hook.c`, `m7_cache.h`):**
    - **`s2_cp_hook_n3.c` `shadd16` (`[1,1]/2` IF pre-filter) bypass (`-DCP_NO_IF_LPF`, `6,745 B` vs `6,825 B`):** At `bw=4`, `burst%` rose from `36–40%` to `41–42%` (`60.0 FPS`, `100%` H-sync, `0%` conc, `clk=0`). However, switching to `bw=5` (20 MHz) caused complete sync loss (`hsync=0%`, `27.2 FPS`) at `-30 dB` due to unattenuated wideband IF noise/aliasing — proving `[1,1]/2` `shadd16` **must remain enabled by default** (`#ifndef CP_NO_IF_LPF`).
    - **`N3_FAST_GAIN_BENCH` (`N3_ADC_FULL_SCALE=2047`):** Compiled and bench-tested on live `A1 5865 MHz` (`s2_ap_hook_fast.bin` `21,487 B` + `s2_sdr_daemon_fast` `351,216 B`). In-frame SPI gain updates inside `run_iq_stream_raw()` increased `m7lag_us` from `500–1250 µs` to **`2,750–6,750 µs`**, generating **`7–8` RXDMA holes/sec (`holes=8 → 93`), `5–8%` concealment, `ovr=3`, and `11` sync slips in `bw=5`**, compared to `0` holes / `0%` concealment / `0` slips with slow closed-loop RFIC AGC. `N3_FAST_GAIN_BENCH` therefore remains **disabled** in shipped builds.
-   - **`OpenDJI` `m7_cache.h` (`0x73340000` 512 KiB AP D-cache window):** Superseded on N3 by CP 624 MHz DSP offload (`cp=1`), where CP already caches SHARERAM via `MPU R10/R11` and burst-writes WT into `0x61180000` (`R12`) over the full `1,310,720 B` DMA ring (`m7lag_us = 0.5–1.25 ms`); shrinking the ring to `491 KiB` would hurt overrun margin with zero speedup.
+   - **`OpenDJI` `m7_cache.h` (`0x73340000` 512 KiB AP D-cache window):** Superseded on N3 by CP 624 MHz DSP offload (`cp=1`), where CP already caches SHARERAM via `MPU R10/R11` and burst-writes WT into `0x61180000` (`R12`) over the full N3 DMA ring (`IQ_DUMP_DST 0x73240000`, `IQ_DUMP_MAX 0x000cc000` = `835,584 B`, inside the 2 MiB CP `R10` window at `0x73200000`; the G3 build uses `0x00135000` = `1,265,664 B`) (`m7lag_us = 0.5–1.25 ms`); shrinking the ring to `491 KiB` would hurt overrun margin with zero speedup. *(An earlier version of this line gave the ring as `1,310,720 B` (`0x140000`). That was the G3 build's ring before `62e43fb`; the N3 ring has been `0x000cc000` since `62e43fb`, before this Phase 3 work.)*
 
 ## 19. Phase 4 bench and live measurements (Analog MJPEG-in-AVI DVR & live monochrome)
 
@@ -683,9 +687,277 @@ of Album indexing. No physical Album support is inferred from MP4 syntax.
 - **Verified 2026-12-14, A1, VTX at 5865 MHz:** before the fix 9 of 16 starts needed 1–4 resets (runs 115–118, 124–135); without the stray re-hold 0 resets in 22 instrumented starts across three variants of the fix (`produced == consumed` after every tune), then 8 of 8 clean starts on the final build: no `site=5`, video at `hsync=100%` 30–42 s after `analog-start` (BootROM/LK staging included), and live retunes to R1/A2 and back still move the LO (-88 dB off-channel).
 - **Menu path verified 2026-12-14 after `analog-install-menu`:** `/vendor/odji_s2_sdr_daemon` and the other four `/vendor` files match the commit hashes, and `/vendor` is back to `ro`. A session started from Settings > Analog showed a picture with no `site=5` and no resets (daemon perf 60 fps, `hsync=100%`). Exit to O4 from the quick menu was clean: the daemon refused the RF revert while `dji_glasses` was bound, the supervisor stopped the UI, the revert succeeded, and the UI came back on stock `STOCK_DIGITAL`. `hidepid` hides the process, so that the `/vendor` daemon (not the `/data` copy) ran is inferred from the launcher's `CUR_CTX` dispatch, not observed.
 - **A first false alarm.** Early runs of one fix variant looked video-less although the radio was clean (`produced == consumed`). After the VTX was checked, all variants showed video again. Confirm the VTX before blaming a variant that has no resets.
-- **Still open: start time.** Clean starts take 30–42 s to video, not the ~15 s hoped for. Most of that is BootROM/LK staging and the first tune, which this fix does not change. Where the time goes has not been profiled.
-- **Still open: renderer fps in a guarded menu session.** In the menu session above, the renderer's `shm3` line reported ~48 fps with `scale_us` ~14 ms, while the daemon decoded at 60 fps. Those lines may have been logged with the quick menu open; this was not investigated.
+- **Still open: start time.** Clean starts take 30–42 s to video, not the ~15 s hoped for. Most of that is BootROM/LK staging and the first tune, which this fix does not change. Where the time goes has not been profiled. *(2026-12-15: profiled and shortened. The first field now arrives ~21.6 s after the trigger, or ~11.9 s with the native loader, and the guarded UI attaches at ~34 s or ~24 s; §22.4.)*
+- **Still open: renderer fps in a guarded menu session.** In the menu session above, the renderer's `shm3` line reported ~48 fps with `scale_us` ~14 ms, while the daemon decoded at 60 fps. Those lines may have been logged with the quick menu open; this was not investigated. (Resolved 2026-12-14: it was the open quick menu; see §21.2 and §21.6.)
 - **Not yet re-tested on the final build:** a long guarded session and a long DVR recording.
-- **Still open: live 20 MHz (`set-bw 5`) switches.** A bw change still stalls the consumer about 1 switch in 3–5, with either sequence; the old one stayed stuck (backlog 197, no `site=5`, no video), the new one ends in `site=5` and a daemon reset. A 120 ms settle before the re-hold did not help. Startup at the default 10 MHz is unaffected (`set-bw 4` from the renderer is a no-op).
+- **Still open: live 20 MHz (`set-bw 5`) switches.** A bw change still stalls the consumer about 1 switch in 3–5, with either sequence; the old one stayed stuck (backlog 197, no `site=5`, no video), the new one ends in `site=5` and a daemon reset. A 120 ms settle before the re-hold did not help. Startup at the default 10 MHz is unaffected (`set-bw 4` from the renderer is a no-op). *(2026-12-15: live switching was removed; the bandwidth is chosen at start, §22.3.)*
 - **Tools that made this tractable:** `readmem 712070a0 8` on `analog.cmd` reads the queue counters live; DJI's own `/blackbox/flight*/sdrs/SDRUART-*.log` shows the L1C assert; the L1C TCM can only be read from LK (`dw 0x71000000 0x80000` over the 921600-baud UART, ~35 s), never from the AP hook (bus fault).
 
+
+## 21. Wave 1–4 architecture (2026-12-14 audit follow-up)
+
+This section describes the code as it stands in the working tree after the 2026-12-14 audit waves. It was checked against the source; live results are in §21.6.
+
+### 21.1 Guarded UI: IdleManager and glass-motion interposition (`n3_guard.h`)
+
+- In guarded mode the guard keeps every 5D key and touch event away from Embedded Wizard, so the stock IdleManager sees an idle user. Untethered, it took the goggles to `system_power_level 6` after 60 s (flight logs 2026-12-14).
+- `mod_n3_menu.so` (loaded with `LD_PRELOAD` into `dji_glasses`) defines four Embedded Wizard timer slots: `MxPowerManagementIdleManager_onScreenSaverTimeout` (state 0 → 1), `_onSleepAlarmTimeOut` (→ 5), `_onSleepTimeOut` (5 → 6, deep sleep) and `DuPowerManagementIdleManager_onSuspendTimeOut`. `libew_gls.so` is `BIND_NOW` without `DT_SYMBOLIC` and reaches these through `GLOB_DAT` / `ABS64` entries, so the preloaded definitions win. While the guard is active each slot returns without calling the stock code; otherwise it forwards to the stock slot.
+- `MxPowerManagementIdleManager_OnSetGlassMotionState(self, value)` is interposed the same way, through its `JUMP_SLOT` entry. Value 1 ("keep static") leads to state 2 (suspend, black screen) and value 2 ("keep shaky") to state 5 (deep-sleep warning). While the guard is active, non-zero values are dropped; 0 (no verdict) and all calls while inactive go to the stock setter.
+- Each wrapper finds the next definition itself with `dlsym(RTLD_NEXT)` on first use (`GUARD_NEXT`), so a call that arrives before `guard_resolve()` still reaches stock code (audit P0-11).
+- Lease: `n3_analog_disp` holds a shared `flock` on `/data/local/tmp/odji/analog-on` for its whole life. Once the guard has seen that lease locked, a free lock means the renderer is gone. The UI then comes back within `GUARD_MISSES` = 3 ticks of 50 ms, instead of when the 70 s mtime window runs out. If the lock cannot be probed, only the 70 s mtime rule applies.
+
+### 21.2 Cached quick-menu overlay (`n3_overlay_yuv.h`)
+
+- With the quick menu open on the HYBRID/YUV path, converting ARGB to Y/Cb/Cr inside the per-row scaler callback pushed `scale_us` from 2.5 ms to 19–23 ms (34–45 fps, flight logs 2026-12-14).
+- `overlay_yuv_prepare()` now runs once per frame on the canvas-owning thread. It converts each changed canvas pixel once into a cached `{Y, Cb, Cr, opaque}` table, pre-sums the two canvas samples under every UV pair, and records each rect row's opaque span. Up to 3 rects are supported (quick menu, OSD pill, top bar).
+- `compose_yuv_row()` (the `cubic_overlay` callback) then only does lookups and one blend per UV pair over that span. `test_n3_overlay_yuv.c` checks that its output is byte-identical to the per-pixel conversion it replaced.
+- While the menu is open, rows from the top of the menu down are no longer pre-staged (`PRESTAGE_ROWS_MENU`). They used to be scaled once before the commit and again with the overlay, on one thread.
+- The two `render_lower` helpers run as `SCHED_OTHER`, nice −10 (`RENDER_HELPER_NICE`), not FIFO 20. They share cores 1–2 with the CVBS FIFO 30 threads, and RT throttling counts every RT task on a core: with the menu open the helper took 610 ms/s next to the demod's 331 ms/s and tripped the 950 ms/s limit, which paused the demod too.
+
+### 21.3 Crash-safe MP4 (`n3_mp4.h`, `n3_avc.h`)
+
+- File layout:
+  - `0`: `ftyp` (28 bytes).
+  - `28`: a `free` box, the *selector*. Its size skips to the active `moov` slot.
+  - `512` (slot A) and `1 MiB` (slot B, `MP4_FRONT/2`): two `moov` slots, each followed by a `free` box.
+  - `2 MiB` (`MP4_FRONT`): `mdat`. While recording its size field is 0, meaning "to end of file"; `mp4_finish()` writes the exact size.
+- `mp4_checkpoint()` does the following, in order:
+  1. Makes the sample data durable (`fflush` + `fsync`).
+  2. Writes a complete `moov` for all samples so far into the slot that is not active, and makes it durable.
+  3. Rewrites only the 8-byte selector header to point at that slot, and makes it durable.
+
+  A cut at any point leaves either the old or the new `moov`, and each describes samples already on disk. Bytes after them sit inside the size-0 `mdat` and are ignored. Every IDR also carries SPS/PPS in band.
+- The worker writes the first checkpoint at the first sample, then one every 3 s at most (`AVC_CHECKPOINT_US`). A power cut therefore loses at most about 3 s.
+- Sample times are in 90 kHz ticks from the daemon's capture timestamp.
+- Rollover (`avc_roll_due`) starts a new segment at the next IDR once a file reaches 52,800 frames (`MP4_MAX` − 1,200) or 1 GiB − 64 MiB. At the hard limits (`MP4_MAX` = 54,000 frames, `MP4_BYTES_MAX` = 1 GiB) it starts the next file at once, and that file drops frames until an IDR. A clip with at least one sample is kept, not unlinked (`avc_keep`).
+- Bench, 2026-12-14: the N3 AVC encoder answers `OMX_IndexConfigVideoIntraVOPRefresh` with `0x80001006` (`OMX_ErrorNotImplemented`) and never emits a requested IDR. It does emit one every 30 frames by itself (0.5–0.6 s at 55 fps), so rollover never waits longer than that. A bench-only build with a 900-frame cap rolled over on frame 900 with no encoded frame lost: 900 + 486 samples of 1,386 submitted, both files valid.
+- The `moov` carries an `OpenN3Display` marker. The clip browser lists a `DJI_*.MP4` file only if it has that marker.
+
+### 21.4 AVI fixed grid and write errors (`sdr/dvr_mjpeg.h`, daemon)
+
+- AVI has no per-frame timestamps; frame *k* plays at *k* / `dwRate`. Each frame is now placed on a fixed grid by its capture time: 50 Hz when the source has ≥ 540 visible lines per frame (PAL), else 60 Hz.
+- Empty grid slots become zero-length `00dc` chunks (placeholders). Their `idx1` entries are not flagged as keyframes, so players repeat the previous frame.
+- A frame whose slot is already taken is dropped. A gap longer than `DVR_GAP_FILL_S` (10 s) is padded for 10 s, and then the grid restarts. Placeholders count toward the 54,000-frame cap.
+- The AVI header and `idx1` are checkpointed about once a second.
+- On a write error the daemon writes a best-effort header and index, closes the clip **without deleting it**, stops recording and sets `g_dvr_error`. The flag is published to the renderer as `hud_meta` bit 28 and cleared by the next record start.
+- At 54,000 frames or 1 GiB the clip rolls over to the next `N3_<n>.avi`.
+
+### 21.5 DVR service thread, watchdog and OSD notices (`n3_dvr.h`)
+
+- **Service thread.** SD directory scans (`browse`), opening a clip for replay (up to ~1 MiB of `moov`) and `posix_spawn` of the MP4 worker no longer run on the `SCHED_FIFO` display thread. They run on one `SCHED_OTHER`, nice 10 thread on cores 1–3. The display thread posts one request at a time (`svc_post`) and collects the result in `dvr_poll` (`dvr_collect`). If the thread cannot be created, the work runs inline as before.
+- **Watchdog.** The MP4 worker rewrites `avc.status` at least once a second. The renderer sends `SIGTERM` if there is no first status within 8 s, or if the status is more than 6 s old, and `SIGKILL` 3 s later. A worker that exits non-zero, a stalled one included, is restarted as an AVI recording, unless the pilot stopped recording or the renderer is shutting down.
+- **OSD notices.** These are shown in the bottom banner for 4 s and logged to stderr:
+  - `REC STALLED - RESTARTING`
+  - `REC STALLED - AVI NOW` / `REC STOPPED - AVI NOW` / `REC ERROR:<reason> - AVI NOW`
+  - `REC STOPPED: <reason>`
+  - `REC SAVED <file>`
+  - `REC NEW FILE <file>` (MP4 rollover)
+  - `REC ERROR - AVI STOPPED` / `REC STOPPED` (an AVI recording ended without the pilot stopping it; uses `hud_meta` bit 28)
+  - `MP4 START FAILED - RECORDING AVI`
+  - `CLIP COULD NOT BE OPENED`
+
+  So a recording does not stop, roll over or fail silently.
+
+### 21.6 Bench results, VTX on A1 (2026-12-14)
+
+Tethered, guarded UI, NTSC, −29 to −32 dB.
+
+- **HYBRID 4-tap, 59.9–60.0 fps in all four cases.** `work_us` of the 16.7 ms frame: 4:3 closed 9.2 ms, 4:3 with the quick menu 9.5–9.7 ms (16.0 ms before the menu rows stopped being scaled twice), 16:9 closed 7.5 ms, 16:9 with the menu 8.0–8.4 ms.
+- **Post-commit part (`scale_us`):** 1.36–1.41 ms (4:3) and 1.14–1.21 ms (16:9) with the menu closed; 8.6–8.8 ms and 7.3–7.7 ms with it open. `dec_us` 6.6–6.8 ms, 0% concealment, no RT throttling in live view.
+- **Scaler alone** (`test_n3_scale_yuv`, NEON, one thread, idle core, best of 15, three runs): NTSC frame 16:9 8.9–9.4 ms, PAL frame 16:9 9.8–10.6 ms, PAL field 16:9 7.6–8.0 ms, NTSC field 4:3 7.8–7.9 ms. Output matches the scalar reference exactly in all 72 tested geometries.
+- **MP4 recorder.** One thread with 4-tap rows recorded only ~41 of 59.94 fps. Two background helpers and 2-tap vertical rows (recorder only) bring it to ~50–55 fps.
+- **MP4 crash safety.** `kill -9` at frame 765 left a valid 652-sample, 12.05 s file (~1.7 s lost), which also plays on the goggles. `kill -STOP` gave `REC STALLED - RESTARTING`, then an AVI recording about 9 s after the freeze.
+- **Capture gaps.** One MP4 ran across a 3 s and a 9 s channel hop in one segment and kept its 32.9 s duration.
+- **AVI.** The recorder encodes ~24 real fps in this scene; the previous commit does the same (455 frames in ~18 s against 438). The 60 Hz grid now keeps clip duration real.
+- **Replay speed.** AVI plays in real time. 1080p MP4 replay decodes in software on the display thread at ~20 fps, so a 55 fps clip plays at roughly a third of real speed. Not fixed. Both that and a worse effect predate this work: at FIFO 20 the decode was RT-throttled on core 3 every second of the clip. The display thread now leaves the real-time class while a clip plays (`display_thread_sched`) and returns to FIFO 20 afterwards; a 540-frame replay then logged no throttling.
+- **Not exercised over USB:** DJI's glass-motion and deep-sleep paths (§21.1). See §21.7.
+
+### 21.7 Untethered guard test (2026-12-14, battery, started from Settings > Analog)
+
+USB was unplugged at 23:28:54. The guarded UI ran from 23:30:11 to about 23:34:30, with the goggles first still and then worn and moving. The same log holds the stock behaviour on both sides of the session, on the same build:
+
+| Time | UI | Glass motion verdict | Result |
+|---|---|---|---|
+| 23:29:24.434 | Stock DJI menu | 0 → 1 (ratio 0.25, USB role 1) | `onKeepStatic`, idle state 1 → 2, power level 3, `PM: suspend entry (deep)`, `lcdc out_en = 0` |
+| **23:30:51.921** | **Analog, guard active** | **0 → 1 (ratio 0.25, USB role 1)** | **Dropped by the guard. No state change, no suspend** |
+| 23:35:20.606 | Stock DJI menu after exit | 0 → 1 (ratio 0.15, USB role 1) | Suspended again, so the guard had released cleanly |
+
+- Release line: `keys=11 touch=0 clip=0 panel=0 idle(suspend/alarm/sleep/saver)=0/0/0/1 motion=1`. The guard dropped one screen-saver timeout and one motion verdict. The alarm and sleep timers never fired, because the state that arms them was never entered.
+- During the guarded session: 0 suspends, 0 `out_en = 0`, 0 `WarnDeepSleep`, 0 power-level changes, 0 idle state changes, 0 `site=5`, 0 RT throttling.
+- Picture: 59.9 fps on average after start-up (127 reports, one at 57.4 fps 20 s after the UI attached, none lower), 100% H-sync, 0 late fields, 0% concealment, 0 slips, 0 holes, −29 to −52 dB.
+- **Not covered:** a "keep shaky" verdict (value 2). The detector gave its only verdict 40 s after the UI attached and then kept its idle timer off, so the later head movement produced none. The guard drops any non-zero value in the same branch.
+- USB role is 1 on battery and 3 with the PC attached. That is why the tethered soak never reached the setter.
+- After the exit the stock UI suspended at 23:35:21, and DJI's own 10-minute RTC alarm shut the goggles down at 23:45:20. Connecting USB then brings them up in DJI's charge-only mode (`ro.bootmode=Charger`), where the stock services do not run until a normal power-on.
+
+## 22. Faster start, native loader and 30.72 MSPS preparation (2026-12-15)
+
+§22.1–22.3 were written and tested with the goggles disconnected; times marked "expected" are estimates from earlier logs. §22.4 has the live results, which replace those estimates.
+
+### 22.1 Cold-boot menu and first picture
+
+- **Settle time.** A cold boot (boot 303) had the UI's input devices at ~6.4 s, the supervisor online at ~20.5 s, and the stock UI stopped at 39.6 s. The supervisor stamped the UI's start when it first saw the socket, so the 15 s settle floor began about 14 s late. `glasses_start_s` now reads the newest node time of `omc_keys`, `ext_key` and `ext_touch`, which `dji_glasses` creates on each start. It falls back to the stamp, then to the full 15 s, when the time is missing, in the future or older than this boot, or when the `0x1c00` socket count is not exactly 1. Expected: menu UI restart at ~22–25 s.
+- **Start steps.** The ping before a radio setup is skipped unless the marker `hook_live` matches the device on the bus. The marker can match by accident, because USB device numbers restart after a suspend, so it only decides whether a ping is worth sending. The 3 s agent sleep became a 0.1 s poll (3 s ceiling, 0.3 s margin).
+- **AGC (`sdr/n3_agc_step.h`).** Without a good field in the last 500 ms, a gain step down needs 2 hot epochs and has no cooldown; one stale epoch is skipped after each step. The step-up rule and, once the overload after a tune has cleared (§22.4), everything with a locked picture are as before (`up_thr=70`, `dn_thr=850`, 2.5 s). `test_n3_agc_step.c` takes gain 12 → 3 in 0.74 s (PAL) and 0.60 s (NTSC), was 8.60 s and 8.41 s, and matches the old locked rule over 400 random runs.
+
+### 22.2 Native LK loader (`n3_lk_load`, default on N3)
+
+- One process stages the images over fastboot and applies the same RAM words over the LK console as `lk_stage_shell`, with a readback for each word. The old shell run logged ~2.4 s of staging and ~8.7 s of console work, mostly process starts and fixed waits.
+- In the `su` context (PC starts, and menu starts while the supervisor was launched from the PC) it runs from `/data/dji/analog`. After a cold boot the supervisor runs as `start_dji_system`, which may not execute files in `/data`, so the menu install also puts a copy at `/vendor/odji_n3_lk_load` (§22.6). Without that copy the start uses the shell path. `die_probe brload` still does the BootROM stage. `/data/local/tmp/odji/no_native_loader` turns it off.
+- On any failure the radio is reset, taken back to LK and staged by the shell path in the same start, unless `dji_glasses` is bound. `native_loader.failed` holds the boot ID, so later starts go straight to the shell path until the next reboot or bundle install. The same marker is set when the loader succeeds but the hooked AP never answers; that start still ends in stock digital. The same-start fallback ran on hardware (§22.5); the marker for an AP that never answers has offline tests only. The §22.4 failure runs used the earlier opt-in version, which went back to stock and needed a second start.
+- The last fastboot download in the recorded log is `0003bea0` = 245,408 B, which matches `dsp.img` in the `/vendor` backup. The older table in §2.2 listed wrong sizes for all four images and was corrected on 2026-12-15. The loader checks bounds and SHA-256, not table sizes.
+- The plan was 10 clean hardware starts first. It became the default on 2026-12-15 after 6 of 6, by the project owner's decision. The §22.5 session brought it to 26 of 26.
+
+### 22.3 30.72 MSPS at `bw=5` (non-shipped hook builds)
+
+- **Is the rate really 30.72?** Unknown. The meter in the shipped hook accepts only readings below twice the 15.36 MSPS nominal (206,488), and a true 30.72 MSPS stream reads ≈ 412,977 against that limit of 412,976. Such a stream was therefore either dropped or averaged in as 15.36, and the log word showed only the filtered value. The new meter (`sdr/s2_rate.h`) sorts readings into 1x, 2x or neither (±25 %) and always publishes the raw value: `readmem 6118001c 4`.
+- **Memory.** At `bw=5` the stock RXDFE buffers, redirected to `0x73200000`, end at `0x73277fff`, inside the 10 MHz ring. All capture paths now use `0x73280000..0x73309fff` (`0x8a000` B) while 20 MHz is selected. The 10 MHz ring is unchanged.
+- **Start check.** At `bw=5` a cold arm times 3 ms of DMA before anything is streamed. 15.36 MSPS runs as today. 30.72 MSPS needs one antenna and a CP hook with the 2:1 kernel. Anything else is refused with status `0xe0000006`, and the daemon resets the radio and stays at 10 MHz.
+- **CP kernel (mode 6).** Averages I and Q of each sample pair, then runs the normal `[1,1]/2` filter and discriminator. The CVBS and USB side stays at 15.36 MSPS. A test interprets the assembly text and shows the output equals mode 0 on the averaged stream, bit for bit, and that the loop has fewer instructions than the DUAL 16 B/sample loop, which has the same byte rate. Real cycle cost is unmeasured.
+- **Tight spot.** At 245,760 B/ms the ring holds 2.3 ms, which leaves ~1.03 ms of jitter before the reader skips ahead. If the bench shows overruns here, the approach is limited by memory, not by the kernel.
+- **Bandwidth is startup-only.** Live `set-bw` switching was removed, because it stalled L1C about once in 3–5 switches (§20.3). The flag `/data/local/tmp/odji/bw5_experimental` selects 20 MHz at the next start. The launcher never attaches the UI guard while the flag exists, and the daemon refuses 20 MHz with hooks that lack the capability bit in their PING reply. The shipped hooks lack it.
+- **Sizes** (`build_hooks.ps1`, output in `build/hooks/` only): AP 21,831 of 24,576 B, CP 6,892 of 6,912 B. The unused CP cycle benchmark moved behind `CP_WITH_BENCH` to make room.
+- **Not attempted.** Writing both bandwidth bytes (`0x00050502`) crashed the radio in analog-n3. We write only the byte we always did.
+
+### 22.4 Live results (2026-12-15, VTX on A1 5865 MHz, about -30 dB)
+
+24 starts streamed, with no `site=5` and no reboot. The menu bundle was installed for all of them. Each start was triggered from the PC.
+
+| Mean time from trigger | Shell loader (4) | `n3_lk_load` (6) |
+|---|---|---|
+| UI stopped | 4.5 s | 4.3 s |
+| LK fastboot | 7.6 s | 7.5 s |
+| Hooked radio on USB | 19.1 s | 9.2 s |
+| First field | 21.6 s | 11.9 s |
+| Guarded UI attached | 34.4 s | 24.4 s |
+
+- **Loader failures.** A wrong hook hash (exit 4, nothing sent) and SIGKILL in the middle of staging (exit 137) both put the radio back to stock and moved the flag to `.failed`; the next start used the shell path and streamed. After a repeat of the hash failure the UI came back without a `stop` after ~9 s. Menu starts cannot use the loader.
+- **AGC.** Gain 12 → 3 took under 2 s in 5 of 17 `bw=4` starts. In the others the first good field, at index 4–6, switched the loop to the locked rule while the input was still overloaded. The remaining notches took ~2.7 s each with part of the lines off-time, and two starts had one window at 47 and 37 fps. Changed afterwards (live results in §22.5): the fast rule now stays on after the lock until one level measured at the current gain is below `dn_thr`. A tune starts it, and so does an overload while there is no picture, so a VTX switched on later is covered. In the replay test 12 → 3 takes at most 0.74 s whatever index the picture locks at (was 8.6 s).
+- **Cold boot.** The kernel log shows `omc_keys` at 6.3–6.7 s and the clock being set from the gfsk RTC 0.3–1.1 s later, in all nine normal boots checked. The node is therefore always older than the boot and `glasses_start_s` always rejected it, so the change in §22.1 had no effect on a real cold boot. `first_glasses_start_s` now uses `ro.boottime.dji_glasses` + 1 s + 4 s in that case, during the first 60 s only. Three cold boots: menu UI restarted at 25.9, 26.3 and 25.6 s (42.8 s before), 16.7–17.2 s after the stock UI's input devices. No panic, no hung task, no new tombstone.
+- **Rate at `bw=4`** with the `build/hooks/` pair: raw readings of 206,488–206,490 with some 1–2 % lower, 60 fps, CP load ~90 % on full-size jobs.
+- **Rate at `bw=5`** is not fixed: 412,978–412,990 (30.72 MSPS) in 4 of 7 fresh starts and ~206,489 in 3. One session went 1x → 2x → 1x over two channel changes. `CUR_NF` (`0x71238dac`) holds only the channel, so it does not show which one was latched.
+- **30.72 MSPS does not fit on the CP.** Mode 6 takes 184,950 cycles for 4,096 outputs: 45.2 cycles per sample against a budget of 40.6, or 111 %. The stream loses ~190 holes per second, 10–40 % of lines are off-time, and the fps counter still reads ~60. The daemon does not notice this and stays at 20 MHz. The hook builds stay unshipped.
+
+### 22.5 Live check of the gain rule and the default loader (2026-12-15, VTX on A1 5865 MHz, about -31 dB)
+
+23 starts from the PC on one boot: 20 used the loader, two had a forced loader failure, and one was the start after a failure. All reached 60 fps when the VTX was on, with no `site=5` and no reboot. The VTX lost power before the first start and again near the end; those runs count for the loader only.
+
+- **First version of the rule** (10 starts): the overload cleared after 1.38–2.39 s, under 2 s in 6 of 10. Most steps were single notches of 3 epochs (about 0.23 s each), because the level stayed under the two-notch limit of 1200.
+- **Final version** (a step right after another needs 1 fresh high epoch instead of 2): cleared after 0.95, 1.32, 1.35, 1.40 and 2.21 s. The slow start had a level that moved around `dn_thr`. The six starts planned to widen this sample did not run then, because the VTX was off; they are in the second session below.
+- **The last notch.** When the level then sits near `dn_thr`, the locked rule takes one more notch later (4.2 s and 4.9 s in two of the five, 5.4 s in a third). The old daemon reached its final index in 1.96, 6.54, 6.92 and 7.56 s in the same session.
+- **H-sync** was ~89 % over the first 10 starts, against ~98 % that morning. Alternating the old and the new daemon (O T T O O T T O) gave 94.2 % and 94.8 %, so the gain rule is not the cause. The cause was not found; the VTX had lost power and been restarted in between.
+- **Loader.** 26 of 26 starts, counting §22.4. First field at 11.7–12.7 s after the trigger.
+- **Forced failures.** With a wrong hook hash (exit 4) and with SIGKILL during staging (exit 137), the radio was reset and the shell path finished the same start: first field after 25 s and 32 s. The start after the first failure went straight to the shell path. The app reported each start as successful. The marker was removed by hand for the next test and by the bundle install at the end.
+
+**Second session, same boot, freshly charged VTX (about -29 dB).**
+
+- **Gain:** six more PC starts cleared the overload in 1.14, 1.20, 1.25, 1.37, 1.44 and 1.45 s. Two of them took one more notch later (5.2 s and 14.1 s). All ran at 60 fps with H-sync at 98.9–99.5 %. H-sync was low only in the earlier session; that fits a weak VTX battery but was not tested on its own.
+- **Native menu:** reinstalled through `analog-install-menu`. The `/vendor` daemon, menu library and stamp match the new bundle, and `/vendor` is back to `ro`.
+- **Menu-route start:** one start through `menu_trigger`, written over ADB in place of a joystick press. First field after 12.0 s, overload cleared in 1.20 s, 60 fps, H-sync 99.2 %. The supervisor was in the `su` context, so this start used the loader and the `/data` files.
+- **Totals for the final rule:** 11 of 12 starts under 2 s. Loader: 33 of 33 unforced starts.
+- **Cold boot:** the goggles refuse `adb reboot` (`reboot (reboot,adb) failed`, same boot ID), so a menu start after a cold boot needs a power cycle by hand. See §22.6.
+
+### 22.6 Cold boot: lost trigger and slow loader route (2026-12-15)
+
+- **Lost trigger.** After a power cycle the goggles came up as boot 314 with neither ADB nor the Analog menu, and `persist.sh` was not armed. Boot 313 had started `persist.sh` (its `.done` directory is dated 16:51:38), but its log lines were never written to flash and the trigger was not set again. Why boot 313 was that short is not known.
+- **Cause.** `upgrade_test load_cmd` deletes the saved command and its tag, then runs the command in the background (read from the binary). `persist.sh` wrote the trigger again only after a fixed 8 s, so a boot that ended sooner lost it for good.
+- **Change.** `persist.sh` writes the trigger at once and checks it every second for 20 s. `early_boots` counts boots that ended within that time. After three in a row the 8 s wait comes back, so a start that keeps failing still ends in a stock boot. The loop stops when `persist.sh` is gone, which also keeps an uninstall right after power-on from being undone. Goggles with the old script need Persistent Root installed again.
+- **Loader.** The menu install now also copies `n3_lk_load` to `/vendor/odji_n3_lk_load` (30 KB), and `s2_rf_switch.sh` runs that copy outside the `su` context. The checks, the opt-out file and the fallback to the shell path are the same.
+- **Live, boot 315 (power cycle by hand).** `persist.sh` ran and set the trigger in the same second, ADB came up by itself and the Analog menu was attached. Two menu-route starts (`menu_trigger` written over ADB) ran with the supervisor as `start_dji_system`, and both used `/vendor/odji_n3_lk_load`:
+
+  | Start | Time after power-on | First field | Overload cleared | H-sync | Guarded UI |
+  |---|---|---|---|---|---|
+  | c1 | about 45 s | 10.2 s | 1.35 s | 98.7 % | did not attach |
+  | c2 | about 3.5 min | 10.9 s | 1.76 s | 98.5 % | 23.3 s |
+
+  Both ran at 60 fps without `site=5`. That makes 35 of 35 unforced starts for the loader and 13 of 14 under 2 s for the final gain rule.
+- **No guarded UI in the first minute.** c1 ran without DJI's UI because `gfsk_pause` needed a full minute of uptime. Fixed in §22.7.
+- **PC stop of such a session.** In c2 `analog-stop` returned an error and the menu session restored stock digital by itself about 10 s later. In c1 it reported success while the radio was still being restored. Both ended in `STOCK_DIGITAL`. Fixed in §22.7.
+- **Not tried on hardware:** a power-on that ends within a few seconds, and the return of the 8 s wait after three of them.
+
+### 22.7 Start in the first minute, and PC stop of a menu session (2026-12-15)
+
+**First minute.** `gfsk_pause` skipped the pause until `uptime -p` showed a whole minute, and without the pause `prepare_live` leaves `GUARD_WANTED` at 0. It also left GFSK live during the Sparrow2 reset, against AGENT_KT rule 6. No reason for the minute was found in the docs or in the commit that added it (`016d653`).
+- In the boot 315 logs the agent answers DJI's firmware version check at about 9 s after power-on and finishes its country and frequency setup by about 11 s. After that only periodic reports follow.
+- The limit is now 20 s (`GFSK_MIN_BOOT_SEC`), read from `boot_age_s`. An unknown age still skips the pause. The Analog menu attaches at about 26 s, so a menu start is past the limit.
+
+**PC stop.** After a power-on the session runs as `start_dji_system`. `su` cannot see or stop its processes, and the old `stop` ran its own recovery beside it.
+- The menu supervisor now writes `menu_session` (`<boot_id>:<pid>`) from the trigger until the UI is back.
+- `stop` with a marker of this boot writes `disp_stop` once the renderer is up and waits up to 60 s for the marker to go. It reports success only with one `0x1c00` socket, no hook on the radio and no pause markers left. Otherwise it runs the old recovery.
+- Without a marker, or with one from another boot, `stop` works as before.
+
+Live on boot 316 (power cycle by hand, supervisor as `start_dji_system`, starts by `menu_trigger` over ADB, stops by `analog-stop`):
+
+| Run | Trigger after power-on | First field | Overload cleared | Guarded UI | PC stop |
+|---|---|---|---|---|---|
+| d1 | 31 s | 17.6 s | 1.86 s | 29.6 s | OK after 12 s |
+| d2 (stop sent while starting) | 118 s | – | – | – | OK after 21 s |
+| d3 | 165 s | 10.5 s | 1.85 s | 22.1 s | OK after 17 s |
+
+- After each stop, checked right after the command returned: `STOCK_DIGITAL`, one `0x1c00` socket, GFSK, `sys_perf_log` and media server running, no markers left, `/vendor` read-only.
+- d1 was slower because the launcher first waits until `dji_glasses` has been up for 15 s.
+- d1 and d3 ran at 60 fps without `site=5`. That makes 38 of 38 unforced starts for the loader and 15 of 16 under 2 s for the final gain rule.
+- d2 restored the stock radio twice in a row. `stop_daemons` sends `set-mode digital`, so the daemon can start a restore that the launcher then repeats. The radio switch lock keeps them apart and `dji_glasses` was already stopped, so it costs about 4 s. Not changed here.
+- Not tried on hardware: the fallback after 60 s, the 5D joystick by hand in d1 (the guard acknowledgement was checked, no button was pressed), and the app's Stop button (the CLI calls the same function).
+
+## 23. Sibling findings: DSP toolkit and analog-n3 (2026-12-15)
+
+Reading and PC-side tests only. Nothing in this section has been built into OpenN3Display or run on our goggles.
+
+### 23.1 The fourth core: CEVA-X DSP
+
+Source: the community toolkit `Dji-N3-ceva-x-dsp-sdk-asm-dsm` (E420Z and earlynerd, AGPL-3.0). Facts only, in our own words; do not copy its code. Figures are the toolkit's, measured on its authors' hardware, unless marked otherwise.
+
+| Topic | Finding |
+|---|---|
+| Speed | ~0.8–0.87 G instruction packets/s from its own program memory, about 8 times slower from external memory |
+| Vector units | 16 complex 16-bit products per instruction |
+| Program memory | 256 KiB (`0x00000..0x3FFFF`); the stock program ends near `0x290E0`, which leaves ~92 KB |
+| Data memory | 512 KiB. analog-n3's notes place it at AP address `0x72000000`; not checked on our unit |
+| DMA | ~2.3 GB/s into data memory, ~3.3 GB/s out |
+| Our estimate | 26–28 packets per sample at 30.72 MSPS. The CP has 20.3 cycles per input sample at that rate, and does far less per cycle |
+
+What still blocks a DSP decoder:
+- **Loading code.** The toolkit leaves this out on purpose. `dsp.img` in our `/vendor` backup is encrypted, and analog-n3 could not dump it through LK.
+- **Sharing the core.** The stock program has to keep running next to ours; the radio asserts when its messages are missed.
+
+Safe first step: read a few bytes at `0x72000014` twice with `readmem`. The toolkit says those words change while the stock program runs, so this would show whether the window is readable. If that memory is powered down, the read could crash the radio until its next reset. Do not run the toolkit's examples during Analog: they use `0x7325A000`, which is inside our I/Q ring.
+
+### 23.2 analog-n3 changes since our 2026-12-14 review
+
+Source: [analog-n3](https://github.com/TamairNV/analog-n3) branch `n3/zero-seize` up to `8ff9e2b` (GPL-3.0). Figures are theirs unless marked "ours".
+
+| Commit | Finding | For us |
+|---|---|---|
+| `9fa657a` | Two decoder helper threads spun under `SCHED_FIFO`. DJI's `dji_sys` died after ~15 min of two-antenna CP mode, twice, and took the picture with it until a reboot. Fixed, then 30 min at 60 fps. | `par_helper_loop` has the same spin at priority 30. Our longest soak is 602 s. Fix first. |
+| `3cb70da` | Weak-signal lock: smooth the sync input (median of 5, mean of 5) and loosen the line-period match. | Ours, simulated in a scratch copy: at 10 dB 4 of 16 locks became 16 of 16, at 6 dB 0 became 16. No false lock on noise, and `test_cvbs` passes. |
+| `3da8219`, `6470708` | The N3 changes its DC offset about every 1 ms. A 128-sample mean per job follows it; the older slow average did not, and weak pictures collapsed. | Needs a hook build and a bench run. |
+| `6470708` | Their two-antenna CP loop takes 27.8 cycles per sample at 16 bytes per sample. | Our 20 MHz loop reads as much data and takes 45.2, against a limit of 40.6 (§22.4). 20 MHz may fit after a rewrite. |
+| `6470708` | Two antennas on the CP gave about half the specks of one antenna at -93 dBm (0.30 % against 0.53 %). | Better than the ~0.75 dB we expected from MRC on N3. Re-check before ruling it out. |
+| `775e2c5`, `f44f57a` | Picture jumped seconds ahead after a failed re-lock. | We do not have this bug: our slip path resets the decoder and only acquires without a grid. |
+| `0a1a47d` | White areas wrapped and broke up in bright scenes. | Our normal mode has more headroom. Low priority. |
+| `8ff9e2b` | Their 0.3–0.5 s freezes came from the shared frame file. It sits on ext4, because `su` cannot use tmpfs on the N3, so a decoder write can wait for the disk journal. The decoder now writes to locked memory and a low-priority thread copies to the file. Decoder gaps in 30 min went from 2–7 to 0, for 4.4 MB more locked memory. | We map the same kind of file (`sdr-shm.bin`) and the decoder writes to it directly. Worth building; we have not looked for such freezes in our own logs. |
+| `d6a7d30` | The N3 real-time monitor kills a program that uses ~950 ms/s in the real-time class. Their decoder threads now run as normal threads for the rest of a 1 s window once they pass 700 ms (a normal decode needs ~400 ms/s). | Ours have no such limit. |
+| `032e1bb` | Log writes to `/data` took up to 147 ms and blocked the decoder. They now go through a 64 KiB ring that another thread empties, and memory is locked with `mlockall`. | Our daemon does not lock memory. |
+| `74d2d12` | The brightness scale follows the measured sync height, so noisy strips in a fade made the picture too bright or dull. They hold it within 10 % of a ~4 s average taken from clean strips. | We ignore single-line shifts above 30 % and follow the rest at 1/64 per line, with no long-term anchor. |
+| `901f579`, `3edc9e0` | Gap bridging was reverted (`08dff2e`). The click repair and 5-pixel noise reduction are tied to AGPL tinkerglass in their notes. | Do not take. |
+
+### 23.3 20 MHz: how lag-2 compares (ours, simulated)
+
+Lag-2 (djAI `8893d62`, MIT) measures the phase change across two samples and produces one output per pair. Simulated chroma amplitude, true value 1.20:
+
+| Method | Chroma |
+|---|---|
+| 10 MHz, as shipped | 0.68–0.82 |
+| 20 MHz, our mode 6 (average pairs, then filter) | 0.76–0.83 |
+| 20 MHz, average pairs without the extra filter | 1.02 |
+| 20 MHz, lag-2 | 1.09–1.10 |
+
+By our model lag-2 saves only ~2.5 cycles per output over mode 6, so it needs a faster loop first. djAI also moved the 20 MHz ring into AP LK-SRAM (`0x61100000`, 512 KiB), which its M7 reads in ~38 cycles per 32 B instead of ~70 from SHARERAM. On Goggles 3 a full field then ran with 0 overruns. Two open points for us: our CP already caches its ring, so the gain may be small, and our 20 MHz ring is `0x8a000` B (552 KiB), which does not fit in 512 KiB without shrinking it.
+
+There is no 15 MHz setting on this radio; the usable codes are `bw=4` and `bw=5`.
+
+### 23.4 Gain table (ours, from the 2026-12-15 logs)
+
+- analog-n3's "32 to 46 dB" gain was measured against a lower gain range than ours, so do not expect 14 dB from its table.
+- Our table has a large jump in the middle, and its lowest three steps are outside DJI's own table.
+- `CMD_SET_RX_GAIN` takes raw values, so a sweep of both tables needs no hook change.

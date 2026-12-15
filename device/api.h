@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * odji-mods — tiny mod API (our own, written from scratch for OpenDJI).
  *

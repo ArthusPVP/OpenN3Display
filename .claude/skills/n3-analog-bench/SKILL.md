@@ -63,7 +63,7 @@ grep ' /vendor ' /proc/mounts
    ```
 3. **Verify checksums on device match `device/prebuilt/analog/SHA256SUMS.txt`.**
 4. **Start & monitor a bounded live run** (example: `A1 5865 MHz`):
-   - Trigger start cleanly (note startup takes ~30–42 s due to BootROM/LK Sparrow2 reload and `n3_tune_and_clock` neighbour hop):
+   - Trigger start cleanly (the first field arrives ~11.9 s after the trigger and the guarded UI attaches at ~24 s; ~21.6 s and ~34 s on the shell path, which is used for cold-boot menu starts when `/vendor/odji_n3_lk_load` is missing, with `no_native_loader` set, or after a loader failure since power-on; `docs/ANALOG_RESEARCH.md` §22.4):
      ```powershell
      @'
      /system/bin/sh /data/dji/analog/n3_analog_launcher.sh start A 1 5865
@@ -71,9 +71,9 @@ grep ' /vendor ' /proc/mounts
      ```
    - Inspect live telemetry (`/data/local/tmp/odji/analog.status`, `avc.status`, `sdr_daemon.log`, `analog_disp.log`, `rf-switch.log`):
      - Healthy lock: `59.4–60.0 FPS`, `hsync=100%`, `holes` flat or 0, `conc=0%`, `dec_us ~6.5 ms`.
-     - Note `analog.cmd` accepts runtime commands (`set-bw 4|5`, `set-preset 0|1`, `set-auto-level 0|1`, `readmem 712070a0 8` for L1C `0xc001` produced/consumed counters).
+     - Note `analog.cmd` accepts runtime commands (`set-preset 0|1`, `set-auto-level 0|1`, `readmem 712070a0 8` for L1C `0xc001` produced/consumed counters).
    - **Remember known bench limits (`docs/ANALOG_RESEARCH.md` §18, §20.3):**
-     - `bw=4` (10 MHz) is default and stable across cold starts; live runtime switch to `bw=5` (20 MHz) still stalls L1C `0xc001` ~1 in 3–5 switches.
+     - `bw=4` (10 MHz) is default and stable across cold starts; live switching to `bw=5` (20 MHz) stalled L1C `0xc001` ~1 in 3–5 switches and was removed. `set-bw` only picks the next start, and 20 MHz also needs the `bw5_experimental` flag, an unguarded session and the unshipped hooks from `build_hooks.ps1` (`docs/ANALOG_RESEARCH.md` §22.3).
      - Keep `g_dcfit=0`, `N3_FAST_GAIN_BENCH` disabled, and `shadd16` enabled.
 
 ## 4. Mandatory End-of-Session Stock Restore & Verification

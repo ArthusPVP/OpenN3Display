@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * Sparrow2 CP ITCM offload hook linker script (DJI Goggles N3 fw 01.00.0900).
  * - Entry + DSP code live in free CP ITCM (0x0006e500, 6912 B max; global 0x7006e500).

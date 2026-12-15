@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Configuration models and empirically tested streaming presets."""
 
 from __future__ import annotations
@@ -81,7 +82,9 @@ class StreamConfig:
     height: int = 1080
     bitrate: str = "12M"
     bufsize: str = "400K"
-    gop: int = 120
+    gop: int = 120  # periodic IDR only for receivers without the IDR back-channel
+    max_fps: int = 0  # native sender encode-rate cap; 0 = same as fps
+    reconnect_sec: float = 10.0  # native sender reconnect window; 0 = stop on first send failure
     dup_frames: bool = True
     duration_sec: float = 0.0  # 0 = stream until stopped
     listen_timeout_sec: int = 60
@@ -101,6 +104,10 @@ class StreamConfig:
     def effective_host(self) -> str:
         """Return target TCP host (`127.0.0.1` for driverless USB ADB forward, else RNDIS host)."""
         return "127.0.0.1" if self.transport_mode == "usb-adb" else self.host
+
+    def effective_max_fps(self) -> int:
+        """Encode-rate cap passed to the native sender (`max_fps`, or `fps` when 0)."""
+        return self.max_fps if self.max_fps > 0 else self.fps
 
     def validate(self) -> None:
         if not _HOST_RE.fullmatch(self.host):
@@ -135,6 +142,17 @@ class StreamConfig:
             raise ValueError(f"Bufsize out of range (50K..50M): {self.bufsize!r}")
         if self.gop < 1 or self.gop > 600:
             raise ValueError("GOP must be between 1 and 600")
+        if isinstance(self.max_fps, bool) or not isinstance(self.max_fps, int) or not (
+            self.max_fps == 0 or 15 <= self.max_fps <= 240
+        ):
+            raise ValueError("max_fps must be 0 (same as fps) or between 15 and 240")
+        if (
+            isinstance(self.reconnect_sec, bool)
+            or not isinstance(self.reconnect_sec, (int, float))
+            or not math.isfinite(self.reconnect_sec)
+            or not (0 <= self.reconnect_sec <= 120)
+        ):
+            raise ValueError("reconnect_sec must be a finite number between 0 and 120")
         if not math.isfinite(self.duration_sec) or self.duration_sec < 0:
             raise ValueError("duration_sec must be a finite number >= 0")
         if not math.isfinite(self.listen_timeout_sec) or not (5 <= self.listen_timeout_sec <= 300):

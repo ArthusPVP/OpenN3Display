@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Exercise the N3 launcher's service lifecycle and the native DSP offline."""
 import os
 from pathlib import Path
@@ -33,8 +34,8 @@ bootid=first
 state=running
 enabled=1
 changes=
-duration="up 59 seconds"
-uptime() { echo "$duration"; }
+age=19
+boot_age_s() { echo "$age"; }
 cat() {
     if [ "$1" = /proc/sys/kernel/random/boot_id ]; then echo "$bootid"
     else command cat "$@"; fi
@@ -55,9 +56,9 @@ setprop() {
 }
 """ + functions + r"""
 gfsk_pause
-duration="up 0 weeks, 0 days, 0 hours, 0 minutes"
+age=
 gfsk_pause
-duration="up 0 weeks, 0 days, 0 hours, 1 minute"
+age=20
 N3_KEEP_GFSK=1 gfsk_pause
 state=stopped
 gfsk_pause
@@ -218,7 +219,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "gain", "scale_yuv", "dvr_mjpeg", "n3_media"])
+@pytest.mark.parametrize("suite", ["cvbs", "gain", "agc", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "ring_snap", "s2_rate", "overlay_yuv", "video0_rx"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -228,14 +229,28 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
     if suite == "cvbs":
         sources = [sdr / "cvbs" / f"{name}.c" for name in
                    ("test_cvbs", "cvbs", "cvbs_sync", "cvbs_line", "cvbs_field", "cvbs_yuv")]
+    elif suite == "lk_load":
+        sources = [ROOT / "test_n3_lk_load.c"]
+    elif suite == "agc":
+        sources = [sdr / "test_n3_agc_step.c"]
     elif suite == "scale_yuv":
         sources = [ROOT / "test_n3_scale_yuv.c"]
     elif suite == "dvr_mjpeg":
         sources = [sdr / "test_dvr_mjpeg.c"]
     elif suite == "n3_media":
         sources = [ROOT / "test_n3_media.c"]
+    elif suite == "ring_snap":
+        sources = [ROOT / "test_ring_snap.c"]
+    elif suite == "s2_rate":
+        sources = [sdr / "test_s2_rate.c"]
+    elif suite == "overlay_yuv":
+        sources = [ROOT / "test_n3_overlay_yuv.c"]
+    elif suite == "video0_rx":
+        sources = [ROOT.parent / "video0-rx" / "test_video0_rx.c"]
     exe = tmp_path / f"test_{suite}.exe"
-    subprocess.run([compiler, "-O3", "-I", ROOT.parent / "pc-display" / "include", *sources, "-lm", "-o", exe], check=True, timeout=90)
+    # CI sets N3_TEST_CFLAGS (e.g. ASan/UBSan) on top of the default -O3.
+    extra = os.environ.get("N3_TEST_CFLAGS", "").split()
+    subprocess.run([compiler, "-O3", *extra, "-I", ROOT.parent / "pc-display" / "include", *sources, "-lm", "-o", exe], check=True, timeout=90)
     subprocess.run([exe], cwd=tmp_path, check=True, timeout=90)
 
 
@@ -253,7 +268,9 @@ def test_guard_requires_matching_ack_and_releases(tmp_path: Path) -> None:
     for name in ("start)", "start-menu)"):
         body = launcher[launcher.index("    " + name + "\n"):]
         # The renderer starts as in a legacy session; the UI attaches beside it.
-        assert body.index('set-mode analog') < body.index("attach_guard_async") < body.index("$DISP_BIN")
+        # set-mode goes out once the daemon is ready (no fixed 0.8 s sleep).
+        assert (body.index("start_daemon_and_tune") < body.index("attach_guard_async")
+                < body.index("start_lock_release") < body.index("$DISP_BIN"))
     attach_async = launcher[launcher.index("attach_guard_async() {"):]
     # The unbounded health wait runs before the lock, so a stop is never delayed.
     assert (attach_async.index("stream_healthy 4 0") < attach_async.index("flock -x 9")
@@ -456,6 +473,8 @@ sleep() { :; }
 cat() { echo bootA; }
 date() { echo 1000; }
 grep() { echo "$bound"; }
+noted=0
+note_glasses_bound() { noted=$((noted+1)); }
 launch_glasses_with_menu() { launches=$((launches+1)); bound=1; }
 """ + functions + r"""
 claim_once once "x"
@@ -468,6 +487,8 @@ launch_glasses_with_menu_once
 echo "bootZ 1" > "$LAUNCH_LOCK"
 launch_glasses_with_menu_once
 [ "$launches" = 1 ] && [ ! -e "$LAUNCH_LOCK" ]
+# The bind time is recorded for the 15 s settle before the next stop.
+[ "$noted" = 1 ]
 """
     subprocess.run([_posix_shell(), "-s"], input=script.encode(), cwd=tmp_path, check=True, timeout=10)
     # Replaced helpers and supervisors retire themselves (su cannot signal them).
@@ -487,6 +508,7 @@ MEDIA_MARK=media_server.saved
 LEASE=analog-on
 ACK=analog-ack
 LAUNCH_LOCK=glasses_launch.lock
+MENU_SESSION=menu_session
 cat() {
     if [ "$1" = /proc/sys/kernel/random/boot_id ]; then echo now; else command cat "$@"; fi
 }
@@ -494,10 +516,12 @@ echo old:1 > "$GFSK_MARK"
 echo old:2 > "$PERF_MARK"
 echo now:3 > "$MEDIA_MARK"
 echo old:4 > "$LEASE"
+echo old:7 > "$MENU_SESSION"
 echo "old 5" > "$LAUNCH_LOCK"
 echo "now 6" > menu_helper.lock
 """ + block.replace("exit 1", "exit 3") + r"""
 [ ! -e "$GFSK_MARK" ] && [ ! -e "$PERF_MARK" ] && [ ! -e "$LEASE" ] && [ ! -e "$LAUNCH_LOCK" ]
+[ ! -e "$MENU_SESSION" ]
 [ -e "$MEDIA_MARK" ] && [ -e menu_helper.lock ]
 """
     subprocess.run([_posix_shell(), "-s"], input=script.encode(), cwd=tmp_path, check=True, timeout=10)
@@ -524,7 +548,9 @@ gfsk_restore() { :; }
 bg_services_restore() { :; }
 gfsk_pause() { :; }
 boost_cpu_dvfs() { :; }
+step() { :; }
 bg_services_pause() { :; }
+services_repause() { note repause; }
 getprop() {
     case "$1" in
         init.svc.dji_gfsk_agent) echo stopped ;;
@@ -540,7 +566,7 @@ guard_enter() { [ "$ui" = up ] || exit 8; echo t > "$LEASE"; cp "$LEASE" "$ACK";
 grep() { [ "$ui" = up ] && echo 1 || echo 0; }
 """ + prepare + r"""
 prepare_live
-[ "$events" = " stop reset" ] && [ "$ui" = down ] && [ "$GUARD_WANTED" = 1 ] || { echo "$events"; exit 2; }
+[ "$events" = " stop reset repause" ] && [ "$ui" = down ] && [ "$GUARD_WANTED" = 1 ] || { echo "$events"; exit 2; }
 """
     subprocess.run([_posix_shell(), "-s"], input=script.encode(), cwd=tmp_path, check=True, timeout=10)
 
@@ -570,6 +596,7 @@ sleep() {
 glasses_up_menu() { [ "$ui" = down ] || exit 9; ui=up; note up; }
 guard_enter() { echo t > "$LEASE"; cp "$LEASE" "$ACK"; note guard; }
 guard_leave() { rm -f "$LEASE" "$ACK"; note leave; }
+services_repause() { :; }
 wait_glasses_stopped() { ui=down; note stop; }
 """ + functions + r"""
 # Not wanted: nothing happens.

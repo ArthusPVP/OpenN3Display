@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Host test for the pc-display AU parser (x86-64, no device).
 set -eu
 cd "$(dirname "$0")"

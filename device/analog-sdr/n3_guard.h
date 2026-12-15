@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* MIT. Symbol interposition for e3t_zv300 01.00.09.00 only. */
 #include <stdint.h>
 #include <string.h>
@@ -31,27 +32,54 @@ static poll_fn get_key, stock_param;
 static int (*get_touch)(void *, void *, void *);
 static blend_fn stock_blend;
 static panel_fn stock_power, stock_brightness;
+typedef void (*slot_fn)(void *, void *);
+static slot_fn stock_suspend, stock_sleep_alarm, stock_sleep, stock_saver;
 static _Atomic int active, seen_key, seen_touch;
 static _Atomic unsigned keys, touches, queries, panels;
+static _Atomic unsigned suspends, sleep_alarms, sleeps, savers, motions;
+typedef void (*motion_fn)(void *, int);
+static motion_fn stock_motion;
+
+/* Each wrapper finds the next definition itself on first use, through
+ * dlsym(RTLD_NEXT). A library constructor can call these before
+ * mod_n3_menu_init's guard_resolve() has run, and a symbol that failed to
+ * resolve there must still reach the stock code later rather than answer -1
+ * (audit P0-11). */
+#ifdef N3_GUARD_TEST
+static void *guard_lookup(const char *name); /* provided by the host test */
+#else
+#include <dlfcn.h>
+#define guard_lookup(name) dlsym(RTLD_NEXT, name)
+#endif
+#define GUARD_NEXT(var, name) __extension__({                                  \
+    __typeof__(var) next_ = __atomic_load_n(&(var), __ATOMIC_ACQUIRE);           \
+    if (!next_ && (next_ = (__typeof__(var))guard_lookup(name)) != NULL)         \
+        __atomic_store_n(&(var), next_, __ATOMIC_RELEASE);                       \
+    next_;                                                                       \
+})
 
 void EwBspKeyEventProcess(void *a, void *b, void *c, void *d) {
     seen_key = 1;
-    if (!active) {
-        if (stock_key)
-            stock_key(a, b, c, d);
+    key_fn next = GUARD_NEXT(stock_key, "EwBspKeyEventProcess");
+    poll_fn drain = active ? GUARD_NEXT(get_key, "EwBspGetKeyCommand") : NULL;
+    if (!drain) {
+        if (next)
+            next(a, b, c, d);
         return;
     }
-    for (int i = 0; i < 64 && !get_key(b, c); i++)
+    for (int i = 0; i < 64 && !drain(b, c); i++)
         keys++;
 }
 void EwBspTouchEventProcess(void *a, void *b, void *c, void *d, void *e) {
     seen_touch = 1;
-    if (!active) {
-        if (stock_touch)
-            stock_touch(a, b, c, d, e);
+    touch_fn next = GUARD_NEXT(stock_touch, "EwBspTouchEventProcess");
+    int (*drain)(void *, void *, void *) = active ? GUARD_NEXT(get_touch, "EwBspGetTouchEvent") : NULL;
+    if (!drain) {
+        if (next)
+            next(a, b, c, d, e);
         return;
     }
-    for (int i = 0; i < 64 && !get_touch(b, c, d); i++)
+    for (int i = 0; i < 64 && !drain(b, c, d); i++)
         touches++;
 }
 int media_recorder_get_param(void *handle, void *p) {
@@ -59,21 +87,73 @@ int media_recorder_get_param(void *handle, void *p) {
         queries++;
         return -1;
     }
-    return stock_param ? stock_param(handle, p) : -1;
+    poll_fn next = GUARD_NEXT(stock_param, "media_recorder_get_param");
+    return next ? next(handle, p) : -1;
 }
 int duss_hal_display_panel_set_power(void *h, const uint32_t *p) {
     if (active && p && p[0] == 0x1b && !p[2]) {
         panels++;
         return 0;
     }
-    return stock_power ? stock_power(h, p) : -1;
+    panel_fn next = GUARD_NEXT(stock_power, "duss_hal_display_panel_set_power");
+    return next ? next(h, p) : -1;
+}
+/* Embedded Wizard IdleManager timers (libew_gls.so, 01.00.0900).
+ * The guard keeps every key from Embedded Wizard, so while guarded Analog is on
+ * screen the IdleManager sees an idle user and, untethered, took the goggles to
+ * system_power_level 6 after 60 s (2026-12-14 flight logs). The state changes
+ * live in four (self, sender) timer slots; state is the word at self+0x1ac:
+ *   MxPowerManagementIdleManager_onScreenSaverTimeout  state 0 -> 1
+ *   MxPowerManagementIdleManager_onSleepAlarmTimeOut   state 0/1/3/4 -> 5
+ *   MxPowerManagementIdleManager_onSleepTimeOut        state 5 -> 6 (deep sleep)
+ *   DuPowerManagementIdleManager_onSuspendTimeOut      out of state 4
+ * The three Mx slots are bound in MxPowerManagementIdleManager__Init through
+ * R_AARCH64_GLOB_DAT entries (0x631a990/9a0/9a8), the Du slot through an
+ * R_AARCH64_ABS64 method entry; libew_gls.so is BIND_NOW without DT_SYMBOLIC,
+ * so a preloaded definition replaces all four. While active, skip the timeout;
+ * otherwise, and on any other firmware, call the stock slot. */
+#define IDLE_SLOT(fn, stock, count)                                            \
+    void fn(void *self, void *sender) {                                        \
+        if (active) {                                                          \
+            count++;                                                           \
+            return;                                                            \
+        }                                                                      \
+        slot_fn next = GUARD_NEXT(stock, #fn);                                 \
+        if (next)                                                              \
+            next(self, sender);                                                \
+    }
+IDLE_SLOT(DuPowerManagementIdleManager_onSuspendTimeOut, stock_suspend, suspends)
+IDLE_SLOT(MxPowerManagementIdleManager_onSleepAlarmTimeOut, stock_sleep_alarm, sleep_alarms)
+IDLE_SLOT(MxPowerManagementIdleManager_onSleepTimeOut, stock_sleep, sleeps)
+IDLE_SLOT(MxPowerManagementIdleManager_onScreenSaverTimeout, stock_saver, savers)
+#undef IDLE_SLOT
+/* Glass-motion property setter (2026-12-14 post-Wave-2 flight logs):
+ *   GlassMotionDetector.onIdleTimeout -> IdleManager.onUpdateGlassMotionState
+ *   -> MxPowerManagementIdleManager_OnSetGlassMotionState(self, 1 or 2)
+ * stores the value at self+0x1a8 and, with onKeepStatic / onKeepShaky inlined,
+ * goes to state 2 (value 1, "keep static": scene gs_Suspend, power level 3,
+ * PM: suspend, black screen) or state 5 (value 2, "keep shaky": deep-sleep
+ * warning). All five callers in libew_gls.so reach it through its
+ * R_AARCH64_JUMP_SLOT (0x6326630), so a preloaded definition replaces it; the
+ * standalone onKeepStatic/onKeepShaky symbols have no reference at all. While
+ * active, drop the non-zero values (0 = no motion verdict, no transition);
+ * otherwise call the stock setter. */
+void MxPowerManagementIdleManager_OnSetGlassMotionState(void *self, int value) {
+    if (active && value != 0) {
+        motions++;
+        return;
+    }
+    motion_fn next = GUARD_NEXT(stock_motion, "MxPowerManagementIdleManager_OnSetGlassMotionState");
+    if (next)
+        next(self, value);
 }
 int duss_hal_display_panel_set_brightness(void *h, const uint32_t *p) {
     if (active && p && p[0] == 0x1b) {
         panels++;
         return 0;
     }
-    return stock_brightness ? stock_brightness(h, p) : -1;
+    panel_fn next = GUARD_NEXT(stock_brightness, "duss_hal_display_panel_set_brightness");
+    return next ? next(h, p) : -1;
 }
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -155,7 +235,7 @@ static ui_blend saved;
 static int (*stock_release)(void *, int8_t);
 static _Atomic int armed;
 int duss_hal_display_plane_blending_set(void *h, int8_t plane, ui_blend *p) {
-    if (!stock_blend)
+    if (!GUARD_NEXT(stock_blend, "duss_hal_display_plane_blending_set"))
         return -1;
     if (!armed || plane != 5 || !p)
         return stock_blend(h, plane, p);
@@ -170,7 +250,7 @@ int duss_hal_display_plane_blending_set(void *h, int8_t plane, ui_blend *p) {
     return rc;
 }
 int duss_hal_display_release_plane(void *h, int8_t plane) {
-    if (!stock_release)
+    if (!GUARD_NEXT(stock_release, "duss_hal_display_release_plane"))
         return -1;
     if (plane == 5) {
         pthread_mutex_lock(&ui_lock);
@@ -181,20 +261,58 @@ int duss_hal_display_release_plane(void *h, int8_t plane) {
     return stock_release(h, plane);
 }
 
+/* Lease liveness. n3_analog_disp holds a shared flock on the lease for its
+ * whole life, so its exit (crash included) frees the lock at once. Once this
+ * guard has seen a token's lease locked, a free lock means the renderer is gone
+ * and the UI comes back within GUARD_MISSES ticks instead of when the 70 s
+ * mtime window runs out (audit P0-11). A lock that cannot be probed (e.g. the
+ * SELinux policy lacks the lock permission) keeps the mtime rule alone. */
+enum { LEASE_FREE = 0, LEASE_HELD = 1, LEASE_UNKNOWN = -1 };
+typedef struct {
+    char token[96];
+    unsigned long long ino; /* guard_enter replaces the lease file: same token, new inode */
+} lease_seen;
+static int lease_want(int lock_state, time_t age, const char *token, unsigned long long ino,
+                      lease_seen *seen) {
+    if (age < 0 || age >= 70)
+        return 0;
+    if (lock_state == LEASE_HELD) {
+        strncpy(seen->token, token, sizeof seen->token - 1);
+        seen->token[sizeof seen->token - 1] = '\0';
+        seen->ino = ino;
+        return 1;
+    }
+    if (lock_state == LEASE_FREE && seen->ino == ino && !strcmp(seen->token, token))
+        return 0;
+    return 1;
+}
+
 #ifndef N3_GUARD_TEST
+#include <errno.h>
+#include <sys/file.h>
+static int lease_lock_state(int fd) {
+    if (!flock(fd, LOCK_EX | LOCK_NB)) {
+        flock(fd, LOCK_UN);
+        return LEASE_FREE;
+    }
+    return errno == EWOULDBLOCK ? LEASE_HELD : LEASE_UNKNOWN;
+}
 static int read_lease(char token[96]) {
+    static lease_seen seen;
     int fd = open(LEASE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return 0;
     struct stat st;
     ssize_t n = read(fd, token, 95);
     int ok = n > 0 && n < 95 && !fstat(fd, &st) && S_ISREG(st.st_mode);
+    int lock_state = ok ? lease_lock_state(fd) : LEASE_UNKNOWN;
     close(fd);
     if (!ok)
         return 0;
     time_t age = time(NULL) - st.st_mtime;
     token[n] = '\0';
-    return age >= 0 && age < 70 && access(PATH_NO_MENU, F_OK) != 0;
+    return lease_want(lock_state, age, token, (unsigned long long)st.st_ino, &seen) &&
+           access(PATH_NO_MENU, F_OK) != 0;
 }
 
 static void *guard_loop(void *unused) {
@@ -212,14 +330,17 @@ static void *guard_loop(void *unused) {
                 active = 0;
                 guard_drop_ack(owner);
                 owner[0] = '\0';
-                char msg[160];
+                char msg[224];
                 snprintf(msg, sizeof msg,
-                         "Analog released (lease=%d display=%d): keys=%u touch=%u clip=%u panel=%u",
-                         want, display != NULL, keys, touches, queries, panels);
+                         "Analog released (lease=%d display=%d): keys=%u touch=%u clip=%u panel=%u "
+                         "idle(suspend/alarm/sleep/saver)=%u/%u/%u/%u motion=%u",
+                         want, display != NULL, keys, touches, queries, panels, suspends,
+                         sleep_alarms, sleeps, savers, motions);
                 mlog(msg);
             }
         } else if (step == GUARD_ACTIVATE) {
             keys = touches = queries = panels = 0;
+            suspends = sleep_alarms = sleeps = savers = motions = 0;
             ui_blend hidden = ui_hidden(saved);
             if (!stock_blend(display, 5, &hidden)) {
                 strcpy(owner, token);
@@ -242,17 +363,23 @@ static void *guard_loop(void *unused) {
     return NULL;
 }
 static int guard_resolve(void) {
-    stock_key = dlsym(RTLD_NEXT, "EwBspKeyEventProcess");
-    stock_touch = dlsym(RTLD_NEXT, "EwBspTouchEventProcess");
-    get_key = dlsym(RTLD_NEXT, "EwBspGetKeyCommand");
-    get_touch = dlsym(RTLD_NEXT, "EwBspGetTouchEvent");
-    stock_param = dlsym(RTLD_NEXT, "media_recorder_get_param");
-    stock_blend = dlsym(RTLD_NEXT, "duss_hal_display_plane_blending_set");
-    stock_release = dlsym(RTLD_NEXT, "duss_hal_display_release_plane");
-    stock_power = dlsym(RTLD_NEXT, "duss_hal_display_panel_set_power");
-    stock_brightness = dlsym(RTLD_NEXT, "duss_hal_display_panel_set_brightness");
-    return stock_key && stock_touch && get_key && get_touch && stock_param && stock_blend &&
-           stock_release && stock_power && stock_brightness;
+    /* Every symbol must exist before the guard arms; the wrappers also
+     * resolve lazily, so a miss here only keeps guarded mode off. */
+    int ok = GUARD_NEXT(stock_key, "EwBspKeyEventProcess") != NULL;
+    ok &= GUARD_NEXT(stock_touch, "EwBspTouchEventProcess") != NULL;
+    ok &= GUARD_NEXT(get_key, "EwBspGetKeyCommand") != NULL;
+    ok &= GUARD_NEXT(get_touch, "EwBspGetTouchEvent") != NULL;
+    ok &= GUARD_NEXT(stock_param, "media_recorder_get_param") != NULL;
+    ok &= GUARD_NEXT(stock_blend, "duss_hal_display_plane_blending_set") != NULL;
+    ok &= GUARD_NEXT(stock_release, "duss_hal_display_release_plane") != NULL;
+    ok &= GUARD_NEXT(stock_power, "duss_hal_display_panel_set_power") != NULL;
+    ok &= GUARD_NEXT(stock_brightness, "duss_hal_display_panel_set_brightness") != NULL;
+    ok &= GUARD_NEXT(stock_suspend, "DuPowerManagementIdleManager_onSuspendTimeOut") != NULL;
+    ok &= GUARD_NEXT(stock_sleep_alarm, "MxPowerManagementIdleManager_onSleepAlarmTimeOut") != NULL;
+    ok &= GUARD_NEXT(stock_sleep, "MxPowerManagementIdleManager_onSleepTimeOut") != NULL;
+    ok &= GUARD_NEXT(stock_saver, "MxPowerManagementIdleManager_onScreenSaverTimeout") != NULL;
+    ok &= GUARD_NEXT(stock_motion, "MxPowerManagementIdleManager_OnSetGlassMotionState") != NULL;
+    return ok;
 }
 static void guard_arm(void) {
     char model[PROP_VALUE_MAX], fw[PROP_VALUE_MAX];

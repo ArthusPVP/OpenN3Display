@@ -6,3 +6,4 @@
 *.so binary
 *.exe binary
 *.bin binary
+*.stamp text eol=lf

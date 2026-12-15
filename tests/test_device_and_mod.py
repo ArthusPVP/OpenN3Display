@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Mocked unit tests for DeviceController, ModManager, and StreamWorker safety invariants."""
 
 from __future__ import annotations
@@ -462,6 +463,69 @@ def test_start_receiver_video0_detects_early_process_exit(monkeypatch):
     assert restored == [True]
 
 
+def _boot(tmp_path, *, ends_after=None, clears_at=(0,), uninstall_at=None):
+    """Run the trigger part of persist.sh. upgrade_test clears its files at the given seconds.
+
+    ends_after: the power goes off after this many seconds. Returns True if the next boot is armed.
+    """
+    import re
+
+    from openn3display.device import PERSIST_SCRIPT
+    from test_wave4_lifecycle import _run_sh
+
+    up = tmp_path / "up"
+    up.mkdir(exist_ok=True)
+    (up / "persist.sh").touch()
+    part = PERSIST_SCRIPT[PERSIST_SCRIPT.index("# 1)"):PERSIST_SCRIPT.index("# 2)")]
+    part = part.replace("/cache/upgrade_test/", "./up/").replace(">/dev/null 2>&1 </dev/null &", "")
+    # The stored command has to keep its real path.
+    part = re.sub(r'CMD="[^"]*"', 'CMD="/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"', part)
+    clear = "rm -f ./up/UP_INFO_BLK_UP_TEST_SAVED_CMD; : > ./up/upgrade_info"
+    script = f"""BOOT=1; T=0
+log() {{ echo "$1" >> ./log; }}
+sync() {{ :; }}
+busybox() {{ "$@"; }}
+tick() {{
+    case " {' '.join(map(str, clears_at))} " in *" $T "*) {clear} ;; esac
+    [ "$T" != "{uninstall_at}" ] || rm -f ./up/*
+    [ "$T" != "{ends_after}" ] || exit 9
+}}
+sleep() {{ n=$1; while [ $n -gt 0 ]; do T=$((T + 1)); tick; n=$((n - 1)); done; }}
+tick
+""" + part
+    _run_sh(script, tmp_path)
+    cmd, info = up / "UP_INFO_BLK_UP_TEST_SAVED_CMD", up / "upgrade_info"
+    return (
+        cmd.is_file() and cmd.read_bytes() == b"/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"
+        and info.read_bytes() == b"upgrade_tag:client_saved_cmd_size\nvalue:0x3c\n"
+    )
+
+
+def test_persist_trigger_survives_a_short_boot(tmp_path):
+    # 2026-12-15: boot 313 ended before the 8 s wait was over, so boot 314 had no ADB and no menu.
+    assert _boot(tmp_path, ends_after=2)
+    assert _boot(tmp_path)
+
+
+@pytest.mark.parametrize("clears_at", [(0,), (1,), (3,), (9,), (0, 2, 5)])
+def test_persist_trigger_is_set_again_whenever_it_is_cleared(tmp_path, clears_at):
+    assert _boot(tmp_path, clears_at=clears_at)
+
+
+def test_persist_gives_up_after_repeated_short_boots(tmp_path):
+    # A start that keeps failing has to end in a stock boot, as with the 8 s wait.
+    assert [_boot(tmp_path, ends_after=3) for _ in range(4)] == [True, True, True, False]
+
+
+def test_persist_full_boot_resets_the_short_boot_count(tmp_path):
+    for _ in range(3):
+        assert _boot(tmp_path, ends_after=3) and _boot(tmp_path)
+
+
+def test_persist_does_not_come_back_after_an_uninstall(tmp_path):
+    assert not _boot(tmp_path, uninstall_at=4)
+
+
 def test_persistent_root_install_check_and_uninstall(monkeypatch, tmp_path):
     cfg = StreamConfig(auto_enable_adb=False)
     dev = DeviceController(cfg)
@@ -505,6 +569,7 @@ def test_persistent_root_install_check_and_uninstall(monkeypatch, tmp_path):
     ok_u, msg_u = dev.uninstall_persistent_root()
     assert ok_u is True
     assert "100% stock" in msg_u
+    assert "early_boots" in dji_cmds[-2] and all(len(c) < 250 for c in dji_cmds)
     armed2, _ = dev.check_persistent_root()
     assert armed2 is False
 

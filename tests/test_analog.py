@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Unit tests for the N3 5.8 GHz Sparrow2 Analog FPV module."""
 
 from __future__ import annotations
@@ -206,18 +207,34 @@ def test_cli_dvr_format_and_clip(monkeypatch, tmp_path):
 
 def test_menu_phase_retries_ro_and_fails_closed():
     from unittest.mock import MagicMock
-    from openn3display.analog import AnalogController
+    from openn3display.analog import AnalogController, MENU_COMMIT_SCRIPT
     from openn3display.config import StreamConfig
 
     ctl = AnalogController(StreamConfig())
     ctl.dev = MagicMock()
-    ctl.dev.shell.return_value.returncode = 0
-    ctl._vendor_is_ro = MagicMock(side_effect=[True, False, True])
+    ctl._open_vendor_window = MagicMock(return_value=(True, ""))
+    ctl._close_vendor_window = MagicMock(return_value=True)
+    ctl._vendor_is_ro = MagicMock(return_value=True)
     ctl.dev.run_in_dji_services.side_effect = RuntimeError("interrupted")
     ok, detail = ctl._menu_phase("apply")
     assert not ok and "interrupted" in detail
-    commands = [c.args[0] for c in ctl.dev.shell.call_args_list]
-    assert commands == ["mount -o remount,rw /vendor"] + ["mount -o remount,ro /vendor"] * 2
+    ctl._close_vendor_window.assert_called_once()
+    # The read-only close runs even when the commit raises, and a failed
+    # verification fails the phase.
+    ctl.dev.run_in_dji_services.side_effect = None
+    ctl.dev.run_in_dji_services.return_value = (0, "")
+    ctl._close_vendor_window = MagicMock(return_value=False)
+    ok, detail = ctl._menu_phase("finish")
+    assert not ok and "Could not verify /vendor read-only" in detail
+    assert ctl.dev.run_in_dji_services.call_args.args[0] == f"/system/bin/sh {MENU_COMMIT_SCRIPT} finish"
+    # Never start a phase on a writable /vendor, and never run the commit if the
+    # device guard could not open the rw window.
     ctl._vendor_is_ro = MagicMock(return_value=False)
     assert not ctl._menu_phase("finish")[0]
-    assert ctl.dev.shell.call_count == 3
+    ctl._vendor_is_ro = MagicMock(return_value=True)
+    ctl._open_vendor_window = MagicMock(return_value=(False, "Another /vendor transaction is still active"))
+    ctl._close_vendor_window = MagicMock(return_value=True)
+    ctl.dev.run_in_dji_services.reset_mock()
+    ok, detail = ctl._menu_phase("rollback")
+    assert not ok and "still active" in detail
+    ctl.dev.run_in_dji_services.assert_not_called()

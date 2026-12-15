@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* cvbs.c - decoder state machine: acquire -> per-strip tracking (V at strip 0, H grid, levels, render,
  * conceal) -> field close (strip 3 or deadline) -> flywheel to the next field. */
 #include "cvbs_int.h"

@@ -14,6 +14,7 @@ Use this guide when modifying Windows host orchestration (`src/openn3display/`),
    - Converts sRGB → limited-range BT.709 NV12 via **D3D11 VideoProcessor**.
    - Encodes H.264 via **`nvEncodeAPI64.dll`** using bounded-QP VBR (`minQP=12`, `maxQP=34–36`, 2-frame VBV, `lowDelayKeyFrameScale=2`, explicit BT.709 VUI) — avoids the 2-second dark-screen IDR flashing seen with tight frame-1 CBR.
    - Sends length-prefixed Annex-B frames over RNDIS USB (`192.168.60.2`, or ADB reverse/TCP).
+   - Caps its rate with `--max-fps`, sends an IDR on connect and on the receiver's request, and retries a dropped link for `--reconnect-sec` (`device/video0-rx/v0_link.h`, `docs/RESEARCH.md` §3.7).
    - Rebuild after edits with `host/dxgi-nvenc-sender/build.ps1` and keep `host/dxgi-nvenc-sender/SHA256SUMS.txt` synced (`build_exe.ps1` enforces it).
 
 2. **N3 Direct Receiver (`device/video0-rx/n3_video0_rx.c`):**

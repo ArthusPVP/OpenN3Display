@@ -19,7 +19,7 @@
      - `order of operations between radio reset and live UI guard` (not *"kernel panic trigger"*)
      - `lease & process synchronization` (not *"lock override"*)
 3. **Strict license separation ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [CONTRIBUTING.md](CONTRIBUTING.md)):**
-   - **MIT:** `src/openn3display/`, `host/dxgi-nvenc-sender/`, `device/video0-rx/`, `device/pc-display/`, `device/analog-sdr/n3_analog_disp.c`, `n3_scale_yuv.h`, `mod_n3_menu.c`, `n3_guard.h`, `n3_avc.h`, `n3_dvr.h`, `n3_mjdec.h`, `n3_mp4.h`, `n3_play.h`, `n3_lk_probe.py`, `device/analog-sdr/*.sh`.
+   - **MIT:** `src/openn3display/`, `host/dxgi-nvenc-sender/`, `device/video0-rx/`, `device/pc-display/`, `device/analog-sdr/n3_analog_disp.c`, `n3_scale_yuv.h`, `mod_n3_menu.c`, `n3_guard.h`, `n3_avc.h`, `n3_dvr.h`, `n3_mjdec.h`, `n3_mp4.h`, `n3_play.h`, `n3_lk_probe.py`, `n3_lk_load.{h,c}`, `device/analog-sdr/*.sh`.
    - **GPL-3.0-or-later:** `device/analog-sdr/s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, `device/analog-sdr/sdr/*`.
    - **Never copy AGPL-3.0 code** (`tinkerglass`, `OpenG3`, `E420Z`, `toolya`); attribute independent concepts cleanly in [docs/REFERENCES.md](docs/REFERENCES.md).
 
@@ -52,9 +52,9 @@
 | Native PC sender | `host/dxgi-nvenc-sender/` | C++17 (`n3_dxgi_nvenc.cpp`, LLVM-MinGW UCRT) | DXGI OutputDuplication → D3D11 VideoProcessor (sRGB→BT.709 NV12) → `nvEncodeAPI64.dll` bounded-QP VBR → length-prefixed TCP |
 | PC `VIDEO0` receiver | `device/video0-rx/` | C / NDK `aarch64-linux-android28-clang` | `n3_video0_rx.c` driving `/dev/ion0`, `/dev/vdec0`, `/dev/dji_display` (`VIDEO0` plane 4 + `gfx0` plane 5 HUD) |
 | Legacy `/vendor` OMX | `device/pc-display/` | C (`pc_display.c`, `pc_omx.c`) | Legacy fallback only + ASan/UBSan host parser tests (`test_host.sh`, `test_pc_omx.sh`) |
-| Analog M7 hooks | `device/analog-sdr/` | Thumb-2 C (`arm-none-eabi-gcc`) | `s2_ap_hook.c` (`0x00051000` / `.bss 0x61180000`), `s2_cp_hook_n3.c` (`0x7006e500` / `0x611fe000`), `n3_lk_probe.py` |
-| Analog SDR & CVBS | `device/analog-sdr/` | C + NEON (`clang` static + NDK) | `s2_sdr_daemon_n3.c`, `sdr/cvbs/*`, `sdr/dvr_mjpeg.h`, `sdr/video_lock.h`, `sdr/sdr_gain.h` |
-| Analog Display, UI, DVR | `device/analog-sdr/` | C / Bionic NDK + `sh` | `n3_analog_disp.c`, `n3_scale_yuv.h`, `n3_guard.h`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_mjdec.h`, `n3_play.h`, `mod_n3_menu.c`, `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`, `s2_rf_switch.sh` |
+| Analog M7 hooks | `device/analog-sdr/` | Thumb-2 C (`arm-none-eabi-gcc`) | `s2_ap_hook.c` (`0x00051000` / `.bss 0x61180000`), `s2_cp_hook_n3.c` (`0x7006e500` / `0x611fe000`), `n3_lk_probe.py`, `sdr/s2_rate.h` |
+| Analog SDR & CVBS | `device/analog-sdr/` | C + NEON (`clang` static + NDK) | `s2_sdr_daemon_n3.c`, `sdr/cvbs/*`, `sdr/dvr_mjpeg.h`, `sdr/video_lock.h`, `sdr/sdr_gain.h`, `sdr/n3_agc_step.h` |
+| Analog Display, UI, DVR | `device/analog-sdr/` | C / Bionic NDK + `sh` | `n3_analog_disp.c`, `n3_scale_yuv.h`, `n3_guard.h`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_mjdec.h`, `n3_play.h`, `mod_n3_menu.c`, `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`, `s2_rf_switch.sh`, `n3_lk_load.{h,c}` (LK loader, default on N3, shell fallback) |
 | Prebuilt manifests | `device/prebuilt/` | Binary + `SHA256SUMS.txt` | `device/prebuilt/SHA256SUMS.txt` & `device/prebuilt/analog/SHA256SUMS.txt` |
 | Tests | `tests/` | `pytest` + host C compilation | Unit, FSM, regression, and dynamic C tests (`test_cvbs.c`, `test_n3_scale_yuv.c`, `test_dvr_mjpeg.c`, `test_n3_media.c`) |
 
@@ -69,6 +69,7 @@
 - **Critical hardware & algorithm rules (verified regressions):**
   - Keep `g_dcfit = 0` (`FM_FLAG_DC_FIT` mutilates broad V-sync pulses on Sparrow2's 10 MHz filter skirt).
   - Keep `n3_tune_and_clock()` (`nf±1` → `nf`) hopping in `s2_sdr_daemon_n3.c` so `0x73029db0` slot-hold is re-applied strictly after a real `ms>0` channel switch (prevents L1C `0xc001` queue consumer stall / startup `site=5`).
+  - Never change `bw` while streaming: it is chosen at start (`pick_startup_bw`), and 20 MHz needs the `bw5_experimental` flag, an unguarded session and hooks that report `ODJI_CAP_BW5`.
   - Keep `N3_FAST_GAIN_BENCH` **disabled** and `[1,1]/2 shadd16` **enabled** (`#ifndef CP_NO_IF_LPF`).
   - Keep DVR worker (`dvr_worker_main`) background CFS (`nice +10`, Cores 1–3) with integer LUT scaling; never `SCHED_FIFO` or synchronous `double` scaling in `demod_worker`.
   - Keep `VOP` (`VIDEO0`/`gfx0`) row strides `256`-byte aligned (`1920x1080` NV12, `OSD_W=384` → `stride=1536`).
@@ -98,7 +99,7 @@
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File device/analog-sdr/build_userspace.ps1
    ```
-   *(Rebuilds `s2_sdr_daemon`, `n3_analog_disp`, `mod_n3_menu.so`; leaves M7 `.bin` hooks untouched unless rebuilt separately with `arm-none-eabi-gcc`.)*
+   *(Rebuilds `s2_sdr_daemon`, `n3_analog_disp`, `n3_lk_load`, `mod_n3_menu.so`; leaves M7 `.bin` hooks untouched unless rebuilt separately with `arm-none-eabi-gcc`.)*
 3. **Rebuild native DXGI/NVENC sender + update SHA-256 (`host/dxgi-nvenc-sender/SHA256SUMS.txt`):**
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File host/dxgi-nvenc-sender/build.ps1

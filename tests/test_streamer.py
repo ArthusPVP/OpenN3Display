@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Unit tests for Annex-B AU framing, NAL analysis, and FFmpeg command generation."""
 
 from __future__ import annotations

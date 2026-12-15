@@ -1,0 +1,670 @@
+# SPDX-License-Identifier: MIT
+"""Wave 2 regressions (2026-12-14 audit): site=5 triggers and slot-hold order (P0-4, P0-5),
+N3 ring overrun snap (P0-6), recovery ladder (P0-7), launcher locks and the dji_glasses
+settle (P0-8), stale-frame handling (P0-9), guard symbol resolution and lease liveness
+(P0-11), HYBRID default (P1-2), the small P0-12 fixes and the 0.8 s set-mode race.
+
+The C changes run on the M7 / goggles only; these tests pin the source contracts and
+exercise the shell logic in a real POSIX shell. Ring snap and guard arithmetic run as
+host C in tests/test_analog_native.py (test_ring_snap.c, test_n3_media.c)."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+ROOT = REPO / "device" / "analog-sdr"
+
+
+def _read(name: str) -> str:
+    return (ROOT / name).read_text(encoding="utf-8")
+
+
+def _posix_shell() -> str:
+    shell = shutil.which("sh")
+    if os.name == "nt":
+        git_sh = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/sh.exe"
+        if git_sh.exists():
+            shell = str(git_sh)
+    if not shell:
+        pytest.skip("No POSIX shell available")
+    return shell
+
+
+def _run_sh(script: str, cwd: Path) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run([_posix_shell(), "-s"], input=script.encode(), cwd=cwd,
+                          capture_output=True, timeout=30)
+
+
+def _func(src: str, name: str) -> str:
+    start = src.index(f"{name}() {{")
+    return src[start:src.index("\n}\n", start) + 3]
+
+
+def _c_func(src: str, signature: str) -> str:
+    start = src.index(signature)
+    return src[start:src.index("\n}\n", start) + 3]
+
+
+# ---------------------------------------------------------------- P0-4 / P0-5 / gap 8
+
+def test_bw_toggle_removed_and_tune_reports_confirmed_switch_only() -> None:
+    daemon = _read("s2_sdr_daemon_n3.c")
+    # The bw 5->4 toggle on a live radio was a site=5 trigger: gone from every path.
+    assert "set_bw4_clean" not in daemon
+    tune = _c_func(daemon, "static int n3_tune_and_clock(int fd, u32 nf)")
+    # The hold is re-applied only straight after a confirmed switch; otherwise it stays
+    # released and the caller is told (-1 USB failure, -2 no confirmed switch).
+    assert tune.index("n3_set_slot_hold(fd, 1)") < tune.index("return 0;")
+    assert "return trc != 0 ? -1 : -2;" in tune and "slot hold left released" in tune
+    # Callers keep the USB fd unless the radio really failed.
+    assert daemon.count("if (trc == -2) trc = 0;") == 2
+
+
+def test_bw5_is_experimental_and_refused_in_guarded_mode() -> None:
+    daemon = _read("s2_sdr_daemon_n3.c")
+    allowed = _c_func(daemon, "static int bw5_allowed(void)")
+    assert "PATH_BW5_EXPERIMENTAL" in allowed and "PATH_GUARD_ACK" in allowed
+    pick = _c_func(daemon, "static void pick_startup_bw(void)")
+    assert "bw5_allowed()" in pick
+    disp = _read("n3_analog_disp.c")
+    load = _c_func(disp, "static void load_and_apply_analog_conf(")
+    # A saved 20 MHz setting is never replayed, and the renderer never sends a bw command.
+    assert "rf_bw=" not in _c_func(disp, "static void save_analog_conf(")
+    assert "set-bw %d" not in disp and "nset-bw" not in load
+    row = disp[disp.index("ic->menu_cursor == BW_ROW) {"):]
+    assert "send_analog_cmd" not in row[:row.index("} else if")]
+    assert 'ODJI_DIR "/bw5_experimental"' in daemon and 'ODJI_DIR "/bw5_active"' in daemon
+    assert '"/data/local/tmp/odji/bw5_active"' in disp and "20 MHZ EXPERIMENTAL" in disp
+    # The guard attaches after the stream is up, so the launcher must rule it out up front.
+    launcher = _read("n3_analog_launcher.sh")
+    eligible = launcher[launcher.index("guard_eligible() {"):]
+    assert "bw5_experimental" in eligible[:eligible.index("\n}")]
+
+
+def test_hook_rehold_only_after_confirmed_switch_and_settle() -> None:
+    hook = _read("s2_ap_hook.c")
+    assert "if (n3_hold_orig == 0x7320e040u && cur == nf && ms > 0u) {" in hook
+    arm = _c_func(hook, "static __attribute__((noinline)) uint32_t rxdfe_arm_dma_nowait(")
+    stop = arm.index("rxdfe_stop_dma(base);")
+    assert arm.index("VTASK_DELAY(2);", stop) < arm.index("REG32(base + 0x38u) = 0u;")
+
+
+# ---------------------------------------------------------------- P0-6 / P0-12
+
+def test_hook_overrun_snap_uses_ring_helper() -> None:
+    hook = _read("s2_ap_hook.c")
+    assert '#include "s2_ring_snap.h"' in hook
+    assert "rd_off += 737280u" not in hook.split("run_iq_field_fm(void *dev")[-1]
+    assert "ring_snap_skip(avail, 4096u << samp_shift)" in hook
+    assert "ring_snap_threshold(ring_len, samp_shift)" in hook
+
+
+def test_hook_scan_and_bw_clamp() -> None:
+    hook = _read("s2_ap_hook.c")
+    assert "bw_code >= 1u && bw_code <= 6u" not in hook
+    assert hook.count("if (bw_code == 4u || bw_code == 5u) (void)set_bw_code(bw_code);") >= 3
+    scan = hook[hook.index("case CMD_SCAN_CH: {"):]
+    scan = scan[:scan.index("            break;\n        }")]
+    assert "if (got == 0u)" in scan and "scan_status = 0xe0000005u" in scan
+    assert "send_rsp(opened, CMD_SCAN_CH, scan_status, res, sizeof(res));" in scan
+    assert "return started ? len : 0u;" in hook
+
+
+def test_cvbs_phase_correction_saturates() -> None:
+    line = (ROOT / "sdr" / "cvbs" / "cvbs_line.c").read_text(encoding="utf-8")
+    assert "vqadd_s8(vld1_s8(sc->fm+i), vqmovn_s16(diff))" in line
+    assert "vadd_s8(vld1_s8(sc->fm+i)" not in line
+    tail = line[line.index("int d = (int)(delta"):]
+    assert "v < -128 ? -128" in tail[:300]
+
+
+def test_mute_lock_checks_and_reads_back_both_words() -> None:
+    rf = _read("s2_rf_switch.sh")
+    block = rf[rf.index('pre_l1c2="$(lk_send_cmd "dw 0x73029d94 1"'):]
+    block = block[:block.index("# Install 48B DTCM-gated")]
+    assert 'pre_hold="$(lk_send_cmd "dw 0x73029db0 1"' in block
+    assert block.index("grep -qi \"7320d040\"") < block.index('mw 0x73029d94 0x22022217')
+    assert block.index('mw 0x73029db0 0x7320e040') < block.index('post_hold="$(lk_send_cmd "dw 0x73029db0 1"')
+    # A failed read-back puts both words back to stock.
+    assert 'mw 0x73029db0 0x7320d040' in block and 'mw 0x73029d94 0x09122217' in block
+
+
+def test_mute_lock_block_in_a_real_shell(tmp_path: Path) -> None:
+    rf = _read("s2_rf_switch.sh")
+    block = rf[rf.index('            pre_l1c2="$(lk_send_cmd "dw 0x73029d94 1"'):]
+    block = block[:block.index("            # Install 48B DTCM-gated")]
+    harness = r"""
+set -u
+d94=09122217; db0=7320d040; FAIL_WRITE=${FAIL_WRITE:-0}
+log_msg() { echo "LOG $1"; }
+lk_send_cmd() {
+    case "$1" in
+        "dw 0x73029d94 1") echo "73029d94: $d94 ]" ;;
+        "dw 0x73029db0 1") echo "73029db0: $db0 ]" ;;
+        "mw 0x73029d94 "*) d94="${1##* 0x}" ;;
+        "mw 0x73029db0 "*) [ "$FAIL_WRITE" = 1 ] || db0="${1##* 0x}" ;;
+    esac
+}
+""" + block + r"""
+echo "FINAL $d94 $db0"
+"""
+    ok = _run_sh(harness, tmp_path).stdout.decode()
+    assert "FINAL 22022217 7320e040" in ok and "read back" in ok
+    bad = _run_sh("FAIL_WRITE=1\n" + harness, tmp_path).stdout.decode()
+    assert "FINAL 09122217 7320d040" in bad and "restored to stock" in bad
+    odd = _run_sh(harness.replace("db0=7320d040", "db0=12345678"), tmp_path).stdout.decode()
+    assert "FINAL 09122217 12345678" in odd and "leaving them unpatched" in odd
+
+
+# ---------------------------------------------------------------- P0-7
+
+def test_recovery_ladder_reads_queue_and_forces_gain() -> None:
+    daemon = _read("s2_sdr_daemon_n3.c")
+    frozen = _c_func(daemon, "static int l1c_c001_queue_frozen(int fd)")
+    # DTCM counters only (never the 0x710xxxxx ITCM).
+    assert "0x712070a0u" in frozen and "0x710" not in frozen.replace("0x712070a0u", "")
+    assert "backlog > 100u" in frozen
+    ladder = daemon[daemon.index("int site5 = (g_stream_err_site"):]
+    ladder = ladder[:ladder.index("DMA arm timeout (site=5 0xe0000005), L1C queue healthy")]
+    assert "l1c_c001_queue_frozen(fd)" in ladder and "dead_streak = 1u;" in ladder
+    # DUAL is latched off only when the radio dropped off USB (site 13).
+    assert "cur_ant >= 5u && !g_dual_fallback && g_stream_err_site == 13u" in daemon
+    # Every gain re-apply after a tune or reset bypasses the same-value skip.
+    assert "apply_rf_gain_idx(fd, g_rf_gain_idx)" not in daemon
+    assert "if (idx == g_rf_gain_idx && !force) return;" in daemon
+    assert daemon.count("reapply_rf_gain(fd);") >= 2
+
+
+def test_daemon_defaults_to_hybrid_and_signals_ready() -> None:
+    daemon = _read("s2_sdr_daemon_n3.c")
+    assert "static int g_cvbs_preset = CVBS_PRESET_HYBRID;" in daemon
+    snap = daemon.index("sdr_cmd_tail((int)cfd, &cmd_cur);")
+    ready = daemon.index('ODJI_DIR "/sdr_daemon.ready"')
+    probe = daemon.index("if (mode_scan_once) {", snap)
+    assert snap < ready < probe
+
+
+# ---------------------------------------------------------------- P0-8 and the set-mode race
+
+def test_launcher_has_no_fixed_sleep_before_set_mode() -> None:
+    launcher = _read("n3_analog_launcher.sh")
+    # The fixed 0.8 s wait survives only for a daemon build without the marker.
+    assert launcher.count("sleep 0.8") == 1
+    func = _func(launcher, "start_daemon_and_tune")
+    branch = func.index("if daemon_has_ready_marker; then")
+    assert branch < func.index("    else\n", branch) < func.index("sleep 0.8")
+    assert launcher.count("start_daemon_and_tune bg") == 1 and launcher.count("start_daemon_and_tune fg") == 1
+    func = _func(launcher, "start_daemon_and_tune")
+    assert func.index("sdr_daemon.ready") < func.index("set-mode analog")
+
+
+def test_start_daemon_waits_for_ready(tmp_path: Path) -> None:
+    func = _func(_read("n3_analog_launcher.sh"), "start_daemon_and_tune")
+    script = r"""
+set -u
+RUN_DIR=.
+daemon_running() { return 0; }
+daemon_has_ready_marker() { return 0; }
+fake_daemon() {
+    sleep 0.4
+    [ -e ./analog.cmd ] && echo early > ./early
+    : > ./sdr_daemon.ready
+    sleep 0.2
+}
+DAEMON_BIN=fake_daemon
+""" + func + r"""
+start_daemon_and_tune fg R 5 5806
+wait
+[ ! -e ./early ] || exit 3
+grep -q "set-mode analog band R ch 5 freq 5806" ./analog.cmd || exit 4
+[ -s ./sdr_daemon.pid ] || exit 5
+"""
+    res = _run_sh(script, tmp_path)
+    assert res.returncode == 0, res.stderr.decode()
+
+
+def test_start_daemon_without_marker_support_does_not_wait_10s(tmp_path: Path) -> None:
+    """Flight, 2026-12-14: a menu session ran a /vendor daemon older than the launcher,
+    which never writes sdr_daemon.ready, and the launcher waited the full 10 s."""
+    launcher = _read("n3_analog_launcher.sh")
+    func = _func(launcher, "start_daemon_and_tune")
+    probe = launcher[launcher.index("daemon_has_ready_marker() {"):]
+    probe = probe[:probe.index("\n")]
+    assert 'grep -q "sdr_daemon.ready"' in probe
+    script = r"""
+set -u
+RUN_DIR=.
+daemon_running() { return 0; }
+""" + probe + r"""
+printf 'old daemon build\n' > ./old_daemon.bin
+fake_daemon() { sleep 1; }
+DAEMON_BIN=./old_daemon.bin
+daemon_has_ready_marker || echo legacy > ./legacy
+DAEMON_BIN=fake_daemon
+daemon_has_ready_marker() { return 1; }
+""" + func + r"""
+t0=$(date +%s)
+start_daemon_and_tune fg R 5 5806 2> ./err
+t1=$(date +%s)
+wait
+[ -e ./legacy ] || exit 2
+[ $((t1 - t0)) -le 3 ] || exit 3
+grep -q "predates sdr_daemon.ready" ./err || exit 4
+grep -q "set-mode analog band R ch 5 freq 5806" ./analog.cmd || exit 5
+"""
+    res = _run_sh(script, tmp_path)
+    assert res.returncode == 0, res.stderr.decode()
+    # A current build carries the marker path, so it takes the waiting branch.
+    daemon = (ROOT / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8")
+    assert 'ODJI_DIR "/sdr_daemon.ready"' in daemon
+
+
+def test_ready_marker_probe_survives_toybox_grep(tmp_path: Path) -> None:
+    """Bench, 2026-12-14: toybox grep on the goggles stops at the first NUL, so it never
+    found the marker in the shipped ELF and every start took the old-daemon path."""
+    launcher = _read("n3_analog_launcher.sh")
+    probe = launcher[launcher.index("daemon_has_ready_marker() {"):]
+    probe = probe[:probe.index("\n")]
+    shutil.copyfile(REPO / "device/prebuilt/analog/s2_sdr_daemon", tmp_path / "daemon.bin")
+    script = r"""
+set -u
+# Like toybox: a file argument containing NULs never matches; a text stream does.
+grep() {
+    for last in "$@"; do :; done
+    if [ "$#" -ge 3 ] && [ -f "$last" ]; then
+        [ "$(tr -d '\0' < "$last" | wc -c)" = "$(wc -c < "$last")" ] || return 1
+    fi
+    command grep "$@"
+}
+DAEMON_BIN=./daemon.bin
+grep -q "sdr_daemon.ready" "$DAEMON_BIN" && exit 2
+""" + probe + r"""
+daemon_has_ready_marker || exit 3
+printf 'ELF\0old daemon\0' > ./old.bin
+DAEMON_BIN=./old.bin
+daemon_has_ready_marker && exit 4
+DAEMON_BIN=./missing.bin
+daemon_has_ready_marker && exit 5
+exit 0
+"""
+    res = _run_sh(script, tmp_path)
+    assert res.returncode == 0, (res.returncode, res.stderr.decode())
+
+
+def test_open_menu_rows_are_scaled_once() -> None:
+    """Bench, 2026-12-14: rows pre-staged under the open quick menu were re-scaled with it
+    on one thread (scale_us 1.4 -> 12.1 ms, work_us 16.0 ms of a 16.7 ms frame)."""
+    disp = _read("n3_analog_disp.c")
+    top = int(re.search(r"#define MENU_TOP (\d+)", disp).group(1))
+    assert "#define PRESTAGE_ROWS_MENU ((MENU_TOP * 3) & ~1)" in disp and top * 3 < 1010
+    call = disp[disp.index("prestage_us += try_prestage_yuv("):]
+    assert "ic.menu_open ? PRESTAGE_ROWS_MENU : PRESTAGE_ROWS" in call[:call.index(";")]
+    stage = disp[disp.index("static uint64_t try_prestage_yuv("):]
+    assert stage.index("if (upto > max_rows) upto = max_rows;") < stage.index("cubic_render_rows(")
+
+
+def test_render_helpers_stay_out_of_the_rt_budget() -> None:
+    """kmsg, 2026-12-14: the FIFO 20 render helper on CPU 2 (610 ms/s) plus the daemon's
+    FIFO 30 demod (331 ms/s) tripped RT throttling on that core."""
+    disp = _read("n3_analog_disp.c")
+    helper = disp[disp.index("static void *render_lower(void *arg)"):]
+    helper = helper[:helper.index("pthread_mutex_lock(&j->lock);")]
+    assert "SCHED_FIFO" not in helper.replace("Not SCHED_FIFO", "")
+    assert "sched_setscheduler(0, SCHED_OTHER, &sp)" in helper
+    assert "setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), RENDER_HELPER_NICE)" in helper
+    assert "#define RENDER_HELPER_NICE (-10)" in disp
+    # The daemon's FIFO threads keep their cores; the display thread keeps core 3.
+    daemon = (ROOT / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8")
+    assert daemon.count("set_rt_fifo(30);") == 2 and "set_rt_fifo(45);" in daemon
+    assert "CPU_SET(3, &cpuset);" in disp
+
+
+def test_overlay_compose_is_cached_and_prepared_before_dispatch() -> None:
+    """Flight B, 2026-12-14: HYBRID quick menu took scale_us from 2.5 ms to 19-23 ms because
+    every UV pair converted ARGB per frame. The cached path lives in n3_overlay_yuv.h and is
+    checked byte-for-byte against the old per-pixel code by test_n3_overlay_yuv.c."""
+    disp = _read("n3_analog_disp.c")
+    assert '#include "n3_overlay_yuv.h"' in disp
+    assert "static void compose_yuv_row(" not in disp
+    finish = disp[disp.index("static void render_yuv_finish("):]
+    assert finish.index("overlay_yuv_prepare(overlay)") < finish.index("pthread_cond_signal") < finish.index("cubic_render_rows")
+    header = _read("n3_overlay_yuv.h")
+    assert header.startswith("/* SPDX-License-Identifier: MIT */")
+    assert "47 * red + 157 * green + 16 * blue" in header
+    ref = _read("test_n3_overlay_yuv.c")
+    assert "static void ref_compose_yuv_row(" in ref and "assert(overlay_cache.converted == 0);" in ref
+
+
+@pytest.mark.parametrize("case,expect_stale", [
+    ("live", False), ("dead", True), ("other_boot", True), ("fresh_no_pid", False), ("old_no_pid", True),
+])
+def test_lockdir_stale_rules(tmp_path: Path, case: str, expect_stale: bool) -> None:
+    launcher = _read("n3_analog_launcher.sh")
+    func = _func(launcher, "lockdir_stale").replace("/proc/sys/kernel/random/boot_id", "./boot_id")
+    setup = {
+        "live": 'echo bootA > L/boot_id; echo $$ > L/pid',
+        "dead": 'echo bootA > L/boot_id; sh -c "exit 0" & dead=$!; wait; echo $dead > L/pid',
+        "other_boot": 'echo bootZ > L/boot_id; echo $$ > L/pid',
+        "fresh_no_pid": 'echo bootA > L/boot_id',
+        "old_no_pid": 'echo bootA > L/boot_id; touch -d "2000-01-01" L',
+    }[case]
+    script = "set -u\necho bootA > boot_id\nmkdir L\n" + setup + "\n" + func + \
+        '\nif lockdir_stale L; then echo STALE; else echo BUSY; fi\n'
+    out = _run_sh(script, tmp_path).stdout.decode()
+    assert ("STALE" if expect_stale else "BUSY") in out
+
+
+def test_rf_switch_lock_never_breaks_a_lock_without_pid(tmp_path: Path) -> None:
+    rf = _read("s2_rf_switch.sh")
+    funcs = "".join(_func(rf, n) for n in ("lock_take", "lock_is_stale", "acquire_lock"))
+    funcs = funcs.replace("/proc/sys/kernel/random/boot_id", "./boot_id")
+    script = r"""
+set -u
+LOCK_DIR=./rf-switch.lock
+LOCK_HELD=0
+log_msg() { echo "LOG $1"; }
+echo bootA > boot_id
+# Owner between mkdir and writing its pid: busy, not stale.
+mkdir "$LOCK_DIR"
+if acquire_lock; then exit 3; fi
+rm -rf "$LOCK_DIR"
+# Fresh acquire writes boot_id and pid whole.
+acquire_lock || exit 4
+[ "$(cat "$LOCK_DIR/pid")" = "$$" ] && [ "$(cat "$LOCK_DIR/boot_id")" = bootA ] || exit 5
+[ ! -e "$LOCK_DIR/pid.tmp" ] || exit 6
+# A lock from another boot is reclaimed.
+echo bootZ > "$LOCK_DIR/boot_id"; echo 1 > "$LOCK_DIR/pid"
+LOCK_HELD=0
+acquire_lock || exit 7
+"""
+    res = _run_sh(funcs + script, tmp_path)
+    assert res.returncode == 0, (res.stdout.decode(), res.stderr.decode())
+
+
+def test_start_lock_wraps_session_start() -> None:
+    launcher = _read("n3_analog_launcher.sh")
+    head = launcher[launcher.index("    start|start-menu|synth|synth-menu|scan)\n"):]
+    assert head.index("start_lock_acquire") < head.index("Analog session already active")
+    assert "trap 'start_lock_release' EXIT" in head
+    # Every long-running start branch drops the lock once the session is launched.
+    assert launcher.count("attach_guard_async\n") == launcher.count("attach_guard_async\n            start_lock_release") + \
+        launcher.count("attach_guard_async\n        start_lock_release")
+
+
+def test_guard_attach_needs_a_healthy_stream_not_a_locked_vtx() -> None:
+    launcher = _read("n3_analog_launcher.sh")
+    attach = launcher[launcher.index("guard_watch_main() {"):]
+    attach = attach[:attach.index('} 9< "$RUN_DIR"')]
+    healthy = _func(launcher, "stream_healthy")
+    # Guarded mode must still attach with the VTX off (snow): USB frames advancing is enough.
+    assert "stream_healthy 4 0" in attach
+    assert "frames=" in healthy
+    for text in (attach, healthy, _func(launcher, "guarded_attach")):
+        assert "hsync" not in text
+
+
+SETTLE_START = 'GLASSES_UP="$RUN_DIR/glasses_bound_at"'
+
+
+def _settle_block(name: str) -> str:
+    src = _read(name)
+    block = src[src.index(SETTLE_START):]
+    return block[:block.index("\n}\n", block.index("wait_glasses_settled() {")) + 3]
+
+
+def test_settle_block_is_shared_and_runs_before_every_stop() -> None:
+    launcher = _settle_block("n3_analog_launcher.sh")
+    supervisor = _settle_block("n3_menu_supervisor.sh")
+    assert launcher.replace("echo \"dji_glasses", "log \"dji_glasses") == supervisor
+    assert "GLASSES_SETTLE_SEC=15" in launcher
+    lw = _func(_read("n3_analog_launcher.sh"), "wait_glasses_stopped")
+    assert lw.index("wait_glasses_settled") < lw.index("setprop dji.glasses_service 0")
+    sw = _func(_read("n3_menu_supervisor.sh"), "stop_glasses_clean")
+    assert sw.index("wait_glasses_settled") < sw.index("setprop dji.glasses_service 0")
+
+
+@pytest.mark.parametrize("bound,stamp,expect", [
+    (False, "bootA 1000", ""),        # UI not bound: nothing to wait for
+    (True, "bootA 995", "10"),        # bound 5 s ago: wait the other 10 s
+    (True, "bootA 980", ""),          # bound 20 s ago: settled
+    (True, "bootZ 999", "15"),        # stamp from another boot: unknown age, full wait
+    (True, "", "15"),                 # no stamp: full wait, never skipped
+    (True, "bootA garbage", "15"),    # corrupt stamp: full wait, no arithmetic error
+    (True, "bootA 1300", "15"),       # clock went back: full wait
+])
+def test_wait_glasses_settled(tmp_path: Path, bound: bool, stamp: str, expect: str) -> None:
+    block = _settle_block("n3_menu_supervisor.sh")
+    # /proc/uptime is denied on N3: the settle must not read it at all.
+    assert "/proc/uptime" not in block and "date +%s" in block
+    # No ./input tree here: the input-device start time is unknown and the stamp decides.
+    for real, fake in (("/proc/net/unix", "./unix"), ("/proc/sys/kernel/random/boot_id", "./boot_id"),
+                       ("/sys/class/input", "./input")):
+        block = block.replace(real, fake)
+    (tmp_path / "unix").write_bytes(b"@/duss/mb/0x1c00\n" if bound else b"other\n")
+    (tmp_path / "boot_id").write_bytes(b"bootA\n")
+    if stamp:
+        (tmp_path / "glasses_bound_at").write_bytes(stamp.encode() + b"\n")
+    script = ("set -u\nRUN_DIR=.\nslept=''\nlog() { :; }\nsleep() { slept=\"$1\"; }\n"
+              "date() { echo 1000; }\n" + block +
+              'wait_glasses_settled\necho "SLEPT=$slept"\nnote_glasses_bound\ncat ./glasses_bound_at\n')
+    out = _run_sh(script, tmp_path).stdout.decode()
+    assert f"SLEPT={expect}\n" in out
+    assert "bootA 1000" in out
+
+
+def test_supervisor_stamps_a_ui_it_has_not_seen_this_boot() -> None:
+    sup = _read("n3_menu_supervisor.sh")
+    loop = sup[sup.index("# Main trigger watch loop"):]
+    assert loop.index('SUP_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id') < loop.index("while true; do")
+    body = loop[loop.index("while true; do"):]
+    assert body.index('[ "$sb" != "$SUP_BOOT_ID" ]') < body.index("note_glasses_bound") < body.index('if [ -f "$TRIGGER" ]')
+
+
+def test_on_boot_clears_locks_and_pid_files() -> None:
+    src = (REPO / "src" / "openn3display" / "analog.py").read_text(encoding="utf-8")
+    boot = src[src.index("cat > /data/dji/on_boot.sh"):src.index("chmod 755 /data/dji/on_boot.sh")]
+    for path in ("rf-switch.lock", "start.lock", "vendor_txn", "sdr_daemon.pid", "disp.pid",
+                 "sdr_daemon.ready"):
+        assert f"/data/local/tmp/odji/{path}" in boot, path
+    # Keyed by boot ID, so a stale one is ignored; deleting it threw away the UI's real start time.
+    for path in ("glasses_bound_at", "hook_live"):
+        assert path not in boot, path
+
+
+# ---------------------------------------------------------------- P0-9 / P0-11 / P1-2
+
+def test_renderer_shows_no_signal_and_remaps_shm() -> None:
+    disp = _read("n3_analog_disp.c")
+    assert "const uint64_t STALE_FRAME_US = 150000ULL;" in disp
+    stale = disp[disp.index("if (now - last_frame_us >= STALE_FRAME_US"):]
+    stale = stale[:stale.index("continue;")]
+    assert "NO SIGNAL" in stale and "draw_quick_menu" in stale and "disp_push" in stale
+    remap = disp[disp.index("struct stat path_st;"):]
+    remap = remap[:remap.index("continue;")]
+    assert "path_st.st_ino != mapped_st.st_ino" in remap and "munmap(shm" in remap
+    assert re.search(r"last_commit = cur_commit;\n.*\n\s+last_frame_us = now_us\(\);", disp)
+
+
+def test_guard_resolves_lazily_and_uses_renderer_lock() -> None:
+    guard = _read("n3_guard.h")
+    code = re.sub(r"/\*.*?\*/", "", guard, flags=re.S)
+    assert "dlsym(RTLD_NEXT" not in code.replace("#define guard_lookup(name) dlsym(RTLD_NEXT, name)", "")
+    for name in ("EwBspKeyEventProcess", "EwBspTouchEventProcess", "media_recorder_get_param",
+                 "duss_hal_display_plane_blending_set", "duss_hal_display_release_plane",
+                 "duss_hal_display_panel_set_power", "duss_hal_display_panel_set_brightness"):
+        wrapper = guard[guard.index(f" {name}(void *"):]
+        wrapper = wrapper[:wrapper.index("\n}\n")]
+        assert "GUARD_NEXT(" in wrapper, name
+    assert "LOCK_EX | LOCK_NB" in guard and "lease_want(lock_state" in guard
+    dvr = _read("n3_dvr.h")
+    hold = _c_func(dvr, "static void lease_lock_hold(void)")
+    assert "O_CLOEXEC" in hold and "LOCK_SH | LOCK_NB" in hold and "st_ino" in hold
+    assert _c_func(dvr, "static int guard_alive(void)").count("lease_lock_hold();") == 1
+
+
+def test_hybrid_default_with_one_time_migration_and_full_height_quality_mp4() -> None:
+    disp = _read("n3_analog_disp.c")
+    assert "ic->preset = 1;" in disp
+    assert "#define ANALOG_CONF_VERSION 2" in disp
+    load = _c_func(disp, "static void load_and_apply_analog_conf(")
+    assert "if (saved_preset >= 0 && conf_v >= ANALOG_CONF_VERSION) ic->preset = saved_preset;" in load
+    # Decoder preferences reach the daemon even without a conf file.
+    assert "while (fp && fgets(" in load and "if (!fp) return;" not in load
+    assert "conf_v=%d" in _c_func(disp, "static void save_analog_conf(")
+    avc = _read("n3_avc.h")
+    wide = avc[avc.index("} else if (wide) {"):]
+    assert "render_nv12(s->pixels[slot], sl.h, sl.stride" in wide[:400]
+
+
+def test_hook_build_script_never_touches_prebuilt_by_default() -> None:
+    ps = _read("build_hooks.ps1")
+    assert "$out = 'build/hooks'" in ps
+    assert ps.index("if (-not $Install)") < ps.index("Copy-Item")
+    assert "-DENABLE_CP_OFFLOAD" in ps and "__aeabi_" in ps
+
+
+# ---------------------------------------------------------------- 2026-12-14 flight-log fixes
+
+@pytest.mark.parametrize("gfsk_prop,gfsk_svc,mark_boot,expect_pause", [
+    ("1", "running", "bootA", True),     # woken after our pause: pause again
+    ("0", "stopped", "bootA", False),    # still paused: nothing to do
+    ("1", "running", "bootZ", False),    # marker from another boot: not ours
+    ("1", "running", "", False),         # we never paused it: leave it alone
+])
+def test_services_repause(tmp_path: Path, gfsk_prop: str, gfsk_svc: str, mark_boot: str,
+                          expect_pause: bool) -> None:
+    launcher = _read("n3_analog_launcher.sh")
+    funcs = "".join(_func(launcher, n) for n in ("mark_is_ours", "wait_svc_stopped", "services_repause"))
+    funcs = funcs.replace("/proc/sys/kernel/random/boot_id", "./boot_id")
+    (tmp_path / "boot_id").write_bytes(b"bootA\n")
+    if mark_boot:
+        (tmp_path / "gfsk.saved").write_bytes(f"{mark_boot}:123\n".encode())
+    script = f"""
+set -u
+GFSK_MARK=./gfsk.saved; MEDIA_MARK=./media.saved; PERF_MARK=./perf.saved
+gprop={gfsk_prop}; gsvc={gfsk_svc}
+sleep() {{ :; }}
+getprop() {{
+    case "$1" in
+        dji.gfsk_agent_service) echo "$gprop" ;;
+        init.svc.dji_gfsk_agent) echo "$gsvc" ;;
+        *) echo stopped ;;
+    esac
+}}
+setprop() {{ echo "SETPROP $1 $2"; [ "$1" = dji.gfsk_agent_service ] && gprop="$2" && gsvc=stopped; return 0; }}
+""" + funcs + 'services_repause "test"\n'
+    out = _run_sh(script, tmp_path).stdout.decode()
+    assert ("SETPROP dji.gfsk_agent_service 0" in out) == expect_pause, out
+    assert "dji.media_server" not in out  # no media marker: never touched
+
+
+def test_services_repaused_after_setup_and_attach() -> None:
+    launcher = _read("n3_analog_launcher.sh")
+    prepare = _func(launcher, "prepare_live")
+    assert prepare.index("ensure_sparrow2_hook") < prepare.index('services_repause "after Sparrow2 setup"')
+    attach = _func(launcher, "guarded_attach")
+    assert attach.index('echo "Analog: guarded UI attached"') < attach.index("services_repause")
+    watch = launcher[launcher.index("guard_watch_main() {"):]
+    watch = watch[:watch.index('} 9< "$RUN_DIR"')]
+    delayed = watch[watch.index("sleep 5"):]
+    # The delayed re-pause holds the recovery lock, so it cannot undo a stop's restore.
+    assert delayed.index("flock -x 9") < delayed.index("services_repause") < delayed.index("flock -u 9")
+
+
+def test_site16_eproto_clears_halt_and_retries() -> None:
+    daemon = _read("s2_sdr_daemon_n3.c")
+    assert "#define USBDEVFS_CLEAR_HALT       0x80045515UL" in daemon
+    fb = daemon[daemon.index("Fallback for non-2048 B USB framing"):]
+    fb = fb[:fb.index("bb_ring_push(s_fb_chunk")]
+    assert "(n == -71 || n == -32) && halt_clears < 3u" in fb
+    assert fb.index("USBDEVFS_CLEAR_HALT") < fb.index("STREAM_FAIL(16u, n)")
+    assert "usb_halt_clears=" in daemon
+
+
+def test_guarded_reset_handoff() -> None:
+    daemon = _read("s2_sdr_daemon_n3.c")
+    rf = _c_func(daemon, "static int run_rf_switch(const char *action)")
+    bound = rf[:rf.index("g_guard_reset_us = 0ULL;\n    const char *script")]
+    # Under a bound UI: never reset; ask for the handoff first, end the session only after the wait.
+    assert bound.index("touch_file(PATH_GUARD_RESET)") < bound.index('touch_file(ODJI_DIR "/disp_stop")')
+    assert "GUARD_RESET_WAIT_US" in bound and "return -1;" in bound
+    launcher = _read("n3_analog_launcher.sh")
+    watch = _func(launcher, "guard_reset_watch")
+    assert (watch.index('[ -e "$RUN_DIR/guard_reset" ]') < watch.index('"$RUN_DIR/guard_handoff"')
+            < watch.index("guard_leave") < watch.index("wait_glasses_stopped")
+            < watch.index("stream_healthy 4 0") < watch.index("guarded_attach"))
+    main = launcher[launcher.index("guard_watch_main() {"):]
+    assert "guard_reset_watch" in main[:main.index('} 9< "$RUN_DIR"')]
+    stop = _func(launcher, "stop_daemons")
+    assert '"$RUN_DIR/guard_reset" "$RUN_DIR/guard_handoff"' in stop
+    dvr = _read("n3_dvr.h")
+    alive = _c_func(dvr, "static int guard_alive(void)")
+    # The renderer survives the expected guard loss and stays up through the reset.
+    assert alive.index("GUARD_HANDOFF") < alive.index("UI guard lost")
+    src = (REPO / "src" / "openn3display" / "analog.py").read_text(encoding="utf-8")
+    assert "/data/local/tmp/odji/guard_reset " in src and "/data/local/tmp/odji/guard_handoff" in src
+
+
+IDLE_SLOTS = (
+    ("DuPowerManagementIdleManager_onSuspendTimeOut", "stock_suspend", "suspends"),
+    ("MxPowerManagementIdleManager_onSleepAlarmTimeOut", "stock_sleep_alarm", "sleep_alarms"),
+    ("MxPowerManagementIdleManager_onSleepTimeOut", "stock_sleep", "sleeps"),
+    ("MxPowerManagementIdleManager_onScreenSaverTimeout", "stock_saver", "savers"),
+)
+
+
+def test_idle_timers_skipped_only_while_guarded() -> None:
+    """Flight logs, 2026-12-14: untethered, the IdleManager went 1 -> 5 (sleep alarm) and
+    5 -> 6 (deep sleep) while guarded Analog was on screen. Every IdleManager timer slot that
+    changes state must be skipped while the guard is active and forwarded otherwise."""
+    guard = _read("n3_guard.h")
+    macro = guard[guard.index("#define IDLE_SLOT(fn, stock, count)"):guard.index("#undef IDLE_SLOT")]
+    body = macro.replace("\\\n", "\n")
+    assert body.index("if (active)") < body.index("count++;") < body.index("return;") < body.index("GUARD_NEXT(stock, #fn)")
+    resolve = guard[guard.index("static int guard_resolve("):]
+    resolve = resolve[:resolve.index("\n}\n")]
+    for fn, stock, count in IDLE_SLOTS:
+        assert f"IDLE_SLOT({fn}, {stock}, {count})" in macro
+        assert f'GUARD_NEXT({stock}, "{fn}") != NULL' in resolve
+        assert count in guard[guard.index('"Analog released'):guard.index("mlog(msg)")]
+    media = _read("test_n3_media.c")
+    for fn, _, _ in IDLE_SLOTS:
+        assert f'"{fn}"' in media and f"{fn}(q, NULL);" in media
+
+
+def test_glass_motion_suspend_blocked_only_while_guarded() -> None:
+    """Flight logs after Wave 2: GlassMotionDetector -> onUpdateGlassMotionState (0 -> 1)
+    -> keep static -> OnSetState(2) -> PM: suspend (black screen), and (0 -> 2) -> keep shaky
+    -> OnSetState(5). Both go through the PLT-bound OnSetGlassMotionState setter."""
+    guard = _read("n3_guard.h")
+    fn = guard[guard.index("void MxPowerManagementIdleManager_OnSetGlassMotionState(void *self, int value) {"):]
+    fn = fn[:fn.index("\n}\n")]
+    assert fn.index("if (active && value != 0)") < fn.index("motions++;") < fn.index("return;") < fn.index("GUARD_NEXT(stock_motion")
+    resolve = guard[guard.index("static int guard_resolve("):]
+    resolve = resolve[:resolve.index("\n}\n")]
+    assert 'GUARD_NEXT(stock_motion, "MxPowerManagementIdleManager_OnSetGlassMotionState") != NULL' in resolve
+    release = guard[guard.index('"Analog released'):guard.index("mlog(msg)")]
+    assert "motion=%u" in release and "motions" in release
+    assert "motions = 0" in guard
+    media = _read("test_n3_media.c")
+    assert "MxPowerManagementIdleManager_OnSetGlassMotionState(q, 1);" in media
+    assert "MxPowerManagementIdleManager_OnSetGlassMotionState(q, 0); /* reset passes */" in media
+
+
+def test_attach_watcher_holds_no_caller_descriptors() -> None:
+    """The watcher lives for the whole session. As a ( ... ) & subshell it kept mksh's saved
+    copies of adb's stdout pipe (fds 12/13), so `start` never returned (bench, 2026-12-14)."""
+    launcher = _read("n3_analog_launcher.sh")
+    attach = _func(launcher, "attach_guard_async")
+    assert 'nohup /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" guard-watch "$cmd"' in attach
+    assert "(" not in attach.replace("${GUARD_WANTED:-0}", "").split("\n", 1)[1].split("nohup")[1]
+    case = launcher[launcher.index("    guard-watch)\n"):]
+    case = case[:case.index("        ;;")]
+    assert "GUARD_WANTED=1" in case and "guard_watch_main" in case

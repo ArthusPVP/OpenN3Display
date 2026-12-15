@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* s2_dcf.h - complex DC tracker by circle fit (ported from SkinyShark/djAI 73dd169), shared by the
  * M7 hook (s2_ap_hook.c, CP offload path) and its host check test_dcf.c. Freestanding: no libgcc calls. */
 #ifndef S2_DCF_H

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Explicit device & firmware compatibility verification for DJI Goggles N3."""
 
 from __future__ import annotations

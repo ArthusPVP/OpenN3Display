@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* test_cvbs.c - host tests with exact ground truth: a standard composite generator (525i / 625i half-line VBI)
  * at the levels measured on a real FPV link (sync 22 codes, burst + chroma at 0.6 x standard), optional FM noise
  * and 6 ms gap-fill holes, fed through a ring exactly as the daemon does.

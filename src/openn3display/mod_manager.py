@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Safe pre-flight, backup verification, atomic install, and removal for `/vendor/mod_pc_display_exp.so`."""
 
 from __future__ import annotations

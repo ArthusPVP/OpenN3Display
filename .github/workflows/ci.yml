@@ -19,6 +19,43 @@ jobs:
           CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" bash device/pc-display/test_host.sh
           CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" bash device/pc-display/test_pc_omx.sh
 
+      - name: Set up Python (native suite runner)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Every host C suite (cvbs, gain, scale_yuv, dvr_mjpeg, n3_media, ring_snap,
+      # overlay_yuv, video0-rx ...) through the same pytest entry point used
+      # locally, here with gcc + ASan/UBSan (N3_TEST_CFLAGS).
+      - name: Run native C suites (ASan + UBSan)
+        env:
+          N3_TEST_CFLAGS: "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pytest -v tests/test_analog_native.py -k native_replay
+
+  manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Committed binaries must match their manifests. (The manifests are written
+      # by the build scripts, so this proves integrity, not source provenance;
+      # see docs/AGENT_KT.md and the pending CI rebuild item.)
+      - name: Verify SHA256SUMS manifests
+        run: |
+          set -e
+          (cd device/prebuilt && sha256sum -c SHA256SUMS.txt)
+          (cd device/prebuilt/analog && sha256sum -c SHA256SUMS.txt)
+          (cd host/dxgi-nvenc-sender && sha256sum -c SHA256SUMS.txt)
+
+      - name: Device shell scripts are LF-only
+        run: |
+          if grep -l $'\r' device/analog-sdr/*.sh device/prebuilt/analog/*.sh; then
+            echo "CRLF found in device shell scripts"; exit 1
+          fi
+
   python-matrix-tests:
     runs-on: windows-latest
     strategy:
@@ -71,7 +108,7 @@ jobs:
           if (-not $cc) { throw "No modern MinGW-w64/LLVM-MinGW C++ compiler found on runner" }
           Write-Host "Compiling with $cc..."
           & $cc --version
-          & $cc -O2 -std=c++17 -D_WIN32_WINNT=0x0A00 -Wall -Wextra -static `
+          & $cc -O2 -std=c++17 -D_WIN32_WINNT=0x0A00 -Wall -Wextra -static "-Wl,--no-insert-timestamp" `
             host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp `
             -o host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe `
             -ld3d11 -ldxgi -lws2_32 -luser32
@@ -90,10 +127,18 @@ jobs:
           $p3 = Start-Process -FilePath $exe -ArgumentList "--probe" -Wait -PassThru -NoNewWindow
           if ($p3.ExitCode -ne 0 -and $p3.ExitCode -ne 3) { throw "Unexpected --probe exit code: $($p3.ExitCode)" }
           Write-Host "CLI smoke tests passed (probe exit=$($p3.ExitCode))"
+          # Reproducibility report: the source has no __DATE__/__TIME__, so the same
+          # LLVM-MinGW release must give the committed hash. The runner's toolchain
+          # version is not pinned yet, so a mismatch is reported, not fatal.
+          $ciSha = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $want = ((Get-Content host/dxgi-nvenc-sender/SHA256SUMS.txt -TotalCount 1).Trim() -split '\s+')[0]
+          if ($ciSha -eq $want) { Write-Host "Sender build reproduced the committed hash $want" }
+          else { Write-Host "::warning::CI sender hash $ciSha differs from committed $want (toolchain version differs?)" }
+          if ((Select-String -Path host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp -Pattern '__DATE__|__TIME__' -Quiet)) { throw "Non-reproducible __DATE__/__TIME__ in sender source" }
 
   test-and-build:
     runs-on: windows-latest
-    needs: [c-unit-tests, python-matrix-tests, build-native-sender]
+    needs: [c-unit-tests, manifests, python-matrix-tests, build-native-sender]
     steps:
       - uses: actions/checkout@v4
 
@@ -125,8 +170,21 @@ jobs:
           $p = Start-Process -FilePath "dist\OpenN3Display.exe" -ArgumentList "--help" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "OpenN3Display.exe --help exited with $($p.ExitCode)" }
 
+      - name: Write corresponding-source pointer
+        shell: pwsh
+        run: |
+          "OpenN3Display.exe bundles GPL-3.0-or-later components (device/analog-sdr: s2_sdr_daemon_n3.c, s2_ap_hook.c, s2_cp_hook_n3.c, sdr/*)." | Set-Content SOURCE.txt
+          "Corresponding source: ${{ github.server_url }}/${{ github.repository }}/tree/${{ github.sha }}" | Add-Content SOURCE.txt
+
       - name: Upload Windows Executable Artifact
         uses: actions/upload-artifact@v4
         with:
           name: OpenN3Display-windows-x64
-          path: dist/OpenN3Display.exe
+          # The exe bundles the GPL-3.0-or-later daemon and radio hooks: ship the
+          # licence texts and a pointer to the corresponding source (this commit).
+          path: |
+            dist/OpenN3Display.exe
+            LICENSE
+            THIRD_PARTY_NOTICES.md
+            device/analog-sdr/sdr/LICENSE
+            SOURCE.txt

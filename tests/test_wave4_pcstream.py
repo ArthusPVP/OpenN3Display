@@ -1,0 +1,234 @@
+# SPDX-License-Identifier: MIT
+"""PC streaming polish (2026-12-14 audit P1-10): latest-frame mailbox, frame-rate
+cap, on-demand IDR back-channel, receiver/sender reconnect, reproducible sender."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+from pathlib import Path
+import re
+from unittest.mock import patch
+
+import pytest
+
+from openn3display import cli
+from openn3display.config import StreamConfig, load_settings, save_settings
+from openn3display.streamer import StreamWorker, build_native_sender_cmd
+
+REPO = Path(__file__).resolve().parents[1]
+RX_DIR = REPO / "device" / "video0-rx"
+RX_SRC = (RX_DIR / "n3_video0_rx.c").read_text(encoding="utf-8")
+LINK_H = (RX_DIR / "v0_link.h").read_text(encoding="utf-8")
+SENDER_DIR = REPO / "host" / "dxgi-nvenc-sender"
+SENDER_SRC = (SENDER_DIR / "n3_dxgi_nvenc.cpp").read_text(encoding="utf-8")
+
+
+def _arg(cmd: list[str], flag: str) -> str:
+    return cmd[cmd.index(flag) + 1]
+
+
+# --------------------------------------------------------------- sender argv
+
+
+def test_sender_cmd_defaults_cap_at_fps_and_reconnect() -> None:
+    cfg = StreamConfig()
+    cmd = build_native_sender_cmd(cfg, "sender.exe")
+    assert cmd[0] == "sender.exe"
+    assert _arg(cmd, "--fps") == "60"
+    assert _arg(cmd, "--max-fps") == "60"  # 144 Hz desktops are capped at the stream rate
+    assert _arg(cmd, "--reconnect-sec") == "10"
+    assert _arg(cmd, "--gop") == "120"  # legacy periodic-IDR fallback only
+    assert _arg(cmd, "--host") == cfg.host
+    assert _arg(cmd, "--bitrate") == "12000000"
+    assert "--dry-run" not in cmd and "--duration" not in cmd
+
+
+def test_sender_cmd_explicit_cap_transport_and_dry_run() -> None:
+    cfg = StreamConfig(fps=120, max_fps=90, reconnect_sec=2.5, transport_mode="usb-adb", duration_sec=3)
+    cmd = build_native_sender_cmd(cfg, "s.exe", dry_run=True)
+    assert _arg(cmd, "--fps") == "120"
+    assert _arg(cmd, "--max-fps") == "90"
+    assert _arg(cmd, "--reconnect-sec") == "2.5"
+    assert _arg(cmd, "--host") == "127.0.0.1"
+    assert _arg(cmd, "--duration") == "3.000"
+    assert cmd[-1] == "--dry-run"
+    # Every value flag is one the sender actually parses.
+    for flag in (a for a in cmd if a.startswith("--") and a != "--dry-run"):
+        assert f'a == "{flag}"' in SENDER_SRC, flag
+
+
+def test_sender_cmd_reconnect_zero_keeps_legacy_exit() -> None:
+    cmd = build_native_sender_cmd(StreamConfig(reconnect_sec=0), "s.exe")
+    assert _arg(cmd, "--reconnect-sec") == "0"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("max_fps", 5), ("max_fps", 241), ("max_fps", -1), ("max_fps", True), ("reconnect_sec", -1),
+     ("reconnect_sec", 121), ("reconnect_sec", float("nan")), ("reconnect_sec", "5")],
+)
+def test_config_rejects_bad_stream_options(field: str, value: object) -> None:
+    cfg = StreamConfig(**{field: value})  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        cfg.validate()
+
+
+def test_old_settings_file_gets_new_defaults(tmp_path: Path) -> None:
+    p = tmp_path / "settings.json"
+    p.write_text('{"fps": 90, "gop": 120}', encoding="utf-8")
+    cfg = load_settings(p)
+    assert cfg.fps == 90 and cfg.max_fps == 0 and cfg.reconnect_sec == 10.0
+    assert cfg.effective_max_fps() == 90
+    cfg.max_fps = 60
+    cfg.reconnect_sec = 4.0
+    save_settings(cfg, p)
+    again = load_settings(p)
+    assert again.max_fps == 60 and again.reconnect_sec == 4.0 and again.effective_max_fps() == 60
+
+
+def test_cli_plumbs_max_fps_and_reconnect() -> None:
+    seen: dict[str, StreamConfig] = {}
+
+    class FakeWorker:
+        def __init__(self, cfg: StreamConfig, **_kw: object) -> None:
+            seen["cfg"] = cfg
+
+        def run(self):  # noqa: ANN201
+            from openn3display.streamer import StreamStats
+
+            return StreamStats(frames=1)
+
+    with patch.object(cli, "load_settings", return_value=StreamConfig()), patch.object(cli, "StreamWorker", FakeWorker):
+        rc = cli.main(["stream", "--no-device-launch", "--max-fps", "75", "--reconnect-sec", "3"])
+    assert rc == 0
+    assert seen["cfg"].max_fps == 75 and seen["cfg"].reconnect_sec == 3.0
+    with patch.object(cli, "load_settings", return_value=StreamConfig()), patch.object(cli, "StreamWorker", FakeWorker):
+        assert cli.main(["stream", "--no-device-launch", "--max-fps", "5"]) == 2
+
+
+class _FakeProc:
+    def __init__(self, lines: list[str], rc: int = 0) -> None:
+        self.stdout = io.StringIO("".join(lines))
+        self.stderr = None
+        self.returncode = rc
+
+    def poll(self) -> int:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode
+
+    def terminate(self) -> None:
+        pass
+
+    def kill(self) -> None:
+        pass
+
+
+def test_native_worker_logs_link_events_and_parses_extended_stats() -> None:
+    lines = [
+        "STATS frames=1 idr=1 fps=0.0 mbps=0.00 send_ms=0.10 au=629 reconnects=0 idr_req=0\n",
+        "LINK backchannel=1\n",
+        "LINK state=reconnecting window_s=10.0\n",
+        "LINK state=connected attempts=2\n",
+        "STATS frames=90 idr=2 fps=60.0 mbps=11.50 send_ms=0.40 au=20000 reconnects=1 idr_req=1\n",
+    ]
+    logs: list[str] = []
+    stats = []
+    proc = _FakeProc(lines)
+    with patch("openn3display.streamer.find_dxgi_nvenc", return_value="fake.exe"), patch(
+        "openn3display.streamer.subprocess.Popen", return_value=proc
+    ) as popen:
+        w = StreamWorker(StreamConfig(encoder_mode="dxgi-nvenc"), on_stats=stats.append, on_log=logs.append)
+        out = w.run()
+    argv = popen.call_args.args[0]
+    assert "--max-fps" in argv and "--reconnect-sec" in argv
+    assert out.frames == 90 and out.idr_frames == 2 and out.last_au_bytes == 20000
+    assert any("LINK state=reconnecting" in m for m in logs)
+    assert any("LINK backchannel=1" in m for m in logs)
+
+
+def test_native_worker_reports_failure_after_reconnect_window() -> None:
+    proc = _FakeProc(["LINK state=reconnecting window_s=10.0\n"], rc=7)
+    with patch("openn3display.streamer.find_dxgi_nvenc", return_value="fake.exe"), patch(
+        "openn3display.streamer.subprocess.Popen", return_value=proc
+    ):
+        with pytest.raises(RuntimeError, match="code 7"):
+            StreamWorker(StreamConfig(encoder_mode="dxgi-nvenc")).run()
+
+
+# ------------------------------------------------------- sender source checks
+
+
+def test_sender_is_reproducible_and_has_no_build_timestamp() -> None:
+    assert "__DATE__" not in SENDER_SRC and "__TIME__" not in SENDER_SRC
+    assert re.search(r'#define N3_SENDER_VERSION "\d+\.\d+\.\d+"', SENDER_SRC)
+    build = (SENDER_DIR / "build.ps1").read_text(encoding="utf-8")
+    assert "--no-insert-timestamp" in build
+    exe = SENDER_DIR / "n3_dxgi_nvenc.exe"
+    want = (SENDER_DIR / "SHA256SUMS.txt").read_text(encoding="utf-8").split()[0]
+    assert hashlib.sha256(exe.read_bytes()).hexdigest() == want
+
+
+def test_sender_uses_shared_link_logic() -> None:
+    assert '#include "../../device/video0-rx/v0_link.h"' in SENDER_SRC
+    # Infinite GOP; every IDR is forced by the policy (connect, request, legacy cadence).
+    assert "enc_cfg.gopLength = NVENC_INFINITE_GOPLENGTH" in SENDER_SRC
+    assert "idrPeriod = NVENC_INFINITE_GOPLENGTH" in SENDER_SRC
+    assert "v0_idr_should_force(&idr)" in SENDER_SRC and "v0_idr_on_connect(&idr)" in SENDER_SRC
+    assert "v0_pace_ready(&pace" in SENDER_SRC and "v0_pace_mark(&pace" in SENDER_SRC
+    assert "poll_backchannel(sock, bc, idr)" in SENDER_SRC
+    # A send failure reconnects instead of exiting; access loss no longer gives up at 2.5 s.
+    loop = SENDER_SRC[SENDER_SRC.index("if (!send_ok) {"):]
+    assert loop.index("link_down = true") < loop.index("continue;")
+    assert "attempt < 25" not in SENDER_SRC
+    assert "access_lost_sec = 30.0" in SENDER_SRC
+
+
+# ----------------------------------------------------- receiver source checks
+
+
+def test_receiver_mailbox_replaces_drop_newest() -> None:
+    frame_full = RX_SRC[RX_SRC.index("static int cb_frame_full("):RX_SRC.index("static int cb_vdec_error(")]
+    assert "present_frame(c, idx)" in frame_full
+    assert "in_flight >= c->max_queued" not in RX_SRC
+    assert "v0_mbox_put(&c->mbox, idx)" in RX_SRC
+    # on_disp_pop never pushes (it can run inside disp_push); the return worker drains.
+    pop = RX_SRC[RX_SRC.index("static int on_disp_pop("):RX_SRC.index("static int cb_strm_empty(")]
+    assert "c->sym.disp_push(" not in pop and "drain_pending = 1" in pop
+
+
+def test_receiver_waits_are_all_bounded() -> None:
+    assert "pthread_cond_wait(" not in RX_SRC
+    assert RX_SRC.count("pthread_cond_timedwait(") == 1
+    for call in re.findall(r"poll\(([^;]*)\);", RX_SRC):
+        assert "-1" not in call, call
+    assert "#define POLL_CAP_MS" in RX_SRC
+
+
+def test_receiver_reconnect_and_idr_backchannel() -> None:
+    assert "--reconnect-grace-ms" in RX_SRC
+    serve = RX_SRC[RX_SRC.index("static int serve_tcp("):RX_SRC.index("static void spawn_stock_ui_restore(")]
+    # The listening socket stays open across clients (no close right after accept).
+    assert serve.index("accept(lfd") < serve.rindex("close(lfd)")
+    assert serve.count("close(lfd)") == 2  # bind failure + final teardown only
+    assert "v0_sess_on_client_gone" in serve and "v0_sess_next" in serve
+    client = RX_SRC[RX_SRC.index("static int serve_client("):RX_SRC.index("static int serve_tcp(")]
+    assert "send_bc(c, cfd, V0_BC_HELLO, V0_BC_VERSION)" in client
+    assert "v0_gate_admit(&gate, v0_au_kind(" in client
+    assert "v0_gate_on_loss(&gate, V0_IDR_REASON_DROP" in client
+    # Self-restore never runs after a stop signal (the host drives that teardown).
+    main = RX_SRC[RX_SRC.index("int main("):]
+    assert "serve_tcp(c, port, grace_ms, restore_ui) && !g_stop_by_signal" in main
+
+
+def test_link_protocol_constants() -> None:
+    for name, val in (("V0_BC_MAGIC0", "0x4E"), ("V0_BC_MAGIC1", "0x33"), ("V0_BC_HELLO", "0x48"),
+                      ("V0_BC_IDR", "0x49"), ("V0_BC_LEN", "4")):
+        assert re.search(rf"#define {name}\s+{val}\b", LINK_H), name
+    # Host-testable: no platform headers in the shared logic.
+    for hdr in ("<pthread.h>", "<sys/", "<windows.h>", "<winsock2.h>", "<linux/"):
+        assert hdr not in LINK_H
+    # Downstream framing is unchanged: [u32 LE len][AU].
+    assert "len > MAX_AU_BYTES" in RX_SRC

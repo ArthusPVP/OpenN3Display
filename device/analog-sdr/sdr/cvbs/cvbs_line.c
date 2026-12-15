@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* cvbs_line.c - one line: despike, low-pass interpolate straight onto the 640-px output grid (line-locked: the
  * same offset from the H edge on every line), burst, adaptive comb, band-pass, demodulation by the carrier
  * table, chroma low-pass, ARGB.
@@ -226,12 +227,18 @@ static void filter_phase(const cvbs_t *d, cvbs_scr_t *sc, int n)
         float32x4_t a = vsubq_f32(vld1q_f32(correction+i), vld1q_f32(correction+i-1));
         float32x4_t b = vsubq_f32(vld1q_f32(correction+i+4), vld1q_f32(correction+i+3));
         int16x8_t diff = vcombine_s16(vmovn_s32(vcvtaq_s32_f32(a)), vmovn_s32(vcvtaq_s32_f32(b)));
-        vst1_s8(sc->fm+i, vadd_s8(vld1_s8(sc->fm+i), vmovn_s16(diff)));
+        /* Saturating narrow + add: a wrapped sample flips a near-white pixel to black
+         * (and back) on strong signals (audit P0-12). Matches the scalar tail below. */
+        vst1_s8(sc->fm+i, vqadd_s8(vld1_s8(sc->fm+i), vqmovn_s16(diff)));
     }
 #endif
     for (; i < n - 8; ++i) {
         float delta = correction[i] - correction[i - 1];
-        sc->fm[i] = (int8_t)(sc->fm[i] + (int)(delta + (delta < 0 ? -0.5f : 0.5f)));
+        int d = (int)(delta + (delta < 0 ? -0.5f : 0.5f));
+        if (d < -128) d = -128;
+        if (d > 127) d = 127;
+        int v = sc->fm[i] + d;
+        sc->fm[i] = (int8_t)(v < -128 ? -128 : (v > 127 ? 127 : v));
     }
 }
 

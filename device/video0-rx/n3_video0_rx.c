@@ -1,9 +1,10 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * n3_video0_rx.c — Clean-room MIT standalone low-latency H.264 receiver for
  * DJI Goggles N3 (e3t_zv300, fw 01.00.0900).
  *
  * Bypasses OpenMAX IL `extra_blending` by driving DJI's DUSS HAL directly:
- *   TCP 5572 ([u32 LE len][Annex-B AU])
+ *   TCP 5572 ([u32 LE len][Annex-B AU]; 4-byte IDR back-channel, see v0_link.h)
  *     -> /dev/vdec0 (VC8000D, no_reorder=1, 256-byte stride)
  *     -> zero-copy /dev/ion0 NV12 frame descriptor
  *     -> /dev/dji_display VOP 0 plane 4 (VIDEO0)
@@ -30,6 +31,8 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "v0_link.h"
 
 /* ----------------------------------------------------- DUSS HAL ABI types */
 
@@ -189,18 +192,53 @@ typedef struct {
     held_slot_t held[MAX_HELD_SLOTS];
     uint64_t next_seq;
 
+    /* Latest-frame mailbox in front of the display FIFO. present_mtx serialises
+     * every take+push so frames reach the display in decode order. */
+    pthread_mutex_t present_mtx;
+    v0_mbox_t mbox;
+    int drain_pending;          /* set by on_disp_pop, served by return_worker */
+    int dec_err_pending;        /* set by cb_vdec_error, served by the TCP loop */
+
     /* Stats */
     unsigned long st_submitted;
     unsigned long st_decoded;
     unsigned long st_pushed;
     unsigned long st_popped;
     unsigned long st_reclaimed;
-    unsigned long st_skipped;
+    unsigned long st_skipped;    /* decoded frames superseded in the mailbox */
     unsigned long st_errors;
+    unsigned long st_dropped;    /* AUs dropped on a decoder stall */
+    unsigned long st_gated;      /* AUs discarded while waiting for an IDR */
+    unsigned long st_idr_req;    /* IDR requests sent to the sender */
 } rx_ctx_t;
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_stop_by_signal = 0;
 static int g_sig_pipe[2] = { -1, -1 };
+
+/* Dead-link detection. The sender re-encodes its last frame on every DXGI wait
+ * timeout, so a live client always sends; 10 s of silence is a dead link. */
+#define CLIENT_IDLE_MS   10000
+#define ACCEPT_WAIT_MS   60000
+#define CV_WAIT_MS       200
+#define POLL_CAP_MS      500     /* no poll() ever waits longer than this */
+#define STRM_STALL_MS    250     /* no free stream buffer for this long: drop the AU */
+#define IDR_REQ_US       500000ULL
+#define GRACE_MS_DEFAULT 3000
+
+/* Wait on a condition variable for at most `ms` so a stop request (which a
+ * signal handler cannot signal through a condition variable) is seen promptly. */
+static void cv_wait_bounded(pthread_cond_t *cv, pthread_mutex_t *mtx, int ms)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)ms * 1000000L;
+    while (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    (void)pthread_cond_timedwait(cv, mtx, &ts);
+}
 
 /* Stub out DJI's optional codec debug_hub inotify watcher (which asserts under
  * u:r:su:s0 on /data/codec_debug_hub) via --export-dynamic symbol interposition.
@@ -219,6 +257,7 @@ static void on_sig(int s)
 {
     (void)s;
     g_stop = 1;
+    g_stop_by_signal = 1;
     if (g_sig_pipe[1] >= 0) {
         char b = 1;
         ssize_t r = write(g_sig_pipe[1], &b, 1);
@@ -259,25 +298,89 @@ static void enqueue_return(rx_ctx_t *c, int frm_idx)
     pthread_mutex_unlock(&c->ret_mtx);
 }
 
+/* Push parked mailbox frames while the display FIFO has room. Caller holds
+ * present_mtx (never held_mtx: on_disp_pop takes held_mtx and may run inside
+ * disp_push). */
+static void present_drain_locked(rx_ctx_t *c)
+{
+    while (v0_mbox_has(&c->mbox)) {
+        int slot = -1;
+        int in_flight = 0;
+        pthread_mutex_lock(&c->held_mtx);
+        for (int i = 0; i < MAX_HELD_SLOTS; i++) {
+            if (c->held[i].in_use) in_flight++;
+            else if (slot < 0) slot = i;
+        }
+        if (slot < 0 || !v0_present_room(in_flight, c->max_queued)) {
+            pthread_mutex_unlock(&c->held_mtx);
+            return; /* stays parked until the next pop */
+        }
+        int idx = v0_mbox_take(&c->mbox);
+        void *desc = c->frm_desc[idx];
+        c->held[slot].in_use = 1;
+        c->held[slot].frm_idx = idx;
+        c->held[slot].seq = ++c->next_seq;
+        c->held[slot].fb = desc;
+        pthread_mutex_unlock(&c->held_mtx);
+
+        int rc = c->sym.disp_push(c->disp_inst, c->plane, desc);
+        if (rc != 0) {
+            pthread_mutex_lock(&c->held_mtx);
+            c->held[slot].in_use = 0;
+            pthread_mutex_unlock(&c->held_mtx);
+            enqueue_return(c, idx);
+            __atomic_add_fetch(&c->st_errors, 1, __ATOMIC_RELAXED);
+        } else {
+            __atomic_add_fetch(&c->st_pushed, 1, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+/* Offer a freshly decoded frame (idx >= 0) or just drain (idx < 0). The newest
+ * frame always wins: an older parked frame is superseded and returned to vdec.
+ * Decoding is untouched (the decoder keeps its own references), so dropping a
+ * decoded picture here never breaks the H.264 reference chain. */
+static void present_frame(rx_ctx_t *c, int idx)
+{
+    pthread_mutex_lock(&c->present_mtx);
+    if (idx >= 0) {
+        int evicted = v0_mbox_put(&c->mbox, idx);
+        if (evicted >= 0) {
+            enqueue_return(c, evicted);
+            __atomic_add_fetch(&c->st_skipped, 1, __ATOMIC_RELAXED);
+        }
+    }
+    present_drain_locked(c);
+    pthread_mutex_unlock(&c->present_mtx);
+}
+
 static void *return_worker(void *arg)
 {
     rx_ctx_t *c = (rx_ctx_t *)arg;
     for (;;) {
         pthread_mutex_lock(&c->ret_mtx);
-        while (c->ret_count == 0 && !g_stop) {
-            pthread_cond_wait(&c->ret_cv, &c->ret_mtx);
+        while (c->ret_count == 0 && !c->drain_pending && !g_stop) {
+            cv_wait_bounded(&c->ret_cv, &c->ret_mtx, CV_WAIT_MS);
         }
         if (g_stop && c->ret_count == 0) {
             pthread_mutex_unlock(&c->ret_mtx);
             break;
         }
-        int idx = c->ret_q[c->ret_head];
-        c->ret_head = (c->ret_head + 1) % MAX_HELD_SLOTS;
-        c->ret_count--;
+        int idx = -1;
+        if (c->ret_count > 0) {
+            idx = c->ret_q[c->ret_head];
+            c->ret_head = (c->ret_head + 1) % MAX_HELD_SLOTS;
+            c->ret_count--;
+        }
+        int drain = c->drain_pending;
+        c->drain_pending = 0;
         pthread_mutex_unlock(&c->ret_mtx);
 
-        void *req[2] = { c->frm_desc[idx], NULL };
-        c->sym.vdec_decstrm(c->vdec, req);
+        if (idx >= 0) {
+            void *req[2] = { c->frm_desc[idx], NULL };
+            c->sym.vdec_decstrm(c->vdec, req);
+        }
+        if (drain) present_frame(c, -1);
     }
     return NULL;
 }
@@ -321,6 +424,14 @@ static int on_disp_pop(void *inst, int8_t plane, void *fb, void *user)
     for (int i = 0; i < n_ret; i++) {
         enqueue_return(c, to_ret[i]);
     }
+    if (found) {
+        /* FIFO room opened: let the return worker push the parked frame. It is
+         * not pushed from here because this may run inside disp_push. */
+        pthread_mutex_lock(&c->ret_mtx);
+        c->drain_pending = 1;
+        pthread_cond_signal(&c->ret_cv);
+        pthread_mutex_unlock(&c->ret_mtx);
+    }
     return 0;
 }
 
@@ -361,45 +472,10 @@ static int cb_frame_full(void *user, void *desc)
 
     __atomic_add_fetch(&c->st_decoded, 1, __ATOMIC_RELAXED);
 
-    /* Track in held[] before push so on_disp_pop always finds it.
-     * Cap in-flight display FIFO depth to prevent startup bursts from
-     * building a permanent multi-frame latency backlog. */
-    int slot = -1;
-    int in_flight = 0;
-    pthread_mutex_lock(&c->held_mtx);
-    for (int i = 0; i < MAX_HELD_SLOTS; i++) {
-        if (c->held[i].in_use) in_flight++;
-        else if (slot < 0) slot = i;
-    }
-    if (c->max_queued > 0 && in_flight >= c->max_queued) {
-        pthread_mutex_unlock(&c->held_mtx);
-        __atomic_add_fetch(&c->st_skipped, 1, __ATOMIC_RELAXED);
-        enqueue_return(c, idx);
-        return 0;
-    }
-    if (slot >= 0) {
-        c->held[slot].in_use = 1;
-        c->held[slot].frm_idx = idx;
-        c->held[slot].seq = ++c->next_seq;
-        c->held[slot].fb = desc;
-    }
-    pthread_mutex_unlock(&c->held_mtx);
-
-    if (slot < 0) {
-        enqueue_return(c, idx);
-        return 0;
-    }
-
-    int rc = c->sym.disp_push(c->disp_inst, c->plane, desc);
-    if (rc != 0) {
-        pthread_mutex_lock(&c->held_mtx);
-        c->held[slot].in_use = 0;
-        pthread_mutex_unlock(&c->held_mtx);
-        enqueue_return(c, idx);
-        __atomic_add_fetch(&c->st_errors, 1, __ATOMIC_RELAXED);
-        return 0;
-    }
-    __atomic_add_fetch(&c->st_pushed, 1, __ATOMIC_RELAXED);
+    /* Latest-frame mailbox: push now if the display FIFO (capped at max_queued
+     * to keep startup bursts from building a latency backlog) has room, else park
+     * it, superseding any older parked frame. */
+    present_frame(c, idx);
     return 0;
 }
 
@@ -408,6 +484,7 @@ static int cb_vdec_error(void *user, void *desc)
     (void)desc;
     rx_ctx_t *c = (rx_ctx_t *)user;
     __atomic_add_fetch(&c->st_errors, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->dec_err_pending, 1, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -809,53 +886,101 @@ static void init_osd(rx_ctx_t *c)
 
 /* ------------------------------------------------------------- TCP server */
 
-static int wait_fd_or_stop(int fd)
+#define W_READY     0
+#define W_STOP     -1
+#define W_TIMEOUT  -2
+#define W_HANDOVER -3
+
+/* Wait until `fd` is readable. A pending connection on `lfd` (when >= 0) means a
+ * new client wants the stream and wins over the current one (W_HANDOVER): a
+ * reconnecting sender means the old link is dead even if TCP has not noticed.
+ * Every poll() is bounded by POLL_CAP_MS; timeout_ms < 0 waits until stop. */
+static int wait_fd_or_stop(int fd, int lfd, int timeout_ms)
 {
+    uint64_t deadline = timeout_ms >= 0 ? now_us() + (uint64_t)timeout_ms * 1000ULL : 0;
     while (!g_stop) {
-        struct pollfd pfds[2];
-        nfds_t nfds = 1;
-        pfds[0].fd = fd;
-        pfds[0].events = POLLIN;
-        pfds[0].revents = 0;
-        if (g_sig_pipe[0] >= 0) {
-            pfds[1].fd = g_sig_pipe[0];
-            pfds[1].events = POLLIN;
-            pfds[1].revents = 0;
-            nfds = 2;
+        struct pollfd pfds[3];
+        nfds_t nfds = 0;
+        int i_l = -1, i_s = -1;
+        pfds[nfds].fd = fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+        if (lfd >= 0) {
+            i_l = (int)nfds;
+            pfds[nfds].fd = lfd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
         }
-        int pr = poll(pfds, nfds, -1);
+        if (g_sig_pipe[0] >= 0) {
+            i_s = (int)nfds;
+            pfds[nfds].fd = g_sig_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        int wait_ms = POLL_CAP_MS;
+        if (timeout_ms >= 0) {
+            uint64_t t = now_us();
+            if (t >= deadline) return W_TIMEOUT;
+            uint64_t left = (deadline - t + 999ULL) / 1000ULL;
+            if (left < (uint64_t)wait_ms) wait_ms = (int)left;
+        }
+        int pr = poll(pfds, nfds, wait_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
-            return -1;
+            return W_STOP;
         }
-        if (nfds == 2 && (pfds[1].revents & POLLIN)) {
-            return -1;
-        }
-        if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) {
-            return 0;
-        }
+        if (pr == 0) continue; /* re-check the deadline and the stop flag */
+        if (i_s >= 0 && (pfds[i_s].revents & POLLIN)) return W_STOP;
+        if (i_l >= 0 && (pfds[i_l].revents & POLLIN)) return W_HANDOVER;
+        if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) return W_READY;
     }
-    return -1;
+    return W_STOP;
 }
 
-static int read_exact(int fd, uint8_t *buf, size_t n)
+/* 0 = got n bytes, W_STOP = dead link/stop, W_HANDOVER = a new client is waiting. */
+static int read_exact(int fd, int lfd, uint8_t *buf, size_t n)
 {
     size_t got = 0;
-    while (got < n && !g_stop) {
-        if (wait_fd_or_stop(fd) != 0) return -1;
+    while (got < n) {
+        if (g_stop) return W_STOP;
+        int w = wait_fd_or_stop(fd, lfd, CLIENT_IDLE_MS);
+        if (w == W_TIMEOUT) {
+            fprintf(stderr, "client silent for %d ms: treating the link as dead\n", CLIENT_IDLE_MS);
+            return W_STOP;
+        }
+        if (w != W_READY) return w;
         ssize_t r = read(fd, buf + got, n - got);
-        if (r == 0) return -1;
+        if (r == 0) return W_STOP;
         if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
+            if (errno == EINTR || errno == EAGAIN) continue;
+            return W_STOP;
         }
         got += (size_t)r;
     }
-    return got == n ? 0 : -1;
+    return 0;
 }
 
-static int acquire_strm_buf(rx_ctx_t *c)
+/* Consume and drop an AU payload that has no stream buffer to land in. */
+static int discard_exact(int fd, int lfd, size_t n)
 {
+    static uint8_t scratch[64 * 1024];
+    while (n > 0) {
+        size_t chunk = n < sizeof scratch ? n : sizeof scratch;
+        int r = read_exact(fd, lfd, scratch, chunk);
+        if (r != 0) return r;
+        n -= chunk;
+    }
+    return 0;
+}
+
+/* Stream buffer index, -1 on stop, -2 when the decoder held every buffer for
+ * stall_ms (the caller then drops the AU and resyncs on an IDR). */
+static int acquire_strm_buf(rx_ctx_t *c, int stall_ms)
+{
+    uint64_t deadline = now_us() + (uint64_t)stall_ms * 1000ULL;
     pthread_mutex_lock(&c->strm_mtx);
     for (;;) {
         for (int i = 0; i < N_STRM_BUFS; i++) {
@@ -869,56 +994,105 @@ static int acquire_strm_buf(rx_ctx_t *c)
             pthread_mutex_unlock(&c->strm_mtx);
             return -1;
         }
-        pthread_cond_wait(&c->strm_cv, &c->strm_mtx);
+        uint64_t t = now_us();
+        if (t >= deadline) {
+            pthread_mutex_unlock(&c->strm_mtx);
+            return -2;
+        }
+        uint64_t left_ms = (deadline - t + 999ULL) / 1000ULL;
+        cv_wait_bounded(&c->strm_cv, &c->strm_mtx, left_ms < CV_WAIT_MS ? (int)left_ms : CV_WAIT_MS);
     }
 }
 
-static int serve_tcp(rx_ctx_t *c, int port)
+/* Back-channel: a 4-byte message on the same socket. Never blocks; an old sender
+ * that never reads simply accumulates a few bytes in its receive buffer. */
+static void send_bc(rx_ctx_t *c, int fd, uint8_t type, uint8_t arg)
 {
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0) { perror("socket"); return -1; }
+    uint8_t msg[V0_BC_LEN];
+    v0_bc_encode(msg, type, arg);
+    ssize_t r = send(fd, msg, sizeof msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (r == (ssize_t)sizeof msg && type == V0_BC_IDR) {
+        __atomic_add_fetch(&c->st_idr_req, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void maybe_request_idr(rx_ctx_t *c, int fd, v0_gate_t *g)
+{
+    if (__atomic_exchange_n(&c->dec_err_pending, 0, __ATOMIC_RELAXED)) {
+        v0_gate_on_decode_error(g);
+    }
+    int reason = v0_gate_want_request(g, now_us(), IDR_REQ_US);
+    if (reason > 0) send_bc(c, fd, V0_BC_IDR, (uint8_t)reason);
+}
+
+static void log_stats(rx_ctx_t *c, const char *tag)
+{
+    fprintf(stderr, "%s: sub=%lu dec=%lu push=%lu pop=%lu reclaim=%lu skip=%lu err=%lu "
+            "drop=%lu gated=%lu idr_req=%lu\n",
+            tag, c->st_submitted,
+            __atomic_load_n(&c->st_decoded, __ATOMIC_RELAXED),
+            __atomic_load_n(&c->st_pushed, __ATOMIC_RELAXED),
+            __atomic_load_n(&c->st_popped, __ATOMIC_RELAXED),
+            __atomic_load_n(&c->st_reclaimed, __ATOMIC_RELAXED),
+            __atomic_load_n(&c->st_skipped, __ATOMIC_RELAXED),
+            __atomic_load_n(&c->st_errors, __ATOMIC_RELAXED),
+            c->st_dropped, c->st_gated,
+            __atomic_load_n(&c->st_idr_req, __ATOMIC_RELAXED));
+    fflush(stderr);
+}
+
+/* Serve one client. Returns 1 if another client is already waiting (handover). */
+static int serve_client(rx_ctx_t *c, int cfd, int lfd, uint64_t t0)
+{
     int one = 1;
-    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = INADDR_ANY;
-    sa.sin_port = htons((uint16_t)port);
-    if (bind(lfd, (struct sockaddr *)&sa, sizeof sa) < 0) { perror("bind"); close(lfd); return -1; }
-    if (listen(lfd, 1) < 0) { perror("listen"); close(lfd); return -1; }
-
-    fprintf(stderr, "listening on 0.0.0.0:%d (VIDEO0 zero-copy)\n", port);
-    fflush(stderr);
-
-    if (wait_fd_or_stop(lfd) != 0) {
-        close(lfd);
-        return -1;
-    }
-    int cfd = accept(lfd, NULL, NULL);
-    close(lfd);
-    if (cfd < 0) {
-        if (!g_stop) perror("accept");
-        return -1;
-    }
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    fprintf(stderr, "client connected\n");
-    fflush(stderr);
+    /* RNDIS unplug leaves no FIN: let TCP keepalive notice a vanished peer too. */
+    int ka_idle = 3, ka_intvl = 1, ka_cnt = 3;
+    setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &ka_idle, sizeof ka_idle);
+    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &ka_intvl, sizeof ka_intvl);
+    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &ka_cnt, sizeof ka_cnt);
 
-    uint64_t t0 = now_us();
+    /* Announce the back-channel so a new sender can switch to on-demand IDR. */
+    send_bc(c, cfd, V0_BC_HELLO, V0_BC_VERSION);
+
+    v0_gate_t gate;
+    v0_gate_reset(&gate, now_us());
+    __atomic_store_n(&c->dec_err_pending, 0, __ATOMIC_RELAXED);
+
+    int r = 0;
     uint8_t hdr[4];
-    while (!g_stop && read_exact(cfd, hdr, 4) == 0) {
+    while (!g_stop) {
+        r = read_exact(cfd, lfd, hdr, 4);
+        if (r != 0) break;
         uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) |
                        ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
         if (len == 0 || len > MAX_AU_BYTES) {
             fprintf(stderr, "bad AU length %u\n", len);
+            r = W_STOP;
             break;
         }
-        int sidx = acquire_strm_buf(c);
-        if (sidx < 0) break;
-        if (read_exact(cfd, (uint8_t *)c->strm_va[sidx], len) != 0) {
+        int sidx = acquire_strm_buf(c, STRM_STALL_MS);
+        if (sidx == -1) { r = W_STOP; break; }
+        if (sidx < 0) {
+            /* Decoder stalled: drop this AU; the reference chain is now broken. */
+            r = discard_exact(cfd, lfd, len);
+            if (r != 0) break;
+            c->st_dropped++;
+            v0_gate_on_loss(&gate, V0_IDR_REASON_DROP, now_us(), IDR_REQ_US);
+            maybe_request_idr(c, cfd, &gate);
+            continue;
+        }
+        r = read_exact(cfd, lfd, (uint8_t *)c->strm_va[sidx], len);
+        if (r != 0) {
             cb_strm_empty(c, c->strm_desc[sidx]);
             break;
+        }
+        if (!v0_gate_admit(&gate, v0_au_kind((const uint8_t *)c->strm_va[sidx], len))) {
+            cb_strm_empty(c, c->strm_desc[sidx]);
+            c->st_gated++;
+            maybe_request_idr(c, cfd, &gate);
+            continue;
         }
         PUT_U32(c->strm_desc[sidx], 0x40, len);
         PUT_U64(c->strm_desc[sidx], 0x1c0, now_us() - t0);
@@ -927,33 +1101,117 @@ static int serve_tcp(rx_ctx_t *c, int port)
         if (rc != 0) {
             cb_strm_empty(c, c->strm_desc[sidx]);
             __atomic_add_fetch(&c->st_errors, 1, __ATOMIC_RELAXED);
+            v0_gate_on_loss(&gate, V0_IDR_REASON_SUBMIT, now_us(), IDR_REQ_US);
         } else {
             c->st_submitted++;
-            if (c->st_submitted == 1 || (c->st_submitted % 240) == 0) {
-                fprintf(stderr, "stats: sub=%lu dec=%lu push=%lu pop=%lu reclaim=%lu skip=%lu err=%lu\n",
-                        c->st_submitted,
-                        __atomic_load_n(&c->st_decoded, __ATOMIC_RELAXED),
-                        __atomic_load_n(&c->st_pushed, __ATOMIC_RELAXED),
-                        __atomic_load_n(&c->st_popped, __ATOMIC_RELAXED),
-                        __atomic_load_n(&c->st_reclaimed, __ATOMIC_RELAXED),
-                        __atomic_load_n(&c->st_skipped, __ATOMIC_RELAXED),
-                        __atomic_load_n(&c->st_errors, __ATOMIC_RELAXED));
-                fflush(stderr);
+            if (c->st_submitted == 1 || (c->st_submitted % 240) == 0) log_stats(c, "stats");
+        }
+        maybe_request_idr(c, cfd, &gate);
+    }
+    log_stats(c, r == W_HANDOVER ? "client replaced" : "client closed");
+    return r == W_HANDOVER;
+}
+
+/* Accept clients until the grace period after the last one runs out (or the
+ * first one never arrives, or a stop). Returns 1 if the caller should hand
+ * VIDEO0 back to the stock UI. */
+static int serve_tcp(rx_ctx_t *c, int port, int grace_ms, int restore_ui)
+{
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) { perror("socket"); return restore_ui && !g_stop_by_signal; }
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = INADDR_ANY;
+    sa.sin_port = htons((uint16_t)port);
+    if (bind(lfd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(lfd, 2) < 0) {
+        perror("bind/listen");
+        close(lfd);
+        return restore_ui && !g_stop_by_signal;
+    }
+    /* Non-blocking accept: a connection aborted between poll() and accept()
+     * must not block the loop. Accepted sockets stay blocking. */
+    fcntl(lfd, F_SETFL, fcntl(lfd, F_GETFL, 0) | O_NONBLOCK);
+
+    fprintf(stderr, "listening on 0.0.0.0:%d (VIDEO0 zero-copy, reconnect grace %d ms)\n", port, grace_ms);
+    fflush(stderr);
+
+    const uint64_t t0 = now_us();
+    v0_sess_t s;
+    v0_sess_init(&s, t0, ACCEPT_WAIT_MS);
+    int act = V0_ACT_EXIT_NO_RESTORE;
+    int handover = 0;
+    for (;;) {
+        if (!handover) {
+            int wait_ms = 0;
+            act = v0_sess_next(&s, now_us(), g_stop, g_stop_by_signal, restore_ui, POLL_CAP_MS, &wait_ms);
+            if (act != V0_ACT_ACCEPT_WAIT) break;
+            int w = wait_fd_or_stop(lfd, -1, wait_ms);
+            if (w == W_TIMEOUT) continue;
+            if (w != W_READY) {
+                if (!g_stop) { /* poll failure: do not spin, give the UI back */
+                    act = restore_ui ? V0_ACT_RESTORE_EXIT : V0_ACT_EXIT_NO_RESTORE;
+                    break;
+                }
+                continue;
             }
         }
+        handover = 0;
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) {
+            if (!g_stop && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK &&
+                errno != ECONNABORTED) {
+                perror("accept");
+            }
+            continue;
+        }
+        fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL, 0) & ~O_NONBLOCK);
+        v0_sess_on_accept(&s);
+        fprintf(stderr, "client connected (session %u, reconnects %u)\n", s.sessions, s.reconnects);
+        fflush(stderr);
+        handover = serve_client(c, cfd, lfd, t0);
+        close(cfd);
+        v0_sess_on_client_gone(&s, now_us(), (uint32_t)grace_ms);
+        if (!handover && !g_stop) {
+            fprintf(stderr, "client gone: holding VIDEO0 for a %d ms reconnect grace period\n", grace_ms);
+            fflush(stderr);
+        }
     }
+    close(lfd);
+    if (act == V0_ACT_RESTORE_EXIT && !g_stop) {
+        if (s.sessions) fprintf(stderr, "no client within the %d ms reconnect grace period\n", grace_ms);
+        else fprintf(stderr, "no client within %d ms\n", ACCEPT_WAIT_MS);
+    }
+    return act == V0_ACT_RESTORE_EXIT;
+}
 
-    close(cfd);
-    fprintf(stderr, "client closed: sub=%lu dec=%lu push=%lu pop=%lu reclaim=%lu skip=%lu err=%lu\n",
-            c->st_submitted,
-            __atomic_load_n(&c->st_decoded, __ATOMIC_RELAXED),
-            __atomic_load_n(&c->st_pushed, __ATOMIC_RELAXED),
-            __atomic_load_n(&c->st_popped, __ATOMIC_RELAXED),
-            __atomic_load_n(&c->st_reclaimed, __ATOMIC_RELAXED),
-            __atomic_load_n(&c->st_skipped, __ATOMIC_RELAXED),
-            __atomic_load_n(&c->st_errors, __ATOMIC_RELAXED));
-    fflush(stderr);
-    return 0;
+/* Bring the stock DJI UI back after this process exits, without the PC.
+ * The child closes every inherited descriptor and immediately execs a small
+ * shell (dropping all ION/display mappings), which waits for the receiver to
+ * exit and release VIDEO0, then runs `setprop dji.glasses_service 1`. Its argv[0]
+ * is "n3_v0_restore" so a new host start can cancel it (`pkill -f`).
+ * Only used when the session ended on its own (no client came back within the
+ * reconnect grace period, or none ever connected): a SIGTERM/SIGINT means the
+ * host is driving the teardown and restores the UI itself (a self-restore there
+ * would race a new host start that has just stopped the stock UI). */
+static void spawn_stock_ui_restore(void)
+{
+    char ppid[16];
+    snprintf(ppid, sizeof ppid, "%d", (int)getpid());
+    pid_t pid = fork();
+    if (pid != 0) return; /* parent (or fork failure): just exit */
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    setsid();
+    for (int fd = 3; fd < 1024; fd++) close(fd);
+    execl("/system/bin/sh", "sh", "-c",
+          "i=0; while [ -d /proc/$1 ] && [ $i -lt 60 ]; do usleep 50000 2>/dev/null || sleep 1; i=$((i+1)); done; "
+          "usleep 300000 2>/dev/null; setprop dji.glasses_service 1",
+          "n3_v0_restore", ppid, (char *)NULL);
+    _exit(127);
 }
 
 static int parse_int_range(const char *s, int lo, int hi, int *out)
@@ -977,6 +1235,8 @@ int main(int argc, char **argv)
     int max_queued = 3;
     int enable_hud = 0;
     int smoke_test = 0;
+    int restore_ui = 1;
+    int grace_ms = GRACE_MS_DEFAULT;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
@@ -1008,6 +1268,13 @@ int main(int argc, char **argv)
             enable_hud = 1;
         } else if (strcmp(argv[i], "--smoke-test") == 0) {
             smoke_test = 1;
+        } else if (strcmp(argv[i], "--reconnect-grace-ms") == 0 && i + 1 < argc) {
+            if (parse_int_range(argv[++i], 0, 60000, &grace_ms) != 0) {
+                fprintf(stderr, "invalid --reconnect-grace-ms (must be 0..60000)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--no-restore-ui") == 0) {
+            restore_ui = 0; /* configuration opt-out flag for bench tests */
         } else {
             fprintf(stderr, "unknown argument: %s\n", argv[i]);
             return 2;
@@ -1040,6 +1307,8 @@ int main(int argc, char **argv)
     pthread_mutex_init(&c->ret_mtx, NULL);
     pthread_cond_init(&c->ret_cv, NULL);
     pthread_mutex_init(&c->held_mtx, NULL);
+    pthread_mutex_init(&c->present_mtx, NULL);
+    v0_mbox_init(&c->mbox);
 
     if (load_hal(c) != 0) _exit(2);
     if (init_pipeline(c) != 0) _exit(3);
@@ -1054,7 +1323,11 @@ int main(int argc, char **argv)
         _exit(0);
     }
 
-    serve_tcp(c, port);
+    if (serve_tcp(c, port, grace_ms, restore_ui) && !g_stop_by_signal) {
+        fprintf(stderr, "session ended without the host: restoring the stock UI\n");
+        fflush(stderr);
+        spawn_stock_ui_restore();
+    }
     /* Use _exit() to skip DJI HAL framework destructors on teardown */
     _exit(0);
 }

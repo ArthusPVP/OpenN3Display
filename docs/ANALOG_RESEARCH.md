@@ -1101,11 +1101,11 @@ If `Action4` or `Switch4` is missing, the row is a list as before. Without `Labe
 
 ### 27.3 What the receiver does that the menu must know
 
-- It throws away commands that arrive during a scan, so the menu refuses to tune until the scan is over. A scan without a hit stays on the strongest noise; the menu then tunes back.
+- It throws away commands that arrive during a scan, so the menu takes no keys until the scan is over (holding Back still leaves). A scan without a hit stays on the strongest noise; the menu then tunes back.
 - `scan-results.txt` is written at the end of a scan. `analog.status` changes about once a second and names R5 until the first `set-mode`.
 - Without a picture lock it sends static as ARGB, also with the Hybrid decoder.
 - A transmitting drone at -35 to -30 dB can need 8 s to lock (logs of 2026-12-14). The "Is your drone on" card therefore waits 12 s at a strong signal and 3 s at a weak one.
 
 ### 27.4 Still to check on the goggles
 
-The button, switch and label rows; the loading page turning into the menu; `work_us` with the menu open (limit 10.5 ms); reading the system log in a start from Settings; signal bars and the weak-signal limits on a real signal; readability.
+The button, switch and label rows, and whether the title of Start Analog follows a channel change; whether Settings may replace `analog.conf` in `/data/dji/analog` under SELinux (if not, the row keeps its old value); the loading page turning into the menu; `work_us` with the menu open (limit 10.5 ms); reading the system log in a start from Settings; signal bars and the weak-signal limits on a real signal; readability.

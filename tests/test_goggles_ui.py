@@ -162,8 +162,18 @@ def test_channel_is_remembered_only_when_it_is_real() -> None:
     back = disp[disp.index("case CHAN_BACK:"):]
     back = back[:back.index("break;")]
     assert "send_tune(ic);" in back and "save_" not in back and '"No channel found"' in back
-    action = _function(disp, "run_action")
-    assert action.index("ic->chan.scan_since") < action.index("send_tune(ic);")
+
+
+def test_nothing_is_changed_during_a_scan() -> None:
+    """The receiver throws away every command sent during a scan: the menu would show what is not so."""
+    disp = _source("n3_analog_disp.c")
+    poll = _function(disp, "input_poll")
+    refuse = poll.index("if (ic->scanning || ic->chan.scan_since)", poll.index("if (!ic->live)"))
+    assert poll.index("ic->back_down_us = ev.value ? now : 0;") < refuse < poll.index("run_action(")
+    assert '"Still searching"' in poll[refuse:poll.index("run_action(")]
+    assert "if (ic->scanning) ic->menu.page = MP_CLOSED;" in poll
+    # A receiver that hangs during a scan must not take the menu away for good.
+    assert "ic.scanning = shm->mode == 2u && now_us() - last_frame_us < SCAN_STEP_US;" in disp
 
 
 def test_receiver_strip_is_hidden_while_it_records() -> None:

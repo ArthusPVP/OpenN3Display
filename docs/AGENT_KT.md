@@ -122,7 +122,7 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 | Menu transaction | `/vendor/.odji_prev_*`, `/data/dji/.n3_menu_verified`, lock `/data/local/tmp/odji/vendor_txn` | Leftovers with the mark are finished, without it rolled back, at the next menu change. The device guard holds `rw` for at most 180 s |
 | Renderer stall | 150 ms without a new commit | Grey picture with the HUD, menu still usable; the SHM file is re-mapped when its inode changes. 9 s while the receiver scans (`mode` 2) |
 | In-flight menu keys | `menu_stick()` in `n3_menu.h` | The joystick counts only with `guard_on` and `event3` open. Without it: `Loading menu`, after 60 s a page with Record only. OK is ignored for 0.5 s after the joystick appears |
-| Channel shown in the menu and HUD | `n3_channel.h` | Our own change wins for 10 s. Another channel in `analog.status` is taken over after two reads. The receiver drops commands sent during a scan, so tuning is refused then |
+| Channel shown in the menu and HUD | `n3_channel.h` | Our own change wins for 10 s. Another channel in `analog.status` is taken over after two reads. The receiver drops commands sent during a scan, so the menu takes no keys then; only holding Back works |
 | `site=5` recovery | `l1c_c001_queue_frozen()` | Frozen or unreadable queue: Sparrow2 reset. Healthy queue: one in-place re-arm, then reset. `0xe0000006` at `bw=5`: reset to 10 MHz |
 | Boot Persistence | `/cache/upgrade_test/persist.sh` + `/data/dji/on_boot.sh` | Runs in `start_dji_system`; claims each `boot_id` once |
 

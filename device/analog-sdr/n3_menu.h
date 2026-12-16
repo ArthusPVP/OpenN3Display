@@ -17,7 +17,7 @@ typedef struct {
     int main_row;                     /* where Back returns to on the main page */
     int band, ch;                     /* channel page cursor, 0-based, R F E B A */
     int cur_band, cur_ch;             /* tuned channel; cur_band -1: not in the grid */
-    int stick, quick;                 /* quick: channel page opened by a joystick push */
+    int stick, quick;                 /* quick: channel page opened by a joystick push; 2: moved since */
     uint64_t no_stick_since, ok_after, last_key;
 } n3_menu;
 #define MENU_NO_STICK_US 60000000ULL
@@ -81,7 +81,10 @@ static void menu_tuned(n3_menu *m, int band, int ch)
  * a channel page opened by a push goes away again. */
 static void menu_tick(n3_menu *m, uint64_t now)
 {
-    if (m->page == MP_LOADING && now - m->no_stick_since >= MENU_NO_STICK_US) menu_open(m, MP_NOSTICK);
+    if (m->page == MP_LOADING && now - m->no_stick_since >= MENU_NO_STICK_US) {
+        menu_open(m, MP_NOSTICK);
+        m->ok_after = now + MENU_OK_GUARD_US;
+    }
     if (m->page == MP_CHANNEL && m->quick && now - m->last_key >= MENU_QUICK_US) m->page = MP_CLOSED;
 }
 
@@ -111,7 +114,11 @@ static menu_action menu_key(n3_menu *m, menu_key_t key, uint64_t now)
     const int side = (key == MK_RIGHT) - (key == MK_LEFT), down = (key == MK_DOWN) - (key == MK_UP);
     m->last_key = now;
     if (key == MK_BACK) return menu_back(m);
-    if (key == MK_OK ? now < m->ok_after : !m->stick) return a;
+    if (key == MK_OK && now < m->ok_after) {
+        m->ok_after = now + MENU_OK_GUARD_US; /* still hammering OK */
+        return a;
+    }
+    if (key != MK_OK && !m->stick) return a;
 
     switch (m->page) {
     case MP_CLOSED:
@@ -132,9 +139,11 @@ static menu_action menu_key(n3_menu *m, menu_key_t key, uint64_t now)
         if (key != MK_OK) {
             m->band = (m->band + MENU_BANDS + down) % MENU_BANDS;
             m->ch = (m->ch + MENU_CHANNELS + side) % MENU_CHANNELS;
+            if (m->quick) m->quick = 2;
             return a;
         }
-        if (m->band != m->cur_band || m->ch != m->cur_ch) {
+        /* A stray push and OK must not change the channel, wherever the cursor started. */
+        if (m->quick != 1 && (m->band != m->cur_band || m->ch != m->cur_ch)) {
             a.act = ACT_TUNE;
             a.band = m->band;
             a.ch = m->ch;

@@ -19,8 +19,8 @@ typedef struct {
 typedef enum {
     CHAN_SAME,
     CHAN_OTHER,                   /* the receiver is on r->name: take it over with chan_own() */
-    CHAN_BACK,                    /* the scan found nothing: tune back to c->name */
-    CHAN_SCAN_FAILED,             /* the scan never finished */
+    CHAN_BACK,                    /* a scan found nothing: tune back to c->name */
+    CHAN_SCAN_FAILED,             /* our scan never finished, or no picture came after it */
 } chan_event;
 
 typedef struct {
@@ -30,8 +30,8 @@ typedef struct {
     char other[4];                /* a different channel in the status file, and its reads in a row */
     int other_reads;
     unsigned seq;
-    uint64_t scan_since;          /* 0: no scan */
-    unsigned scans;
+    uint64_t scan_since;          /* our own scan; 0: none */
+    unsigned scans;               /* scan reports dealt with */
 } chan_state;
 #define CHAN_OWN_US 10000000ULL
 #define CHAN_SCAN_US 60000000ULL
@@ -40,7 +40,8 @@ static void chan_own(chan_state *c, const char *name, unsigned mhz, uint64_t now
 {
     char keep[4];                 /* name may be c->name */
     snprintf(keep, sizeof keep, "%.3s", name);
-    *c = (chan_state){ .mhz = mhz, .own_until = now + CHAN_OWN_US, .seq = c->seq };
+    *c = (chan_state){ .mhz = mhz, .own_until = now + CHAN_OWN_US, .seq = c->seq,
+                        .scans = c->scans };
     memcpy(c->name, keep, sizeof keep);
 }
 
@@ -53,13 +54,13 @@ static void chan_scan(chan_state *c, const ui_readings *r, uint64_t now)
 /* live: the receiver is sending pictures of one channel, not scanning. */
 static chan_event chan_poll(chan_state *c, const ui_readings *r, int live, uint64_t now)
 {
-    if (c->scan_since) {
-        if (r->scans == c->scans) {
-            if (now - c->scan_since < CHAN_SCAN_US) return CHAN_SAME;
-            c->scan_since = 0;
-            return CHAN_SCAN_FAILED;
-        }
-        if (!live) return CHAN_SAME;
+    if (c->scan_since && (!live || r->scans == c->scans)) {
+        if (now - c->scan_since < CHAN_SCAN_US) return CHAN_SAME;
+        c->scan_since = 0;
+        return CHAN_SCAN_FAILED;
+    }
+    if (live && r->scans != c->scans) { /* also a report that came late */
+        c->scans = r->scans;
         if (!r->scan_hit) {
             chan_own(c, c->name, c->mhz, now);
             return CHAN_BACK;

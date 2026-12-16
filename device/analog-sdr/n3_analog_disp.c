@@ -745,6 +745,7 @@ typedef struct {
     uint64_t reopen_at;   /* next retry for missing input devices */
     const char *cmd_path;
     int live;             /* the picture is on, so menu keys count */
+    int scanning;         /* the receiver is scanning and throws away commands */
     n3_menu menu;
     chan_state chan;      /* channel on now; may be one outside the grid, such as H3 */
     hud_state hud;
@@ -899,7 +900,7 @@ static void save_analog_conf(const input_ctl_t *ic)
     (void)rename(tmp, ANALOG_CONF_PATH);
 }
 
-/* For the next start: the app reads analog.conf, Settings > Analog reads choice.conf. */
+/* For the next start: the renderer reads analog.conf, Settings > Analog reads choice.conf. */
 static void save_channel(const input_ctl_t *ic)
 {
     save_analog_conf(ic);
@@ -1078,11 +1079,6 @@ static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
 static void run_action(input_ctl_t *ic, menu_action a)
 {
     const uint64_t now = now_us();
-    if ((a.act == ACT_TUNE || a.act == ACT_SCAN) && ic->chan.scan_since) {
-        /* The receiver throws away what is sent during a scan. */
-        dvr_notify("SCAN STILL RUNNING", 0, "Still searching");
-        return;
-    }
     switch (a.act) {
     case ACT_NONE:
         break;
@@ -1158,6 +1154,7 @@ static void input_poll(input_ctl_t *ic)
     /* The joystick counts only while the guard keeps its keys from DJI's own screen. */
     menu_stick(&ic->menu, guard_on && ic->fds[3] >= 0, now);
     menu_tick(&ic->menu, now);
+    if (ic->scanning) ic->menu.page = MP_CLOSED;
     if (ic->back_down_us > 0 && (now - ic->back_down_us) >= 1200000ULL) {
         fprintf(stderr, "n3_analog_disp: Back held >=1.2s -> exiting Analog to O4\n");
         g_stop = 1;
@@ -1181,6 +1178,10 @@ static void input_poll(input_ctl_t *ic)
             if (ev.value != 1) continue;
             /* Nothing is drawn over the start-up and test pictures, so nothing may act there. */
             if (!ic->live) continue;
+            if (ic->scanning || ic->chan.scan_since) {
+                if (key == MK_OK) dvr_notify("SCAN STILL RUNNING", 0, "Still searching");
+                continue;
+            }
             run_action(ic, menu_key(&ic->menu, key, now));
             if (g_stop) return;
         }
@@ -1488,6 +1489,7 @@ int main(int argc, char **argv)
         avi_active = !!(shm->hud_meta & (1u << 10));
         avi_error = !!(shm->hud_meta & (1u << 28));
         int was_playing = playing;
+        ic.scanning = shm->mode == 2u && now_us() - last_frame_us < SCAN_STEP_US;
         input_poll(&ic);
         if (g_stop) break;
         if (was_playing && !playing) {

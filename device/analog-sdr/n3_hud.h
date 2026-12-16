@@ -28,6 +28,7 @@ static const int k_hud_bars_db[4] = { -68, -62, -55, -45 };
 #define HUD_NO_SIGNAL_US 1000000ULL
 #define HUD_CARD_US 3000000ULL
 #define HUD_CARD_STRONG_US 12000000ULL /* something transmits: the receiver may need 8 s to lock */
+#define HUD_STALE_US 150000ULL   /* the renderer turns the picture grey */
 #define HUD_FROZEN_US 2000000ULL
 
 /* Call at the start and after every change of channel. */
@@ -50,10 +51,13 @@ static int hud_for(uint64_t since, uint64_t now, uint64_t us)
 static hud_view hud_update(hud_state *h, uint32_t lock, int db, uint64_t frame_age_us, int notice, uint64_t now)
 {
     const int frozen = frame_age_us >= HUD_FROZEN_US;
-    const int locked = !frozen && lock >= HUD_LOCK_NONE;
+    const int locked = frame_age_us < HUD_STALE_US && lock >= HUD_LOCK_NONE;
     if (locked) h->locked_once = 1;
     hud_since(&h->unlocked_since, !locked, now);
-    hud_since(&h->bad_since, locked && lock < HUD_LOCK_WEAK, now);
+    const int gone = hud_for(h->unlocked_since, now, HUD_NO_SIGNAL_US);
+    /* A picture that breaks up is bad between its gaps too. One that is gone starts over. */
+    if (!h->locked_once || gone) h->weak = 0;
+    hud_since(&h->bad_since, h->locked_once && !gone && (!locked || lock < HUD_LOCK_WEAK), now);
     hud_since(&h->good_since, locked && lock > HUD_LOCK_GOOD, now);
     if (hud_for(h->bad_since, now, HUD_WEAK_US)) h->weak = 1;
     if (hud_for(h->good_since, now, HUD_GOOD_US)) h->weak = 0;
@@ -64,8 +68,8 @@ static hud_view hud_update(hud_state *h, uint32_t lock, int db, uint64_t frame_a
                         now - h->tuned_at >= (db >= k_hud_bars_db[0] ? HUD_CARD_STRONG_US : HUD_CARD_US));
     if (notice) v.warn = WARN_NOTICE;
     else if (v.card) v.warn = WARN_NONE; /* the card says it */
-    else if (hud_for(h->unlocked_since, now, HUD_NO_SIGNAL_US)) v.warn = WARN_NO_SIGNAL;
-    else if (locked && h->weak) v.warn = WARN_WEAK;
+    else if (gone) v.warn = WARN_NO_SIGNAL;
+    else if (h->weak) v.warn = WARN_WEAK;
     return v;
 }
 

@@ -78,6 +78,7 @@ static void suite_conf(void)
 
 /* ---- menu ---- */
 #define S 1000000ULL
+#define MS 1000ULL
 static const menu_page_t OPEN_PAGES[] = { MP_MAIN, MP_CHANNEL, MP_PICTURE, MP_RECORDINGS, MP_ADVANCED,
                                           MP_ASK_SCAN, MP_ASK_LEAVE };
 enum { N_OPEN = sizeof OPEN_PAGES / sizeof OPEN_PAGES[0] };
@@ -130,8 +131,12 @@ static void menu_opening(void)
     CHECK(m.page == MP_LOADING);
     menu_stick(&m, 1, 103 * S);
     CHECK(m.page == MP_MAIN && m.row == 0);
-    CHECK(act(&m, MK_OK, 103 * S + 499000) == ACT_NONE && m.page == MP_MAIN);
+    n3_menu early = m;
+    CHECK(act(&early, MK_OK, 103 * S + 499000) == ACT_NONE && early.page == MP_MAIN);
     CHECK(act(&m, MK_OK, 103 * S + 500000) == ACT_RECORD);
+    /* Pressing OK over and over never gets through; half a second without a press does. */
+    CHECK(act(&early, MK_OK, 103 * S + 998000) == ACT_NONE && act(&early, MK_OK, 104 * S + 497000) == ACT_NONE);
+    CHECK(act(&early, MK_OK, 104 * S + 997000) == ACT_RECORD);
 }
 
 static void menu_no_stick(void)
@@ -144,6 +149,8 @@ static void menu_no_stick(void)
     CHECK(m.page == MP_LOADING);
     menu_tick(&m, 160 * S);
     CHECK(m.page == MP_NOSTICK && menu_row_count(MP_NOSTICK) == 1);
+    n3_menu impatient = m;
+    for (int i = 1; i < 20; i++) CHECK(act(&impatient, MK_OK, 160 * S + (uint64_t)i * 300 * MS) == ACT_NONE);
     CHECK(act(&m, MK_OK, 161 * S) == ACT_RECORD && m.page == MP_NOSTICK);
     CHECK(act(&m, MK_BACK, 161 * S) == ACT_NONE && m.page == MP_CLOSED);
     menu_key(&m, MK_OK, 162 * S);
@@ -245,8 +252,17 @@ static void menu_channel(void)
     menu_stick(&m, 1, 0);
     menu_key(&m, MK_LEFT, 1 * S);
     CHECK(m.page == MP_CHANNEL && m.band == 0 && m.ch == 0);
-    a = menu_key(&m, MK_OK, 1 * S);
-    CHECK(a.act == ACT_TUNE && a.band == 0 && a.ch == 0);
+    /* A stray push and OK changes nothing, also without an outlined cell. After a move OK counts. */
+    CHECK(act(&m, MK_OK, 1 * S) == ACT_NONE && m.page == MP_CLOSED);
+    menu_key(&m, MK_LEFT, 2 * S);
+    menu_key(&m, MK_RIGHT, 2 * S);
+    a = menu_key(&m, MK_OK, 2 * S);
+    CHECK(a.act == ACT_TUNE && a.band == 0 && a.ch == 1);
+    /* The PC app changes the channel between the push and OK. */
+    m = ready();
+    menu_key(&m, MK_LEFT, 10 * S);
+    menu_tuned(&m, 0, 4);
+    CHECK(act(&m, MK_OK, 11 * S) == ACT_NONE && m.page == MP_CLOSED);
 
     /* A change of channel while the page is open does not move the cursor under the thumb. */
     m = at_page(MP_CHANNEL);
@@ -306,7 +322,6 @@ static void suite_menu(void)
 }
 
 /* ---- HUD ---- */
-#define MS 1000ULL
 static hud_state tuned_at(uint64_t t)
 {
     hud_state h = { 0 };
@@ -346,6 +361,28 @@ static void suite_hud(void)
     CHECK(hud_update(&h, 81, -50, 0, 0, 21 * S + 999 * MS).warn == WARN_WEAK);
     CHECK(hud_update(&h, 81, -50, 0, 0, 22 * S).warn == WARN_NONE);
     CHECK(hud_update(&h, 70, -50, 0, 0, 30 * S).warn == WARN_NONE);
+
+    /* breaking up: poor picture and static in turn, faster than either warning alone needs */
+    for (uint64_t half = 100 * MS; half <= 900 * MS; half += 200 * MS) {
+        hud_state b = tuned_at(10 * S);
+        hud_update(&b, 100, -50, 0, 0, 10 * S);
+        int warned = 0;
+        for (uint64_t t = 11 * S; t < 14 * S; t += 20 * MS) {
+            hud_warn w = hud_update(&b, (t / half) & 1 ? 40 : 0, -50, 0, 0, t).warn;
+            if (t >= 12 * S + 20 * MS) warned += w == WARN_WEAK || w == WARN_NO_SIGNAL;
+        }
+        CHECK(warned == 99);
+    }
+    /* a strong picture after static is not called weak */
+    hud_state back = tuned_at(10 * S);
+    for (uint64_t t = 10 * S; t < 15 * S; t += 20 * MS) hud_update(&back, 0, -50, 0, 0, t);
+    CHECK(hud_update(&back, 100, -50, 0, 0, 15 * S).warn == WARN_NONE);
+    for (uint64_t t = 16 * S; t < 20 * S; t += 20 * MS) hud_update(&back, 0, -50, 0, 0, t);
+    CHECK(hud_update(&back, 100, -50, 0, 0, 20 * S).warn == WARN_NONE);
+    /* the picture turns grey after 150 ms: the last bars go with it */
+    CHECK(hud_update(&back, 100, -40, 149 * MS, 0, 21 * S).bars == 4);
+    CHECK(hud_update(&back, 100, -40, 150 * MS, 0, 21 * S).bars == 0);
+    CHECK(hud_update(&back, 100, -40, 1150 * MS, 0, 22 * S).warn == WARN_NO_SIGNAL);
 
     /* no signal: 1 s without lock; a recording message wins */
     CHECK(hud_update(&h, 0, -80, 0, 0, 31 * S).warn == WARN_NONE);
@@ -455,7 +492,7 @@ static chan_event poll_at(chan_state *c, const char *name, unsigned *seq, int li
 static void suite_channel(void)
 {
     unsigned seq = 0;
-    chan_state c = { 0 };
+    chan_state c = { .scans = 7 };
     chan_own(&c, "A1", 5865, 100 * S);
     CHECK(!strcmp(c.name, "A1") && c.mhz == 5865);
     /* our own change is on its way: the old channel in the file means nothing yet */
@@ -478,7 +515,7 @@ static void suite_channel(void)
     /* no picture, or no status file: nothing is taken over */
     chan_own(&c, "A1", 5865, 300 * S);
     for (int i = 0; i < 5; i++) CHECK(poll_at(&c, "R5", &seq, 0, (320 + (uint64_t)i) * S) == CHAN_SAME);
-    ui_readings none = { .seq = ++seq };
+    ui_readings none = { .seq = ++seq, .scans = 7 };
     CHECK(chan_poll(&c, &none, 1, 330 * S) == CHAN_SAME);
 
     /* a scan with a result: the receiver's pick is taken over */
@@ -514,11 +551,16 @@ static void suite_channel(void)
     r.seq = ++seq;
     CHECK(chan_poll(&c, &r, 1, 659 * S) == CHAN_SAME && chan_poll(&c, &r, 1, 660 * S) == CHAN_SCAN_FAILED);
     CHECK(chan_poll(&c, &r, 1, 661 * S) == CHAN_SAME);
-    /* a channel picked by hand ends the wait for a scan */
+    /* its report comes after all, without a result: its channel is not taken over either */
+    r = on("B7", ++seq); r.scans = 10; r.scan_hit = 0;
+    CHECK(chan_poll(&c, &r, 0, 670 * S) == CHAN_SAME && chan_poll(&c, &r, 1, 671 * S) == CHAN_BACK);
+    for (uint64_t t = 672; t < 680; t++) { r.seq = ++seq; CHECK(chan_poll(&c, &r, 1, t * S) == CHAN_SAME); }
+    CHECK(!strcmp(c.name, "H3"));
+    /* it reports, but no picture follows: tuning must become possible again */
     chan_scan(&c, &r, 700 * S);
-    chan_own(&c, "A1", 5865, 701 * S);
-    r = on("A1", ++seq); r.scans = 10;
-    CHECK(chan_poll(&c, &r, 1, 702 * S) == CHAN_SAME && !strcmp(c.name, "A1"));
+    r.seq = ++seq; r.scans = 11; r.scan_hit = 1;
+    CHECK(chan_poll(&c, &r, 0, 759 * S) == CHAN_SAME && chan_poll(&c, &r, 0, 760 * S) == CHAN_SCAN_FAILED);
+    CHECK(!c.scan_since);
 }
 
 /* ---- drawing ---- */

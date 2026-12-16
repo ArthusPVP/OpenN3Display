@@ -36,7 +36,7 @@ def ui_test(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return exe
 
 
-@pytest.mark.parametrize("suite", ["conf", "menu", "hud", "draw", "readings", "channel"])
+@pytest.mark.parametrize("suite", ["conf", "menu", "hud", "draw", "readings", "channel", "search"])
 def test_native(ui_test: Path, tmp_path: Path, suite: str) -> None:
     out = subprocess.run([ui_test, suite], cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stdout + out.stderr
@@ -161,17 +161,17 @@ def test_channel_is_remembered_only_when_it_is_real() -> None:
     assert '#define CHOICE_CONF_PATH "/data/dji/analog/choice.conf"' in disp
     back = disp[disp.index("case CHAN_BACK:"):]
     back = back[:back.index("break;")]
-    assert "send_tune(ic);" in back and "save_" not in back and '"No channel found"' in back
+    assert "send_tune(ic, ic->chan.name, ic->chan.mhz);" in back and "save_" not in back and '"No channel found"' in back
 
 
 def test_nothing_is_changed_during_a_scan() -> None:
     """The receiver throws away every command sent during a scan: the menu would show what is not so."""
     disp = _source("n3_analog_disp.c")
     poll = _function(disp, "input_poll")
-    refuse = poll.index("if (ic->scanning || ic->chan.scan_since)", poll.index("if (!ic->live)"))
+    refuse = poll.index("if (ic->scanning || chan_busy(&ic->chan))", poll.index("if (!ic->live)"))
     assert poll.index("ic->back_down_us = ev.value ? now : 0;") < refuse < poll.index("run_action(")
     assert '"Still searching"' in poll[refuse:poll.index("run_action(")]
-    assert "if (ic->scanning) ic->menu.page = MP_CLOSED;" in poll
+    assert "if (ic->scanning || ic->chan.n_tries) ic->menu.page = MP_CLOSED;" in poll
     # A receiver that hangs during a scan must not take the menu away for good.
     assert "ic.scanning = shm->mode == 2u && now_us() - last_frame_us < SCAN_STEP_US;" in disp
 
@@ -185,12 +185,38 @@ def test_receiver_strip_is_hidden_while_it_records() -> None:
     assert live.count("shm->ovl") == 1
 
 
-def test_one_hud_line_only_with_the_quality_decoder() -> None:
-    """Static from the receiver is ARGB in Hybrid too: the HUD must not change with the signal."""
+def test_menu_and_hud_are_drawn_at_display_resolution_on_every_path() -> None:
+    """User, 2026-12-15: "The text looks a bit pixelated": it was drawn at 640x360 and enlarged."""
     disp = _source("n3_analog_disp.c")
-    branch = disp[disp.index("} else if (!ic.preset && "):]
-    branch = branch[:branch.index("{")]
-    assert "ic.menu.page == MP_CLOSED" in branch and "!view.hud->card" in branch and "ic.aspect_16_9" in branch
+    live = disp[disp.index("static ui_list ui;"):]
+    assert "draw_osd_banner(" not in disp and "draw_text(" not in disp
+    assert len(re.findall(r"ui_(?:draw|banner)\(&ui", live)) == 5  # test picture, start-up, clip, no picture, live
+    calls = re.findall(r"render_nv12\(([^;]*)\);", live)
+    assert len(calls) == 7 and all(", &ui, ion_va[" in call for call in calls) and ".ui = &ui }" in live
+    assert "ui_compose(out, y, chroma, overlay->ui);" in _function(disp, "compose_live_row")
+
+
+def test_menu_is_never_blended_in_display_memory() -> None:
+    """That memory is not cached: reading it back cost 46 of 59 fps (bench, 2026-12-10)."""
+    disp = _source("n3_analog_disp.c")
+    rows = _function(disp, "render_rows")
+    assert re.findall(r"ui_compose\((\S+),", rows) == ["out.y", "out.uv"]
+    assert disp.count("ui_compose(") == 3  # and compose_live_row, on the scaler's own row
+    assert "ui_compose(" not in _source("n3_avc.h")
+
+
+def test_a_search_ends_on_a_channel_with_a_picture() -> None:
+    """Bench, 2026-12-15: the scan took B8 for A1 twice, and interference on A6 with the drone off."""
+    disp = _source("n3_analog_disp.c")
+    reader = _function(disp, "ui_reader_main")
+    assert "r.sync = status_sync(text);" in reader and "r.n_hits = scan_hits(text, r.hits);" in reader
+    follow = _function(disp, "channel_follow")
+    tried = follow[follow.index("case CHAN_TRY:"):follow.index("case CHAN_FOUND:")]
+    assert "send_tune(ic, tried->name, tried->mhz);" in tried and "channel_set(" not in tried  # not remembered yet
+    found = follow[follow.index("case CHAN_FOUND:"):follow.index("case CHAN_BACK:")]
+    assert found.index("channel_set(ic, tried->name,") < found.index("send_tune(ic, tried->name,")
+    # The number the choice is based on comes from the decoder.
+    assert '"hsync_on_time="' in _source("s2_sdr_daemon_n3.c") and '"hsync_on_time="' in _source("n3_hud.h")
 
 
 def test_old_menu_is_gone() -> None:

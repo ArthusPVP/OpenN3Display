@@ -423,6 +423,11 @@ static void suite_hud(void)
 #define VOL(stamp, mv) "12-14 23:05:" stamp "   992   992 I DUSS7F  : cur_vol:" mv ",soc_warning:0,capacity:87,bat_charge:2\n"
 #define OTHER "12-14 23:05:19.000   992   992 I DUSS7F  : something else\n"
 static void feed(batt_state *b, const char *s, uint64_t now) { batt_feed(b, s, strlen(s), now); }
+static const char SCAN_A1[] =
+    "# ODJI Sparrow2 Live 5 GHz Hardware Channel Scan\n"
+    "# band ch freq_mhz nf_hex rms2 rms3 pk2 pk3 est_dbm hit\n"
+    "A 1 5865 0x0a77 1815.00 -38 1\nA 2 5845 0x0a63 105.00 -62 0\nB 8 5866 0x0a78 1777.12 -38 1\n"
+    "E 5 5885 0x0a8b 317.72 -53 1\nF 7 5860 0x0a72 1021.08 -43 1\nH 1 5653 0x09a3 458.92 -50 1\n";
 static void suite_readings(void)
 {
     batt_state b = { 0 };
@@ -471,10 +476,27 @@ static void suite_readings(void)
         CHECK(!status_tuned(no[i], name, &c) && !strcmp(name, "B2") && c.band == 3 && c.ch == 1);
     }
 
-    CHECK(scan_found("A 1 5865 0x1234 45.10 -40 1\nA 2 5845 0x1230 3.10 -80 0\n"));
-    CHECK(scan_found("A 1 5865 0x1234 3.10 -80 0\nA 2 5845 0x1230 45.10 -40 1"));
-    CHECK(!scan_found("A 1 5865 0x1234 3.10 -80 0\nR 1 5658 0x1230 3.11 -81 0\n"));
-    CHECK(!scan_found(""));
+    /* The report of a bench scan, 2026-12-15, shortened: E5, F7 and H1 are the same transmitter. */
+    scan_hit h[SCAN_HITS];
+    CHECK(scan_hits(SCAN_A1, h) == 5);
+    CHECK(!strcmp(h[0].name, "A1") && h[0].mhz == 5865 && h[0].level == 181500);
+    CHECK(!strcmp(h[1].name, "B8") && h[1].mhz == 5866 && h[1].level == 177712);
+    CHECK(!strcmp(h[4].name, "H1") && h[4].level == 45892);
+    CHECK(scan_hits("A 1 5865 0x1234 3.10 -80 0\nA 2 5845 0x1230 45.10 -40 1", h) == 1 && h[0].mhz == 5845);
+    CHECK(scan_hits("A 1 5865 0x1234 3.10 -80 0\nR 1 5658 0x1230 3.11 -81 0\n", h) == 0);
+    CHECK(scan_hits("", h) == 0 && scan_hits("A 1 58", h) == 0 && scan_hits("A 9 5865 0x1 3.10 -40 1\n", h) == 0);
+    /* more than fit: the strongest stay */
+    char many[2048] = "";
+    for (int i = 0; i < 40; i++)
+        snprintf(many + strlen(many), sizeof many - strlen(many), "%c %d %d 0x0a00 %d.00 -40 1\n",
+                 "ABEFR"[i / 8], i % 8 + 1, 5600 + i * 5, 100 + (i * 7) % 40);
+    CHECK(scan_hits(many, h) == SCAN_HITS);
+    int top = 0;
+    for (int i = 0; i < SCAN_HITS; i++) top += h[i].level > 13900 - 100 * SCAN_HITS;
+    CHECK(top == SCAN_HITS);
+
+    CHECK(status_sync("fps=60\nhsync_on_time=90\n") == 90 && status_sync("hsync_on_time=0\n") == 0);
+    CHECK(status_sync("link=1\n") == 0 && status_sync("hsync_on_time=250\n") == 0);
 }
 
 /* ---- which channel is on ---- */
@@ -518,49 +540,172 @@ static void suite_channel(void)
     ui_readings none = { .seq = ++seq, .scans = 7 };
     CHECK(chan_poll(&c, &none, 1, 330 * S) == CHAN_SAME);
 
-    /* a scan with a result: the receiver's pick is taken over */
-    chan_own(&c, "A1", 5865, 400 * S);
-    ui_readings r = on("A1", ++seq);
-    chan_poll(&c, &r, 1, 401 * S);
-    chan_scan(&c, &r, 402 * S);
-    r = on("A1", ++seq);
-    CHECK(chan_poll(&c, &r, 0, 405 * S) == CHAN_SAME); /* still searching */
-    r = on("F4", ++seq); r.scans = 8; r.scan_hit = 1;
-    CHECK(chan_poll(&c, &r, 0, 410 * S) == CHAN_SAME); /* no picture yet */
-    r.seq = ++seq;
-    CHECK(chan_poll(&c, &r, 1, 411 * S) == CHAN_SAME);
-    r.seq = ++seq;
-    CHECK(chan_poll(&c, &r, 1, 412 * S) == CHAN_OTHER);
+}
 
-    /* a scan without one: back to the old channel, also one outside the grid */
-    chan_own(&c, "H3", 5732, 500 * S);
-    r = on("H3", ++seq); r.scans = 8;
-    chan_poll(&c, &r, 1, 501 * S);
-    chan_scan(&c, &r, 502 * S);
-    r = on("B7", ++seq); r.scans = 9; r.scan_hit = 0;
-    CHECK(chan_poll(&c, &r, 0, 509 * S) == CHAN_SAME);
-    CHECK(chan_poll(&c, &r, 1, 510 * S) == CHAN_BACK);
-    CHECK(!strcmp(c.name, "H3") && c.mhz == 5732);
-    r.seq = ++seq; CHECK(chan_poll(&c, &r, 1, 511 * S) == CHAN_SAME); /* once, and B7 is not taken over */
-    r.seq = ++seq; CHECK(chan_poll(&c, &r, 1, 512 * S) == CHAN_SAME);
-    r = on("H3", ++seq); r.scans = 9;
-    CHECK(chan_poll(&c, &r, 1, 513 * S) == CHAN_SAME);
+/* ---- which channel a search ends on ---- */
+typedef struct {
+    int sync[8];                  /* share of good lines on this transmitter's channels, by MHz beside it */
+    unsigned mhz;                 /* the transmitter; 0: none */
+    unsigned lock_us;             /* from tuning to the first picture */
+    const char *app;              /* the PC app tunes to this ... */
+    uint64_t app_at;              /* ... at this time */
+    const char *refuses;          /* the receiver ignores a tune to this */
+    int no_frames;                /* no picture comes after the scan */
+} air;
+typedef struct { chan_event end; char name[4]; unsigned mhz; int tries; uint64_t took; } searched;
+
+/* Runs a search the way the renderer does: reads every 250 ms, polls at 60 Hz. */
+static searched search(const char *from, unsigned from_mhz, const char *report, const char *pick, const air *a)
+{
+    const uint64_t t0 = 1000 * S;
+    searched out = { .end = CHAN_SAME };
+    chan_state c = { .scans = 7 };
+    ui_readings r = on(from, 1);
+    char tuned[4];
+    unsigned tuned_mhz = 0;
+    uint64_t tuned_at = 0, reported = t0 + 10 * S;
+    chan_own(&c, from, from_mhz, t0 - 100 * S);
+    chan_poll(&c, &r, 1, t0 - 50 * S);
+    chan_scan(&c, &r, t0);
+    CHECK(chan_busy(&c));
+    snprintf(tuned, sizeof tuned, "%s", from);
+    for (uint64_t now = t0; now < t0 + 100 * S; now += 16667) {
+        if (tuned_at == 0 && now >= reported) {
+            snprintf(tuned, sizeof tuned, "%s", pick);
+            tuned_mhz = 0;
+            for (scan_hit h[SCAN_HITS], *i = h + scan_hits(report, h); i-- > h; )
+                if (!strcmp(i->name, pick)) tuned_mhz = i->mhz;
+            tuned_at = now;
+        }
+        if (a->app && now >= a->app_at + t0 && strcmp(tuned, a->app)) {
+            snprintf(tuned, sizeof tuned, "%s", a->app);
+            tuned_mhz = 0;
+        }
+        if ((now - t0) / 250000 != (now - 16667 - t0) / 250000) {
+            r.seq++;
+            memcpy(r.name, tuned, sizeof r.name);
+            if (tuned_at && r.scans == 7) { r.scans = 8; r.n_hits = scan_hits(report, r.hits); }
+            const unsigned off = tuned_mhz > a->mhz ? tuned_mhz - a->mhz : a->mhz - tuned_mhz;
+            r.sync = tuned_mhz && a->mhz && off < 8 && now - tuned_at >= a->lock_us
+                   ? a->sync[off] + (int)(r.seq % 5) * 4 - 8 : 0;
+            if (r.sync < 0) r.sync = 0;
+        }
+        const chan_event e = chan_poll(&c, &r, tuned_at && !a->no_frames, now);
+        if (e == CHAN_TRY) {
+            out.tries++;
+            CHECK(chan_busy(&c));
+            if (strcmp(tuned, c.tried.name) && !(a->refuses && !strcmp(a->refuses, c.tried.name))) {
+                memcpy(tuned, c.tried.name, sizeof tuned);
+                tuned_mhz = c.tried.mhz;
+                tuned_at = now;
+            }
+        } else if (e != CHAN_SAME) {
+            out.end = e;
+            out.took = now - reported;
+            snprintf(out.name, sizeof out.name, "%s", e == CHAN_FOUND ? c.tried.name : e == CHAN_OTHER ? r.name : c.name);
+            out.mhz = e == CHAN_FOUND ? c.tried.mhz : c.mhz;
+            CHECK(!chan_busy(&c));
+            break;
+        }
+    }
+    return out;
+}
+
+static void suite_search(void)
+{
+    /* Bench, 2026-12-15: 80 to 100 % on the right channel, 13 to 39 % one MHz beside it. */
+    const air drone = { { 90, 30, 20, 10 }, 5865, 600000, 0, 0, 0, 0 };
+    searched s = search("R5", 5806, SCAN_A1, "A1", &drone);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.mhz == 5865 && s.tries == 1 && s.took < 3 * S);
+
+    /* B8 was a little stronger: the receiver picks it, and one of two searches ended there */
+    static const char b8[] = "A 1 5865 0x0a77 1777.12 -38 1\nB 8 5866 0x0a78 1815.00 -38 1\n"
+                             "E 5 5885 0x0a8b 317.72 -53 1\nF 7 5860 0x0a72 1021.08 -43 1\n";
+    s = search("R5", 5806, b8, "B8", &drone);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.mhz == 5865 && s.tries == 2 && s.took < 8 * S);
+    /* the channel it was on before is tried first when it is one of the two */
+    s = search("A1", 5865, b8, "B8", &drone);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.tries == 1);
+    /* the same channel, but the drone really is on B8 now */
+    const air on_b8 = { { 90, 30, 20, 10 }, 5866, 600000, 0, 0, 0, 0 };
+    s = search("A1", 5865, SCAN_A1, "A1", &on_b8);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "B8") && s.mhz == 5866);
+    /* slow to lock: 3 s */
+    const air slow = { { 90, 30, 20, 10 }, 5865, 2500000, 0, 0, 0, 0 };
+    s = search("R5", 5806, b8, "B8", &slow);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1"));
+
+    /* drone off: interference on A6 is no picture, so back to the old channel */
+    static const char noise[] = "A 6 5765 0x0a13 190.44 -52 1\nF 2 5760 0x0a0e 160.00 -54 1\n"
+                                "R 4 5769 0x0a17 150.00 -55 1\nB 3 5771 0x0a19 140.00 -55 1\n";
+    const air off = { { 0 }, 0, 0, 0, 0, 0, 0 };
+    s = search("A1", 5865, noise, "A6", &off);
+    CHECK(s.end == CHAN_BACK && !strcmp(s.name, "A1") && s.mhz == 5865 && s.tries == 4 && s.took < 18 * S);
+    s = search("H3", 5753, "A 1 5865 0x1 3.10 -80 0\n", "A1", &off);
+    CHECK(s.end == CHAN_BACK && !strcmp(s.name, "H3") && s.tries == 0);
+
+    /* interference stronger than the drone: the drone is found after it */
+    static const char mixed[] = "A 6 5765 0x0a13 990.44 -42 1\nA 1 5865 0x0a77 700.00 -45 1\nB 8 5866 0x0a78 690.00 -45 1\n";
+    s = search("R5", 5806, mixed, "A6", &drone);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1"));
+    /* a weak drone: a poor picture is better than none, and the best of the two is kept */
+    const air weak = { { 45, 15, 0, 0 }, 5865, 600000, 0, 0, 0, 0 };
+    s = search("R5", 5806, b8, "B8", &weak);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1"));
+    /* good enough: nothing far away is tried after the neighbours */
+    const air fair = { { 65, 20, 0, 0 }, 5865, 600000, 0, 0, 0, 0 };
+    s = search("R5", 5806, b8, "B8", &fair);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.tries == 2);
+
+    /* two names for one frequency: tried once, with the name in use before */
+    static const char twins[] = "F 8 5880 0x0a86 900.00 -43 1\nR 7 5880 0x0a86 905.00 -43 1\n";
+    const air r7 = { { 90, 30, 20, 10 }, 5880, 600000, 0, 0, 0, 0 };
+    s = search("F8", 5880, twins, "R7", &r7);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "F8") && s.tries == 1);
+    s = search("F8", 5880, twins, "R7", &off);
+    CHECK(s.end == CHAN_BACK && s.tries == 1);
+
+    /* never more than CHAN_TRIES, however much stands out */
+    static const char much[] = "A 1 5865 0x1 900.00 -43 1\nA 2 5845 0x1 890.00 -43 1\nA 3 5825 0x1 880.00 -43 1\n"
+                               "A 4 5805 0x1 870.00 -43 1\nA 5 5785 0x1 860.00 -43 1\nA 6 5765 0x1 850.00 -43 1\n"
+                               "A 7 5745 0x1 840.00 -43 1\nA 8 5725 0x1 830.00 -43 1\n";
+    s = search("R5", 5806, much, "A1", &off);
+    CHECK(s.end == CHAN_BACK && s.tries == CHAN_TRIES && s.took < 26 * S);
+
+    /* the PC app picks a channel meanwhile: it wins */
+    const air app = { { 0 }, 0, 0, "E4", 13 * S, 0, 0 };
+    s = search("A1", 5865, noise, "A6", &app);
+    CHECK(s.end == CHAN_OTHER && !strcmp(s.name, "E4"));
+    /* the receiver ignores one of the tunes: the next one gets its turn */
+    const air deaf = { { 90, 30, 20, 10 }, 5865, 600000, 0, 0, "B8", 0 };
+    s = search("R5", 5806, "B 8 5866 0x1 990.00 -42 1\nA 6 5765 0x1 980.00 -42 1\nA 1 5865 0x1 970.00 -42 1\n", "A6", &deaf);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1"));
+    /* no picture at all after the scan: keys must work again */
+    const air dead = { { 0 }, 0, 0, 0, 0, 0, 1 };
+    s = search("A1", 5865, SCAN_A1, "A1", &dead);
+    CHECK(s.end == CHAN_SCAN_FAILED && !strcmp(s.name, "A1"));
 
     /* a scan that never reports: give up after a minute */
+    unsigned seq = 900;
+    chan_state c = { .scans = 7 };
+    ui_readings r = on("H3", ++seq);
+    chan_own(&c, "H3", 5753, 500 * S);
+    chan_poll(&c, &r, 1, 501 * S);
     chan_scan(&c, &r, 600 * S);
     r.seq = ++seq;
     CHECK(chan_poll(&c, &r, 1, 659 * S) == CHAN_SAME && chan_poll(&c, &r, 1, 660 * S) == CHAN_SCAN_FAILED);
-    CHECK(chan_poll(&c, &r, 1, 661 * S) == CHAN_SAME);
+    CHECK(chan_poll(&c, &r, 1, 661 * S) == CHAN_SAME && !chan_busy(&c));
     /* its report comes after all, without a result: its channel is not taken over either */
-    r = on("B7", ++seq); r.scans = 10; r.scan_hit = 0;
+    r = on("B7", ++seq); r.scans = 8;
     CHECK(chan_poll(&c, &r, 0, 670 * S) == CHAN_SAME && chan_poll(&c, &r, 1, 671 * S) == CHAN_BACK);
     for (uint64_t t = 672; t < 680; t++) { r.seq = ++seq; CHECK(chan_poll(&c, &r, 1, t * S) == CHAN_SAME); }
     CHECK(!strcmp(c.name, "H3"));
-    /* it reports, but no picture follows: tuning must become possible again */
-    chan_scan(&c, &r, 700 * S);
-    r.seq = ++seq; r.scans = 11; r.scan_hit = 1;
-    CHECK(chan_poll(&c, &r, 0, 759 * S) == CHAN_SAME && chan_poll(&c, &r, 0, 760 * S) == CHAN_SCAN_FAILED);
-    CHECK(!c.scan_since);
+    /* a search from the PC app is checked the same way */
+    r = on("A1", ++seq); r.scans = 9; r.n_hits = scan_hits(SCAN_A1, r.hits);
+    CHECK(chan_poll(&c, &r, 1, 700 * S) == CHAN_TRY && !strcmp(c.tried.name, "A1") && chan_busy(&c));
+    /* the user picks a channel: the search is over */
+    chan_own(&c, "R1", 5658, 701 * S);
+    CHECK(!chan_busy(&c));
 }
 
 /* ---- drawing ---- */
@@ -582,14 +727,30 @@ static int drew_part(const char *s)
     for (int i = 0; i < n_texts; i++) if (strstr(texts[i].s, s)) return 1;
     return 0;
 }
-static int touched(const uint32_t *c, int x0, int y0, int x1, int y1)
+
+/* What the goggles show, at their 1920x1080, over a picture of one grey. */
+typedef struct { uint8_t y[1080][1920], uv[540][1920]; } shown;
+#define PICTURE 90
+static shown screen, second, third;
+static ui_list list;
+static void show(shown *s, const ui_list *l)
 {
-    for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) if (c[y * 640 + x]) return 1;
+    memset(s, PICTURE, sizeof *s);
+    for (int y = 0; y < 1080; y++) {
+        ui_compose(s->y[y], y, 0, l);
+        if (!(y & 1)) ui_compose(s->uv[y / 2], y, 1, l);
+    }
+}
+/* Anything drawn there; in layout units. */
+static int touched(const shown *s, int x0, int y0, int x1, int y1)
+{
+    for (int y = 3 * y0; y < 3 * y1; y++)
+        for (int x = 3 * x0; x < 3 * x1; x++)
+            if (s->y[y][x] != PICTURE || s->uv[y / 2][x] != PICTURE) return 1;
     return 0;
 }
 
 #define NOTICE40 "MP4 could not start, recording AVI now.."
-static uint32_t canvas[640 * 360], second[640 * 360];
 static n3_menu g_m;
 static hud_view g_hud;
 static ui_view view(menu_page_t page)
@@ -609,32 +770,28 @@ static ui_view view(menu_page_t page)
 
 static unsigned draw_checked(const ui_view *v, overlay_rect r[3])
 {
-    /* Into garbage: whatever the last frame left must not show. */
-    for (int i = 0; i < 640 * 360; i++) canvas[i] = 0xFF123456u, second[i] = 0xFFABCDEFu;
+    /* The list still holds the last frame: nothing of it may show. */
     n_texts = 0;
-    unsigned n = ui_draw(canvas, v, 1, r);
+    ui_draw(&list, v);
     const int drawn = n_texts;
-    overlay_rect again[3] = { { 0 } };
-    CHECK(ui_draw(second, v, 1, again) == n && !memcmp(r, again, n * sizeof *r));
-    n_texts = drawn;
-    CHECK(n <= 3);
-    int bad_alpha = 0, outside = 0, differs = 0;
-    for (unsigned y = 0; y < 360; y++)
-        for (unsigned x = 0; x < 640; x++) {
-            int in = 0;
-            for (unsigned i = 0; i < n; i++)
-                in |= y >= r[i].first && y < r[i].end && x >= r[i].left && x < r[i].right;
-            uint32_t p = canvas[y * 640 + x];
-            if (in) {
-                bad_alpha += p && p >> 24 != 0xFF;
-                differs += p != second[y * 640 + x];
-                canvas[y * 640 + x] = p;
-            } else {
-                outside += p != 0xFF123456u;
-                canvas[y * 640 + x] = 0; /* not shown on the goggles */
+    const unsigned n = list.areas;
+    CHECK(n <= 3 && list.count < UI_ITEMS);
+    memcpy(r, list.area, sizeof list.area);
+    show(&screen, &list);
+    int outside = 0;
+    for (int y = 0; y < 1080; y++)
+        for (int x = 0; x < 1920; x++) {
+            int in = 0, in_uv = 0;
+            for (unsigned i = 0; i < n; i++) {
+                const int cols = x >= 3 * (int)r[i].left && x < 3 * (int)r[i].right;
+                in |= cols && y >= 3 * (int)r[i].first && y < 3 * (int)r[i].end;
+                in_uv |= (x | 1) >= 3 * (int)r[i].left && (x & ~1) < 3 * (int)r[i].right &&
+                         (y | 1) >= 3 * (int)r[i].first && (y & ~1) < 3 * (int)r[i].end;
             }
+            outside += !in && screen.y[y][x] != PICTURE;
+            outside += !in_uv && screen.uv[y / 2][x] != PICTURE;
         }
-    CHECK(!bad_alpha && !outside && !differs);
+    CHECK(!outside);
     for (unsigned i = 0; i < n; i++) {
         CHECK(r[i].first < r[i].end && r[i].left < r[i].right && r[i].end <= 360 && r[i].right <= 640);
         if (i) CHECK(r[i].first >= r[i - 1].first);
@@ -685,20 +842,19 @@ static void draw_pages(void)
     v.rec_s = 134;
     draw_checked(&v, r);
     CHECK(drew("Stop 02:14") && drew("02:14"));
-    memcpy(second, canvas, sizeof canvas);
+    second = screen;
     g_m.row = 1;
     draw_checked(&v, r);
-    CHECK(memcmp(second, canvas, sizeof canvas)); /* the selected row can be seen */
+    CHECK(memcmp(&second, &screen, sizeof screen)); /* the selected row can be seen */
 
     v = view(MP_LOADING);
     draw_checked(&v, r);
     CHECK(drew("Loading menu") && !drew_part("%"));
-    static uint32_t bar[640 * 360];
-    memcpy(bar, canvas, sizeof canvas);
+    third = screen;
     v.anim_ms = 400;
     draw_checked(&v, r);
-    CHECK(memcmp(bar, canvas, sizeof canvas)); /* the bar moves */
-    for (v.anim_ms = 0; v.anim_ms < 6000; v.anim_ms += 37) ui_draw(canvas, &v, 1, r); /* and stays in the panel */
+    CHECK(memcmp(&third, &screen, sizeof screen)); /* the bar moves */
+    for (v.anim_ms = 0; v.anim_ms < 6000; v.anim_ms += 370) draw_checked(&v, r); /* and stays in the panel */
     v.anim_ms = 0xFFFFFFFFu;
     draw_checked(&v, r);
 
@@ -716,11 +872,11 @@ static void draw_pages(void)
     draw_checked(&v, r);
     CHECK(drew("R5  5806 MHz") && drew("Now on A1"));
     /* Band H: shown by name, no cell outlined. */
-    memcpy(second, canvas, sizeof canvas);
+    second = screen;
     g_m.cur_band = -1;
     v.channel = "H3";
     draw_checked(&v, r);
-    CHECK(drew("Now on H3") && memcmp(second, canvas, sizeof canvas));
+    CHECK(drew("Now on H3") && memcmp(&second, &screen, sizeof screen));
 
     v = view(MP_RECORDINGS);
     g_m.row = 1;
@@ -735,7 +891,7 @@ static void draw_hud(void)
     ui_view v = view(MP_CLOSED);
     CHECK(draw_checked(&v, r) == 1 && r[0].first == 326);
     CHECK(drew("A1") && drew("5865") && drew("Goggles") && drew("7.9 V") && !drew_part(":"));
-    CHECK(!touched(canvas, 0, 0, 640, 326));
+    CHECK(!touched(&screen, 0, 0, 640, 326));
     v.goggles_mv = 7950;
     draw_checked(&v, r);
     CHECK(drew("7.9 V")); /* never shown higher than it is */
@@ -744,14 +900,14 @@ static void draw_hud(void)
     CHECK(drew("8.0 V"));
     v.goggles_mv = 0;
     draw_checked(&v, r);
-    CHECK(!drew("Goggles") && !touched(canvas, 320, 0, 640, 360));
+    CHECK(!drew("Goggles") && !touched(&screen, 320, 0, 640, 360));
 
     for (int b = 0; b <= 4; b++) { /* every number of bars looks different */
-        static uint32_t seen[5][640 * 360];
+        static shown seen[5];
         g_hud.bars = b;
         draw_checked(&v, r);
-        memcpy(seen[b], canvas, sizeof canvas);
-        for (int o = 0; o < b; o++) CHECK(memcmp(seen[o], seen[b], sizeof canvas));
+        seen[b] = screen;
+        for (int o = 0; o < b; o++) CHECK(memcmp(&seen[o], &seen[b], sizeof screen));
     }
 
     v = view(MP_CLOSED);
@@ -794,7 +950,7 @@ static void draw_card(void)
     g_hud.card = 1;
     g_hud.bars = 0;
     CHECK(draw_checked(&v, r) == 2);
-    CHECK(drew("No signal on A1") && drew("A1, 5865 MHz?") && touched(canvas, 300, 170, 340, 190));
+    CHECK(drew("No signal on A1") && drew("A1, 5865 MHz?") && touched(&screen, 300, 170, 340, 190));
     CHECK(r[0].left + r[0].right == 640 && r[0].end <= 298);
     v.channel = "H3";
     v.mhz = 0;
@@ -806,16 +962,74 @@ static void draw_card(void)
     CHECK(draw_checked(&v, r) == 3 && drew("No signal") && !drew("No signal on A1"));
 }
 
-static void draw_on_picture(void)
+/* A search: the receiver's own page is replaced, then each channel is tried with the picture on. */
+static void draw_search(void)
 {
-    /* Without clearing, the picture stays in the rounded corners and everywhere else. */
-    ui_view v = view(MP_MAIN);
     overlay_rect r[3] = { { 0 } };
-    for (int i = 0; i < 640 * 360; i++) canvas[i] = 0xFF123456u;
-    ui_draw(canvas, &v, 0, r);
-    int zero = 0;
-    for (int i = 0; i < 640 * 360; i++) zero += !canvas[i];
-    CHECK(!zero && canvas[r[0].first * 640 + r[0].left] == 0xFF123456u);
+    ui_view v = view(MP_CLOSED);
+    v.searching = 5771;
+    v.status_line = 0;
+    CHECK(draw_checked(&v, r) == 1 && drew("Finding your channel") && drew("Checking 5771 MHz"));
+    CHECK(r[0].left + r[0].right == 640 && r[0].end <= 298);
+    g_hud.warn = WARN_NOTICE;
+    v.notice = "Still searching";
+    CHECK(draw_checked(&v, r) == 2 && drew("Still searching"));
+}
+
+static int blocks(const shown *s, int x0, int y0, int x1, int y1)
+{
+    int other = 0;
+    for (int y = 3 * y0; y < 3 * y1; y += 3)
+        for (int x = 3 * x0; x < 3 * x1; x += 3)
+            for (int i = 1; i < 9; i++) other += s->y[y + i / 3][x + i % 3] != s->y[y][x];
+    return !other;
+}
+
+/* User, 2026-12-15: "The text looks a bit pixelated". Text drawn at 640x360 became blocks of
+ * 3x3 equal pixels; it must use every pixel of the display, like the rounded corners. */
+static void draw_sharp(void)
+{
+    overlay_rect r[3] = { { 0 } };
+    ui_view v = view(MP_MAIN);
+    draw_checked(&v, r);
+    for (int i = 0; i < n_texts; i++)
+        if (texts[i].w) CHECK(!blocks(&screen, texts[i].x, texts[i].y - 8, texts[i].x + texts[i].w, texts[i].y));
+    CHECK(!blocks(&screen, (int)r[0].left, (int)r[0].first, (int)r[0].left + 4, (int)r[0].first + 4));
+    /* the picture shows in the corner, and the corner is round: more panel in every row down */
+    CHECK(screen.y[3 * r[0].first][3 * r[0].left] == PICTURE);
+    int last = 1920;
+    for (int y = 3 * (int)r[0].first; y < 3 * (int)r[0].first + 9; y++) {
+        int x = 3 * (int)r[0].left;
+        while (screen.y[y][x] == PICTURE) x++;
+        CHECK(x <= last);
+        last = x;
+    }
+    CHECK(last == 3 * (int)r[0].left);
+    /* grey levels at the edges of letters, not only on and off */
+    int levels[256] = { 0 }, n = 0;
+    for (int y = 3 * 48; y < 3 * 60; y++) for (int x = 3 * 34; x < 3 * 90; x++) n += !levels[screen.y[y][x]]++;
+    CHECK(n >= 8);
+    /* dark text on the yellow row takes the yellow away in the colour planes too */
+    g_m.row = 0;
+    draw_checked(&v, r);
+    int most = 0;
+    for (int y = 3 * 72 / 2; y < 3 * 84 / 2; y++)
+        for (int x = 3 * 34; x < 3 * 80; x += 2) if (screen.uv[y][x] > most) most = screen.uv[y][x];
+    CHECK(most > 110);
+}
+
+/* The picture is prepared by three threads: each row must come out the same on its own. */
+static void draw_rows_alone(void)
+{
+    ui_view v = view(MP_CHANNEL);
+    ui_draw(&list, &v);
+    show(&second, &list);
+    memset(&screen, PICTURE, sizeof screen);
+    for (int y = 1079; y >= 0; y--) {
+        if (y & 1) ui_compose(screen.uv[y / 2], y - 1, 1, &list);
+        ui_compose(screen.y[y], y, 0, &list);
+    }
+    CHECK(!memcmp(&screen, &second, sizeof screen));
 }
 
 static void draw_font(void)
@@ -825,46 +1039,34 @@ static void draw_font(void)
     CHECK(ui_text_width(UI_TEXT, "‹") > 0);
     /* characters that are not in the font are skipped, not drawn as something else */
     CHECK(ui_text_width(UI_TEXT, "Aé\x01") == ui_text_width(UI_TEXT, "A"));
-    memset(canvas, 0, sizeof canvas);
-    ui_text(canvas, 630, 5, UI_LARGE, "WWW", UI_FG, UI_PANEL); /* over two edges: no crash */
-    ui_text(canvas, -8, 362, UI_LARGE, "WWW", UI_FG, UI_PANEL);
-    CHECK(canvas[0] == 0);
+    list = (ui_list){ 0 };
+    ui_area(&list, 0, 0, 640, 360);
+    ui_text(&list, 630, 5, UI_LARGE, "WWW", UI_FG); /* over two edges: no crash */
+    ui_text(&list, -8, 362, UI_LARGE, "WWW", UI_FG);
+    show(&screen, &list);
+    CHECK(!touched(&screen, 100, 0, 600, 360) && touched(&screen, 630, 0, 640, 10));
+    for (int i = 0; i < 2 * UI_ITEMS; i++) ui_text(&list, 10, 10, UI_TEXT, "x", UI_FG);
+    CHECK(list.count == UI_ITEMS); /* full: the rest is left out */
 }
-static const char *line_of(ui_view v)
+static void draw_banner(void)
 {
-    static char out[96];
-    ui_line(&v, out, sizeof out);
-    return out;
-}
-static void draw_line(void)
-{
-    n3_menu m = { 0 };
-    hud_view h = { 4, WARN_NONE, 0 };
-    ui_view v = { .menu = &m, .hud = &h, .channel = "A1", .mhz = 5865, .db = -44, .rec_s = -1, .status_line = 1 };
-    CHECK(!strcmp(line_of(v), "A1 5865 | -44 dB"));
-    v.rec_s = 134;
-    CHECK(!strcmp(line_of(v), "A1 5865 | -44 dB | REC 02:14"));
-    h.warn = WARN_WEAK;
-    CHECK(!strcmp(line_of(v), "A1 5865 | -44 dB | REC 02:14 | Weak signal"));
-    v.status_line = 0;
-    CHECK(!strcmp(line_of(v), "REC 02:14 | Weak signal"));
-    v.rec_s = -1;
-    h.warn = WARN_NO_SIGNAL;
-    CHECK(!strcmp(line_of(v), "No signal"));
-    h.warn = WARN_NOTICE;
-    v.notice = "Saved DJI_0005.MP4";
-    CHECK(!strcmp(line_of(v), "Saved DJI_0005.MP4"));
-    h.warn = WARN_NONE;
-    CHECK(!strcmp(line_of(v), ""));
+    ui_banner(&list, "DVR PLAYBACK | ANY KEY: LIVE");
+    CHECK(list.areas == 1 && list.area[0].end <= 352 && list.area[0].left == 20);
+    show(&screen, &list);
+    CHECK(touched(&screen, 20, 320, 200, 352) && !touched(&screen, 0, 0, 640, 320));
+    ui_banner(&list, "N3 ANALOG A1 (5865 MHZ) | STARTING SDR STREAM... (HOLD BACK 1.2s TO EXIT) and far more than fits here");
+    CHECK(list.area[0].right <= UI_RIGHT);
 }
 static void suite_draw(void)
 {
-    draw_line();
     draw_font();
+    draw_banner();
     draw_pages();
     draw_hud();
     draw_card();
-    draw_on_picture();
+    draw_search();
+    draw_sharp();
+    draw_rows_alone();
 }
 
 int main(int argc, char **argv)
@@ -876,6 +1078,7 @@ int main(int argc, char **argv)
     if (!strcmp(suite, "draw")) suite_draw();
     if (!strcmp(suite, "readings")) suite_readings();
     if (!strcmp(suite, "channel")) suite_channel();
+    if (!strcmp(suite, "search")) suite_search();
     printf("%s: %d checks, %d failed\n", suite, checks, failures);
     return !checks || failures;
 }

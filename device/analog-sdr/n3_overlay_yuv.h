@@ -28,7 +28,7 @@
 #ifndef CANVAS_H
 #define CANVAS_H 360u
 #endif
-#define OVERLAY_MAX_RECTS 4u /* menu or card, warning, bottom row, receiver strip */
+#define OVERLAY_MAX_RECTS 4u /* the live view has one, the receiver's strip; its menu and HUD are in n3_ui_draw.h */
 #define OVERLAY_PAIRS (3u * CANVAS_W / 2u) /* UV pairs per display row */
 
 typedef struct {

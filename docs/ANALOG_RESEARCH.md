@@ -1076,7 +1076,7 @@ Same session as §25.4.
 
 ## 27. New menu and HUD (2026-12-15)
 
-Design: [menu and HUD](superpowers/specs/2026-12-15-analog-goggles-ui-design.md). §27.1 to §27.3 come from DJI's files, saved logs and PC tests; §27.4 is the first goggles test.
+Design: [menu and HUD](superpowers/specs/2026-12-15-analog-goggles-ui-design.md). §27.1 to §27.3 come from DJI's files, saved logs and PC tests; §27.4 is the first goggles test; §27.5 is the fixes after it, tested on the PC only.
 
 ### 27.1 Row types for Settings pages
 
@@ -1115,7 +1115,7 @@ Bundle `7bd0ff2`, menu installed through `analog-install-menu`, one session of a
 - **Commands:** every settings row reached `analog.cmd`. A record start without a card was refused. A push of the joystick with the menu closed opened the grid in all directions and tuned nothing.
 - **Leaving:** holding Back reverted the radio; services, `/vendor` (`ro`) and one `0x1c00` socket were checked afterwards.
 
-**Open: the channel search.** Five searches:
+**Wrong picks by the channel search** (changed in §27.5). Five searches:
 
 | VTX | Pick | Picture afterwards |
 |---|---|---|
@@ -1126,6 +1126,30 @@ Bundle `7bd0ff2`, menu installed through `analog-install-menu`, one session of a
 | on | A1 (5865) | locked at once |
 
 - With the VTX off, something at 5765 MHz passed the receiver's test for a hit (twice the median level plus a fixed amount). "No channel found" therefore never appeared, and the old channel did not come back.
-- A1 and B8 read the same level, so either can win. In the 2 s log lines of the session the picture was locked in 229 of 236 on 5865 MHz and in 8 of 23 on 5866 MHz. That points to the 1 MHz offset, but it is one VTX and the cause was not examined.
+- A1 and B8 read the same level, so either can win. In the 2 s log lines of the session the picture was locked in 229 of 236 on 5865 MHz and in 8 of 23 on 5866 MHz. That points to the 1 MHz offset, but it is one VTX.
 
 **Not checked:** the weak-signal limits on a fading signal, recording with a card, and the page shown when no joystick comes within 60 s.
+
+### 27.5 Fixes after the first test (2026-12-15, tested on the PC only)
+
+The owner reported pixelated text and a search that did not tune to the right channel. Neither fix has run on the goggles yet.
+
+**Text.** The menu and HUD were drawn at 640x360 and enlarged, so each pixel became a block of 3x3 on the 1920x1080 display. `ui_draw()` now lists boxes and texts, and `ui_compose()` puts them on the finished rows with a font made for that size (36, 48 and 63 px).
+
+- The text line in recordings and the start-up, test and playback lines use the same drawing. The old 5x7 letters are gone.
+- A search shows our own card with the frequency being checked, not the receiver's 640x360 page.
+- Quality 16:9 now shows the full HUD and menu and keeps every picture line.
+- On the PC a full frame of menu rows takes 0.22 to 0.48 ms, against 0.20 to 0.34 ms before. The time on the goggles is not known; the limit for `work_us` stays 10.5 ms.
+
+**Search.** `run_live_scan` ranks by strength, and its filter is 10 MHz wide, so A1 and B8 read within 2 % of each other. The share of lines in sync separates them: 80 to 100 % on 5865 MHz and 13 to 39 % on 5866 MHz in the log of §27.4. After a scan the renderer tunes at most 6 of the channels that stood out, the strongest and its neighbours within 3 MHz first, and averages four readings of `hsync_on_time` on each.
+
+| Share of lines in sync | Result |
+|---|---|
+| 75 % or more | taken at once |
+| 50 % or more | taken when its neighbours are worse |
+| 25 % or more | taken when nothing else is better |
+| less on all of them | `No channel found`, back to the old channel |
+
+A channel without a good picture costs 4 s. The limits come from one VTX at about -30 dB. The receiver program did not change.
+
+**To check on the goggles:** text sharpness, `work_us` with the menu open, a search with the VTX on A1 and one with it off, and a recording with the HUD.

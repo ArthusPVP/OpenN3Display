@@ -154,115 +154,6 @@ static inline uint64_t now_us(void)
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
-/* 5x7 crisp bitmap font for on-goggles OSD */
-static void glyph_5x7(char ch, uint8_t r[7])
-{
-    static const uint8_t sp[7] = {0,0,0,0,0,0,0};
-    memcpy(r, sp, 7);
-    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
-    switch (ch) {
-    case '0': { static const uint8_t g[7]={0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}; memcpy(r,g,7); break; }
-    case '1': { static const uint8_t g[7]={0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}; memcpy(r,g,7); break; }
-    case '2': { static const uint8_t g[7]={0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}; memcpy(r,g,7); break; }
-    case '3': { static const uint8_t g[7]={0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E}; memcpy(r,g,7); break; }
-    case '4': { static const uint8_t g[7]={0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}; memcpy(r,g,7); break; }
-    case '5': { static const uint8_t g[7]={0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}; memcpy(r,g,7); break; }
-    case '6': { static const uint8_t g[7]={0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}; memcpy(r,g,7); break; }
-    case '7': { static const uint8_t g[7]={0x1F,0x01,0x02,0x04,0x08,0x08,0x08}; memcpy(r,g,7); break; }
-    case '8': { static const uint8_t g[7]={0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}; memcpy(r,g,7); break; }
-    case '9': { static const uint8_t g[7]={0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}; memcpy(r,g,7); break; }
-    case 'A': { static const uint8_t g[7]={0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}; memcpy(r,g,7); break; }
-    case 'B': { static const uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}; memcpy(r,g,7); break; }
-    case 'C': { static const uint8_t g[7]={0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}; memcpy(r,g,7); break; }
-    case 'D': { static const uint8_t g[7]={0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}; memcpy(r,g,7); break; }
-    case 'E': { static const uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}; memcpy(r,g,7); break; }
-    case 'F': { static const uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}; memcpy(r,g,7); break; }
-    case 'G': { static const uint8_t g[7]={0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}; memcpy(r,g,7); break; }
-    case 'H': { static const uint8_t g[7]={0x11,0x11,0x11,0x1F,0x11,0x11,0x11}; memcpy(r,g,7); break; }
-    case 'I': { static const uint8_t g[7]={0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}; memcpy(r,g,7); break; }
-    case 'J': { static const uint8_t g[7]={0x07,0x02,0x02,0x02,0x12,0x12,0x0C}; memcpy(r,g,7); break; }
-    case 'K': { static const uint8_t g[7]={0x11,0x12,0x14,0x18,0x14,0x12,0x11}; memcpy(r,g,7); break; }
-    case 'L': { static const uint8_t g[7]={0x10,0x10,0x10,0x10,0x10,0x10,0x1F}; memcpy(r,g,7); break; }
-    case 'M': { static const uint8_t g[7]={0x11,0x1B,0x15,0x15,0x11,0x11,0x11}; memcpy(r,g,7); break; }
-    case 'N': { static const uint8_t g[7]={0x11,0x19,0x15,0x13,0x11,0x11,0x11}; memcpy(r,g,7); break; }
-    case 'O': { static const uint8_t g[7]={0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}; memcpy(r,g,7); break; }
-    case 'P': { static const uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}; memcpy(r,g,7); break; }
-    case 'Q': { static const uint8_t g[7]={0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}; memcpy(r,g,7); break; }
-    case 'R': { static const uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}; memcpy(r,g,7); break; }
-    case 'S': { static const uint8_t g[7]={0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}; memcpy(r,g,7); break; }
-    case 'T': { static const uint8_t g[7]={0x1F,0x04,0x04,0x04,0x04,0x04,0x04}; memcpy(r,g,7); break; }
-    case 'U': { static const uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x11,0x0E}; memcpy(r,g,7); break; }
-    case 'V': { static const uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x0A,0x04}; memcpy(r,g,7); break; }
-    case 'W': { static const uint8_t g[7]={0x11,0x11,0x11,0x15,0x15,0x1B,0x11}; memcpy(r,g,7); break; }
-    case 'X': { static const uint8_t g[7]={0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}; memcpy(r,g,7); break; }
-    case 'Y': { static const uint8_t g[7]={0x11,0x11,0x0A,0x04,0x04,0x04,0x04}; memcpy(r,g,7); break; }
-    case 'Z': { static const uint8_t g[7]={0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}; memcpy(r,g,7); break; }
-    case '%': { static const uint8_t g[7]={0x18,0x19,0x02,0x04,0x08,0x13,0x03}; memcpy(r,g,7); break; }
-    case '.': { static const uint8_t g[7]={0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}; memcpy(r,g,7); break; }
-    case '-': { static const uint8_t g[7]={0x00,0x00,0x00,0x1F,0x00,0x00,0x00}; memcpy(r,g,7); break; }
-    case ',': { static const uint8_t g[7]={0x00,0x00,0x00,0x00,0x0C,0x04,0x08}; memcpy(r,g,7); break; }
-    case '\'': { static const uint8_t g[7]={0x04,0x04,0x08,0x00,0x00,0x00,0x00}; memcpy(r,g,7); break; }
-    case ':': { static const uint8_t g[7]={0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}; memcpy(r,g,7); break; }
-    case '|': { static const uint8_t g[7]={0x04,0x04,0x04,0x04,0x04,0x04,0x04}; memcpy(r,g,7); break; }
-    case '/': { static const uint8_t g[7]={0x01,0x02,0x02,0x04,0x08,0x08,0x10}; memcpy(r,g,7); break; }
-    case '(': { static const uint8_t g[7]={0x02,0x04,0x08,0x08,0x08,0x04,0x02}; memcpy(r,g,7); break; }
-    case ')': { static const uint8_t g[7]={0x08,0x04,0x02,0x02,0x02,0x04,0x08}; memcpy(r,g,7); break; }
-    case '<': { static const uint8_t g[7]={0x02,0x04,0x08,0x10,0x08,0x04,0x02}; memcpy(r,g,7); break; }
-    case '>': { static const uint8_t g[7]={0x08,0x04,0x02,0x01,0x02,0x04,0x08}; memcpy(r,g,7); break; }
-    case '[': { static const uint8_t g[7]={0x0E,0x08,0x08,0x08,0x08,0x08,0x0E}; memcpy(r,g,7); break; }
-    case ']': { static const uint8_t g[7]={0x0E,0x02,0x02,0x02,0x02,0x02,0x0E}; memcpy(r,g,7); break; }
-    default: break;
-    }
-}
-
-static void draw_text(uint32_t *canvas, int x0, int y0, const char *text, uint32_t fg)
-{
-    int cx = x0;
-    for (const char *p = text; *p && cx + 5 < (int)CANVAS_W; p++) {
-        uint8_t g[7];
-        glyph_5x7(*p, g);
-        for (int gy = 0; gy < 7; gy++) {
-            int py = y0 + gy;
-            if (py < 0 || py >= (int)CANVAS_H) continue;
-            uint32_t *row = canvas + (uint32_t)py * CANVAS_W;
-            for (int gx = 0; gx < 5; gx++) {
-                if (g[gy] & (0x10u >> gx)) {
-                    row[cx + gx] = fg;
-                }
-            }
-        }
-        cx += 6;
-    }
-}
-
-static void draw_box(uint32_t *canvas, int x0, int y0, int w, int h, uint32_t fill, uint32_t border)
-{
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    int x1 = x0 + w; if (x1 > (int)CANVAS_W) x1 = (int)CANVAS_W;
-    int y1 = y0 + h; if (y1 > (int)CANVAS_H) y1 = (int)CANVAS_H;
-    for (int y = y0; y < y1; y++) {
-        uint32_t *row = canvas + (uint32_t)y * CANVAS_W;
-        for (int x = x0; x < x1; x++) {
-            int on_edge = (y == y0 || y == y1 - 1 || x == x0 || x == x1 - 1);
-            row[x] = on_edge ? border : fill;
-        }
-    }
-}
-
-/* Draw compact bottom-left OSD pill onto cached 640x360 scratch (never overlaps Betaflight top OSD!) */
-static void draw_osd_banner(uint32_t *canvas, const char *text)
-{
-    int len = (int)strlen(text);
-    int pad_x = 8, pad_y = 4;
-    int bw = len * 6 + pad_x * 2;
-    int bh = 7 + pad_y * 2;
-    int x0 = 10, y0 = (int)CANVAS_H - bh - 8;
-    if (x0 + bw >= (int)CANVAS_W) bw = (int)CANVAS_W - x0 - 4;
-    draw_box(canvas, x0, y0, bw, bh, 0xFF0D1117u, 0xFF262C36u);
-    draw_text(canvas, x0 + pad_x, y0 + pad_y, text, 0xFFF0F6FCu);
-}
-
 static const char k_band_names[5] = { 'R', 'F', 'E', 'B', 'A' }; /* frequencies: k_ui_mhz */
 static const char *k_ant_names[4] = { "AUTO", "ANT2", "ANT3", "DUAL" };
 static const char *k_ant_cmds[4]  = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n", "set-antenna dual\n" };
@@ -341,6 +232,10 @@ static inline uint8x16_t matrix_row(uint8x16_t a, uint8x16_t b, uint8x16_t c,
     return vaddq_u8(vrshrn_high_n_u16(vrshrn_n_u16(lo, 8), hi, 8), vdupq_n_u8(offset));
 }
 
+#include "n3_overlay_yuv.h"
+#include "n3_ui_draw.h"
+#include "n3_channel.h"
+
 typedef struct {
     uint8_t y[DISP_W], uv[DISP_W];
 } nv_row;
@@ -365,50 +260,49 @@ static void expand_nv12(const uint32_t *src, nv_row *out)
 }
 
 static void render_rows(const uint32_t *src, unsigned height, unsigned stride,
-                        const uint32_t *overlay, const char *osd, uint8_t *dst, unsigned first, unsigned end)
+                        const uint32_t *overlay, const ui_list *ui, uint8_t *dst, unsigned first, unsigned end)
 {
-    nv_row rows[2] __attribute__((aligned(64)));
+    nv_row rows[2] __attribute__((aligned(64))), out __attribute__((aligned(64)));
     uint32_t tmp[CANVAS_W];
-    uint32_t pill[CANVAS_W * 15];
-    unsigned bw = 0;
-    if (osd && *osd) {
-        bw = 16 + 6 * strlen(osd);
-        if (bw > CANVAS_W - 14) bw = CANVAS_W - 14;
-        draw_box(pill, 10, 0, bw, 15, 0xff0d1117u, 0xff262c36u);
-        draw_text(pill, 18, 4, osd, 0xfff0f6fcu);
-    }
     uint8_t *uv = dst + DISP_STRIDE * (DISP_H + first / 2);
     unsigned last = UINT32_MAX, last_layer = UINT32_MAX, idx = 0;
     for (unsigned y = first; y < end; ++y) {
         unsigned sy = y * height / DISP_H, cy = y / 3;
         int top = overlay && cy < SHM3_OVL_H;
-        int bottom = bw && cy >= CANVAS_H - 23 && cy < CANVAS_H - 8;
-        unsigned layer = top || bottom ? cy : CANVAS_H;
+        unsigned layer = top ? cy : CANVAS_H;
         int changed = sy != last || layer != last_layer;
         if (changed) {
             idx ^= 1;
             const uint32_t *row = src + sy * stride;
-            if (top || bottom) {
+            if (top) {
                 memcpy(tmp, row, sizeof tmp);
-                if (top) {
-                    const uint32_t *o = overlay + cy * CANVAS_W;
-                    for (unsigned x = 0; x < CANVAS_W; x++) if (o[x] >> 24) tmp[x] = o[x];
-                } else {
-                    memcpy(tmp + 10, pill + (cy - (CANVAS_H - 23)) * CANVAS_W + 10, bw * 4);
-                }
+                const uint32_t *o = overlay + cy * CANVAS_W;
+                for (unsigned x = 0; x < CANVAS_W; x++) if (o[x] >> 24) tmp[x] = o[x];
                 row = tmp;
             }
             expand_nv12(row, &rows[idx]);
             last = sy;
             last_layer = layer;
         }
-        memcpy(dst + y * DISP_STRIDE, rows[idx].y, DISP_W);
+        const uint8_t *luma = rows[idx].y;
+        if (ui && ui_on_row(ui, (int)y, 0)) {
+            memcpy(out.y, luma, DISP_W);
+            ui_compose(out.y, (int)y, 0, ui);
+            luma = out.y;
+        }
+        memcpy(dst + y * DISP_STRIDE, luma, DISP_W);
         if (y & 1) {
+            const int on_top = ui && ui_on_row(ui, (int)y - 1, 1);
+            uint8_t *to = on_top ? out.uv : uv;
             if (changed) {
                 #pragma clang loop unroll_count(4)
                 for (unsigned x = 0; x < DISP_W; x += 16)
-                    vst1q_u8(uv+x, vrhaddq_u8(vld1q_u8(rows[0].uv+x), vld1q_u8(rows[1].uv+x)));
-            } else memcpy(uv, rows[idx].uv, DISP_W);
+                    vst1q_u8(to+x, vrhaddq_u8(vld1q_u8(rows[0].uv+x), vld1q_u8(rows[1].uv+x)));
+            } else memcpy(to, rows[idx].uv, DISP_W);
+            if (on_top) {
+                ui_compose(out.uv, (int)y - 1, 1, ui);
+                memcpy(uv, out.uv, DISP_W);
+            }
             uv += DISP_STRIDE;
         }
     }
@@ -419,27 +313,36 @@ static void render_rows(const uint32_t *src, unsigned height, unsigned stride,
 static cubic_geometry yuv_geom[2];
 static cubic_rows yuv_cache, yuv_cache_bot[2];
 
-#include "n3_overlay_yuv.h"
-#include "n3_ui_draw.h"
-#include "n3_channel.h"
-
 typedef struct {
     uint32_t gen, slot, w, h, stride, fmt;
     int aspect, done_y;
 } yuv_stage_t;
+
+/* What goes on top of the picture: the receiver's own strip, then the menu and the HUD. */
+typedef struct {
+    yuv_overlay strip;
+    const ui_list *ui;
+} live_overlay;
+
+static void compose_live_row(uint8_t *out, int y, int chroma, const void *context)
+{
+    const live_overlay *overlay = context;
+    if (overlay->strip.count) compose_yuv_row(out, y, chroma, &overlay->strip);
+    ui_compose(out, y, chroma, overlay->ui);
+}
 
 /* Dispatch half the rows to a persistent helper below the decoder's RT
  * priority. Each half starts on a UV boundary and writes disjoint bytes. */
 typedef struct {
     const uint32_t *src;
     unsigned height, stride;
-    const char *osd;
     uint8_t *dst;
     int busy;
     int yuv;
     int par;
     int y0, y1;
-    const yuv_overlay *overlay;
+    const live_overlay *overlay;
+    const ui_list *ui;            /* for render_rows; overlay has its own */
     pthread_mutex_t lock;
     pthread_cond_t changed;
 } render_job_t;
@@ -488,9 +391,9 @@ ready:
             cubic_cache_reset(&yuv_cache_bot[idx]);
             cubic_render_rows(&yuv_geom[j->par], &yuv_cache_bot[idx], (const uint8_t *)j->src,
                               (int)j->stride, j->dst, DISP_STRIDE, j->y0, j->y1,
-                              j->overlay ? compose_yuv_row : NULL, j->overlay);
+                              j->overlay ? compose_live_row : NULL, j->overlay);
         } else {
-            render_rows(j->src, j->height, j->stride, NULL, j->osd, j->dst, DISP_H/2, DISP_H);
+            render_rows(j->src, j->height, j->stride, NULL, j->ui, j->dst, DISP_H/2, DISP_H);
         }
         pthread_mutex_lock(&j->lock);
         j->busy = 0;
@@ -511,24 +414,24 @@ static int render_helpers_start(void)
 }
 
 static void render_nv12(const uint32_t *src, unsigned height, unsigned stride,
-                        const uint32_t *overlay, const char *osd, uint8_t *dst)
+                        const uint32_t *overlay, const ui_list *ui, uint8_t *dst)
 {
     if (parallel_count < 1) {
-        render_rows(src, height, stride, overlay, osd, dst, 0, DISP_H);
+        render_rows(src, height, stride, overlay, ui, dst, 0, DISP_H);
         return;
     }
     render_job_t *j = &jobs[0];
     pthread_mutex_lock(&j->lock);
     j->src = src;
     j->height = height;
+    j->ui = ui;
     j->stride = stride;
-    j->osd = osd;
     j->dst = dst;
     j->yuv = 0;
     j->busy = 1;
     pthread_cond_signal(&j->changed);
     pthread_mutex_unlock(&j->lock);
-    render_rows(src, height, stride, overlay, NULL, dst, 0, DISP_H/2);
+    render_rows(src, height, stride, overlay, ui, dst, 0, DISP_H/2);
     pthread_mutex_lock(&j->lock);
     while (j->busy) pthread_cond_wait(&j->changed, &j->lock);
     pthread_mutex_unlock(&j->lock);
@@ -588,7 +491,7 @@ static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int aspect_16_9, int max
 }
 
 static void render_yuv_finish(const uint32_t *src, unsigned height, unsigned stride, unsigned fmt,
-                              int aspect, uint8_t *dst, const yuv_overlay *overlay,
+                              int aspect, uint8_t *dst, const live_overlay *overlay,
                               int y_from, int fresh_cache)
 {
     int par = !!(fmt & SHM3_FMT_PARITY);
@@ -596,9 +499,9 @@ static void render_yuv_finish(const uint32_t *src, unsigned height, unsigned str
     cubic_setup(g, (int)height, aspect, !!(fmt & SHM3_FMT_FIELD), par);
     if (fresh_cache) cubic_cache_reset(&yuv_cache);
     const int pitch = (int)(2u * stride);
-    cubic_overlay ov_fn = overlay->count ? compose_yuv_row : NULL;
+    cubic_overlay ov_fn = overlay->strip.count || overlay->ui->areas ? compose_live_row : NULL;
     /* Convert the changed canvas pixels once, here, before any helper reads them. */
-    if (ov_fn) overlay_yuv_prepare(overlay);
+    if (overlay->strip.count) overlay_yuv_prepare(&overlay->strip);
 
     if (y_from < DISP_H) {
         int rem = DISP_H - y_from;
@@ -609,7 +512,7 @@ static void render_yuv_finish(const uint32_t *src, unsigned height, unsigned str
             if (mid1 <= y_from) mid1 = (y_from + 2) & ~1;
             if (mid2 <= mid1) mid2 = (mid1 + 2) & ~1;
             if (mid2 >= DISP_H) mid2 = DISP_H - 2;
-            const yuv_overlay *ovp = ov_fn ? overlay : NULL;
+            const live_overlay *ovp = ov_fn ? overlay : NULL;
             pthread_mutex_lock(&jobs[0].lock);
             jobs[0].src = src; jobs[0].stride = (unsigned)pitch; jobs[0].dst = dst;
             jobs[0].par = par; jobs[0].y0 = mid1; jobs[0].y1 = mid2;
@@ -653,9 +556,11 @@ static void render_yuv_finish(const uint32_t *src, unsigned height, unsigned str
     }
 
     if (ov_fn && y_from > 0) {
-        for (unsigned ri = 0; ri < overlay->count; ++ri) {
-            int oy0 = ((int)overlay->rect[ri].first * 3) & ~1;
-            int oy1 = ((int)overlay->rect[ri].end * 3 + 1) & ~1;
+        for (unsigned ri = 0; ri < overlay->strip.count + overlay->ui->areas; ++ri) {
+            const overlay_rect *area = ri < overlay->strip.count ? &overlay->strip.rect[ri]
+                                                                 : &overlay->ui->area[ri - overlay->strip.count];
+            int oy0 = ((int)area->first * 3) & ~1;
+            int oy1 = ((int)area->end * 3 + 1) & ~1;
             if (oy0 < 0) oy0 = 0;
             if (oy1 > y_from) oy1 = y_from;
             if (oy0 < oy1) {
@@ -817,12 +722,13 @@ static void *ui_reader_main(void *arg)
     for (int log_reads = 0;; usleep(250000)) {
         read_tail(STATUS_PATH, text, sizeof text);
         r.have = status_tuned(text, r.name, &r.tuned);
+        r.sync = status_sync(text);
         r.seq++;
         if (!stat(SCAN_RESULTS_PATH, &st) && (st.st_ino != scan.st_ino || st.st_mtim.tv_sec != scan.st_mtim.tv_sec ||
                                               st.st_mtim.tv_nsec != scan.st_mtim.tv_nsec)) {
             scan = st;
             read_tail(SCAN_RESULTS_PATH, text, sizeof text);
-            r.scan_hit = scan_found(text);
+            r.n_hits = scan_hits(text, r.hits);
             r.scans++;
         }
         r.wide_radio = access(BW5_ACTIVE_PATH, F_OK) == 0;
@@ -855,13 +761,12 @@ static void ui_readings_get(ui_readings *out)
     pthread_mutex_unlock(&reader.lock);
 }
 
-static void send_tune(const input_ctl_t *ic)
+static void send_tune(const input_ctl_t *ic, const char *name, unsigned mhz)
 {
     char cmd[96];
-    const chan_state *c = &ic->chan;
-    snprintf(cmd, sizeof cmd, "set-mode analog band %c ch %c freq %u\n", c->name[0], c->name[1], c->mhz);
+    snprintf(cmd, sizeof cmd, "set-mode analog band %c ch %c freq %u\n", name[0], name[1], mhz);
     send_analog_cmd(ic->cmd_path, cmd);
-    fprintf(stderr, "n3_analog_disp: menu tune -> %s (%u MHz)\n", c->name, c->mhz);
+    fprintf(stderr, "n3_analog_disp: tune -> %s (%u MHz)\n", name, mhz);
 }
 
 static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int ch_idx, int show_osd)
@@ -934,13 +839,27 @@ static void channel_follow(input_ctl_t *ic, unsigned mhz, int live, uint64_t now
 {
     ui_readings_get(&ic->read);
     const tuned_channel at = ic->read.tuned;
+    const scan_hit *tried = &ic->chan.tried;
+    char text[24];
     switch (chan_poll(&ic->chan, &ic->read, live, now)) {
     case CHAN_OTHER:
         channel_set(ic, ic->read.name, at, at.band < 0 ? mhz : k_ui_mhz[at.band][at.ch], now);
         break;
+    case CHAN_TRY:
+        fprintf(stderr, "n3_analog_disp: search, best so far %d%%\n", ic->chan.best);
+        hud_tuned(&ic->hud, now);
+        send_tune(ic, tried->name, tried->mhz);
+        break;
+    case CHAN_FOUND:
+        fprintf(stderr, "n3_analog_disp: search ends, %d%% of lines in sync\n", ic->chan.best);
+        channel_set(ic, tried->name, grid_place(tried->name), tried->mhz, now);
+        send_tune(ic, tried->name, tried->mhz);
+        snprintf(text, sizeof text, "Found %s", tried->name);
+        dvr_notify("SEARCH: CHANNEL FOUND", 0, text);
+        break;
     case CHAN_BACK:
         hud_tuned(&ic->hud, now);
-        send_tune(ic);
+        send_tune(ic, ic->chan.name, ic->chan.mhz);
         dvr_notify("SCAN: NO CHANNEL FOUND", 0, "No channel found");
         break;
     case CHAN_SCAN_FAILED:
@@ -1084,7 +1003,7 @@ static void run_action(input_ctl_t *ic, menu_action a)
         break;
     case ACT_TUNE:
         channel_set_grid(ic, a.band, a.ch, now);
-        send_tune(ic);
+        send_tune(ic, ic->chan.name, ic->chan.mhz);
         break;
     case ACT_SCAN:
         chan_scan(&ic->chan, &ic->read, now);
@@ -1154,7 +1073,7 @@ static void input_poll(input_ctl_t *ic)
     /* The joystick counts only while the guard keeps its keys from DJI's own screen. */
     menu_stick(&ic->menu, guard_on && ic->fds[3] >= 0, now);
     menu_tick(&ic->menu, now);
-    if (ic->scanning) ic->menu.page = MP_CLOSED;
+    if (ic->scanning || ic->chan.n_tries) ic->menu.page = MP_CLOSED;
     if (ic->back_down_us > 0 && (now - ic->back_down_us) >= 1200000ULL) {
         fprintf(stderr, "n3_analog_disp: Back held >=1.2s -> exiting Analog to O4\n");
         g_stop = 1;
@@ -1178,7 +1097,7 @@ static void input_poll(input_ctl_t *ic)
             if (ev.value != 1) continue;
             /* Nothing is drawn over the start-up and test pictures, so nothing may act there. */
             if (!ic->live) continue;
-            if (ic->scanning || ic->chan.scan_since) {
+            if (ic->scanning || chan_busy(&ic->chan)) {
                 if (key == MK_OK) dvr_notify("SCAN STILL RUNNING", 0, "Still searching");
                 continue;
             }
@@ -1202,11 +1121,15 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const ant[4] = { "Auto", "2", "3", "Dual" };
     static const char *const fmt[3] = { "MP4 clean", "AVI", "MP4 + HUD" };
     static hud_view hud;
-    static char sat[8];
+    static char sat[8], trying[32];
     const char *notice = dvr_notice_text();
-    const int scanning = shm->mode == 2u && frame_age < SCAN_STEP_US;
-    if (scanning) {
-        /* The receiver's own card is on screen. */
+    const int scanning = shm->mode == 2u && frame_age < SCAN_STEP_US, searching = scanning || ic->chan.n_tries;
+    if (ic->chan.n_tries && !notice) {
+        snprintf(trying, sizeof trying, "Trying %s, %u MHz", ic->chan.tried.name, ic->chan.tried.mhz);
+        notice = trying;
+    }
+    if (searching) {
+        /* The search card or the channel being tried is on screen. */
         hud_tuned(&ic->hud, now);
         hud = (hud_view){ 0, notice ? WARN_NOTICE : WARN_NONE, 0 };
     } else {
@@ -1215,10 +1138,11 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     snprintf(sat, sizeof sat, "%d %%", ic->saturation);
     return (ui_view){
         .menu = &ic->menu, .hud = &hud, .channel = ic->chan.name, .mhz = ic->chan.mhz, .db = shm->signal_db,
+        .searching = scanning ? shm->freq_mhz : 0,
         .rec_s = worker ? (int)((now - started) / 1000000u)
                : shm->hud_meta & (1u << 10) ? (int)((shm->hud_meta >> 11) & 0x1fffu) : -1,
-        .goggles_mv = ic->read.goggles_mv, .status_line = ic->show_osd && !scanning,
-        .notice = notice, .notice_bad = dvr_notice_bad,
+        .goggles_mv = ic->read.goggles_mv, .status_line = ic->show_osd && !searching,
+        .notice = notice, .notice_bad = notice && notice != trying && dvr_notice_bad,
         .clip = clip_text(), .radio = ic->read.wide_radio ? "20 MHz (test)" : "10 MHz",
         .value = {
             [SET_ASPECT] = ic->aspect_16_9 ? "16:9" : "4:3", [SET_SATURATION] = sat,
@@ -1393,6 +1317,7 @@ int main(int argc, char **argv)
     uint64_t t_report = t_start;
     uint32_t frames = 0;
     double cur_fps = 0.0;
+    static ui_list ui;    /* the menu and HUD of the frame being made */
     uint64_t blit_us = 0, scale_us = 0, prestage_us = 0;
 
     if (synth_test) {
@@ -1401,11 +1326,11 @@ int main(int argc, char **argv)
             render_synth_frame(work_canvas, frames);
             if (!no_osd) {
                 char osd[96];
-                snprintf(osd, sizeof osd, "N3 ANALOG SYNTH TEST | %.1f FPS | HOLD BACK TO EXIT", cur_fps);
-                draw_osd_banner(work_canvas, osd);
+                snprintf(osd, sizeof osd, "Test picture | %.1f fps | Hold Back to leave", cur_fps);
+                ui_banner(&ui, osd);
             }
             int slot = next_surface(frames);
-            render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, NULL, ion_va[slot]);
+            render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, &ui, ion_va[slot]);
             if (disp_push(disp_inst, plane, desc[slot])) {
                 fprintf(stderr, "VIDEO0 synth push failed\n");
                 _exit(1);
@@ -1450,12 +1375,12 @@ int main(int argc, char **argv)
             t_wait_osd = now;
             memset(work_canvas, 0, CANVAS_W * CANVAS_H * sizeof(uint32_t));
             char msg[96];
-            const char *stage = (wait_phase == 0) ? "LOCKING SPARROW2 RX..." : "STARTING SDR STREAM...";
-            snprintf(msg, sizeof msg, "N3 ANALOG %c%d (%u MHZ) | %s (HOLD BACK 1.2s TO EXIT)",
+            const char *stage = (wait_phase == 0) ? "Starting the receiver" : "Starting the picture";
+            snprintf(msg, sizeof msg, "Analog %c%d, %u MHz | %s | Hold Back to leave",
                      k_band_names[ic.band_idx], ic.ch_idx + 1, (unsigned)k_ui_mhz[ic.band_idx][ic.ch_idx], stage);
-            draw_osd_banner(work_canvas, msg);
+            ui_banner(&ui, msg);
             int slot = next_surface(surf_seq++);
-            render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, NULL, ion_va[slot]);
+            render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, &ui, ion_va[slot]);
             (void)disp_push(disp_inst, plane, desc[slot]);
         }
         usleep(50000);
@@ -1513,7 +1438,8 @@ int main(int argc, char **argv)
             }
             next_frame += delay;
             if (pending_slot < 0) pending_slot = next_surface(surf_seq++);
-            render_nv12(work_canvas,CANVAS_H,CANVAS_W,NULL,"DVR PLAYBACK | ANY KEY: LIVE",ion_va[pending_slot]);
+            ui_banner(&ui, "Playing a clip | Any key: live picture");
+            render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, &ui, ion_va[pending_slot]);
             if (disp_push(disp_inst,plane,desc[pending_slot])) break;
             pending_slot = -1;
             staged.gen = 0;
@@ -1561,9 +1487,8 @@ int main(int argc, char **argv)
                     staged.gen = 0; staged.done_y = 0;
                     for (unsigned i = 0; i < CANVAS_W * CANVAS_H; i++) work_canvas[i] = 0xff101010u;
                     const ui_view view = ui_now(&ic, shm, now - last_frame_us, now);
-                    overlay_rect used[3];
-                    (void)ui_draw(work_canvas, &view, 0, used);
-                    render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, NULL, ion_va[pending_slot]);
+                    ui_draw(&ui, &view);
+                    render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, &ui, ion_va[pending_slot]);
                     if (disp_push(disp_inst, plane, desc[pending_slot])) break;
                     pending_slot = -1;
                 }
@@ -1591,14 +1516,14 @@ int main(int argc, char **argv)
         int slot = pending_slot;
         pending_slot = -1;
         uint64_t start_blit = now_us();
+        ui_draw(&ui, &view);
         if (sfmt & SHM3_FMT_YUV) {
             if (sw != CANVAS_W) _exit(1);
             int staged_ok = (staged.gen != 0u && staged.gen == sgen && staged.slot == sidx &&
                              staged.w == sw && staged.h == sh && staged.stride == sstride &&
                              staged.fmt == sfmt && staged.aspect == ic.aspect_16_9);
-            yuv_overlay overlay = {.canvas = work_canvas};
-            overlay.count = ui_draw(work_canvas, &view, 1, overlay.rect);
-            ui_rows = overlay_first_row(overlay.rect, overlay.count, PRESTAGE_ROWS);
+            live_overlay overlay = { .strip = { .canvas = work_canvas }, .ui = &ui };
+            ui_rows = overlay_first_row(ui.area, ui.areas, PRESTAGE_ROWS);
             if (staged_ok && staged.done_y - ui_rows > RESTAGE_MAX) staged_ok = 0;
             int y_from = staged_ok ? staged.done_y : 0;
             uint32x4_t alpha = vdupq_n_u32(0);
@@ -1606,24 +1531,24 @@ int main(int argc, char **argv)
                 alpha = vorrq_u32(alpha, vld1q_u32(strip + i));
             if (vmaxvq_u32(alpha) >> 24) {
                 memcpy(work_canvas, strip, SHM3_OVL_W * SHM3_OVL_H * sizeof *work_canvas);
-                overlay.rect[overlay.count++] = (overlay_rect){0, SHM3_OVL_H, 0, SHM3_OVL_W};
+                overlay.strip.rect[overlay.strip.count++] = (overlay_rect){0, SHM3_OVL_H, 0, SHM3_OVL_W};
             }
             const uint64_t start_scale = now_us();
             render_yuv_finish(shm->pixels[sidx], sh, sstride, sfmt, ic.aspect_16_9,
                               ion_va[slot], &overlay, y_from, !staged_ok);
             scale_us += now_us() - start_scale;
-        } else if (!ic.preset && ic.menu.page == MP_CLOSED && !view.hud->card &&
-                   !(sfmt & SHM3_FMT_UI) && sw == CANVAS_W && ic.aspect_16_9) {
-            /* Quality keeps every picture line; its path has room for one line of text. */
-            char line[96];
-            ui_line(&view, line, sizeof line);
-            render_nv12(shm->pixels[sidx], sh, sstride, strip, line, ion_va[slot]);
         } else {
-            overlay_rect used[3];
-            resample_shm3_to_640x360(shm->pixels[sidx], sw, sh, sstride, strip,
-                                     ic.aspect_16_9, (sfmt & SHM3_FMT_UI), work_canvas);
-            (void)ui_draw(work_canvas, &view, 0, used);
-            render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, NULL, ion_va[slot]);
+            if (view.searching) {
+                /* Our card replaces the receiver's, which is drawn at 640x360. */
+                for (unsigned i = 0; i < CANVAS_W * CANVAS_H; i++) work_canvas[i] = 0xff101010u;
+                render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, &ui, ion_va[slot]);
+            } else if (!(sfmt & SHM3_FMT_UI) && sw == CANVAS_W && ic.aspect_16_9) {
+                render_nv12(shm->pixels[sidx], sh, sstride, strip, &ui, ion_va[slot]); /* keeps every picture line */
+            } else {
+                resample_shm3_to_640x360(shm->pixels[sidx], sw, sh, sstride, strip,
+                                         ic.aspect_16_9, (sfmt & SHM3_FMT_UI), work_canvas);
+                render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, &ui, ion_va[slot]);
+            }
         }
         staged.gen = 0; staged.done_y = 0;
         blit_us += now_us() - start_blit;

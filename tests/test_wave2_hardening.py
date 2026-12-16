@@ -306,8 +306,7 @@ def test_rows_under_the_menu_or_hud_are_scaled_once() -> None:
     live = disp[disp.index("if (sfmt & SHM3_FMT_YUV) {\n            if (sw"):]
     live = live[:live.index("} else if")]
     # The limit comes from what is on screen now, before the receiver's strip at row 0 is added.
-    assert (live.index("ui_draw(work_canvas, &view, 1, overlay.rect)") < live.index("ui_rows = overlay_first_row(")
-            < live.index("SHM3_OVL_H, 0, SHM3_OVL_W"))
+    assert (live.index("ui_rows = overlay_first_row(ui.area, ui.areas,") < live.index("SHM3_OVL_H, 0, SHM3_OVL_W"))
     # A panel that just opened over many prepared rows: start again on all threads.
     drop = live.index("staged.done_y - ui_rows > RESTAGE_MAX")
     assert live.index("ui_rows = overlay_first_row(") < drop < live.index("int y_from = staged_ok")
@@ -339,7 +338,7 @@ def test_overlay_compose_is_cached_and_prepared_before_dispatch() -> None:
     assert '#include "n3_overlay_yuv.h"' in disp
     assert "static void compose_yuv_row(" not in disp
     finish = disp[disp.index("static void render_yuv_finish("):]
-    assert finish.index("overlay_yuv_prepare(overlay)") < finish.index("pthread_cond_signal") < finish.index("cubic_render_rows")
+    assert finish.index("overlay_yuv_prepare(&overlay->strip)") < finish.index("pthread_cond_signal") < finish.index("cubic_render_rows")
     header = _read("n3_overlay_yuv.h")
     assert header.startswith("/* SPDX-License-Identifier: MIT */")
     assert "47 * red + 157 * green + 16 * blue" in header
@@ -491,7 +490,7 @@ def test_renderer_shows_no_signal_and_remaps_shm() -> None:
     assert "const uint64_t stale_after = shm->mode == 2u ? SCAN_STEP_US : STALE_FRAME_US;" in disp
     stale = disp[disp.index("if (now - last_frame_us >= stale_after"):]
     stale = stale[:stale.index("continue;")]
-    assert "0xff101010u" in stale and "ui_draw(work_canvas, &view, 0, used)" in stale and "disp_push" in stale
+    assert "0xff101010u" in stale and "ui_draw(&ui, &view);" in stale and "disp_push" in stale
     remap = disp[disp.index("struct stat path_st;"):]
     remap = remap[:remap.index("continue;")]
     assert "path_st.st_ino != mapped_st.st_ino" in remap and "munmap(shm" in remap
@@ -525,7 +524,7 @@ def test_hybrid_default_with_one_time_migration_and_full_height_quality_mp4() ->
     assert "while (fp && fgets(" in load and "if (!fp) return;" not in load
     assert "conf_v=%d" in _c_func(disp, "static void save_analog_conf(")
     avc = _read("n3_avc.h")
-    wide = avc[avc.index("} else if (wide) {"):]
+    wide = avc[avc.index("    if (wide) {"):]
     assert "render_nv12(r->pixels, sl.h, sl.stride" in wide[:400]
 
 

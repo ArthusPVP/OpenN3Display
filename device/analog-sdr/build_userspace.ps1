@@ -17,18 +17,18 @@ try {
         New-Item -ItemType Directory -Force $out | Out-Null
     }
     # Only build the userspace programs. Never stage experimental hooks.
-    & "$bin\clang.exe" --target=aarch64-linux-gnu -mcpu=cortex-a53 -mtune=cortex-a55 -mno-outline-atomics -O3 -Wall -Wextra `
+    & "$bin\clang.exe" --target=aarch64-linux-gnu -mcpu=cortex-a53 -mtune=cortex-a55 -mno-outline-atomics -O3 -Wall -Wextra -Werror=incompatible-pointer-types `
         -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static '-Wl,--build-id=none' `
         '-Wl,-z,noseparate-code' '-Wl,-z,max-page-size=4096' -I "$d/sdr" -o build/daemon.elf `
         "$d/s2_sdr_daemon_n3.c" "$c/cvbs.c" "$c/cvbs_sync.c" "$c/cvbs_line.c" "$c/cvbs_field.c" "$c/cvbs_yuv.c"
     if ($LASTEXITCODE) { throw 'SDR daemon build failed' }
-    & "$bin\aarch64-linux-android28-clang.cmd" -O3 -mcpu=cortex-a55 -mno-outline-atomics -Wall -Wextra `
+    & "$bin\aarch64-linux-android28-clang.cmd" -O3 -mcpu=cortex-a55 -mno-outline-atomics -Wall -Wextra -Werror=incompatible-pointer-types `
         -I device/pc-display/include -Wno-cpp -o build/n3_analog_disp "$d/n3_analog_disp.c" -ldl
     if ($LASTEXITCODE) { throw 'Renderer build failed' }
-    & "$bin\aarch64-linux-android28-clang.cmd" -shared -fPIC -O2 -Wall -Wextra `
+    & "$bin\aarch64-linux-android28-clang.cmd" -shared -fPIC -O2 -Wall -Wextra -Werror=incompatible-pointer-types `
         -o build/mod_n3_menu.so "$d/mod_n3_menu.c" -ldl
     if ($LASTEXITCODE) { throw 'Menu preload build failed' }
-    & "$bin\aarch64-linux-android28-clang.cmd" -O2 -Wall -Wextra -o build/n3_lk_load "$d/n3_lk_load.c"
+    & "$bin\aarch64-linux-android28-clang.cmd" -O2 -Wall -Wextra -Werror=incompatible-pointer-types -o build/n3_lk_load "$d/n3_lk_load.c"
     if ($LASTEXITCODE) { throw 'LK loader build failed' }
     & "$bin\llvm-strip.exe" -o "$out/s2_sdr_daemon" build/daemon.elf
     if ($LASTEXITCODE) { throw 'Daemon strip failed' }

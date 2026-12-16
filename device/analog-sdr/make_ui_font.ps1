@@ -14,7 +14,7 @@ $licence = $face.LicenseDescriptions[$en]
 if ($name -ne 'Roboto Medium' -or $licence -notmatch 'Apache License, Version 2\.0') {
     throw "Expected Roboto Medium under the Apache License 2.0, got '$name': $licence"
 }
-$sizes = 12, 16, 21
+$sizes = 36, 48, 63   # three display pixels for each unit of the layout in n3_ui_draw.h
 $chars = @(32..126) + 0x2039, 0x203A   # ASCII, then the single angle quotes used as arrows
 $words = New-Object Collections.Generic.List[uint32]
 $nibbles = 0
@@ -58,7 +58,7 @@ $text = New-Object Text.StringBuilder
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Roboto Medium, $($face.VersionStrings[$en]), Copyright 2011 Google Inc. All Rights Reserved.
  * Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0
- * Changed from the original: drawn as pixels at 12, 16 and 21 px by make_ui_font.ps1. Do not edit. */
+ * Changed from the original: drawn as pixels at 36, 48 and 63 px by make_ui_font.ps1. Do not edit. */
 #ifndef N3_UI_FONT_H
 #define N3_UI_FONT_H
 #include <stdint.h>

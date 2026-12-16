@@ -133,25 +133,58 @@ static int status_int(const char *status, const char *key, long *out)
     return end != p;
 }
 
+static tuned_channel grid_place(const char *name)
+{
+    static const char grid[] = "RFEBA";
+    const char *at = name[0] ? strchr(grid, name[0]) : NULL;
+    return (tuned_channel){ at ? (int)(at - grid) : -1, name[0] ? name[1] - '1' : 0 };
+}
+
 /* Channel in analog.status: name "A1", and its place in the menu's grid. 0: not there. */
 static int status_tuned(const char *status, char name[4], tuned_channel *out)
 {
-    static const char bands[] = "ABEFRLDUOHX", grid[] = "RFEBA";
+    static const char bands[] = "ABEFRLDUOHX";
     long b, c;
     if (!status_int(status, "tuned_band=", &b) || !status_int(status, "tuned_ch=", &c)) return 0;
     if (b < 0 || b >= (long)sizeof bands - 1 || c < 1 || c > 8) return 0;
-    const char *at = strchr(grid, bands[b]);
     snprintf(name, 4, "%c%d", bands[b], (int)(c & 15));
-    out->band = at ? (int)(at - grid) : -1;
-    out->ch = (int)c - 1;
+    *out = grid_place(name);
     return 1;
 }
 
-/* scan-results.txt: one line per channel, ending in 1 when it stood out from the noise. */
-static int scan_found(const char *results)
+/* Share of picture lines in step with the sync pulses, 0..100: about 90 on the right channel,
+ * a third of that one MHz beside it, 0 without a picture (bench, 2026-12-15). */
+static int status_sync(const char *status)
 {
-    for (const char *p = results; (p = strstr(p, " 1")); p += 2)
-        if (p[2] == '\n' || p[2] == 0) return 1;
-    return 0;
+    long v;
+    return status_int(status, "hsync_on_time=", &v) && v >= 0 && v <= 100 ? (int)v : 0;
+}
+
+/* ---- scan-results.txt: one line per channel, ending in 1 when it stood out from the noise ---- */
+#define SCAN_HITS 12
+typedef struct { char name[4]; unsigned mhz, level; } scan_hit;
+
+/* The channels that stood out, in the order of the file; the strongest when there are more. */
+static int scan_hits(const char *results, scan_hit out[SCAN_HITS])
+{
+    int n = 0;
+    for (const char *p = results; p && *p; p = strchr(p, '\n'), p += p != NULL) {
+        char band, line[96];
+        unsigned ch, mhz, whole, part;
+        int hit = 0;
+        snprintf(line, sizeof line, "%.*s", (int)strcspn(p, "\r\n"), p);
+        if (sscanf(line, "%c %u %u %*x %u.%u %*d %d", &band, &ch, &mhz, &whole, &part, &hit) != 6 ||
+            hit != 1 || band < 'A' || band > 'Z' || ch < 1 || ch > 8) continue;
+        scan_hit h = { .mhz = mhz, .level = whole * 100 + part };
+        snprintf(h.name, sizeof h.name, "%c%u", band, ch & 15);
+        if (n == SCAN_HITS) {
+            int low = 0;
+            for (int i = 1; i < n; i++) if (out[i].level < out[low].level) low = i;
+            if (out[low].level >= h.level) continue;
+            memmove(out + low, out + low + 1, (size_t)(--n - low) * sizeof *out);
+        }
+        out[n++] = h;
+    }
+    return n;
 }
 #endif

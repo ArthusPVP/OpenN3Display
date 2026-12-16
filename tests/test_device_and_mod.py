@@ -93,7 +93,7 @@ def test_sync_launcher_creates_dir_and_pushes_lf(monkeypatch, tmp_path: Path):
 
     ok, msg = dev.sync_launcher_script()
     assert ok is True, msg
-    assert f"mkdir -p {DEVICE_SCRATCH}" in shell_cmds
+    assert shell_cmds[0].startswith(f"mkdir -p {DEVICE_SCRATCH}")
     assert len(pushed_bytes) == 1
     assert b"\r\n" not in pushed_bytes[0]
     assert hashlib.sha256(pushed_bytes[0]).hexdigest() == want_hash
@@ -587,3 +587,37 @@ def test_read_telemetry_parses_battery_voltage_and_soc_temp(monkeypatch):
     assert tel.battery_mv == 8314
     assert tel.soc_temp_c == pytest.approx(65.1, abs=0.05)
 
+
+@pytest.fixture
+def chinese_windows(monkeypatch):
+    """Programs' text is read as GBK unless the caller names an encoding, as on a Chinese PC."""
+    real = subprocess.run
+
+    def run(cmd, **kw):
+        if kw.get("text") and not kw.get("encoding"):
+            kw["encoding"] = "gbk"
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+def _prints(text: bytes) -> list[str]:
+    return ["-c", f"import sys; sys.stdout.buffer.write({text!r})"]
+
+
+def test_goggles_text_is_read_as_utf8_on_every_pc(chinese_windows):
+    # The daemon's log has a dash that GBK cannot read. stdout was None then, and the app
+    # said: unsupported operand type(s) for +: 'NoneType' and 'str'.
+    dev = DeviceController(StreamConfig())
+    dev.adb_exe = sys.executable
+    log = "USB error \u2014 reconnecting"
+    assert dev.adb(*_prints(log.encode("utf-8"))).stdout == log
+    assert dev.adb(*_prints(b"cut \xe2\x80")).stdout.startswith("cut ")  # half a character at the end
+
+
+def test_windows_tools_keep_the_pcs_own_encoding(chinese_windows):
+    # PowerShell names the network adapter in the PC's encoding. Read as UTF-8 it would be
+    # garbled, and netsh would not find it.
+    name = "\u4ee5\u592a\u7f51 2"
+    dev = DeviceController(StreamConfig())
+    assert dev._run([sys.executable, *_prints(name.encode("gbk"))]).stdout == name

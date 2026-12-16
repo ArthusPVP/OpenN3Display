@@ -65,6 +65,8 @@ All notable changes to **OpenN3Display** are documented in this file.
 - Only one Analog start can run at a time, whether it comes from the PC or from Settings > Analog. Lock files carry the boot ID, so one left over from before a reboot is ignored. The launcher waits for the daemon's ready file instead of a fixed 0.8 s.
 - The launcher warns when the Analog binaries in `/vendor` and `/data` come from different builds (`analog.stamp`). It does not block the start.
 - After a `site=5` error the daemon reads the L1C message counters. A frozen or unreadable queue goes straight to a radio reset; a healthy one gets one in-place re-arm first. The RF gain is applied again after a recovery. Offline tests only: the error has not come back on hardware since the startup fix.
+- Fixed `Failed creating /data/local/tmp/odji: ... Permission denied` when starting a stream or installing. On some goggles that folder has a security label that blocks even root. The app now changes the label through DJI's own service and tries again. Tested on the N3 with a test folder that was given the blocking label; no goggles that came with the problem have tried it yet.
+- Fixed crashes on Windows in Chinese, such as `unsupported operand type(s) for +: 'NoneType' and 'str'`. The app now reads the goggles' text as UTF-8 on every PC. Tested with a simulated Chinese code page only.
 - Docs: corrected the N3 radio image sizes and added the [DSP and analog-n3 findings](docs/ANALOG_RESEARCH.md#23-sibling-findings-dsp-toolkit-and-analog-n3-2026-12-15).
 
 ## [0.3.6] — Phase 4: ARM64 NEON MJPEG-in-AVI Analog DVR, Quick-Menu Controls & Live Monochrome Verification

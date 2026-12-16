@@ -411,6 +411,9 @@ class AnalogController:
 
     def _open_vendor_window(self) -> tuple[bool, str]:
         """Start the device-side guard that owns the /vendor rw window and wait until rw."""
+        ok, msg = self.dev.ensure_scratch()
+        if not ok:
+            return False, msg
         stage = self.dev.shell(
             f"cat > {VENDOR_GUARD_SCRIPT} << 'EOF'\n{_VENDOR_GUARD}EOF\nchmod 700 {VENDOR_GUARD_SCRIPT}"
         )
@@ -418,7 +421,7 @@ class AnalogController:
             return False, "Failed staging the /vendor guard."
         log = "/data/local/tmp/odji/vendor_txn.log"
         r = self.dev.shell(
-            f"mkdir -p /data/local/tmp/odji; rm -f {log}; "
+            f"rm -f {log}; "
             f"nohup /system/bin/sh {VENDOR_GUARD_SCRIPT} {VENDOR_RW_MAX_SEC} </dev/null >{log} 2>&1 & "
             "i=0; while [ $i -lt 50 ]; do "
             f"[ -e {VENDOR_TXN_LOCK}/ready ] && {{ echo VENDOR_RW_READY; exit 0; }}; "
@@ -954,6 +957,9 @@ class AnalogController:
         With the goggles' menu installed only a full update may change them, because
         the menu's own copies in /vendor have to match.
         """
+        ok, msg = self.dev.ensure_scratch()
+        if not ok:
+            return False, msg
         try:
             found = self.inspect()
         except RuntimeError as exc:

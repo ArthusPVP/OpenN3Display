@@ -161,7 +161,10 @@ def stage_bundle(dev: Any) -> tuple[bool, str]:
     cols = (r.stdout or "").split()
     if len(cols) >= 4 and cols[3].isdigit() and int(cols[3]) < MIN_FREE_KIB:
         return False, f"Not enough free space on the goggles ({int(cols[3]) // 1024} MB left, 8 MB needed)."
-    r = dev.shell(f"rm -rf {STAGE_DIR} && mkdir -p {STAGE_DIR} /data/local/tmp/odji")
+    ok, msg = dev.ensure_scratch()
+    if not ok:
+        return False, msg
+    r = dev.shell(f"rm -rf {STAGE_DIR} && mkdir -p {STAGE_DIR}")
     if r.returncode:
         return False, f"Could not create {STAGE_DIR}: {(r.stderr or r.stdout).strip()}"
     d = bundled_analog_dir()

@@ -85,6 +85,9 @@ class FakeGoggles:
             pytest.skip("Git Bash could not start in this Windows environment")
         return self._result(cmd, r.returncode, r.stdout.decode().replace(base, ""), r.stderr.decode())
 
+    def ensure_scratch(self) -> tuple[bool, str]:
+        return True, ""
+
     def adb(self, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
         if not self._alive(" ".join(args)):
             return self._result("adb", 1, "", "error: no devices/emulators found")

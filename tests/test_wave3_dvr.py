@@ -304,7 +304,7 @@ def test_mp4_worker_splits_scaling_across_background_helpers() -> None:
     """Bench, 2026-12-14: with the 4-tap scaler one thread recorded 41 of 59.94 fps."""
     run = _function(_source("n3_avc.h"), "avc_run")
     assert run.index("setpriority(PRIO_PROCESS, 0, 8)") < run.index("render_background = 1;")
-    assert run.index("render_background = 1;") < run.index("render_helpers_start();") < run.index("avc_map(")
+    assert run.index("render_background = 1;") < run.index("render_helpers_start();") < run.index("shm_attach(")
     lower = _function(_source("n3_analog_disp.c"), "render_lower")
     skip = lower.index("if (render_background)")
     assert skip < lower.index("sched_setaffinity(") < lower.index("setpriority(") < lower.index("\nready:\n")

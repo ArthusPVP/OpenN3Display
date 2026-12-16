@@ -19,7 +19,7 @@
      - `order of operations between radio reset and live UI guard` (not *"kernel panic trigger"*)
      - `lease & process synchronization` (not *"lock override"*)
 3. **Strict license separation ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [CONTRIBUTING.md](CONTRIBUTING.md)):**
-   - **MIT:** `src/openn3display/`, `host/dxgi-nvenc-sender/`, `device/video0-rx/`, `device/pc-display/`, `device/analog-sdr/n3_analog_disp.c`, `n3_scale_yuv.h`, `mod_n3_menu.c`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_conf.h`, `n3_guard.h`, `n3_avc.h`, `n3_dvr.h`, `n3_mjdec.h`, `n3_mp4.h`, `n3_play.h`, `n3_lk_probe.py`, `n3_lk_load.{h,c}`, `device/analog-sdr/*.sh`.
+   - **MIT:** `src/openn3display/`, `host/dxgi-nvenc-sender/`, `device/video0-rx/`, `device/pc-display/`, `device/analog-sdr/n3_analog_disp.c`, `n3_shm.h`, `n3_scale_yuv.h`, `mod_n3_menu.c`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_conf.h`, `n3_guard.h`, `n3_avc.h`, `n3_dvr.h`, `n3_mjdec.h`, `n3_mp4.h`, `n3_play.h`, `n3_lk_probe.py`, `n3_lk_load.{h,c}`, `device/analog-sdr/*.sh`.
    - **GPL-3.0-or-later:** `device/analog-sdr/s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, `device/analog-sdr/sdr/*`.
    - **Never copy AGPL-3.0 code** (`tinkerglass`, `OpenG3`, `E420Z`, `toolya`); attribute independent concepts cleanly in [docs/REFERENCES.md](docs/REFERENCES.md).
 
@@ -54,7 +54,7 @@
 | Legacy `/vendor` OMX | `device/pc-display/` | C (`pc_display.c`, `pc_omx.c`) | Legacy fallback only + ASan/UBSan host parser tests (`test_host.sh`, `test_pc_omx.sh`) |
 | Analog M7 hooks | `device/analog-sdr/` | Thumb-2 C (`arm-none-eabi-gcc`) | `s2_ap_hook.c` (`0x00051000` / `.bss 0x61180000`), `s2_cp_hook_n3.c` (`0x7006e500` / `0x611fe000`), `n3_lk_probe.py`, `sdr/s2_rate.h` |
 | Analog SDR & CVBS | `device/analog-sdr/` | C + NEON (`clang` static + NDK) | `s2_sdr_daemon_n3.c`, `sdr/cvbs/*`, `sdr/dvr_mjpeg.h`, `sdr/video_lock.h`, `sdr/sdr_gain.h`, `sdr/n3_agc_step.h` |
-| Analog Display, UI, DVR | `device/analog-sdr/` | C / Bionic NDK + `sh` | `n3_analog_disp.c`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_conf.h`, `n3_ui_font.h` (Roboto, Apache-2.0; made by `make_ui_font.ps1`), `n3_scale_yuv.h`, `n3_guard.h`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_mjdec.h`, `n3_play.h`, `mod_n3_menu.c`, `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`, `s2_rf_switch.sh`, `n3_lk_load.{h,c}` (LK loader, default on N3, shell fallback) |
+| Analog Display, UI, DVR | `device/analog-sdr/` | C / Bionic NDK + `sh` | `n3_analog_disp.c`, `n3_shm.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_conf.h`, `n3_ui_font.h` (Roboto, Apache-2.0; made by `make_ui_font.ps1`), `n3_scale_yuv.h`, `n3_guard.h`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_mjdec.h`, `n3_play.h`, `mod_n3_menu.c`, `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`, `s2_rf_switch.sh`, `n3_lk_load.{h,c}` (LK loader, default on N3, shell fallback) |
 | Prebuilt manifests | `device/prebuilt/` | Binary + `SHA256SUMS.txt` | `device/prebuilt/SHA256SUMS.txt` & `device/prebuilt/analog/SHA256SUMS.txt` |
 | Tests | `tests/` | `pytest` + host C compilation | Unit, FSM, regression, and dynamic C tests (`test_cvbs.c`, `test_n3_scale_yuv.c`, `test_dvr_mjpeg.c`, `test_n3_media.c`, `test_n3_ui.c`) |
 

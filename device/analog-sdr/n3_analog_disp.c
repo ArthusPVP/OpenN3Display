@@ -232,6 +232,7 @@ static inline uint8x16_t matrix_row(uint8x16_t a, uint8x16_t b, uint8x16_t c,
     return vaddq_u8(vrshrn_high_n_u16(vrshrn_n_u16(lo, 8), hi, 8), vdupq_n_u8(offset));
 }
 
+#include "n3_shm.h"
 #include "n3_overlay_yuv.h"
 #include "n3_ui_draw.h"
 #include "n3_channel.h"
@@ -1351,22 +1352,12 @@ int main(int argc, char **argv)
     }
 
     /* Live SHM mode */
-    int fd = -1;
+    shm_link link = {0};
     uint64_t t_wait_osd = 0;
     uint32_t surf_seq = 0;
-    int wait_phase = 0; /* 0 = waiting for shm_path, 1 = waiting for SHM3 size */
-    struct stat st;
     while (!g_stop) {
         input_poll(&ic);
-        if (wait_phase == 0) {
-            fd = open(shm_path, O_RDONLY);
-            if (fd >= 0) {
-                wait_phase = 1;
-            }
-        }
-        if (wait_phase == 1) {
-            if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(sdr_shm3_t)) break;
-        }
+        if (shm_attach(shm_path, &link) > 0) break;
         uint64_t now = now_us();
         if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) {
             fprintf(stderr, "n3_analog_disp: timed out waiting for %s\n", shm_path);
@@ -1376,7 +1367,7 @@ int main(int argc, char **argv)
             t_wait_osd = now;
             memset(work_canvas, 0, CANVAS_W * CANVAS_H * sizeof(uint32_t));
             char msg[96];
-            const char *stage = (wait_phase == 0) ? "Starting the receiver" : "Starting the picture";
+            const char *stage = access(shm_path, F_OK) ? "Starting the receiver" : "Starting the picture";
             snprintf(msg, sizeof msg, "Analog %c%d, %u MHz | %s | Hold Back to leave",
                      k_band_names[ic.band_idx], ic.ch_idx + 1, (unsigned)k_ui_mhz[ic.band_idx][ic.ch_idx], stage);
             ui_banner(&ui, msg);
@@ -1386,16 +1377,10 @@ int main(int argc, char **argv)
         }
         usleep(50000);
     }
-    if (g_stop || fd < 0) _exit(0);
-    sdr_shm3_t *shm = mmap(NULL, sizeof(sdr_shm3_t), PROT_READ, MAP_SHARED, fd, 0);
-    if (shm == MAP_FAILED) {
-        fprintf(stderr, "mmap %s failed: %s\n", shm_path, strerror(errno));
-        _exit(1);
-    }
-    fprintf(stderr, "n3_analog_disp: mapped SHM3 %s (magic=0x%08x commit=%u)\n",
-            shm_path, shm->magic, shm->commit_seq);
-    struct stat mapped_st;
-    if (fstat(fd, &mapped_st) != 0) memset(&mapped_st, 0, sizeof mapped_st);
+    if (g_stop || !link.shm) _exit(0);
+    sdr_shm3_t *shm = link.shm;
+    fprintf(stderr, "n3_analog_disp: mapped SHM3 %s in %s (magic=0x%08x commit=%u)\n", shm_path,
+            link.st.st_size >= (off_t)sizeof(sdr_shm3_t) ? "the file" : "memory", shm->magic, shm->commit_seq);
     /* A stream that stops committing (radio reset, daemon restart) must not leave the
      * last field frozen on VIDEO0 as if it were live: after STALE_FRAME_US without a
      * new frame, show grey with the HUD and menu, which stay usable, and check
@@ -1461,25 +1446,12 @@ int main(int argc, char **argv)
                 if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) break;
                 if (now - last_inode_check_us >= 500000ULL) {
                     last_inode_check_us = now;
-                    struct stat path_st;
-                    if (stat(shm_path, &path_st) == 0 && (path_st.st_ino != mapped_st.st_ino ||
-                                                          path_st.st_dev != mapped_st.st_dev) &&
-                        (size_t)path_st.st_size >= sizeof(sdr_shm3_t)) {
-                        int nfd = open(shm_path, O_RDONLY | O_CLOEXEC);
-                        sdr_shm3_t *nshm = nfd >= 0 ? mmap(NULL, sizeof(sdr_shm3_t), PROT_READ, MAP_SHARED, nfd, 0)
-                                                    : MAP_FAILED;
-                        if (nshm != MAP_FAILED && fstat(nfd, &mapped_st) == 0) {
-                            munmap(shm, sizeof(sdr_shm3_t));
-                            close(fd);
-                            shm = nshm;
-                            fd = nfd;
-                            last_commit = 0;
-                            staged.gen = 0; staged.done_y = 0;
-                            fprintf(stderr, "n3_analog_disp: SHM3 re-created; re-mapped %s\n", shm_path);
-                            continue;
-                        }
-                        if (nshm != MAP_FAILED) munmap(nshm, sizeof(sdr_shm3_t));
-                        if (nfd >= 0) close(nfd);
+                    if (shm_attach(shm_path, &link) > 0) {
+                        shm = link.shm;
+                        last_commit = 0;
+                        staged.gen = 0; staged.done_y = 0;
+                        fprintf(stderr, "n3_analog_disp: SHM3 re-created; re-mapped %s\n", shm_path);
+                        continue;
                     }
                 }
                 const uint64_t stale_after = shm->mode == 2u ? SCAN_STEP_US : STALE_FRAME_US;

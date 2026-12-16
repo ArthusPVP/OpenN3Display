@@ -34,7 +34,7 @@ def _src() -> str:
 
 def _body(name: str) -> str:
     src = _src()
-    start = re.search(rf"^(?:static )?(?:__attribute__\(\(noinline\)\) )?(?:void|int) {name}\([^;]*?\)\n\{{", src, re.M)
+    start = re.search(rf"^(?:static )?(?:__attribute__\(\(noinline\)\) )?(?:void |int |sdr_shm3_t \*){name}\([^;]*?\)\n\{{", src, re.M)
     assert start, name
     return src[start.start():src.index("\n}\n", start.start())]
 
@@ -80,4 +80,4 @@ def test_memory_lock_leaves_the_recorder_out() -> None:
     lock = _body("lock_hot_memory")
     for buf in ("g_dvr_raw", "g_dvr_jpg", "g_dvr_canvas", "g_dvr_idx", "g_canvas", "g_iq_buf"):
         assert f"UNLOCK({buf})" in lock, buf
-    assert "SYS_mlock2" in _body("shm_ensure_mapped") and "MLOCK_ONFAULT" in _body("shm_ensure_mapped")
+    assert "SYS_mlock2" in _body("shm_map_file") and "MLOCK_ONFAULT" in _body("shm_map_file")

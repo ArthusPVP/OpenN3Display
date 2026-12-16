@@ -492,9 +492,11 @@ def test_renderer_shows_no_signal_and_remaps_shm() -> None:
     stale = disp[disp.index("if (now - last_frame_us >= stale_after"):]
     stale = stale[:stale.index("continue;")]
     assert "0xff101010u" in stale and "ui_draw(&ui, &view);" in stale and "disp_push" in stale
-    remap = disp[disp.index("struct stat path_st;"):]
+    remap = disp[disp.index("last_inode_check_us = now;"):]
     remap = remap[:remap.index("continue;")]
-    assert "path_st.st_ino != mapped_st.st_ino" in remap and "munmap(shm" in remap
+    assert "shm_attach(shm_path, &link) > 0" in remap and "shm = link.shm;" in remap
+    attach = _read("n3_shm.h")
+    assert "st.st_ino == l->st.st_ino" in attach and "munmap(l->shm" in attach
     assert re.search(r"last_commit = cur_commit;\n.*\n\s+last_frame_us = now_us\(\);", disp)
 
 

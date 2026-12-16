@@ -115,7 +115,8 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 | RFIC AGC | `RFIC_LUT=0x73002e34`, `PTR=0x71273d84`, 26 SPI templates | CH0 `0x52008800` / CH1 `0x52009000`; `up_thr=70, dn_thr=850`, `2.5s` cool while locked (§22.1) |
 | DSP (CEVA-X), from siblings | Data memory 512 KiB, AP window `0x72000000` per analog-n3 | Not checked on our unit, and no known way to load code (ANALOG_RESEARCH §23.1) |
 | Display / Input | `/dev/dji_display` (`VIDEO0=4`, `GRAP0=5`), `event0` (`28,158`), `event3` (`103,108,105,106`) | `256`-byte row stride alignment required on VOP planes |
-| On-Device IPC | `/data/local/tmp/odji/` | `analog.cmd`, `analog.status`, `sdr-shm.bin` (`3MHS`), `analog.conf`, `dvr/` |
+| On-Device IPC | `/data/local/tmp/odji/` | `analog.cmd`, `analog.status`, `sdr-shm.bin`, `analog.conf`, `dvr/` |
+| The shared picture (`3MHS`) | ashmem, handed out on the abstract socket `n3-sdr-shm` | `sdr-shm.bin` then holds 11 bytes and only says that the memory is ready. If ashmem or the socket fails, the picture is in that file as before. Readers use `shm_attach()` in `n3_shm.h` (ANALOG_RESEARCH §33.1) |
 | Session locks | `start.lock/`, `rf-switch.lock/`, `glasses_launch.lock` in `/data/local/tmp/odji/` | Tagged with `boot_id`. A lock directory is stale when it is from another boot, its owner PID is dead, or it has had no PID for 30 s. A second start gets `ERROR: another Analog start is in progress` |
 | Daemon ready file | `/data/local/tmp/odji/sdr_daemon.ready` | Written once the daemon has recorded the end of `analog.cmd`; the launcher waits for it (10 s ceiling) before `set-mode`. toybox `grep` stops at NUL bytes, so search binaries with `tr '\0' '\n'` first |
 | Bundle stamp | `/data/dji/analog/analog.stamp`, `/vendor/odji_analog.stamp` | SHA-256 over the five menu binaries. A mismatch prints `WARN:` and does not stop the start. Written by `build_userspace.ps1`; must match `analog_stamp_text()` in `analog.py` |

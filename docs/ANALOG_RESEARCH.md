@@ -1549,7 +1549,7 @@ The offset that the search reads is right only when the receiver is tuned below 
 
 Between two channels the lower one gets 0.3 MHz more room, because 1 MHz too low costs nothing and 1 MHz too high costs the sync pulses. With 0.15 MHz one search of 16 still ended on B8, at a reading of 5865.66 MHz.
 
-A transmitter on B8 was only simulated. One that reads more than 0.2 MHz low there will end on A1, with a good picture but the wrong name.
+A transmitter on B8 was simulated, and later passed on the goggles (§32.4). One that reads more than 0.2 MHz low there will end on A1, with a good picture but the wrong name.
 
 ### 32.4 The new version on the goggles
 
@@ -1562,7 +1562,72 @@ A transmitter on B8 was only simulated. One that reads more than 0.2 MHz low the
 | Recording after an update, before a restart, cable out | Pass, reported by the owner: "Restart the goggles to record" |
 | Recording about 20 s after the restart, cable out | Pass, reported by the owner. The file was not looked at |
 | VTX switched on about 5 s into a search | Pass, reported by the owner: ended on A1 |
+| Search with the VTX on B8 | Pass, reported by the owner |
 
 17 stops don't prove that the crash is gone: before the change it came in 1 of about 6 that night.
 
-**Still to check:** a channel change from the PC in a session started after a power-on, the file of the recording above, and a VTX on B8.
+**Set aside by the owner:** a channel change from the PC in a session started after a power-on, the file of the recording above, a 30-minute run, pulling the cable during an update, Repair, uninstall and a first install, and the pictures missing in the first 5 s of a recording.
+
+## 33. Freezes, the Start button and the new radio hook (2026-12-16)
+
+Third goggles session. VTX on B1 (5733 MHz), about -31 dB, one antenna unless noted.
+
+### 33.1 Freezes: the picture is now shared through memory
+
+Every freeze of §31 was one slow write to `sdr-shm.bin` on `/data`. The receiver now keeps the picture in memory (ashmem) and gives it to the renderer and the MP4 recorder over a socket. `sdr-shm.bin` remains as an 11-byte file that says the memory is ready. If the memory or the socket is refused, everything works through the file as before, and `sdr_daemon.log` says which it is (`[shm] picture in memory` or `in the file`).
+
+What the goggles allow decides the form. The compiled policy is readable in `/vendor/etc/selinux/precompiled_sepolicy`:
+
+| | `su` | `start_dji_system` |
+|---|---|---|
+| `memfd`, System V memory | no | no System V memory; `memfd` not looked up |
+| ashmem | yes | yes |
+| Socket file in `/data/local/tmp/odji` | no | no |
+| Abstract socket (no file), between its own programs | yes | yes |
+
+The same goggles and signal, with 8 MB written to the storage about every 1.3 s for two minutes. For the second column the socket name was taken by another program, which also tests the fallback:
+
+| | Memory | File |
+|---|---|---|
+| Freezes in 60 s without load | 0 | 0 |
+| Freezes in 120 s with load | **0** | **28**, longest 296 ms |
+| fps with load | 60 in all 57 reports | down to 51 |
+
+Readers get a read-only view: asking for a writable one fails with `Operation not permitted`.
+
+**Not checked:** a start after a power-on (`start_dji_system`; the policy allows it), an MP4 recording through the memory, and the renderer following a receiver that was restarted on its own.
+
+### 33.2 Start Analog answers the press
+
+The DJI screen has to stop before the radio may be reset, so nothing changed for 3 to 12 s after the press. The button now reads `Starting Analog...` (`Starting the test picture...` for the test). The sender of a press is the row itself, and DJI's own `MxBindableMenuItem__OnSetCaption` changes its text on the open page. Without those symbols the button works as before.
+
+Another press within 20 s no longer counts. It used to wait in `menu_trigger` and would have started Analog again after the user had left it.
+
+Loaded by the goggles' UI without trouble. **Not checked:** the text itself, which needs a press on the goggles.
+
+### 33.3 The combined radio hook (§27 and §28)
+
+Loaded into RAM for one session from a temporary copy of the bundle: AP hook `da1af9ee...` (22,423 bytes), the shipped CP hook, and the current daemon. 60 fps.
+
+**One antenna, tracker switched in the order 0 1 1 0 1 0 0 1.** Somebody moved the camera during the first four runs and the signal dipped to -44 dB, so the table has the last four:
+
+| | Tracker off | Tracker on |
+|---|---|---|
+| Spikes in the demodulated signal | 0.45, 0.45 % | 0.02, 0.02 % |
+| Bands of dense spikes per field | 4.8, 5.0 | 0.3, 0.4 |
+| Largest jump of the black level between two rows, old decoder | 4.5, 4.4 of 219 | 4.1, 4.2 |
+| The same recordings, new decoder | 0.18, 0.18 | 0.15, 0.18 |
+
+So the brightness step of §27.9 is gone, and the same recordings still show it with the old decoder. In the live pictures the jump at the old place is at most 0.7 of 255, with the tracker on or off.
+
+**Two antennas (DUAL).** ANT2 and ANT3 started in different formats; the hook moved one and DUAL ran at 8 bytes per sample after one retune (`readmem 61180420` = `02 03 02`). 20 s each, in the order 0 1 0 1 1 0:
+
+| | Tracker off | Tracker on |
+|---|---|---|
+| Lost blocks (`holes`) | 0, 0, 0 | 930, 932, 1019 |
+| Lines in sync | 98, 98, 94 % | 72, 78, 70 % |
+| `m7lag_us` | 0.5-1.25 ms | 3.5-3.75 ms |
+
+**The tracker and DUAL together are too much for the radio's processor.** Each works alone. Before the hook is shipped with the tracker on, the daemon has to leave the tracker off while DUAL is active.
+
+Still open before shipping: a weak signal, PAL, a long run, and an O4 link to an aircraft afterwards.

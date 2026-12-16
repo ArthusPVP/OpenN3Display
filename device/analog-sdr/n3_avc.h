@@ -404,32 +404,11 @@ static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int 
         render_nv12(canvas, CANVAS_H, CANVAS_W, NULL, &ui, b->pBuffer);
     }
 }
-/* The daemon re-creates the SHM file on a restart; follow the new inode so a
- * recording survives a radio recovery instead of reading a dead mapping. */
-static sdr_shm3_t *avc_map(sdr_shm3_t *old, ino_t *ino) {
-    int fd = open(DEFAULT_SHM_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    struct stat st;
-    if (fd < 0)
-        return old;
-    if (fstat(fd, &st) || st.st_size < (off_t)sizeof *old || (old && st.st_ino == *ino)) {
-        close(fd);
-        return old;
-    }
-    sdr_shm3_t *s = mmap(NULL, sizeof *s, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (s == MAP_FAILED)
-        return old;
-    if (old)
-        munmap(old, sizeof *old);
-    *ino = st.st_ino;
-    return s;
-}
 /* ---- Picture thread ---- */
 static struct {
     avc_raws raws;
     pthread_t thread;
-    sdr_shm3_t *shm;
-    ino_t ino;
+    shm_link link; /* follows a restarted receiver, so a recording survives a radio recovery */
     int osd;
     _Atomic int stop;
 } cap;
@@ -439,15 +418,13 @@ static void *avc_capture_main(void *arg) {
     (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -5);
     uint64_t next_map = now_us() + 1000000;
     while (!cap.stop) {
-        const uint32_t pub = __atomic_load_n(&cap.shm->pub_seq, __ATOMIC_ACQUIRE);
-        if (!avc_raw_take(&cap.raws, cap.shm, cap.osd)) {
+        const uint32_t pub = __atomic_load_n(&cap.link.shm->pub_seq, __ATOMIC_ACQUIRE);
+        if (!avc_raw_take(&cap.raws, cap.link.shm, cap.osd)) {
             struct timespec ts = {0, 20000000};
-            syscall(SYS_futex, (uint32_t *)&cap.shm->pub_seq, FUTEX_WAIT, pub, &ts, NULL, 0);
+            syscall(SYS_futex, (uint32_t *)&cap.link.shm->pub_seq, FUTEX_WAIT, pub, &ts, NULL, 0);
         }
         if (now_us() >= next_map) {
-            const ino_t before = cap.ino;
-            cap.shm = avc_map(cap.shm, &cap.ino);
-            if (cap.ino != before)
+            if (shm_attach(DEFAULT_SHM_PATH, &cap.link) > 0)
                 cap.raws.primed = 0;
             next_map = now_us() + 1000000;
         }
@@ -511,10 +488,10 @@ static int avc_run(int synth, int wide, int osd) {
     render_helpers_start();
     avc_rate rate = {60u << 16, MP4_TIMESCALE / 60u};
     if (!synth) {
-        if (!(cap.shm = avc_map(NULL, &cap.ino)))
+        if (shm_attach(DEFAULT_SHM_PATH, &cap.link) < 0)
             return 1;
-        unsigned slot = __atomic_load_n(&cap.shm->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
-        rate = avc_frame_rate(cap.shm->slot[slot].h, cap.shm->slot[slot].fmt);
+        unsigned slot = __atomic_load_n(&cap.link.shm->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+        rate = avc_frame_rate(cap.link.shm->slot[slot].h, cap.link.shm->slot[slot].fmt);
     }
     int internal = synth; /* only the colour-bar bench writes to /data: no card, no recording */
     unsigned bitrate = AVC_BITRATE_SD;

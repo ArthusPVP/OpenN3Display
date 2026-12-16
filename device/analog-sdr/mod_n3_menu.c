@@ -8,7 +8,7 @@
  * DuMenuItemsItemCollection::MenuItemDataByEnum (VMT slot 11) to add a native
  * DJI-styled "Analog" submenu inside Settings:
  *   Settings > Analog
- *     - Start Analog  : button, named after the chosen channel
+ *     - Start Analog  : button, named after the chosen channel; says "Starting Analog..." once pressed
  *     - Band          : R / F / E / B / A
  *     - Channel       : 1 .. 8 (shows live MHz)
  *     - Before you fly: Picture shape, Recording, Status line (analog.conf)
@@ -104,6 +104,8 @@ typedef void *(*fn_selector5_t)(void *coll, void *title, int type, void *ds, ew_
 typedef void *(*fn_action4_t)(void *coll, void *title, int type, void *icon, void *obj, void *fn);
 /* Switch4 and Label4: ref is the value shown; obj and fn may be NULL. */
 typedef void *(*fn_ref_row4_t)(void *coll, void *title, int type, ew_ref_t *ref, void *obj, void *fn);
+typedef void *(*fn_cast_t)(void *obj, const void *vmt);       /* NULL when obj is not of that class */
+typedef void  (*fn_set_caption_t)(void *item, void *title);   /* changes a row on the open page */
 typedef void  (*fn_define_menu_t)(void *tree);
 typedef void *(*fn_item_data_t)(void *coll, int enum_id);
 
@@ -118,6 +120,9 @@ static fn_selector5_t   g_radiogroup5  = NULL;
 static fn_action4_t     g_action4      = NULL;  /* these three are optional */
 static fn_ref_row4_t    g_switch4      = NULL;
 static fn_ref_row4_t    g_label4       = NULL;
+static fn_cast_t        g_ew_cast      = NULL;  /* and these three, for the text on a pressed button */
+static fn_set_caption_t g_set_caption  = NULL;
+static const void      *g_vmt_item     = NULL;
 static const void      *g_vmt_level3   = NULL;
 static const uint64_t  *g_vmt_selds    = NULL;
 static fn_item_data_t   g_orig_item    = NULL;
@@ -249,9 +254,28 @@ static void write_trigger(const char *cmd)
     rename(PATH_MENU_TRIGGER ".tmp", PATH_MENU_TRIGGER);
 }
 
+/* The menu stays up for another 3 to 12 s after the press (the radio may only be reset once this
+ * program has stopped), so the button says that it was pressed. Another press in that time would
+ * wait in menu_trigger and start Analog again after the user has left it. The sender of a press
+ * is the pressed row. Returns 0 for a press that does not count. */
+#define START_AGAIN_SEC 20
+static int press_taken(void *sender, const char *text)
+{
+    static time_t pressed;
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        if (pressed && now.tv_sec - pressed < START_AGAIN_SEC) return 0;
+        pressed = now.tv_sec;
+    }
+    if (sender && g_ew_cast && g_set_caption && g_vmt_item && g_ew_cast(sender, g_vmt_item))
+        g_set_caption(sender, g_ew_str(text));
+    return 1;
+}
+
 static void start_analog(void *obj, void *sender)
 {
-    (void)obj; (void)sender;
+    (void)obj;
+    if (!press_taken(sender, "Starting Analog...")) return;
     char cmd[96];
     snprintf(cmd, sizeof cmd, "start %c %d %u\n",
              k_bands[g_sel_band], g_sel_ch + 1, k_freqs[g_sel_band][g_sel_ch]);
@@ -261,7 +285,8 @@ static void start_analog(void *obj, void *sender)
 
 static void start_test(void *obj, void *sender)
 {
-    (void)obj; (void)sender;
+    (void)obj;
+    if (!press_taken(sender, "Starting the test picture...")) return;
     mlog("Settings > Analog > Test picture (6s) triggered!");
     write_trigger("synth 6\n");
 }
@@ -586,6 +611,9 @@ static void mod_n3_menu_init(void)
     g_action4     = (fn_action4_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionItemCollection_Action4");
     g_switch4     = (fn_ref_row4_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionItemCollection_Switch4");
     g_label4      = (fn_ref_row4_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionItemCollection_Label4");
+    g_ew_cast     = (fn_cast_t)dlsym(RTLD_DEFAULT, "EwCastObject");
+    g_set_caption = (fn_set_caption_t)dlsym(RTLD_DEFAULT, "MxBindableMenuItem__OnSetCaption");
+    g_vmt_item    = dlsym(RTLD_DEFAULT, "__vmt_MxBindableMenuItem");
     g_vmt_level3  = dlsym(RTLD_DEFAULT, "__vmt_DuThemedControlsLevel3Menu");
     g_vmt_selds   = (const uint64_t *)dlsym(RTLD_DEFAULT, "__vmt_MxBindableMenuItemSelectorDataSource");
     uint64_t *vmt_coll = (uint64_t *)dlsym(RTLD_DEFAULT, "__vmt_DuMenuItemsItemCollection");
@@ -599,6 +627,7 @@ static void mod_n3_menu_init(void)
     if (!g_action4) mlog("Action4 missing: Start Analog is the Analog Mode list");
     if (!g_switch4) mlog("Switch4 missing: Status line is a list");
     if (!g_label4) mlog("Label4 missing: no Before you fly label");
+    if (!g_ew_cast || !g_set_caption || !g_vmt_item) mlog("OnSetCaption missing: a pressed button keeps its text");
 
     /* Hook DuMenuItemsItemCollection::MenuItemDataByEnum (slot 11) */
     if (make_page_rw(&vmt_coll[VMT_SLOT_ITEM_DATA]) == 0) {

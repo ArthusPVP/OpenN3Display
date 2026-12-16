@@ -69,6 +69,11 @@ static int fast_fault, fast_active;
 #define FUTEX_WAKE_PRIVATE 129u
 #define SYS_exit_group    94
 #define SYS_munmap        215
+#define SYS_socket        198
+#define SYS_bind          200
+#define SYS_listen        201
+#define SYS_accept4       242
+#define SYS_sendmsg       211
 #define SYS_getrusage     165
 #define SYS_gettid        178
 #define SYS_munlock       229
@@ -96,6 +101,7 @@ static int fast_fault, fast_active;
 #define O_EXCL            0200
 #define O_TRUNC           01000
 #define O_DIRECTORY       040000
+#define O_CLOEXEC         02000000
 #define SEEK_SET          0
 #define SEEK_END          2
 #define CLOCK_MONOTONIC   1
@@ -977,25 +983,107 @@ static struct {
 } g_canvas;
 
 static sdr_shm3_t *g_shm = NULL;
+static sdr_shm3_t *g_shm_mem = NULL; /* the picture in memory, for as long as the daemon runs; NULL: in the file */
+static int g_shm_mem_fd = -1;
+static int g_shm_sock   = -1;
+static u8  g_shm_stack[16384u] __attribute__((aligned(16)));
 static u32 g_shm_gen = 0u;           /* field id written into slot.gen (never 0) */
 static volatile s32 g_scale_native = 0; /* 0 = FULL 1080 (smooth NEON 2.25x), 1 = NATIVE 2X (NTSC 1280x960 crisp) */
 static u32 g_field_seq = 0u;         /* strip-path field counter: staged SHM rows belong to one field */
 static int g_on_time_ref = 0;        /* committed field ended on natural schedule */
 
-static int shm_ensure_mapped(void)
+/* The picture goes to the renderer and the recorder through memory. In a file on /data, one write
+ * in a few thousand waited 74-104 ms for the disk and the picture froze (docs/ANALOG_RESEARCH.md 31.1).
+ * The memory has no name in the file system, so a socket hands it out; sdr-shm.bin then only says that
+ * it is ready. ashmem because SELinux refuses memfd here, and an abstract name because it refuses
+ * sockets in /data/local/tmp. Without it everything works as before, through the file. */
+#define SHM_SOCKET_NAME       "n3-sdr-shm"    /* also in n3_shm.h */
+#define ASHMEM_SET_SIZE       0x40087703UL    /* _IOW(0x77, 3, size_t) */
+#define ASHMEM_SET_PROT_MASK  0x40087705UL    /* _IOW(0x77, 5, unsigned long) */
+#define AF_UNIX               1
+#define SOCK_STREAM           1
+#define SOL_SOCKET            1
+#define SCM_RIGHTS            1
+#define MSG_NOSIGNAL          0x4000
+
+static s64 spawn_worker_thread(void (*fn)(void), void *stack_top, u64 flags);
+
+/* Gives everyone who connects the memory, read-only. */
+static void shm_share_main(void)
 {
-    if (g_shm) return 0;
+    for (;;) {
+        s64 c = sc6(SYS_accept4, (u64)g_shm_sock, 0, 0, O_CLOEXEC, 0, 0);
+        if (c < 0) { sleep_ms(100); continue; }
+        char byte = 'S';
+        struct { void *base; u64 len; } io = { &byte, 1u };
+        struct { u64 len; s32 level, type, fd, pad; } ctl = { 20u, SOL_SOCKET, SCM_RIGHTS, g_shm_mem_fd, 0 };
+        struct { void *name; u32 namelen, pad0; void *iov; u64 iovlen; void *control; u64 controllen; u32 flags, pad1; }
+            msg = { NULL, 0u, 0u, &io, 1u, &ctl, sizeof(ctl), 0u, 0u };
+        sc6(SYS_sendmsg, (u64)c, (u64)&msg, MSG_NOSIGNAL, 0, 0, 0);
+        sys_close((int)c);
+    }
+}
+
+/* Once, before the video starts. */
+static void shm_share_start(void)
+{
+    const char *why = "ashmem";
+    s64 sock = -1;
+    void *m = (void *)-1;
+    s64 fd = sys_open("/dev/ashmem", O_RDWR | O_CLOEXEC, 0);
+    if (fd >= 0 && sys_ioctl((int)fd, ASHMEM_SET_SIZE, (void *)sizeof(sdr_shm3_t)) == 0)
+        m = sys_mmap(NULL, sizeof(sdr_shm3_t), PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
+    if (m != (void *)-1 && sys_ioctl((int)fd, ASHMEM_SET_PROT_MASK, (void *)(u64)PROT_READ) == 0) {
+        struct { u16 family; char path[sizeof(SHM_SOCKET_NAME)]; } a = { AF_UNIX, "" };
+        for (u32 i = 0u; i + 1u < sizeof(SHM_SOCKET_NAME); i++) a.path[i + 1u] = SHM_SOCKET_NAME[i];
+        why = "socket";
+        sock = sc6(SYS_socket, AF_UNIX, SOCK_STREAM | O_CLOEXEC, 0, 0, 0, 0);
+        s64 rc = -1;
+        /* A daemon that is just ending still has the name. */
+        for (int i = 0; sock >= 0 && i < 20 && rc != 0; i++) {
+            if (i) sleep_ms(50);
+            rc = sc6(SYS_bind, (u64)sock, (u64)&a, 2u + sizeof(a.path), 0, 0, 0);
+        }
+        if (rc == 0 && sc6(SYS_listen, (u64)sock, 8, 0, 0, 0, 0) == 0) {
+            mset(m, 0, sizeof(sdr_shm3_t));   /* every page is there before the first picture */
+            g_shm_mem_fd = (int)fd;
+            g_shm_sock   = (int)sock;
+            if (spawn_worker_thread(shm_share_main, g_shm_stack + sizeof(g_shm_stack), CLONE_THREAD_FLAGS) > 0) {
+                g_shm_mem = (sdr_shm3_t *)m;
+                out_str("[shm] picture in memory\n");
+                return;
+            }
+        }
+    }
+    if (sock >= 0) sys_close((int)sock);
+    if (m != (void *)-1) sys_munmap(m, sizeof(sdr_shm3_t));
+    if (fd >= 0) sys_close((int)fd);
+    out_str("[shm] picture in the file: no ");
+    out_str(why);
+    out_str("\n");
+}
+
+static sdr_shm3_t *shm_map_file(void)
+{
     s64 fd = sys_open(PATH_SHM_BIN, O_RDWR | O_CREAT, 0666);
-    if (fd < 0) return -1;
+    if (fd < 0) return NULL;
     if (sys_ftruncate((int)fd, sizeof(sdr_shm3_t)) < 0) {
         sys_close((int)fd);
-        return -1;
+        return NULL;
     }
     void *m = sys_mmap(NULL, sizeof(sdr_shm3_t), PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
     sys_close((int)fd);
-    if (m == (void *)-1 || !m) return -1;
+    if (m == (void *)-1 || !m) return NULL;
     sc6(SYS_mlock2, (u64)m, sizeof(sdr_shm3_t), MLOCK_ONFAULT, 0, 0, 0);   /* see lock_hot_memory */
-    g_shm = (sdr_shm3_t *)m;
+    return (sdr_shm3_t *)m;
+}
+
+static int shm_ensure_mapped(void)
+{
+    if (g_shm) return 0;
+    sdr_shm3_t *m = g_shm_mem ? g_shm_mem : shm_map_file();
+    if (!m) return -1;
+    g_shm = m;
     __atomic_store_n(&g_shm->magic, 0u, __ATOMIC_RELEASE); /* readers ignore until fully set up */
     g_shm->version      = SDR_SHM3_VERSION;
     g_shm->hdr_size     = (u32)__builtin_offsetof(sdr_shm3_t, ovl);
@@ -1018,6 +1106,8 @@ static int shm_ensure_mapped(void)
     }
     for (u32 i = 0u; i < SHM3_OVL_W * SHM3_OVL_H; i++) g_shm->ovl[i] = 0u;
     __atomic_store_n(&g_shm->magic, SDR_SHM3_MAGIC, __ATOMIC_RELEASE);
+    if (g_shm_mem)
+        write_file_atomic(PATH_SHM_BIN ".tmp", PATH_SHM_BIN, SHM_SOCKET_NAME "\n", sizeof(SHM_SOCKET_NAME));
     /* Tiny 64-byte sentinel for analog_menu's am_live_analog_active() & switch-aircraft check */
     struct sdr_canvas_hdr sentinel;
     mset(&sentinel, 0, sizeof(sentinel));
@@ -1044,7 +1134,7 @@ static void shm_close_digital(void)
         g_shm->mode = 0u;
         __atomic_store_n(&g_shm->commit_seq, g_shm->commit_seq + 1u, __ATOMIC_RELEASE);
         shm_wake();
-        sys_munmap(g_shm, sizeof(sdr_shm3_t));
+        if (g_shm != g_shm_mem) sys_munmap(g_shm, sizeof(sdr_shm3_t));
         g_shm = NULL;
     }
     sys_unlink(PATH_SHM_BIN);
@@ -2759,9 +2849,9 @@ static volatile u32 g_gapfill = 1u;
  *   - The AP hook shipped so far has the djAI circle fit. Its +/-6% radius gate misfires on the 27 us
  *     broad V-sync pulses, which sit on Sparrow2's 10 MHz filter skirt, and V-sync collapses
  *     (CVBS_E_NOVSYNC lockup).
- *   - The chord fit now in s2_dcf.h keeps V-sync intact and keeps up on the goggles (one antenna,
- *     strong signal; docs/ANALOG_RESEARCH.md 27.9). It needs a hook from build_hooks.ps1. Not
- *     tested yet: weak signal, DUAL. */
+ *   - The chord fit now in s2_dcf.h keeps V-sync intact and keeps up on the goggles with one
+ *     antenna (strong signal; docs/ANALOG_RESEARCH.md 27.9). With two (DUAL) it does not keep up
+ *     and loses data (33.3). It needs a hook from build_hooks.ps1. Not tested yet: weak signal. */
 #define FM_FLAG_DC_FIT 16384u
 static volatile u32 g_dcfit = 0u;
 /* 24 KiB USB TX requests in the hook (ported from djAI): 12x fewer USB transfers. */
@@ -4153,6 +4243,7 @@ int c_main(int argc, char **argv)
     u32 dup_streak = 0u;
     u32 dup_fix_tries = 0u;
     u64 last_dup_fix_us = 0ULL;
+    shm_share_start();
     lock_hot_memory();
     log_use_ring(&g_log_usb);   /* in use once aux_worker_main runs (g_aux_ok) */
     int p0_ok = (spawn_worker_thread(par_helper_0, g_par_stack[0] + sizeof(g_par_stack[0]), CLONE_THREAD_FLAGS) > 0);

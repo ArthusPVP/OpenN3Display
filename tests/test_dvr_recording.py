@@ -69,7 +69,7 @@ def test_encoder_loop_never_touches_the_file() -> None:
 def test_pictures_are_copied_before_they_are_scaled() -> None:
     avc = _source("n3_avc.h")
     capture = _function(avc, "avc_capture_main")
-    assert "avc_raw_take(" in capture and "FUTEX_WAIT" in capture and "avc_map(" in capture
+    assert "avc_raw_take(" in capture and "FUTEX_WAIT" in capture and "shm_attach(" in capture
     assert "sdr_shm3_t *s" not in avc[avc.index("static void avc_render("):][:200]
 
 

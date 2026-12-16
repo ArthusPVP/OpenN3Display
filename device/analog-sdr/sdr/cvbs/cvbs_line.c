@@ -380,7 +380,7 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
 {
     const cvbs_std_t *S = d->std;
     const cvbs_aline_t *a = slot(d, lam);
-    const float span = (float)S->span_ratio * d->sync_h;
+    const float span = (float)S->span_ratio * d->depth_f;
     float sw = 1.0f, br, bi;
     if (a) {
         float bmag = m_sqrtf(a->bre * a->bre + a->bim * a->bim);

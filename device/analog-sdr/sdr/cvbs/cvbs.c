@@ -218,6 +218,11 @@ static void load_slice(int i0, int i1, int sl, void *ctx)
     for (int i = i0; i < i1; i++) cvbs_line_load(j->d, j->v, j->lam_first + i, &j->d->scr[sl & (NSL - 1)]);
 }
 
+/* Transmitters are AC coupled, so all levels drift by ~2 % of white along every field. One black level per strip
+ * drew that as a brightness edge at the strip borders: the picture takes its black from each line instead
+ * (average over ~BLACK_LINES), and its contrast from many fields (~DEPTH_LINES), fixed within a field. */
+#define BLACK_LINES 16
+#define DEPTH_LINES 1024
 #define MEAS_MAX 128                 /* lines measured per strip (a strip + comb look-ahead + 10) */
 typedef struct {
     cvbs_t *d; const cvbs_view_t *v; int64_t lo;
@@ -384,6 +389,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     for (int64_t lam = lo; lam <= hi; lam++) {
         const int i = (int)(lam - lo);
         d->lost[lam & (NAL - 1)] = mj.st[i] != 1;
+        d->black_at[lam & (NAL - 1)] = d->black;
         if (mj.st[i] < 0) continue;
         tried++;
         if (!mj.st[i]) continue;
@@ -398,6 +404,9 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
             d->blank += delta * (1.0f / 64);
             d->tip += (mj.tp[i] - d->tip) * (1.0f / 64);
             d->sync_h = d->blank - d->tip;
+            d->black += (mj.bl[i] - d->black) * (1.0f / BLACK_LINES);
+            d->black_at[lam & (NAL - 1)] = d->black;
+            d->depth += (mj.bl[i] - mj.tp[i] - d->depth) * (1.0f / DEPTH_LINES);
         }
         found++;
     }
@@ -406,6 +415,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     PROF_T(tf);
     if (found >= 3) cvbs_grid_fit(d);
     PROF_ADD(2, tf);
+    if (k == 0) d->depth_f = d->depth;
     o->err = CVBS_OK;
     if (tried >= 8) {
         if (found * 10 < tried * 4) { d->weak++; o->err = CVBS_E_WEAK; d->st.weak++; }
@@ -432,6 +442,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         int64_t lam = row_lam(d, r);
         const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
         if (a->lam == lam && a->ok) { d->clk_n += (uint32_t)a->nclk; d->clk_s += (uint32_t)a->nin; }
+        d->rowc[r].blank = d->black_at[lam & (NAL - 1)];
         cvbs_line_chroma_ref(d, lam, &d->rowc[r]);
     }
     d->grain_prev = 0;                               /* HYBRID grain filter: the last field of this parity */

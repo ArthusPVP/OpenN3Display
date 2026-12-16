@@ -39,6 +39,7 @@ static void picture(const gen_t *g, int fr, int x, int f, float *y, float *u, fl
     if (g->picture == 1) { *y = (x / 40 == f % 14 + 1) ? 0.9f : 0.1f; return; }   /* bar sweeping right, 40 px/field */
     if (g->picture == 5) { *y = (x < 320) ? 0.25f : 0.55f; return; }
     if (g->picture == 6) { *y = (x < 320) ? 0.00f : 0.96f; return; }
+    if (g->picture == 7) { *y = 0.65f; return; }
     if (fr < rows2 / 3) {
         const float *c = bars[x * 8 / 640];
         *y = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
@@ -126,6 +127,7 @@ typedef struct { int fields, il, par_ok, par_seen, corrections; double conc; } r
 /* generate n samples, feed through ring + decoder; cb gets each closed field */
 static unsigned g_seed = 12345;
 static double (*g_cnr_at)(double);
+static double g_tilt;                    /* drift of all levels along a field (AC-coupled transmitter), +- codes */
 static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *), void *ctx)
 {
     static int8_t sig[16 << 20];
@@ -134,6 +136,7 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
     unsigned seed = g_seed;
     for (long k = 0; k < n; k++) {
         double code = blank + gain * level(g, 3e-3 + k / g->fs);
+        code += g_tilt * sin(2 * M_PI * g->S->fh * 2.0 / (g->S->id == CVBS_PAL ? 625 : 525) * k / g->fs);
         if (g_cnr_at && k % 1024 == 0) sig_n = pow(10.0, -g_cnr_at(k / g->fs) / 20.0) / sqrt(2.0);
         if (sig_n > 0.0) {
             phase += M_PI * code / 127.0;
@@ -152,7 +155,7 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
     cvbs_cfg_t cfg = { (uint32_t)g->fs, CVBS_AUTO, CVBS_MODE_COLOR, CVBS_DEINT_BOB, 0, 1, 0 };
     cfg.channel_filter = g->picture == 2;
     cfg.sat_pct = 100;                   /* measure against the standard level */
-    if (g->picture == 3 || g->picture == 4 || g->picture == 5 || g->picture == 6) {
+    if (g->picture == 3 || g->picture == 4 || g->picture == 5 || g->picture == 6 || g->picture == 7) {
         cfg.preset = CVBS_PRESET_HYBRID;
         cfg.deint = CVBS_DEINT_WEAVE;
     }
@@ -342,6 +345,45 @@ static void check_ae(const cvbs_t *d, int idx, void *ctx)
     c->hi_y = line[480];
 }
 
+/* A transmitter's levels drift along each field. An even picture must stay even: no brightness edge where one
+ * strip ends and the next begins, and the same contrast in the whole field. */
+typedef struct { double sum[CVBS_H_MAX]; int n, rows; } even_t;
+static void add_rows(const cvbs_t *d, int idx, void *ctx)
+{
+    even_t *e = (even_t *)ctx;
+    int rows, par;
+    if (idx < 10) return;
+    const uint8_t *f = (const uint8_t *)cvbs_field(d, &rows, &par);
+    e->rows = rows;
+    e->n++;
+    for (int y = 0; y < rows; y++)
+        for (int x = 100; x < 540; x++) e->sum[y] += f[y * CVBS_YUV_ROW + x] / 440.0;
+}
+
+static void test_level_drift(void)
+{
+    const cvbs_std_t *const std[2] = { &CVBS_STD_NTSC_M, &CVBS_STD_PAL_BG };
+    for (int s = 0; s < 2; s++)
+        for (int sign = -1; sign <= 1; sign++) {
+            gen_t g = { std[s], 15.36e6, 25, 0.0, 0, 7 };
+            even_t e = {{0}, 0, 0};
+            g_tilt = 0.7 * sign;
+            run(&g, (long)(0.6 * g.fs), add_rows, &e);
+            double edge = 0.0, lo = 1e9, hi = -1e9;
+            for (int y = 4; y < e.rows - 4; y++) { double m = e.sum[y] / e.n; lo = fmin(lo, m); hi = fmax(hi, m); }
+            for (int k = 1; k < CVBS_STRIPS; k++) {
+                const int b = k * e.rows / CVBS_STRIPS;
+                double up = 0.0, dn = 0.0;
+                for (int i = 0; i < 4; i++) { up += e.sum[b - 1 - i] / (4.0 * e.n); dn += e.sum[b + i] / (4.0 * e.n); }
+                edge = fmax(edge, fabs(dn - up));
+            }
+            printf("%s level drift %+.1f: strip edge %.2f, whole field %.2f of 219\n", s ? "PAL" : "NTSC", g_tilt, edge, hi - lo);
+            CHECK(e.n > 10 && edge < 0.6, "brightness edge between strips: %.2f", edge);
+            CHECK(hi - lo < 3.0, "even picture rendered uneven: %.2f", hi - lo);
+        }
+    g_tilt = 0.0;
+}
+
 int main(int argc, char **argv)
 {
     n3_video_lock video = {0};
@@ -447,6 +489,7 @@ int main(int argc, char **argv)
         run(&full, (long)(0.35 * full.fs), check_ae, &fc);
         CHECK(fc.gain < 1.05f && fc.black < 0.02f, "auto-level passthrough full contrast (g=%.2f b=%.2f)", fc.gain, fc.black);
     }
+    test_level_drift();
     printf(fails ? "cvbs: %d FAILED\n" : "cvbs: ALL PASS\n", fails);
     return fails != 0;
 }

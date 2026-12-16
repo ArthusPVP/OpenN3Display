@@ -2622,11 +2622,13 @@ static void dump_note(u64 wr, u32 status)
  * strip decoder leaves rows inside a hole to the concealment instead of losing the field. */
 #define FM_FLAG_GAP_FILL 8192u
 static volatile u32 g_gapfill = 1u;
-/* Circle-fit DC for the CP offload (ported from djAI; analog.cmd: set-dcfit 0|1).
- * Default OFF on N3: s2_dcf.h's +/-6% radius gate misfires on 27 us broad V-sync pulses sitting
- * on Sparrow2's 10 MHz filter skirt, fitting a bogus DC outside the I/Q circle and collapsing
- * V-sync into 0 +/- 20 oscillation (CVBS_E_NOVSYNC lockup). CP's own mean DC tracker keeps
- * 100% of broad V-sync pulses intact and halves M7 lag. */
+/* Fitted DC for the CP offload (analog.cmd: set-dcfit 0|1). Default OFF on N3:
+ *   - The AP hook shipped so far has the djAI circle fit. Its +/-6% radius gate misfires on the 27 us
+ *     broad V-sync pulses, which sit on Sparrow2's 10 MHz filter skirt, and V-sync collapses
+ *     (CVBS_E_NOVSYNC lockup).
+ *   - The chord fit now in s2_dcf.h keeps V-sync intact and keeps up on the goggles (one antenna,
+ *     strong signal; docs/ANALOG_RESEARCH.md 27.9). It needs a hook from build_hooks.ps1. Not
+ *     tested yet: weak signal, DUAL. */
 #define FM_FLAG_DC_FIT 16384u
 static volatile u32 g_dcfit = 0u;
 /* 24 KiB USB TX requests in the hook (ported from djAI): 12x fewer USB transfers. */

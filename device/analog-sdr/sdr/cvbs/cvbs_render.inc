@@ -33,11 +33,11 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
     const cvbs_std_t *S = d->std;
     const cvbs_aline_t *a = slot(d, lam), *up = slot(d, lam - S->comb_d), *dn = slot(d, lam + S->comb_d);
     if (!a) return;
-    const float spanf = (float)S->span_ratio * d->sync_h;
+    const float spanf = (float)S->span_ratio * d->depth_f;
     const float inv0_f = 1.0f / spanf;
-    const CF inv_raw = (CF)inv0_f, bl_raw = (CF)d->blank;
+    const CF inv_raw = (CF)inv0_f, bl_raw = (CF)rc->blank;
     const CF inv = (CF)(inv0_f * (d->cfg.auto_level ? d->ae_gain : 1.0f));
-    const CF bl = (CF)(d->blank + (d->cfg.auto_level ? d->ae_black * spanf : 0.0f));
+    const CF bl = (CF)(rc->blank + (d->cfg.auto_level ? d->ae_black * spanf : 0.0f));
     const int color = rc->color;
     /* comb: 3-line where both neighbours match, else the matching 2-line, else 1-D (band-pass alone). Match: the
      * line difference with the subcarrier notched out, over 3 px. Missing neighbour: an infinite mismatch. */
@@ -146,7 +146,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
         }
         if (d->cfg.auto_level && sc) {
             for (int j = 0; j < CH; j += 8) {
-                float y01 = ((float)Y[j] - d->blank) * inv0_f;
+                float y01 = ((float)Y[j] - rc->blank) * inv0_f;
                 int bin = (int)(y01 * 31.0f + 0.5f);
                 bin = bin < 0 ? 0 : (bin > 31 ? 31 : bin);
                 sc->ae_hist[bin]++;

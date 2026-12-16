@@ -1093,3 +1093,166 @@ Same session as §25.4.
 - **Gain table (§23.4).** All 14 steps were tried on five channels. From index 5 up, the level on an empty channel mostly reads -72 to -82 dB after the gain is subtracted, so noise rises with the gain and more gain should not add range. At index 0-4 that noise is below what the reading can resolve. The step from index 4 to 5 is therefore roughly 10 dB larger than the 2 dB `compute_rssi_dbm` assumes, and `signal_db` reads too low below index 5. A weak VTX was not available to confirm the range part.
 - **`bw=5` at 15.36 MSPS** (test hooks, removed afterwards). 2 of 6 starts came up at this rate, the other 4 at 30.72 MSPS. Two clips against two at `bw=4`: noise 4.9-5.2 against 5.2-5.8, and detail from 0.5 to 4.2 MHz within the spread between runs. No visible gain on a strong signal.
 - **Still open:** lock on a weak signal.
+
+## 27. Dashed lines across the picture (2026-12-15)
+
+Short dashed or wavy bands, about three TV lines high and up to as wide as the picture, one or two at a time. **Cause: the DC offset of the radio signal jumps twice per millisecond, and our DC tracker cannot follow (§27.6).** The DC control words do not stop the jumps. A new tracker in the AP hook source fixes it on the captures (§27.8). It is off by default and not tried on the goggles yet.
+
+### 27.1 What is known
+
+- The bands follow a 1 ms tick of the radio's own clock. In a 66 s screen recording the tick drifts like `L` in the daemon log (976.204 to 976.200), and live captures give the same `L` as the daemon to about 0.001. An outside transmitter would not follow it.
+- `conc%=0`, `ovr=0` and about one hole per minute: lost data does not explain it.
+- Only about 3 % of the ticks gave a band that is clearly visible in `m_N3_0001.MP4` (29 bands/s). Why is not known.
+
+### 27.2 DC jump off in the table: no effect
+
+The radio firmware re-programs its DC correction every 1 ms. analog-n3 `9cc63f0` (GPL-3.0-or-later, Tamer Vassib) describes the switch: DC control words at `0x731d1b24 + group*0x70 + antenna*0x1c + 0x14`, quick jump on with `0x01000100`, off with `0x00000100`. On our unit group 1 reads `0x01000101` (bit 0 also set; meaning unknown), groups 2 and 3 `0x01000100`. Only group 2 held changing values on A1, so it was taken as the 5.8 GHz group.
+
+Shipped hook, A1, about -30 dBm, still camera. The four group 2 words were set with `w32`, followed by a hop to A2 and back. 30 s per capture, 90-94 fields each, in the order listed. "Lock" is the size of the per-line detail pattern that repeats with the 1 ms tick, which does not depend on the scene:
+
+| Order | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| DC jump | stock | off | off | stock | off | stock | stock | off |
+| Lock, % | 0.99 | 0.70 | 0.69 | 0.74 | 0.64 | 0.68 | 0.59 | 0.79 |
+| Times noise | 46 | 29 | 21 | 48 | 36 | 35 | 37 | 38 |
+
+Mean 0.75 % with stock and 0.71 % with the jump off, well inside the spread between runs. Chance peaks reach 2-3 times noise. `slips`, `ovr` and `conc%` stayed 0 in both.
+
+Limits of this test: the words read back as written after the hop, but were not read again at the end of each capture. That the radio hardware obeys the table was not checked separately. Groups 1 and 3 were not changed. §27.6 closes both points: the jumps themselves do not change.
+
+An earlier run of eight captures was discarded because the camera moved.
+
+### 27.3 State of the code
+
+A hook change that turned the jump off was written, never loaded on the goggles, and removed again after this result. `build/bench/dcq/dc_quick_removed.patch` (not in git) holds it.
+
+Capture tools are in the same folder: `dc_ab.sh` switches the words, `lock_cap.py` streams pictures to the PC without storing anything on the goggles, `lock.py` measures the lock.
+
+### 27.4 Raw capture of the demodulated signal
+
+One `bbdump 32` (2.2 s, 2184 ticks, A1, -30 dBm, stock hook and stock DC table; `build/bench/dcq/raw1.bin`), folded on the 1 ms clock:
+
+- **Where.** The signal gets rough from about 0.47 ms after the capture's own zero, for roughly 0.1 ms, always at the same place. 400 of 2184 ticks have 8 or more beats there, against 74 and 104 in two other windows of the same length.
+- **What.** Evenly spaced spikes. Between levels 6 and 26, spacing times level stays at 160-180, and the spikes point up above level 0 and down below it. A constant offset (DC) in the I/Q does exactly this: it beats with the carrier at the carrier's own frequency.
+- **When.** It depends on the picture level just before, at 0.46-0.475 ms:
+
+  | Level (0 = carrier at the centre frequency) | 0-3 | 3-6 | 6-10 | 10-15 | 15-25 | 25-40 | over 40 |
+  |---|---|---|---|---|---|---|---|
+  | Ticks with the disturbance | 40 % | 37 % | 30 % | 24 % | 9 % | 2 % | 0.3 % |
+
+  The disturbance therefore needs a slowly turning carrier just before it. Why is not known: in the I/Q (§27.6) the carrier's mean before the jump predicts the jump only weakly (correlation 0.4 at best).
+- **Not our own tracker.** `cp_update_dc` moves by 1/32 per job of mostly 512 samples or more, too slowly for a jump at a fixed time.
+
+analog-n3 describes the same zero-IF mistake ("single-line dashed tears") for a short mean in its own CP tracker.
+
+### 27.5 analog-n3's line filter does not help
+
+`raw1.bin` was replayed on the PC through our decoder and analog-n3's at `2b201cc`. Bands per field: 0.58 with ours, 0.60 with theirs, and 0.60 with their noisy-line hiding (`f44f57a`) off. It hid no line. In all three the bands sit at the tick only. Their report of more noise bursts at 10 MHz bandwidth than at 20 MHz was not checked here.
+
+### 27.6 Raw I/Q: the offset jumps, whatever the table says
+
+98 captures of ANT2 with the daemon's `capture 4` (6.8 ms each, 15.36 MSPS, A1, -30 dBm), in seven rounds. The centre of the signal circle was fitted per 256 samples. The words were read back at the start and the end of every round and had held.
+
+| Round order 1-7 | Words changed | Jumps over 0.08 of the radius, per capture |
+|---|---|---|
+| 1, 4, 7 | none (stock) | 5.8 |
+| 2, 6 | group 2 off | 5.6 |
+| 3, 5 | groups 1-3 off | 5.4 |
+
+- The jumps sit at 0.002 ms and 0.305 ms of each millisecond, about 30 % of the ticks at each. The largest were 0.84 of the radius.
+- A jump is complete within a few samples. About half of it then ramps away in roughly 0.14 ms and the rest stays.
+- So the words at `0x731d1b24` do not control these jumps on our unit. What does is not known.
+
+### 27.7 What would fix it (PC simulation on the same captures)
+
+The I/Q was demodulated as on the CP, with different DC trackers. Spikes are samples with a second difference over 40.
+
+| DC tracker | Spikes after the jumps | Spikes elsewhere |
+|---|---|---|
+| Fixed DC | 3.3 % | 3.1 % |
+| Ours (16 samples per job, 1/32), 512-sample jobs | 4.0 % | 3.4 % |
+| analog-n3 `9cc63f0` (midpoint, 1/16), 512-sample jobs | 3.0 % | 1.9 % |
+| Circle fit with known radius, every 256 samples | 0.3 % | 0.2 % |
+
+- Our tracker is slightly worse than no tracking at all. The circle fit also removes spikes between the jumps, so it should reduce speckle in general.
+- It does not need to know when the jumps come: restarting the fit at the two known times gave the same result.
+- V-sync, the reason `g_dcfit` is 0: in the 14 captures with broad pulses, 29 % of the pulse samples were off the pulse with our tracker, 2.0 % with the fit per 256 samples and 0.04 % per 512. This count uses levels from a circle fit as its reference, so it favours the fit. A few blocks at pulse edges still fit wrongly and need a guard.
+- Limits: floating point on the PC, one antenna, one signal level, future samples of the same block used, and the radius known from the whole capture. Cost on the M7 is not measured.
+
+### 27.8 The new tracker (`sdr/s2_dcf.h`)
+
+It replaces the djAI circle fit behind the same switch (`set-dcfit 1`, default 0), in the source only. The shipped `s2_ap_hook.bin` still has the old fit, so leave the switch off with it.
+
+**Why the old fit ruined V-sync.** At sync level the carrier sits on the filter's skirt and its circle shrinks: median 0.37 of the normal radius, 0.14-0.30 in the broad pulses. The old fit accepts only samples near one radius.
+
+**What the new one does.** It compares samples 5 and 8 apart. These share a radius, whatever it is, and each pair gives one linear equation for the centre. Pairs on a shrunk circle are scaled up, pairs across a fast edge are left out, and the old DC is kept in proportion to the measured noise. It has no state besides the DC and the envelope.
+
+Integer C on all 98 captures, 512-sample segments, ANT2:
+
+| | Shipped mean tracker (modelled, 2048-sample jobs) | Old circle fit | New fit |
+|---|---|---|---|
+| Spikes | 4.33 % | 3.76 % | 0.21 % |
+| DC error, median / 95 %, of the radius | 7.1 / 17.1 % | 4.3 / 16.0 % | 1.0 / 2.6 % |
+| DC error in broad V-sync pulses, of the pulse's own radius | 41 % | 126 % | 1.8 % |
+| Broad-pulse samples off level | 49 % | 93 % | 0.00 % |
+| Time with a wrong picture level per jump over 0.15 R | 7.6 us | 3.1 us | 1.2 us |
+
+- Spikes are counted as in §27.7; with the best offline DC 0.29 % remain, so most of what is left is in the signal.
+- The V-sync rows use the plain mean of each pulse as the true DC, which no fit can bias.
+- With noise added to the captures, the median DC error is 2.2 % at 0.1 R and 7.2 % at 0.35 R, against 7.1 and 7.2 % now. So there is no gain on a very weak signal, and no loss.
+- A second pass is needed in about 2 % of the segments. Shorter segments did not help.
+- Tests: `sdr/test_s2_dcf.c` (synthetic signal, pytest suite `dcf`). The old fit fails it in seven places.
+
+**Cost, from the compiled code only.** About 50 instructions per sample pair, so roughly 9 per sample and antenna; the CP's whole budget is 40.6 cycles per sample. The AP does this work while the CP demodulates. Not known: the AP's spare time and how long its 79 ring reads per segment wait. Two antennas cost twice as much. `DCF_LONG=21` halves the work for about twice the spikes. Hook size 21,827 of 24,576 bytes; the streaming task uses about 40 bytes more stack than before.
+
+### 27.9 On the goggles (2026-12-15, 23:19-23:46)
+
+Loaded for one session from a temporary copy of the bundle: AP hook `3d022bb8...` in RAM, everything else as installed (CP hook `ced16e7e...`). A1, about -31 dBm, one antenna (ANT3), 10 MHz, 60 fps. The tracker was switched live with `set-dcfit`, order 0 1 1 0 1 0 0 1. Each run is 16 MiB of the demodulated stream (about 1.1 s) and about 58 fields.
+
+| | Tracker off | Tracker on |
+|---|---|---|
+| Spikes in the demodulated signal | 1.03 % (0.98-1.13) | 0.03 % (0.01-0.05) |
+| Bands of dense spikes per field | 9.0 | 0.4 |
+| Line pattern locked to the radio's 1 ms (`lock.py`) | 0.96 % | 0.42 % |
+| Broad V-sync pulses found per field, off level | 5.95, 0.00 % | 5.98, 0.00 % |
+| `m7lag_us`, mean over 8 minutes | 0.79 ms | 1.83 ms (highest 2.5) |
+| CP cycles per sample | 36.6-36.9 | 36.6-36.7 |
+| 2 s reports below 58 fps, of 227 | 0 | 1 (cause not looked up) |
+
+- **Speed:** it keeps up. In 8 minutes with the tracker on: no overruns (`ovr`), no lost data (`holes`), and the lag did not grow. The fit takes about 20 AP cycles per sample. The AP now mostly works in full 8192-sample jobs, which is where the extra 1 ms of delay comes from. How much time is left is not known.
+- **Channel changes:** three A1-A2-A1 round trips with the tracker on and three with it off, all locked again, no `site=`. One hole per round trip either way (two on the first with it off).
+
+**New flaw: a faint brightness step across bright areas, 120 rows from the top, about 4 of 255.** It also appears when the captures are run through the decoder on the PC. The tracker's levels are right; the step comes from the decoder:
+
+- The transmitter's black level drifts by about 2 units (2 % of white) along every field, with the tracker on or off.
+- `cvbs_step` renders each quarter of a field with one black level and one sync depth, both slow averages. At the first border the black level jumps by about 0.8 units, which is about 2 of 255 in white.
+- With the tracker off, the measured sync depth is wrong by a similar amount and hides the jump. With it on, the sync depth moves the other way and the two add up.
+
+Fixed in the source, see §27.10.
+
+**Not tested:** weak signal, both antennas combined (DUAL: twice the fit work), PAL, 20 MHz, the matching new CP hook, and a long run.
+
+### 27.10 Brightness step: fixed in the decoder (PC only so far)
+
+`cvbs_step` now keeps a black level for every line, averaged over about 16 lines, and renders each row with its own. The contrast comes from the sync depth averaged over about 1,000 lines and is fixed within a field. The slow levels used to find sync and set the clip limits are unchanged.
+
+The eight captures of §27.9 through the decoder, bright patch, rows 56-59 against 60-63 of a field:
+
+| | Before | After |
+|---|---|---|
+| Step, tracker on | 3.5 to 4.0 | -0.03 to 0.14 |
+| Step, tracker off | -0.6 to -0.1 | -0.24 to 0.05 |
+
+- **Averaging length:** 8 and 12 lines make the black level jitter more on a weak signal. 24 lines leave more unevenness in the test picture (3.2 of 219, against 2.5 with 16).
+- **Cost of following each line:** with noise added to the captures at 0.35 of the carrier, the black level of a row varies by 1.1 of 219 from field to field, against 0.8 before. It changes slowly over many rows, at most 0.16 from one row to the next on average.
+- Decode time on the PC is the same. The ARM64 daemon compiles without warnings; it has not run on the goggles, and `device/prebuilt/analog/` was not rebuilt.
+- Test: `test_level_drift` in `test_cvbs.c` (NTSC and PAL, drift up and down). The old decoder fails it with steps of 2.0 to 3.1.
+
+**Found on the way, not fixed:** the decoder could not lock onto a synthetic NTSC picture that is evenly 85 % white. `cvbs_acquire` sets its first threshold 35 % of the way from sync to the median level. When more than half the picture is brighter than about 75 % white, that lands above black. Once locked, a bright picture should not be affected. Not checked with a camera.
+
+### 27.11 Next
+
+1. On the goggles, in one session: the new decoder with the tracker on and off, then a weak signal and DUAL.
+2. Then decide on the default and on shipping the hook. Until then `g_dcfit` stays 0: the shipped hook still has the old fit.
+
+Scripts and captures: `build/bench/dcq/` (`dctrack.py`, `step.py`, `fixsim*.py`, `proto*.py`, `ctest.py`, `stepseg.py`, `replay_dcf.c`, `iq/`, and `live/` for the goggles test: `home.sh`, `run4.sh`, `fm.py`, `dec.c`, `dec_log.c`, `lev.c`), not in git.

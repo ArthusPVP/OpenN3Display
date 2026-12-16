@@ -1500,7 +1500,7 @@ A menu helper started by the app runs as `su` until the next power-on. After tha
 
 ## 32. Second goggles session (2026-12-16)
 
-Bundle `ce738b7` (the fixes of §31.3), VTX on A1. §32.1 was measured on the goggles; the changes in §32.2 and §32.3 were made afterwards and are tested on the PC only.
+VTX on A1. §32.1 is bundle `ce738b7` (the fixes of §31.3). The changes of §32.2 and §32.3 were then installed and tested in the same session; §32.4 has those results.
 
 ### 32.1 Results
 
@@ -1513,8 +1513,6 @@ Bundle `ce738b7` (the fixes of §31.3), VTX on A1. §32.1 was measured on the go
 | Search, VTX about 0.5 MHz high | Fail. 4 of 6 on A1, 2 on B8. See §32.3 |
 | 3 min with `sys_perf_log` running (`N3_KEEP_PERF=1`) | 59.9 fps, `work_us` about 8.9 ms, `dec_us` at most 6.9 ms, 0 freezes |
 | Sharing memory between programs, as `su` | `memfd`: denied. Ashmem: works, but `su` can't lock it or bind a socket in `/data/local/tmp/odji` to hand it over. Not tried as `start_dji_system` |
-
-Not run: recording before and after the restart, a VTX switched on during a search, a channel change from the PC in a session started after a power-on.
 
 ### 32.2 Crashes after a stop: `sys_perf_log`
 
@@ -1534,10 +1532,34 @@ The goggles keep their last four kernel panics in `/blackbox/system/kpanic_conso
 
 ### 32.3 Search: readings that mean nothing
 
-Settled readings are clear: F7 +5.5 MHz with 100 % of lines in sync, A1 +0.5 MHz with 99 %, B8 -1.1 to -2.0 MHz with 40-89 %. Each of them points at A1.
+The offset that the search reads is right only when the receiver is tuned below the transmitter. Measured with the VTX on A1, tuned to every MHz in turn:
 
-Right after a scan they are not. In the failed searches A1 read +4.2 and +3.0 MHz, and B8 +7.6 and -1.0 MHz. In one trace it took 10 s until A1 was back at 98 % of lines in sync. The search averaged four readings from that time. It also counted a reading again whenever the status file had not changed since the last look.
+| Tuned to | Lines in sync | Transmitter, from the reading |
+|---|---|---|
+| 5859-5864 MHz | 98-100 % | 5864.85-5864.97 MHz |
+| 5865 MHz (A1) | 35-73 % | 5864.46 MHz |
+| 5866 MHz (B8) | 7-29 % | 5863.30 MHz |
+| 5867 MHz | 2-43 % | 5865.68 MHz |
 
-**Change.** A reading that is the same as the one before is skipped. The last four have to agree within 800 kHz; the search waits up to 9 s for that. If the picture is at least 15 % worse than on a channel at most 2 MHz away, that channel wins whatever the offset says.
+- **Cause:** the receiver passes about 5 MHz to each side, and the sync pulses of this VTX lie 5 MHz below its channel. On the channel itself they are at the edge of the filter, above it they are cut off, and the decoder takes its levels from what is left. On B8 it changed between two wrong readings by itself (-2.8 and +0.3 MHz).
+- The reading also moves with the scene or the transmitter: the same VTX read 5864.9 to 5865.7 MHz in one night. Which of the two it is was not tested.
+- **First attempt** (`87e4f02`: wait until four readings agree, prefer the better picture next door): 10 of 10 on A1 with 98-100 % of lines in sync, then 3 of 4 on B8 once A1 had dropped to about 50 %.
 
-**On the goggles, check:** ten searches with the VTX on A1 after it has warmed up, from A1 and from another channel; stops with `sys_perf_log=running` all the way; and what is listed as not run above.
+**Change.** When a channel shows a picture, the receiver is tuned 3 MHz below it. Only a reading of 1 to 6.5 MHz from there counts, and four in a row have to agree within 600 kHz. If that fails, it measures on the channel and 3 MHz above it as well. Then it goes to the nearest channel and checks that there is a picture.
+
+Between two channels the lower one gets 0.3 MHz more room, because 1 MHz too low costs nothing and 1 MHz too high costs the sync pulses. With 0.15 MHz one search of 16 still ended on B8, at a reading of 5865.66 MHz.
+
+A transmitter on B8 was only simulated. One that reads more than 0.2 MHz low there will end on A1, with a good picture but the wrong name.
+
+### 32.4 The new version on the goggles
+
+| Check | Result |
+|---|---|
+| Search, final version | 10 of 10 on A1, 17-22 s each including the scan, with 59-99 % of lines in sync on A1 |
+| Stops with `sys_perf_log` left running | 17 without a crash, 14 of them with a Start 0 to 10 s later |
+| Channel change from the PC (A1, R1, A1) | Pass, in a session started before the restart after an update |
+| Freezes | 0, except while raw recordings (`bbdump`) were written |
+
+17 stops don't prove that the crash is gone: before the change it came in 1 of about 6 that night.
+
+**Still to check:** recording before and after a restart, a VTX switched on during a search, a channel change from the PC in a session started after a power-on, and a VTX on B8.

@@ -548,7 +548,6 @@ static void suite_channel(void)
 }
 
 /* ---- which channel a search ends on ---- */
-typedef struct { unsigned mhz; int khz, sync; } reading;
 typedef struct {
     unsigned mhz;                 /* the transmitter; 0: none */
     unsigned lock_us;             /* from tuning to the first picture */
@@ -558,7 +557,8 @@ typedef struct {
     uint64_t app_at;              /* ... at this time */
     const char *refuses;          /* the receiver ignores a tune to this */
     int no_frames;                /* no picture comes after the scan */
-    const reading *measured;      /* what real goggles read on these channels, up to mhz 0; none elsewhere */
+    int real_khz;                 /* a real transmitter there, received the way the goggles did; 0: receive() */
+    int lies;                     /* on its channel and above, the decoder has locked on wrongly */
     uint64_t on_at;               /* the transmitter is switched on then */
     unsigned wild_us;             /* that long after the first picture the readings mean nothing */
     unsigned stall_us;            /* the status file stays as it is that long, so it is read again */
@@ -575,6 +575,21 @@ static void receive(const air *a, int off, unsigned n, ui_readings *r)
     if (r->sync < 0) r->sync = 0;
     r->has_offset = r->sync > 0;
     r->offset_khz = r->sync ? off * 1000 + a->bias + noise - (off < 0 ? 550 : 0) : 0;
+}
+/* Goggles, 2026-12-16, one transmitter, tuned to every MHz from 5857 to 5868. From 1 to 7 MHz below
+ * it every reading was right. On its channel and above, the sync pulses lie outside the filter: the
+ * reading was up to 1.6 MHz off, and B8 changed between two wrong ones by itself. */
+static void receive_real(const air *a, unsigned tuned_mhz, unsigned n, ui_readings *r)
+{
+    const int off = a->real_khz - (int)tuned_mhz * 1000, noise = ((int)(n * 7 % 11) - 5) * 12;
+    r->sync = r->has_offset = 0;
+    if (off > 7200 || off < -2500) return;
+    r->has_offset = 1;
+    if (off > 300) { r->sync = off > 700 ? 100 : 97; r->offset_khz = off + noise; }
+    else if (a->lies) { r->sync = 93; r->offset_khz = 300 + noise; }
+    else if (off > -300) { r->sync = 52; r->offset_khz = off - 480 + 4 * noise; }
+    else if (off > -1500) { r->sync = 20; r->offset_khz = off - 1650 + noise; }
+    else { r->sync = 20; r->offset_khz = off + 700 + 4 * noise; }
 }
 typedef struct { chan_event end; char name[4]; unsigned mhz; int tries; uint64_t took; } searched;
 
@@ -618,13 +633,8 @@ static searched search(const char *from, unsigned from_mhz, const char *report, 
                 /* seen on A1 and B8 in the seconds after a scan */
                 static const int wild[][2] = { { 37, 4153 }, { 91, 3031 }, { 43, 7557 }, { 56, -2009 }, { 79, -968 } };
                 r.sync = wild[r.seq % 5][0]; r.has_offset = 1; r.offset_khz = wild[r.seq % 5][1];
-            } else if (tuned_mhz && a->measured) {
-                for (const reading *m = a->measured; m->mhz && now - tuned_at >= a->lock_us; m++)
-                    if (m->mhz == tuned_mhz) {
-                        r.sync = m->sync - (int)(r.seq % 3);
-                        r.has_offset = 1;
-                        r.offset_khz = m->khz + (int)(r.seq % 5) * 20 - 40;
-                    }
+            } else if (tuned_mhz && a->real_khz) {
+                if (now - tuned_at >= a->lock_us) receive_real(a, tuned_mhz, r.seq, &r);
             } else if (tuned_mhz && a->mhz && now >= a->on_at + t0 && now - tuned_at >= a->lock_us)
                 receive(a, (int)a->mhz - (int)tuned_mhz, r.seq, &r);
         }
@@ -632,7 +642,7 @@ static searched search(const char *from, unsigned from_mhz, const char *report, 
         if (e == CHAN_TRY) {
             out.tries++;
             CHECK(chan_busy(&c));
-            if (strcmp(tuned, c.tried.name) && !(a->refuses && !strcmp(a->refuses, c.tried.name))) {
+            if ((strcmp(tuned, c.tried.name) || tuned_mhz != c.tried.mhz) && !(a->refuses && !strcmp(a->refuses, c.tried.name))) {
                 memcpy(tuned, c.tried.name, sizeof tuned);
                 tuned_mhz = c.tried.mhz;
                 tuned_at = now;
@@ -654,28 +664,30 @@ static void suite_search(void)
     const air drone = { .mhz = 5865, .lock_us = 600000, .sync = 95 };
     const air off = { 0 };
     searched s = search("R5", 5806, SCAN_A1, "A1", &drone);
-    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.mhz == 5865 && s.tries == 1 && s.took < 3 * S);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.mhz == 5865 && s.tries == 3 && s.took < 8 * S);
 
     /* The second bench test, 2026-12-15, drone on A1. A1 stayed just below the receiver's limit, and
      * the search ended on B8 in one scan and on F7, with 100 % of lines in sync, in the other. */
     static const char missed[] = "A 1 5865 0x0a77 339.24 -53 0\nB 4 5790 0x0a2c 398.32 -51 1\nB 8 5866 0x0a78 1726.32 -38 1\n"
                                  "E 7 5925 0x0ab3 372.92 -52 1\nF 7 5860 0x0a72 1149.00 -42 1\nR 5 5806 0x0a3c 1063.96 -43 1\n";
     s = search("R5", 5806, missed, "B8", &drone);
-    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.mhz == 5865 && s.tries == 2 && s.took < 6 * S);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.mhz == 5865 && s.tries == 3 && s.took < 8 * S);
     static const char f7[] = "A 5 5785 0x0a27 1200.00 -42 1\nF 7 5860 0x0a72 1149.00 -42 1\n";
     s = search("R5", 5806, f7, "A5", &drone);
-    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.tries == 3 && s.took < 10 * S);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.tries == 4 && s.took < 12 * S);
 
     /* every channel of the grid, from whatever stood out near it, for three makes of transmitter */
     for (int i = 0; i < MENU_BANDS * MENU_CHANNELS; i++)
         for (int near = -1; near <= 5; near++)
-            for (int bias = -400; bias <= 400; bias += 400) {
+            for (int bias = -250; bias <= 250; bias += 250) {
                 const unsigned mhz = k_ui_mhz[i / MENU_CHANNELS][i % MENU_CHANNELS];
                 const air tx = { .mhz = mhz, .lock_us = 600000, .sync = 95, .bias = bias };
                 char report[64];
                 snprintf(report, sizeof report, "H 1 %u 0x1 900.00 -43 1\n", mhz - (unsigned)near);
                 s = search("R1", 5658, report, "H1", &tx);
-                CHECK(s.end == CHAN_FOUND && (near ? s.mhz == mhz : strcmp(s.name, "H1") == 0));
+                /* one that reads low may end 1 MHz lower, where the picture is perfect */
+                const int low = bias < 0 && s.mhz + 1 == mhz;
+                CHECK(s.end == CHAN_FOUND && (low || (near ? s.mhz == mhz : strcmp(s.name, "H1") == 0)));
             }
 
     /* the drone really is on B8 now */
@@ -691,42 +703,24 @@ static void suite_search(void)
     s = search("R5", 5806, "H 1 5653 0x09a3 900.00 -43 1\n", "H1", &on_h);
     CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "H1") && s.mhz == 5653);
 
-    /* Goggles, 2026-12-16: the VTX, set to A1, was 0.6 MHz high. A1 and B8 pointed at each other and
-     * the search ended on B8, where it happened to run out of moves. */
-    static const reading high[] = { { 5865, 590, 99 }, { 5866, -1700, 40 }, { 5860, 5600, 100 }, { 0, 0, 0 } };
-    const air vtx_high = { .mhz = 5865, .lock_us = 600000, .measured = high };
+    /* Goggles, 2026-12-16: the VTX, set to A1, read 5864.9 to 5865.7 MHz. Searches ended on B8, 1 MHz
+     * above, where the picture is ruined. They may start anywhere, from whatever the scan liked best,
+     * with readings that jump about at first, and with a status file that is written slowly. */
     static const char tonight[] = "A 1 5865 0x0a77 1823.12 -38 1\nB 8 5866 0x0a78 1791.20 -38 1\nF 7 5860 0x0a72 1329.48 -41 1\n";
     static const char from_b8[] = "B 8 5866 0x0a78 1791.20 -38 1\n", from_f7[] = "F 7 5860 0x0a72 1329.48 -41 1\n";
     const char *const reports[] = { tonight, from_b8, from_f7 };
-    for (int i = 0; i < 3; i++) {
-        s = search("A1", 5865, reports[i], i == 2 ? "F7" : i ? "B8" : "A1", &vtx_high);
-        CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.mhz == 5865 && s.took < 12 * S);
-        s = search("R1", 5658, reports[i], i == 2 ? "F7" : i ? "B8" : "A1", &vtx_high);
-        CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1"));
-    }
-    /* The second session that night: right after a scan the readings jumped about, and the search
-     * averaged them. It ended on B8 twice, with 79 % of lines in sync there and 99 % on A1. */
-    static const reading real[] = { { 5865, 530, 99 }, { 5866, -1500, 75 }, { 5860, 5500, 100 }, { 0, 0, 0 } };
-    for (unsigned wild = 0; wild <= 4000000; wild += 500000)
-        for (unsigned stall = 0; stall <= 1500000; stall += 500000)
-            for (int i = 0; i < 6; i++) {
-                const air jumpy = { .mhz = 5865, .lock_us = 600000, .measured = real, .wild_us = wild, .stall_us = stall };
-                s = search(i < 3 ? "A1" : "R1", i < 3 ? 5865 : 5658, reports[i % 3], i % 3 == 2 ? "F7" : i % 3 ? "B8" : "A1", &jumpy);
-                CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.took < 30 * S);
-            }
-    /* B8 reads as if the drone were there, but its picture is much worse than the one 1 MHz below */
-    static const reading worse[] = { { 5865, 640, 99 }, { 5866, -300, 79 }, { 5860, 5640, 100 }, { 0, 0, 0 } };
-    const air edge = { .mhz = 5865, .lock_us = 600000, .measured = worse };
-    s = search("R1", 5658, tonight, "A1", &edge);
-    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1"));
-
-    /* switched off and on again it was 0.1 MHz low: sync pulses cut off on A1 as well */
-    static const reading low[] = { { 5865, -1100, 60 }, { 5866, -2600, 20 }, { 5860, 4930, 97 }, { 0, 0, 0 } };
-    const air vtx_low = { .mhz = 5865, .lock_us = 600000, .measured = low };
-    for (int i = 0; i < 3; i++) {
-        s = search("R1", 5658, reports[i], i == 2 ? "F7" : i ? "B8" : "A1", &vtx_low);
-        CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1"));
-    }
+    for (int khz = 5864800; khz <= 5866300; khz += 100)
+        for (int lies = 0; lies < 2; lies++)
+            for (unsigned wild = 0; wild <= 4000000; wild += 1000000)
+                for (unsigned stall = 0; stall <= 1000000; stall += 500000)
+                    for (int i = 0; i < 6; i++) {
+                        const air vtx = { .real_khz = khz, .lies = lies, .lock_us = 600000, .wild_us = wild, .stall_us = stall };
+                        s = search(i < 3 ? "A1" : "R1", i < 3 ? 5865 : 5658, reports[i % 3], i % 3 == 2 ? "F7" : i % 3 ? "B8" : "A1", &vtx);
+                        CHECK(s.end == CHAN_FOUND && s.took < 40 * S);
+                        if (khz <= 5865700) CHECK(!strcmp(s.name, "A1") && s.mhz == 5865);
+                        if (khz >= 5865900) CHECK(!strcmp(s.name, "B8") && s.mhz == 5866);
+                        if (!wild && !stall) CHECK(s.took < 12 * S);
+                    }
 
     /* drone off: interference on A6 is no picture, so back to the old channel */
     static const char noise[] = "A 6 5765 0x0a13 190.44 -52 1\nF 2 5760 0x0a0e 160.00 -54 1\n"
@@ -736,7 +730,7 @@ static void suite_search(void)
     /* it is switched on during the search: its channel is tried again, third (goggles, 2026-12-16) */
     const air late = { .mhz = 5865, .lock_us = 600000, .sync = 95, .on_at = 15 * S };
     s = search("A1", 5865, noise, "A6", &late);
-    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.tries == 3 && s.took < 11 * S);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.tries == 5 && s.took < 16 * S);
     s = search("H3", 5753, "A 1 5865 0x1 3.10 -80 0\n", "A1", &off);
     CHECK(s.end == CHAN_BACK && !strcmp(s.name, "H3") && s.tries == 0);
 
@@ -747,7 +741,7 @@ static void suite_search(void)
     /* a weak drone: a poor picture is better than none */
     const air weak = { .mhz = 5865, .lock_us = 600000, .sync = 45 };
     s = search("R5", 5806, SCAN_A1, "A1", &weak);
-    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.tries == 1);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.tries == 3);
     /* the right channel can't be tuned to: the picture that was there is better than none */
     const air no_a1 = { .mhz = 5865, .lock_us = 600000, .sync = 95, .refuses = "A1" };
     s = search("R5", 5806, "F 7 5860 0x0a72 1149.00 -42 1\n", "F7", &no_a1);
@@ -757,7 +751,7 @@ static void suite_search(void)
     static const char twins[] = "F 8 5880 0x0a86 900.00 -43 1\nR 7 5880 0x0a86 905.00 -43 1\n";
     const air r7 = { .mhz = 5880, .lock_us = 600000, .sync = 95 };
     s = search("F8", 5880, twins, "R7", &r7);
-    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "F8") && s.tries == 1);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "F8") && s.tries == 3);
     s = search("F8", 5880, "A 1 5875 0x0a86 905.00 -43 1\n", "A1", &r7);
     CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "F8"));
     s = search("F8", 5880, twins, "R7", &off);

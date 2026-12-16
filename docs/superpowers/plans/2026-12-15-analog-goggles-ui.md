@@ -234,7 +234,7 @@ static int status_tuned(const char *status, char name[4], tuned_channel *out);  
 
 - [ ] **Step 1: Write the failing tests:** two reads with a newer line time give 7945; the first read alone gives 0, because its age is unknown; the same line for 120 s gives 0; voltages outside 5000..10000 are ignored; a line cut at the start of the buffer is ignored; empty input gives 0. `tuned_band=0`, `tuned_ch=1` gives `A1` and menu band 4; `4`,`5` gives `R5`, band 0; `9`,`3` gives `H3`, band -1. On the source: the log is opened only in the reader thread.
 - [ ] **Step 2:** Run. Expected: FAIL.
-- [ ] **Step 3:** Implement the parsers and `ui_reader_main` in `n3_analog_disp.c`: normal scheduling, `nice` +10, cores 1 to 3, as `svc_main`. It reads `analog.status` every 250 ms, and the last 64 KiB of `/blackbox/system/system.log` at 0 s, 5 s and then every 30 s. Results go to the display thread through one mutex held only for the copy.
+- [ ] **Step 3:** Implement the parsers and `ui_reader_main` in `n3_analog_disp.c`: normal scheduling, `nice` +10, cores 1 to 3, as `svc_main`. It reads `analog.status` every 250 ms, and the last 256 KiB of `/blackbox/system/system.log` (64 KiB misses the voltage line 15 % of the time in the saved log) at 0 s, 5 s and then every 30 s. Results go to the display thread through one mutex held only for the copy.
 - [ ] **Step 4:** Run. Expected: PASS. **Step 5:** Commit.
 
 ### Task 6: Keys, actions and channel memory

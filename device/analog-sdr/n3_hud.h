@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: MIT */
-/* What the flight HUD shows: signal bars, one warning, the "no signal" card. No drawing or clock. */
+/* What the flight HUD shows: signal bars, one warning, the "no signal" card, and the
+ * values read from DJI's log and the receiver's files. No drawing, files or clock. */
 #ifndef N3_HUD_H
 #define N3_HUD_H
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 typedef enum { WARN_NONE, WARN_WEAK, WARN_NO_SIGNAL, WARN_NOTICE } hud_warn;   /* higher wins */
 typedef struct {
@@ -61,5 +65,87 @@ static hud_view hud_update(hud_state *h, uint32_t lock, int db, uint64_t frame_a
     else if (hud_for(h->unlocked_since, now, HUD_NO_SIGNAL_US)) v.warn = WARN_NO_SIGNAL;
     else if (locked && h->weak) v.warn = WARN_WEAK;
     return v;
+}
+
+/* ---- goggles battery voltage ----
+ * DJI's system log gets a "cur_vol:7945," line every 2 s. Its percentage stayed at 87
+ * for a whole saved session, so only the voltage is used. A line counts as fresh once
+ * it differs from the one seen before: the goggles clock may be wrong. */
+#define BATT_OLD_US 120000000ULL
+#define BATT_STAMP 18   /* "12-14 23:05:16.217" */
+typedef struct { char stamp[24]; int mv; uint64_t changed_at; int seen; } batt_state;
+
+/* tail: the end of the log, not necessarily from the start of a line; ends in a 0 byte. */
+static void batt_feed(batt_state *b, const char *tail, size_t n, uint64_t now)
+{
+    static const char key[] = "cur_vol:";
+    for (const char *end = tail + n; end > tail; ) {
+        /* One line, newest first. A line without its line end is still being written. */
+        const char *line = end;
+        while (line > tail && line[-1] != '\n') line--;
+        const char *next = line > tail ? line - 1 : tail;
+        const size_t len = (size_t)(end - line);
+        char text[256];
+        if (*end == '\n' && len > BATT_STAMP && len < sizeof text) {
+            memcpy(text, line, len);
+            text[len] = 0;
+            const char *p = strstr(text, key);
+            char *stop;
+            if (p && text[2] == '-' && text[5] == ' ') {
+                long mv = strtol(p + sizeof key - 1, &stop, 10);
+                if (*stop != ',' || mv < 5000 || mv > 10000) return;
+                if (b->seen && memcmp(b->stamp, text, BATT_STAMP)) {
+                    b->mv = (int)mv;
+                    b->changed_at = now;
+                }
+                memcpy(b->stamp, text, BATT_STAMP);
+                b->seen = 1;
+                return;
+            }
+        }
+        end = next;
+    }
+}
+
+/* 0 when unknown or too old to show. */
+static int batt_mv(const batt_state *b, uint64_t now)
+{
+    return b->mv && now - b->changed_at < BATT_OLD_US ? b->mv : 0;
+}
+
+/* ---- the receiver's files ---- */
+
+typedef struct { int band, ch; } tuned_channel; /* band in R F E B A, or -1; ch 0-based */
+
+static int status_int(const char *status, const char *key, long *out)
+{
+    const char *p = strstr(status, key);
+    char *end;
+    if (!p) return 0;
+    p += strlen(key);
+    *out = strtol(p, &end, 10);
+    return end != p;
+}
+
+/* Channel in analog.status: name "A1", and its place in the menu's grid. 0: not there. */
+static int status_tuned(const char *status, char name[4], tuned_channel *out)
+{
+    static const char bands[] = "ABEFRLDUOHX", grid[] = "RFEBA";
+    long b, c;
+    if (!status_int(status, "tuned_band=", &b) || !status_int(status, "tuned_ch=", &c)) return 0;
+    if (b < 0 || b >= (long)sizeof bands - 1 || c < 1 || c > 8) return 0;
+    const char *at = strchr(grid, bands[b]);
+    snprintf(name, 4, "%c%d", bands[b], (int)(c & 15));
+    out->band = at ? (int)(at - grid) : -1;
+    out->ch = (int)c - 1;
+    return 1;
+}
+
+/* scan-results.txt: one line per channel, ending in 1 when it stood out from the noise. */
+static int scan_found(const char *results)
+{
+    for (const char *p = results; (p = strstr(p, " 1")); p += 2)
+        if (p[2] == '\n' || p[2] == 0) return 1;
+    return 0;
 }
 #endif

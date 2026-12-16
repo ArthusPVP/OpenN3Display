@@ -375,6 +375,64 @@ static void suite_hud(void)
     CHECK(hud_update(&h, 0, -80, 0, 1, 14 * S).warn == WARN_NOTICE);
 }
 
+/* ---- readings ---- */
+#define VOL(stamp, mv) "12-14 23:05:" stamp "   992   992 I DUSS7F  : cur_vol:" mv ",soc_warning:0,capacity:87,bat_charge:2\n"
+#define OTHER "12-14 23:05:19.000   992   992 I DUSS7F  : something else\n"
+static void feed(batt_state *b, const char *s, uint64_t now) { batt_feed(b, s, strlen(s), now); }
+static void suite_readings(void)
+{
+    batt_state b = { 0 };
+    CHECK(batt_mv(&b, 10 * S) == 0);
+    feed(&b, VOL("16.217", "8058") OTHER, 10 * S);
+    CHECK(batt_mv(&b, 10 * S) == 0); /* may be hours old: wait for a newer line */
+    feed(&b, VOL("16.217", "8058") OTHER, 15 * S);
+    CHECK(batt_mv(&b, 15 * S) == 0);
+    feed(&b, VOL("16.217", "8058") OTHER VOL("18.256", "7945") OTHER, 20 * S);
+    CHECK(batt_mv(&b, 20 * S) == 7945);
+    feed(&b, VOL("18.256", "7945"), 100 * S);
+    CHECK(batt_mv(&b, 140 * S - 1) == 7945 && batt_mv(&b, 140 * S) == 0); /* the log stopped growing */
+    feed(&b, VOL("20.297", "7940"), 150 * S);
+    CHECK(batt_mv(&b, 150 * S) == 7940);
+    feed(&b, "", 151 * S);
+    feed(&b, OTHER, 152 * S);
+    CHECK(batt_mv(&b, 152 * S) == 7940 && batt_mv(&b, 270 * S) == 0);
+
+    /* values that can't be a goggles battery, and lines that were cut */
+    static const char *const bad[] = { VOL("30.000", "4999"), VOL("30.000", "10001"), VOL("30.000", "0"),
+                                       VOL("30.000", "x"), "  I DUSS7F  : cur_vol:7900,soc\n", "cur_vol:7900",
+                                       "12-14 23:05:30.000   992 I DUSS7F  : cur_vol:79" };
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        b = (batt_state){ 0 };
+        feed(&b, VOL("16.217", "8058"), 10 * S);
+        feed(&b, bad[i], 15 * S);
+        CHECK(batt_mv(&b, 15 * S) == 0);
+    }
+    b = (batt_state){ 0 };
+    feed(&b, VOL("16.217", "8058"), 10 * S);
+    feed(&b, VOL("18.256", "7945") "12-14 23:05:20.000   992 I DUSS7F  : cur_vol:79", 15 * S);
+    CHECK(batt_mv(&b, 15 * S) == 7945); /* the last line is still being written: use the one before */
+
+    char name[4] = "";
+    tuned_channel c = { 9, 9 };
+    CHECK(status_tuned("link=1\ntuned_band=0\ntuned_ch=1\nfps=60\n", name, &c));
+    CHECK(!strcmp(name, "A1") && c.band == 4 && c.ch == 0);
+    CHECK(status_tuned("tuned_band=4\ntuned_ch=5\n", name, &c) && !strcmp(name, "R5") && c.band == 0 && c.ch == 4);
+    CHECK(status_tuned("tuned_band=3\ntuned_ch=8\n", name, &c) && !strcmp(name, "F8") && c.band == 1 && c.ch == 7);
+    CHECK(status_tuned("tuned_band=9\ntuned_ch=3\n", name, &c) && !strcmp(name, "H3") && c.band == -1 && c.ch == 2);
+    static const char *const no[] = { "", "link=1\n", "tuned_band=0\n", "tuned_band=11\ntuned_ch=1\n",
+                                      "tuned_band=0\ntuned_ch=0\n", "tuned_band=0\ntuned_ch=9\n", "tuned_band=\ntuned_ch=1\n" };
+    for (unsigned i = 0; i < sizeof no / sizeof no[0]; i++) {
+        strcpy(name, "B2");
+        c = (tuned_channel){ 3, 1 };
+        CHECK(!status_tuned(no[i], name, &c) && !strcmp(name, "B2") && c.band == 3 && c.ch == 1);
+    }
+
+    CHECK(scan_found("A 1 5865 0x1234 45.10 -40 1\nA 2 5845 0x1230 3.10 -80 0\n"));
+    CHECK(scan_found("A 1 5865 0x1234 3.10 -80 0\nA 2 5845 0x1230 45.10 -40 1"));
+    CHECK(!scan_found("A 1 5865 0x1234 3.10 -80 0\nR 1 5658 0x1230 3.11 -81 0\n"));
+    CHECK(!scan_found(""));
+}
+
 /* ---- drawing ---- */
 static struct { int x, y, w, size; char s[64]; } texts[64];
 static int n_texts;
@@ -658,6 +716,7 @@ int main(int argc, char **argv)
     if (!strcmp(suite, "menu")) suite_menu();
     if (!strcmp(suite, "hud")) suite_hud();
     if (!strcmp(suite, "draw")) suite_draw();
+    if (!strcmp(suite, "readings")) suite_readings();
     printf("%s: %d checks, %d failed\n", suite, checks, failures);
     return !checks || failures;
 }

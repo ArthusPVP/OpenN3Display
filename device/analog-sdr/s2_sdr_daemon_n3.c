@@ -39,6 +39,8 @@ static int fast_fault, fast_active;
 #include "video_lock.h"
 #include "n3_agc_step.h"
 #include "n3_rt_budget.h"
+#include "n3_log_ring.h"
+#include "n3_freeze.h"
 #include "sdr_shm3.h"
 #include "analg3n_version.h"
 
@@ -67,6 +69,14 @@ static int fast_fault, fast_active;
 #define FUTEX_WAKE_PRIVATE 129u
 #define SYS_exit_group    94
 #define SYS_munmap        215
+#define SYS_getrusage     165
+#define SYS_gettid        178
+#define SYS_munlock       229
+#define SYS_mlockall      230
+#define SYS_mlock2        284
+#define MCL_CURRENT       1
+#define MCL_ONFAULT       4
+#define MLOCK_ONFAULT     1
 #define SYS_clone         220
 #define SYS_execve        221
 #define SYS_mmap          222
@@ -274,8 +284,58 @@ static void scpy(char *d, const char *s) { while ((*d++ = *s++) != 0); }
 static void scat(char *d, const char *s) { while (*d) d++; scpy(d, s); }
 static void mset(void *d, u8 v, size_t n) { u8 *p = (u8 *)d; while (n--) *p++ = v; }
 
-static void out_str(const char *s) { sys_write(1, s, slen(s)); }
-static void err_str(const char *s) { sys_write(2, s, slen(s)); }
+/* ---- Log. The video and the USB thread never write it themselves, because a write to /data can wait for
+ * the disk: their lines go through a ring each, and aux_worker_main writes them. Other threads write directly. */
+static n3_log_ring  g_log_video, g_log_usb;
+static volatile s64 g_log_video_tid = 0, g_log_usb_tid = 0;
+static u64          g_log_max_us = 0ULL;    /* longest write since the last [mem] line; aux_worker_main only */
+static volatile int g_aux_ok;
+static volatile u32 g_aux_seq;
+
+static void aux_kick(void)
+{
+    __atomic_fetch_add(&g_aux_seq, 1u, __ATOMIC_RELEASE);
+    sc6(SYS_futex, (u64)&g_aux_seq, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
+}
+
+/* From now on the calling thread logs through r. */
+static void log_use_ring(n3_log_ring *r)
+{
+    __atomic_store_n(r == &g_log_video ? &g_log_video_tid : &g_log_usb_tid,
+                     sc6(SYS_gettid, 0, 0, 0, 0, 0, 0), __ATOMIC_RELEASE);
+}
+
+static __attribute__((noinline)) void log_write(int fd, const char *s, size_t n)
+{
+    if (__atomic_load_n(&g_aux_ok, __ATOMIC_ACQUIRE)) {
+        const s64 tid = sc6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+        n3_log_ring *r = tid == __atomic_load_n(&g_log_video_tid, __ATOMIC_ACQUIRE) ? &g_log_video
+                       : tid == __atomic_load_n(&g_log_usb_tid, __ATOMIC_ACQUIRE)   ? &g_log_usb : NULL;
+        if (r) {
+            n3_log_put(r, s, (unsigned)n);
+            aux_kick();
+            return;
+        }
+    }
+    sys_write(fd, s, n);
+}
+
+/* aux_worker_main only. A failed write loses its bytes, as a direct one would. */
+static __attribute__((noinline)) void log_drain(n3_log_ring *r)
+{
+    const char *p;
+    unsigned n;
+    while ((n = n3_log_peek(r, &p)) != 0u) {
+        const u64 t0 = now_us();
+        sys_write(1, p, n);
+        const u64 dt = now_us() - t0;
+        if (dt > g_log_max_us) g_log_max_us = dt;
+        n3_log_take(r, n);
+    }
+}
+
+static void out_str(const char *s) { log_write(1, s, slen(s)); }
+static void err_str(const char *s) { log_write(2, s, slen(s)); }
 
 /* SCHED_FIFO for the deadline-bound threads (calling thread only). A nice value only biases
  * the CFS share, so a busy UI or kernel thread can still push a strip past its deadline
@@ -934,6 +994,7 @@ static int shm_ensure_mapped(void)
     void *m = sys_mmap(NULL, sizeof(sdr_shm3_t), PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
     sys_close((int)fd);
     if (m == (void *)-1 || !m) return -1;
+    sc6(SYS_mlock2, (u64)m, sizeof(sdr_shm3_t), MLOCK_ONFAULT, 0, 0, 0);   /* see lock_hot_memory */
     g_shm = (sdr_shm3_t *)m;
     __atomic_store_n(&g_shm->magic, 0u, __ATOMIC_RELEASE); /* readers ignore until fully set up */
     g_shm->version      = SDR_SHM3_VERSION;
@@ -1717,10 +1778,11 @@ static volatile u32   g_bb_ch             = 5u;
 static volatile u32 g_st_dec_us = 0u, g_st_conc_pct = 0u, g_st_fp16 = 0u, g_st_chain = 0u, g_st_dual_fb = 0u;
 static volatile u32 g_st_valid = 0u;
 static volatile u32 g_st_on_time = 0u;
+static volatile u32 g_st_freezes = 0u, g_st_freeze_max = 0u;   /* n3_freeze.h: since the daemon started */
 
 static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 uptime_s)
 {
-    char buf[512], *p = buf;
+    char buf[768], *p = buf;
     s32 tc = read_soc_temp_c();
     int rf_hk = __atomic_load_n(&g_rf_hooked, __ATOMIC_RELAXED);
     p = buf_str(p, "link=");      p = buf_u64(p, (u64)(link ? 1 : 0)); p = buf_str(p, "\n");
@@ -1751,6 +1813,8 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
         p = buf_str(p, "fp16=");       p = buf_u64(p, (u64)__atomic_load_n(&g_st_fp16, __ATOMIC_RELAXED));    p = buf_str(p, "\n");
         p = buf_str(p, "ant_active="); p = buf_str(p, ant_chain_name(__atomic_load_n(&g_st_chain, __ATOMIC_RELAXED))); p = buf_str(p, "\n");
         p = buf_str(p, "dual_fallback="); p = buf_u64(p, (u64)__atomic_load_n(&g_st_dual_fb, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+        p = buf_str(p, "freezes=");       p = buf_u64(p, (u64)__atomic_load_n(&g_st_freezes, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+        p = buf_str(p, "freeze_max_ms="); p = buf_u64(p, (u64)__atomic_load_n(&g_st_freeze_max, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
     }
     write_file_atomic(PATH_ANALOG_TMP, PATH_ANALOG_ST, buf, (size_t)(p - buf));
 }
@@ -1766,24 +1830,88 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     __atomic_store_n(&g_aux_frames, frames,    __ATOMIC_RELAXED);
     __atomic_store_n(&g_aux_uptime, uptime_s,  __ATOMIC_RELAXED);
     __atomic_store_n(&g_aux_pending, 1u, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&g_aux_seq, 1u, __ATOMIC_RELEASE);
-    sc6(SYS_futex, (u64)&g_aux_seq, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
+    aux_kick();
+}
+
+/* Keep the memory the video needs in RAM: a page that was thrown out is read back from the disk while the
+ * video thread waits. Only pages that are in use are locked. Locking everything up front took 22 MB on
+ * analog-n3, and the goggles died in that test (a7239d4). The buffers of the AVI recorder, the spectrum
+ * page and the capture command stay unlocked, also while they are in use. */
+static void lock_hot_memory(void)
+{
+    const s64 rc = sc6(SYS_mlockall, MCL_CURRENT | MCL_ONFAULT, 0, 0, 0, 0, 0);
+#define UNLOCK(buf) do { \
+        const u64 from = ((u64)&(buf) + 4095u) & ~4095ULL, to = ((u64)&(buf) + sizeof(buf)) & ~4095ULL; \
+        if (to > from) sc6(SYS_munlock, from, to - from, 0, 0, 0, 0); \
+    } while (0)
+    UNLOCK(g_dvr_raw);
+    UNLOCK(g_dvr_jpg);
+    UNLOCK(g_dvr_canvas);
+    UNLOCK(g_dvr_idx);
+    UNLOCK(g_canvas);
+    UNLOCK(g_iq_buf);
+#undef UNLOCK
+    char m[64], *mp = m;
+    mp = buf_str(mp, "[mem] lock rc="); mp = buf_s64(mp, rc); *mp++ = '\n';
+    log_write(1, m, (size_t)(mp - m));
+}
+
+/* Copy "<key>   123 kB" from /proc/self/status as " <key>123kB". */
+static char *mem_field(char *out, const char *st, const char *key)
+{
+    while (*st && !starts_with(st, key)) {
+        while (*st && *st != '\n') st++;
+        if (*st) st++;
+    }
+    if (!*st) return out;
+    *out++ = ' ';
+    for (int i = 0; i < 40 && *st && *st != '\n'; st++) {
+        if (*st != ' ' && *st != '\t') { *out++ = *st; i++; }
+    }
+    return out;
+}
+
+/* Once a minute, aux_worker_main only: how much memory is locked, and how slow the log was. */
+static void log_mem_line(void)
+{
+    char st[2048], m[256], *mp = m;
+    s64 n = 0;
+    const s64 fd = sys_open("/proc/self/status", O_RDONLY, 0);
+    if (fd >= 0) {
+        n = sys_read((int)fd, st, sizeof(st) - 1u);
+        sys_close((int)fd);
+    }
+    st[n > 0 ? n : 0] = 0;
+    mp = buf_str(mp, "[mem]");
+    mp = mem_field(mp, st, "VmRSS:");
+    mp = mem_field(mp, st, "VmLck:");
+    mp = buf_str(mp, " log_max_ms="); mp = buf_u64(mp, g_log_max_us / 1000ULL);
+    mp = buf_str(mp, " log_drops=");
+    mp = buf_u64(mp, (u64)__atomic_load_n(&g_log_video.drops, __ATOMIC_RELAXED) +
+                     (u64)__atomic_load_n(&g_log_usb.drops, __ATOMIC_RELAXED));
+    *mp++ = '\n';
+    log_write(1, m, (size_t)(mp - m));
+    g_log_max_us = 0ULL;
 }
 
 static void aux_worker_main(void)
 {
     sc6(SYS_setpriority, 0, 0, (u64)(s64)4, 0, 0, 0); /* background: never preempt USB3/demod */
-    u32 seen = 0u;
+    u64 mem_us = now_us();
     for (;;) {
-        u32 seq = __atomic_load_n(&g_aux_seq, __ATOMIC_ACQUIRE);
-        if (seq != seen || __atomic_exchange_n(&g_aux_pending, 0u, __ATOMIC_ACQ_REL)) {
-            seen = seq;
-            __atomic_store_n(&g_aux_pending, 0u, __ATOMIC_RELAXED);
+        /* Read before looking for work: work that arrives later changes it, and the wait returns at once. */
+        const u32 seq = __atomic_load_n(&g_aux_seq, __ATOMIC_ACQUIRE);
+        log_drain(&g_log_video);
+        log_drain(&g_log_usb);
+        if (__atomic_exchange_n(&g_aux_pending, 0u, __ATOMIC_ACQ_REL)) {
             write_analog_status_now(__atomic_load_n(&g_aux_link,   __ATOMIC_RELAXED),
                                     __atomic_load_n(&g_aux_dbm,    __ATOMIC_RELAXED),
                                     __atomic_load_n(&g_aux_frames, __ATOMIC_RELAXED),
                                     __atomic_load_n(&g_aux_uptime, __ATOMIC_RELAXED));
-            continue;
+        }
+        if (now_us() - mem_us >= 60000000ULL) {
+            mem_us = now_us();
+            log_mem_line();
         }
         sc6(SYS_futex, (u64)&g_aux_seq, (u64)FUTEX_WAIT_PRIVATE, (u64)seq, 0, 0, 0);
     }
@@ -1821,7 +1949,7 @@ static void apply_rf_gain_idx_ex(int fd, s32 idx, int force)
             lp = buf_str(lp, " tpls=");  lp = buf_u64(lp, res[2]);
             lp = buf_str(lp, " rb=0x");  lp = buf_hex16(lp, res[3]);
             *lp++ = '\n';
-            sys_write(1, lbuf, (size_t)(lp - lbuf));
+            log_write(1, lbuf, (size_t)(lp - lbuf));
         }
     }
 }
@@ -1854,7 +1982,7 @@ static int l1c_c001_queue_frozen(int fd)
     qp = buf_str(qp, " backlog=");
     qp = buf_u64(qp, backlog);
     *qp++ = '\n';
-    sys_write(1, qb, (size_t)(qp - qb));
+    log_write(1, qb, (size_t)(qp - qb));
     if (backlog > 100u) return 1;
     if (cons_b == cons_a && prod_b != prod_a) return 1;
     return 0;
@@ -3279,6 +3407,35 @@ static void bb_view(cvbs_view_t *v)
  * missing rows concealed: a radio seize stalls the stream for 6 ms, and waiting would show it a field later. */
 #define FIELD_LATE_US 2500ULL
 
+static volatile u64 g_poll_max_us = 0ULL;   /* longest the USB thread was busy with commands between two reads */
+
+static u64 thread_major_faults(void)
+{
+    s64 ru[18];
+    mset(ru, 0, sizeof ru);
+    sc6(SYS_getrusage, 1u /* RUSAGE_THREAD */, (u64)ru, 0, 0, 0, 0);
+    return (u64)ru[9];   /* ru_majflt: after two timevals and five longs */
+}
+
+/* was: the counter before n3_freeze_shown, with the longest single calls of the pause. */
+static __attribute__((noinline)) void freeze_report(int cause, const n3_freeze *was, const n3_freeze *fz, u64 majflt)
+{
+    static const char *const CAUSE[] = { "", "picture-file", "stream", "decode", "other" };
+    char m[256], *mp = m;
+    __atomic_store_n(&g_st_freezes, fz->count, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st_freeze_max, fz->longest_ms, __ATOMIC_RELAXED);
+    mp = buf_str(mp, "[freeze] ms=");  mp = buf_u64(mp, fz->last_ms);
+    mp = buf_str(mp, " cause=");       mp = buf_str(mp, CAUSE[cause]);
+    mp = buf_str(mp, " file_ms=");     mp = buf_u64(mp, was->file / 1000ULL);
+    mp = buf_str(mp, " wait_ms=");     mp = buf_u64(mp, was->wait / 1000ULL);
+    mp = buf_str(mp, " dec_ms=");      mp = buf_u64(mp, was->dec / 1000ULL);
+    mp = buf_str(mp, " poll_ms=");     mp = buf_u64(mp, __atomic_load_n(&g_poll_max_us, __ATOMIC_RELAXED) / 1000ULL);
+    mp = buf_str(mp, " majflt=");      mp = buf_u64(mp, majflt);
+    mp = buf_str(mp, " n=");           mp = buf_u64(mp, fz->count);
+    *mp++ = '\n';
+    log_write(1, m, (size_t)(mp - m));
+}
+
 /* Decode worker: strips as the stream arrives (cvbs_need / cvbs_step), staged rows to SHM3 as they finish,
  * each field presented when it closes. No lock: static after 120 ms (the last field holds until then). */
 static void demod_worker_main(void)
@@ -3297,7 +3454,11 @@ static void demod_worker_main(void)
     u32 p_arr_n = 0u;
     u64 p_q_us = 0ULL;   /* stream ahead of the decoder when it starts the closing step */
     u64 step_need = 0ULL;
+    n3_freeze fz;
+    mset(&fz, 0, sizeof fz);
+    u64 majflt = thread_major_faults();   /* at the last [perf] line */
 
+    log_use_ring(&g_log_video);
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0); /* high demod priority below USB3 reaper (-16) */
     set_cpu_affinity(7u); /* Cores 0-2: 3 cores for 3 CVBS threads; Core 3 reserved for n3_analog_disp */
     set_rt_fifo(30);
@@ -3341,6 +3502,7 @@ static void demod_worker_main(void)
             field_rows = 0;
             field_poor = 0;
             epoch_us = now_us();
+            n3_freeze_restart(&fz);
             mset(&video_lock, 0, sizeof video_lock);
             __atomic_store_n(&g_st_on_time, 0u, __ATOMIC_RELAXED);
             demod_ensure_config(cur_vmode, do_reset, cur_ant);
@@ -3369,7 +3531,9 @@ static void demod_worker_main(void)
                 u64 dl = (field_rows > 0)
                     ? (now_us() + (need - wr) * 1000000ULL / g_cv_fs + FIELD_LATE_US)
                     : (now_us() + 250000ULL);
+                const u64 w0 = now_us();
                 int w = bb_wait_for_wr(need, seen_epoch, dl);
+                n3_freeze_max(&fz.wait, now_us() - w0);
                 if (w == 0) continue;
                 if (w == 2 && field_rows == 0) continue; /* safety wakeup: never block forever */
                 late = (w == 2);
@@ -3389,6 +3553,7 @@ static void demod_worker_main(void)
         }
         const u64 t1 = now_us();
         p_dec_us += t1 - t0;
+        n3_freeze_max(&fz.dec, t1 - t0);
         p_steps++;
         p_err[o.err & 7]++;
         if (o.err == CVBS_E_WEAK || o.err == CVBS_E_SLIP) field_poor++;
@@ -3400,6 +3565,8 @@ static void demod_worker_main(void)
             g_last_good_us = t1;
             g_nolock_streak = 0u;
             g_pol_locked = 1;
+        } else {
+            fz.lost = 1;
         }
 
         if (o.field_done) {
@@ -3424,6 +3591,10 @@ static void demod_worker_main(void)
                                      ++g_shm_seq_counter, 1, NULL, 0u);
             const u64 r1 = now_us();
             p_ren_us += r1 - r0;
+            n3_freeze_max(&fz.file, r1 - r0);
+            const n3_freeze was = fz;
+            const int frozen = n3_freeze_shown(&fz, r1, 1);
+            if (frozen) freeze_report(frozen, &was, &fz, thread_major_faults() - majflt);
             const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;   /* field's last samples in */
             if (arr && r1 >= arr && r1 - arr < 200000ULL) {
                 p_arr_us += r1 - arr; p_arr_n++;
@@ -3455,7 +3626,7 @@ static void demod_worker_main(void)
             field_poor = 0;
 
             if (++p_fields >= 128u) {
-                char pb[512], *pp = pb;
+                char pb[640], *pp = pb;
                 __atomic_store_n(&g_st_dec_us, (u32)(p_dec_us / p_fields), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_conc_pct, (u32)((u64)p_conc * 100u / ((u64)p_fields * (u64)(rows > 0 ? rows : 1))), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_fp16, (u32)(g_fp16_on && cpu_has_fp16()), __ATOMIC_RELAXED);
@@ -3495,8 +3666,15 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_cp_ready, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " rtdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_rt_drops, __ATOMIC_RELAXED));
+                pp = buf_str(pp, " freezes="); pp = buf_u64(pp, (u64)fz.count);
+                pp = buf_str(pp, " freeze_max_ms="); pp = buf_u64(pp, (u64)fz.longest_ms);
+                pp = buf_str(pp, " restarts="); pp = buf_u64(pp, (u64)fz.restarts);
+                pp = buf_str(pp, " poll_ms="); pp = buf_u64(pp, __atomic_exchange_n(&g_poll_max_us, 0ULL, __ATOMIC_RELAXED) / 1000ULL);
+                const u64 mf = thread_major_faults();
+                pp = buf_str(pp, " majflt="); pp = buf_u64(pp, mf - majflt);
+                majflt = mf;
                 *pp++ = '\n';
-                sys_write(1, pb, (size_t)(pp - pb));
+                log_write(1, pb, (size_t)(pp - pb));
                 p_fields = p_steps = p_late = p_conc = 0u;
                 for (int i = 0; i < 8; i++) p_err[i] = 0u;
                 p_dec_us = p_ren_us = p_arr_us = 0ULL;
@@ -3506,6 +3684,7 @@ static void demod_worker_main(void)
         } else if (o.rows_to > o.rows_from) {
             field_rows = o.rows_to;
             video_stage_rows(o.rows_to);
+            n3_freeze_max(&fz.file, now_us() - t1);
         }
 
         if (!o.locked) {
@@ -3535,6 +3714,9 @@ static void demod_worker_main(void)
                 u32 fnum = ++g_pipe_frames;
                 render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant, 0u,
                                        ++g_shm_seq_counter, 0, (const s8 *)g_bb_ring, BB_RING_SZ);
+                const n3_freeze was = fz;
+                const int frozen = n3_freeze_shown(&fz, t1, 0);
+                if (frozen) freeze_report(frozen, &was, &fz, thread_major_faults() - majflt);
                 if ((++snow_n & 15u) == 1u)
                     write_analog_status(dbm > -80 ? 1 : 0, dbm, fnum, (u32)((t1 - g_pipe_t_start) / 1000000ULL));
             }
@@ -3750,7 +3932,7 @@ static void dvr_log_clip(const char *what, const char *path, const dvr_grid_t *g
     mp = buf_str(mp, " dropped="); mp = buf_u64(mp, g->dropped);
     mp = buf_str(mp, " fps="); mp = buf_u64(mp, g->fps);
     *mp++ = '\n';
-    sys_write(1, m, (size_t)(mp - m));
+    log_write(1, m, (size_t)(mp - m));
 }
 
 static void dvr_worker_main(void)
@@ -3778,7 +3960,7 @@ static void dvr_worker_main(void)
                 char m[180], *mp = m;
                 mp = buf_str(mp, "[dvr] recording started: ");
                 mp = buf_str(mp, clip_path); *mp++ = '\n';
-                sys_write(1, m, (size_t)(mp - m));
+                log_write(1, m, (size_t)(mp - m));
             } else {
                 __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
@@ -3962,6 +4144,8 @@ int c_main(int argc, char **argv)
     u32 dup_streak = 0u;
     u32 dup_fix_tries = 0u;
     u64 last_dup_fix_us = 0ULL;
+    lock_hot_memory();
+    log_use_ring(&g_log_usb);   /* in use once aux_worker_main runs (g_aux_ok) */
     int p0_ok = (spawn_worker_thread(par_helper_0, g_par_stack[0] + sizeof(g_par_stack[0]), CLONE_THREAD_FLAGS) > 0);
     int p1_ok = (spawn_worker_thread(par_helper_1, g_par_stack[1] + sizeof(g_par_stack[1]), CLONE_THREAD_FLAGS) > 0);
     g_par_ok = (p0_ok && p1_ok) ? 1 : 0;
@@ -3973,6 +4157,7 @@ int c_main(int argc, char **argv)
                      __ATOMIC_RELEASE);
 
     for (;;) {
+        const u64 poll_t0 = now_us();
         /* 1. Check /data/local/tmp/odji/menu.cmd (from native "ODJI" sidebar entry via mod_menu_inject) */
         {
             char mbuf[64];
@@ -4459,7 +4644,7 @@ int c_main(int argc, char **argv)
                             rp = buf_str(rp, "[readmem] "); rp = buf_str(rp, mpath);
                             rp = buf_str(rp, " bytes="); rp = buf_u64(rp, mdone);
                             *rp++ = '\n';
-                            sys_write(1, rb2, (size_t)(rp - rb2));
+                            log_write(1, rb2, (size_t)(rp - rb2));
                         } else if (starts_with(line, "stalllog")) {
                             /* The hook's DMA stall log (g_diag, pinned at 0x61180000 by s2_ap_hook.ld) */
                             static u32 sl[8 + 16 * 16];
@@ -4474,7 +4659,7 @@ int c_main(int argc, char **argv)
                                 lp = buf_str(lp, " fill_out=");       lp = buf_u64(lp, sl[6]);
                                 lp = buf_str(lp, " rate_q20=");       lp = buf_u64(lp, sl[7]);
                                 *lp++ = '\n';
-                                sys_write(1, lb, (size_t)(lp - lb));
+                                log_write(1, lb, (size_t)(lp - lb));
                                 for (u32 i = (sl[0] > 16u) ? sl[0] - 16u : 0u; i < sl[0]; i++) {
                                     const u32 *e = &sl[8u + (i & 15u) * 16u];
                                     static const char *const nm[3] = { " rxst=0x", " nf=0x", " ctl=0x" };
@@ -4486,7 +4671,7 @@ int c_main(int argc, char **argv)
                                         lp = buf_hex16(lp, e[2u + k] >> 16); lp = buf_hex16(lp, e[2u + k]);
                                     }
                                     *lp++ = '\n';
-                                    sys_write(1, lb, (size_t)(lp - lb));
+                                    log_write(1, lb, (size_t)(lp - lb));
                                 }
                             }
                         } else if (starts_with(line, "capture")) {
@@ -4513,6 +4698,9 @@ int c_main(int argc, char **argv)
          * directly into our 1 MiB lock-free circular ring (g_bb_ring) with ZERO blocking FIFO!
          * Demod worker beam-races half-fields live (~10 ms PAL / ~8.3 ms NTSC) with <133 us wake! */
         if (cur_mode == 1 && fd >= 0) {
+            const u64 poll_us = now_us() - poll_t0;
+            if (poll_us > __atomic_load_n(&g_poll_max_us, __ATOMIC_RELAXED))
+                __atomic_store_n(&g_poll_max_us, poll_us, __ATOMIC_RELAXED);
             int is_probe = 0;
             u32 asel;
             const u32 sel_ant = (cur_ant >= 5u && g_dual_fallback) ? 0u : cur_ant;
@@ -4606,7 +4794,7 @@ int c_main(int argc, char **argv)
                                 lp = buf_s64(lp, g_ant_scores[i]);
                             }
                             *lp++ = '\n';
-                            sys_write(1, lb, (size_t)(lp - lb));
+                            log_write(1, lb, (size_t)(lp - lb));
                         }
                     }
                     bb_signal_epoch(pipe_pending_reset);

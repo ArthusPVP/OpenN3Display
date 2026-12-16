@@ -858,7 +858,8 @@ USB was unplugged at 23:28:54. The guarded UI ran from 23:30:11 to about 23:34:3
 
 ### 22.6 Cold boot: lost trigger and slow loader route (2026-12-15)
 
-- **Lost trigger.** After a power cycle the goggles came up as boot 314 with neither ADB nor the Analog menu, and `persist.sh` was not armed. Boot 313 had started `persist.sh` (its `.done` directory is dated 16:51:38), but its log lines were never written to flash and the trigger was not set again. Why boot 313 was that short is not known.
+- **Lost trigger.** After a power cycle the goggles came up as boot 314 with neither ADB nor the Analog menu, and `persist.sh` was not armed. Boot 313 had started `persist.sh` (its `.done` directory is dated 16:51:38), but its log lines were never written to flash and the trigger was not set again. Boot 313 was most likely a charging-mode boot, see the next point.
+- **Charging-mode boots run `persist.sh` too (logs only).** Powering off with USB plugged in does not turn the goggles off: `dji_sys` requests `reboot,sysmode`, and the goggles start in charging mode. `lk_log_6` shows such a start (`sw reboot value:0x800, str:SW SysMode`, `vbus: 1, bootmode: Charger`) at 16:51, the same minute as boot 313, and `lk_log_5` the normal start after it. Boot 318 was another one: `persist.sh` ran in it about 23 s before the real boot 319. So a short boot that uses up the trigger is normal use, not a fault, and `early_boots` can count one.
 - **Cause.** `upgrade_test load_cmd` deletes the saved command and its tag, then runs the command in the background (read from the binary). `persist.sh` wrote the trigger again only after a fixed 8 s, so a boot that ended sooner lost it for good.
 - **Change.** `persist.sh` writes the trigger at once and checks it every second for 20 s. `early_boots` counts boots that ended within that time. After three in a row the 8 s wait comes back, so a start that keeps failing still ends in a stock boot. The loop stops when `persist.sh` is gone, which also keeps an uninstall right after power-on from being undone. Goggles with the old script need Persistent Root installed again.
 - **Loader.** The menu install now also copies `n3_lk_load` to `/vendor/odji_n3_lk_load` (30 KB), and `s2_rf_switch.sh` runs that copy outside the `su` context. The checks, the opt-out file and the fallback to the shell path are the same.
@@ -928,15 +929,15 @@ Source: [analog-n3](https://github.com/TamairNV/analog-n3) branch `n3/zero-seize
 
 | Commit | Finding | For us |
 |---|---|---|
-| `9fa657a` | Two decoder helper threads spun under `SCHED_FIFO`. DJI's `dji_sys` died after ~15 min of two-antenna CP mode, twice, and took the picture with it until a reboot. Fixed, then 30 min at 60 fps. | `par_helper_loop` has the same spin at priority 30. Our longest soak is 602 s. Fix first. |
-| `3cb70da` | Weak-signal lock: smooth the sync input (median of 5, mean of 5) and loosen the line-period match. | Ours, simulated in a scratch copy: at 10 dB 4 of 16 locks became 16 of 16, at 6 dB 0 became 16. No false lock on noise, and `test_cvbs` passes. |
+| `9fa657a` | Two decoder helper threads spun under `SCHED_FIFO`. DJI's `dji_sys` died after ~15 min of two-antenna CP mode, twice, and took the picture with it until a reboot. Fixed, then 30 min at 60 fps. | `par_helper_loop` has the same spin at priority 30. Our longest soak was 602 s. Spin removed, see §24.1. |
+| `3cb70da` | Weak-signal lock: smooth the sync input (median of 5, mean of 5) and loosen the line-period match. | Ours, simulated in a scratch copy: at 10 dB 4 of 16 locks became 16 of 16, at 6 dB 0 became 16. No false lock on noise, and `test_cvbs` passes. Built in, see §24.2. |
 | `3da8219`, `6470708` | The N3 changes its DC offset about every 1 ms. A 128-sample mean per job follows it; the older slow average did not, and weak pictures collapsed. | Needs a hook build and a bench run. |
 | `6470708` | Their two-antenna CP loop takes 27.8 cycles per sample at 16 bytes per sample. | Our 20 MHz loop reads as much data and takes 45.2, against a limit of 40.6 (§22.4). 20 MHz may fit after a rewrite. |
 | `6470708` | Two antennas on the CP gave about half the specks of one antenna at -93 dBm (0.30 % against 0.53 %). | Better than the ~0.75 dB we expected from MRC on N3. Re-check before ruling it out. |
 | `775e2c5`, `f44f57a` | Picture jumped seconds ahead after a failed re-lock. | We do not have this bug: our slip path resets the decoder and only acquires without a grid. |
 | `0a1a47d` | White areas wrapped and broke up in bright scenes. | Our normal mode has more headroom. Low priority. |
 | `8ff9e2b` | Their 0.3–0.5 s freezes came from the shared frame file. It sits on ext4, because `su` cannot use tmpfs on the N3, so a decoder write can wait for the disk journal. The decoder now writes to locked memory and a low-priority thread copies to the file. Decoder gaps in 30 min went from 2–7 to 0, for 4.4 MB more locked memory. | We map the same kind of file (`sdr-shm.bin`) and the decoder writes to it directly. Worth building; we have not looked for such freezes in our own logs. |
-| `d6a7d30` | The N3 real-time monitor kills a program that uses ~950 ms/s in the real-time class. Their decoder threads now run as normal threads for the rest of a 1 s window once they pass 700 ms (a normal decode needs ~400 ms/s). | Ours have no such limit. |
+| `d6a7d30` | The N3 real-time monitor kills a program that uses ~950 ms/s in the real-time class. Their decoder threads now run as normal threads for the rest of a 1 s window once they pass 700 ms (a normal decode needs ~400 ms/s). | Ours now have their own limit, see §24.1. |
 | `032e1bb` | Log writes to `/data` took up to 147 ms and blocked the decoder. They now go through a 64 KiB ring that another thread empties, and memory is locked with `mlockall`. | Our daemon does not lock memory. |
 | `74d2d12` | The brightness scale follows the measured sync height, so noisy strips in a fade made the picture too bright or dull. They hold it within 10 % of a ~4 s average taken from clean strips. | We ignore single-line shifts above 30 % and follow the rest at 1/64 per line, with no long-term anchor. |
 | `901f579`, `3edc9e0` | Gap bridging was reverted (`08dff2e`). The click repair and 5-pixel noise reduction are tied to AGPL tinkerglass in their notes. | Do not take. |
@@ -961,3 +962,114 @@ There is no 15 MHz setting on this radio; the usable codes are `bw=4` and `bw=5`
 - analog-n3's "32 to 46 dB" gain was measured against a lower gain range than ours, so do not expect 14 dB from its table.
 - Our table has a large jump in the middle, and its lowest three steps are outside DJI's own table.
 - `CMD_SET_RX_GAIN` takes raw values, so a sweep of both tables needs no hook change.
+
+## 24. Helper threads and weak-signal lock (2026-12-15)
+
+Built and simulated on the PC. Live checks are in §26; a weak VTX and a 30-minute run are still open.
+
+### 24.1 Decoder threads in the real-time class
+
+- **Problem.** `par_helper_loop` (FIFO 30, two threads, cores 0-2) spun for up to 100 us after every job while a strip was being decoded. Normal tasks cannot preempt that. analog-n3 traced the loss of `dji_sys`, and of the picture, after about 15 min to the same loop (`9fa657a`). We have not seen that failure, but our longest run is 602 s. Our own kernel log has shown real-time throttling on core 2 before (§21).
+- **Change.** A helper goes to sleep as soon as it has no job. `g_par_hot` is gone.
+- **Limit.** `sdr/n3_rt_budget.h` gives the two helpers and `demod_worker_main` a CPU budget in the real-time class. CPU time fills a bucket that drains at 65 % of real time. When 200 ms have built up, the thread runs with normal scheduling (nice -10) until the bucket is empty. The idea is from analog-n3 `d6a7d30`, which uses fixed 1 s windows. A load across a window edge can pass such a window, so ours has none.
+- **Simulated.** A thread that never sleeps leaves the real-time class after 580 ms. By design no load can use more than about 870 ms of real-time CPU in any one second (the N3 monitor acts at about 950). A normal load of 40 % and a 400 ms burst every 5 s never leave the real-time class.
+- **On the goggles, check:** `dec_us` and `ren_us` in the `[perf]` line against the old daemon, because each job now costs a sleep and a wake, `rtdrop=` (new, should stay 0), and a run of at least 30 min.
+
+### 24.2 Weak-signal lock
+
+Once locked, our decoder holds a simulated picture down to 1 dB CNR, but it could not find one again below about 11 dB. A short dropout on a weak link therefore lost the picture until the signal was much better. `cvbs_acquire` now smooths its own input (median of 5, then mean of 5) and uses wider limits, as analog-n3 `3cb70da` does. The picture itself is not smoothed.
+
+Simulated, 12 runs of 0.5 s per level (6 for the old decoder), PAL and NTSC:
+
+| CNR | Old: runs that locked (NTSC / PAL) | New (NTSC / PAL) |
+|---|---|---|
+| 11 dB | 6 of 6 / 6 of 6 | 12 of 12 / 12 of 12 |
+| 10 dB | 2 of 6 / 0 of 6 | 12 of 12 / 12 of 12 |
+| 9 to 5 dB | 0 of 6 / 0 of 6 | 12 of 12 / 12 of 12 |
+| 4 dB | 0 of 6 / 0 of 6 | 6 of 12 / 2 of 12 |
+| 3 dB | 0 of 6 / 0 of 6 | 0 of 12 / 0 of 12 |
+
+- The standard was right in every field, and sync height and black level were within 3 % of the true values in the 6-10 dB test.
+- No false picture in 120 s of simulated noise.
+- At 5 dB and up at least 96 % of the lines are on time, so the daemon's own 50 % rule (`video_lock.h`) lets the picture through.
+- The two smoothing loops are vectorized (NEON). Their cost on the A55 has not been measured. They run on every try, also on an empty channel (every 16 ms).
+- **On the goggles, check:** lock and re-lock with a weak VTX, no picture on an empty channel, and CPU load while there is no signal.
+
+### 24.3 Steady brightness in fades: not built
+
+analog-n3 `74d2d12` holds the sync height within 10 % of a ~4 s average. We simulated 0.4 s fades to between 12 and 1 dB. Our sync height, which follows each line at 1/64 and ignores jumps above 30 %, stayed within 10 % in all 36 runs, so the limit would not have acted. Not needed unless a recording from the goggles shows the fault.
+
+## 25. MP4 recording quality and smoothness (2026-12-15)
+
+Live results are in §25.4. Without an SD card nothing is recorded any more (§25.5).
+
+### 25.1 What the clips from 2026-12-14 show
+
+| Clips | Pictures/s (source 59.94) | Data rate | Per picture |
+|---|---|---|---|
+| MP4, 4 clips of live video | 54.1-55.5 | 2.7-2.8 Mbit/s | ~6 kB (1920x1080) |
+| AVI, 3 clips | 23.6-24.2 | ~8 Mbit/s | ~43 kB (640x360) |
+
+1. **Bitrate.** It was fixed at 3 Mbit/s, and the encoder keeps to what it is given. Fine detail is smeared.
+2. **Lost pictures.** The worker read the newest picture straight from the shared memory, so a picture that took longer than a frame to prepare cost the next one. Every 3 s the same loop also wrote the checkpoint (three `fsync` calls): 23 % of the lost pictures fall into the first 0.3 s of each 3 s, where 10 % would be even.
+3. **No SD card.** The menu then used the software AVI recorder. MP4 to `/data` worked, but only when the PC asked for it.
+
+### 25.2 Change
+
+- **Bitrate:** 12 Mbit/s (`AVC_BITRATE_SD`). The live clips in §25.4 also used 6 Mbit/s on `/data`, which is gone. If the encoder refuses, 3 Mbit/s as before. DJI's OMX layer passes the value on without a limit that we could see in `libOmxVC8000Enc.so`.
+- **Picture queue** (`avc_raws`, `n3_avc_queue.h`): a thread at nice -5 copies each picture (0.3-0.7 MB) as it is published. 8 pictures, 133 ms.
+- **File thread** (`avc_writer_main`): owns the file, the checkpoints and the rollover. The encoder loop copies its output into an 8 MiB ring (5 s at 12 Mbit/s). When the ring is full, whole pictures are dropped before the encoder, so the stream stays decodable.
+- **Watchdog:** `avc.status` is written by the file thread, and only while the encoder loop is alive. It still goes stale if either hangs, and the recorder still falls back to AVI.
+- A clip rolls over at 1 GiB, now after about 11 min instead of 15.
+
+### 25.3 PC tests (`test_n3_avc_writer.c`)
+
+- With preparation times fitted to the live losses, the old loop keeps 54.5 pictures/s and the queue 59.9.
+- 300 ms storage stalls every 80 frames: the encoder loop never waits, all 240 frames are in the file, and the ring holds 805 KiB at most (fed ~8 times faster than live).
+- Rollover at 52,800 frames, full storage and a next file that cannot be opened: no frame lost between the files, and the clip stays playable.
+
+### 25.4 Live results (2026-12-15, VTX on A1 5865 MHz, about -31 dB, no SD card)
+
+These recordings went to `/data`, before §25.5.
+
+| Recording | Pictures/s | Data rate | Lost |
+|---|---|---|---|
+| MP4, 67 s | 59.88 | 6.03 Mbit/s | 4 |
+| MP4 with OSD, 21 s | 59.94 | 6.05 Mbit/s | 0 |
+| MP4 at the card setting (one-off build), 63 s | 59.91 | 11.90 Mbit/s | 2 |
+| AVI, 16 s | about 29 | 6 Mbit/s | not counted |
+
+- The encoder accepts 12 Mbit/s and gives 6 output buffers of 2,073,600 B. The ring held 328 KB at most.
+- The live picture stayed at 60 fps with `late=0`, and `dec_us` rose from about 6.75 to 6.9 ms. The worker used about 0.7 of one core.
+- SIGKILL after about 20 s: the clip plays and holds 18.05 s without a gap. AVI took over within 1 s.
+- ffmpeg decodes all clips without errors. Its null output repeats two timestamps in the 63 s clip because it rounds them to 60 fps.
+- **Not tested:** a real SD card, rollover, full storage, a battery pull and playback in the goggles.
+
+### 25.5 No SD card, no recording (2026-12-15)
+
+Decided by the owner. It replaces the internal-storage MP4 described in §25.2.
+
+- The renderer refuses every start, from the menu or the PC, and shows `NO SD CARD - NOT RECORDING` (`sd_card_present`: the card must be a file system of its own).
+- The AVI recorder in the daemon only opens clips in `DCIM/OpenN3Display` on the card, and creates `DCIM` on a new card. Its `/sdcard`, `emulated` and `/data` folders are gone.
+- If the card is pulled out, the recording ends and AVI does not take over.
+- Only the colour-bar bench (`--avc-synth`) still writes to `/data`. Old clips there can still be listed and pulled.
+- Checked live without a card: MP4 and AVI starts from the PC and a direct `record-start` to the daemon were all refused, the notice was logged, and no file was created. The menu button uses the same `record_control` but was not pressed. With a card: not tested.
+
+## 26. Live checks of the decoder and the radio (2026-12-15)
+
+Same session as §25.4.
+
+- **Decoder threads (§24.1).** 10 s of CPU time per thread, in % of one core:
+
+  | | Old daemon | New daemon |
+  |---|---|---|
+  | Picture: two helpers / demodulator | 37 + 35 / 38 | 32 + 33 / 39 |
+  | Picture: whole daemon | 120 | 113 |
+  | Empty channel: whole daemon | 38 | 45 |
+
+  `rtdrop` was 0 in all sessions with a picture, and 1 after about 5 min on empty channels. The longest run with the new daemon on one channel was about 9 min. It was stopped on request, so the 30-minute run is still open.
+- **Empty channels (§24.2).** No false picture in 16 s each on R1, R8, F1, E1 and A4. Back on A1 the picture returned after 1.7-2.0 s.
+- **Lines on time.** During the session the share of strips with too few sync edges rose from 0 to about 12 %, with the picture at 60 fps. Alternating starts of about 55 s gave 11.8, 12.7 and 15.4 % with the old daemon and 11.8 and 11.6 % with the new one, so the new lock is not the cause. By the sixth start the VTX signal was gone. A weak VTX battery fits both, but was not checked.
+- **Gain table (§23.4).** All 14 steps were tried on five channels. From index 5 up, the level on an empty channel mostly reads -72 to -82 dB after the gain is subtracted, so noise rises with the gain and more gain should not add range. At index 0-4 that noise is below what the reading can resolve. The step from index 4 to 5 is therefore roughly 10 dB larger than the 2 dB `compute_rssi_dbm` assumes, and `signal_db` reads too low below index 5. A weak VTX was not available to confirm the range part.
+- **`bw=5` at 15.36 MSPS** (test hooks, removed afterwards). 2 of 6 starts came up at this rate, the other 4 at 30.72 MSPS. Two clips against two at `bw=4`: noise 4.9-5.2 against 5.2-5.8, and detail from 0.5 to 4.2 MHz within the spread between runs. No visible gain on a strong signal.
+- **Still open:** lock on a weak signal.

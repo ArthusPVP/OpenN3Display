@@ -329,7 +329,7 @@ static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_i
     snprintf(lines[SATURATION_ROW], sizeof lines[SATURATION_ROW], "SATURATION  < %d%% >", saturation);
     snprintf(lines[OSD_ROW], sizeof lines[OSD_ROW], "OSD BANNER  < %s >", show_osd ? "ON" : "OFF");
     snprintf(lines[FORMAT_ROW], sizeof lines[FORMAT_ROW], "DVR FORMAT  < %s >",
-             dvr_mode == 1 ? "AVI" : dvr_mode == 2 ? "MP4 + HUD / AVI" : "MP4 CLEAN / AVI");
+             dvr_mode == 1 ? "AVI (24 FPS)" : dvr_mode == 2 ? "MP4 + HUD" : "MP4 CLEAN");
     snprintf(lines[PLAY_ROW], sizeof lines[PLAY_ROW], "%s", replay_label);
     snprintf(lines[SCAN_ROW], sizeof lines[SCAN_ROW], "AUTO SCAN   [PRESS OK]");
     snprintf(lines[EXIT_ROW], sizeof lines[EXIT_ROW], "EXIT TO O4  [PRESS OK]");
@@ -1155,9 +1155,9 @@ static void input_poll(input_ctl_t *ic)
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--avc-test"))
-        _exit(avc_run(1, 1, 0, 1));
-    if (argc == 5 && !strcmp(argv[1], "--avc"))
-        _exit(avc_run(0, atoi(argv[2]), atoi(argv[3]), atoi(argv[4])));
+        _exit(avc_run(1, 1, 0));
+    if (argc == 4 && !strcmp(argv[1], "--avc"))
+        _exit(avc_run(0, atoi(argv[2]), atoi(argv[3])));
     const char *shm_path = DEFAULT_SHM_PATH;
     const char *cmd_path = DEFAULT_CMD_PATH;
     int synth_test = 0;

@@ -53,7 +53,7 @@ typedef struct {
 typedef struct {
     int height, aspect, field, parity;
     /* 1 = bilinear rows instead of Catmull-Rom, for the MP4 worker: the vertical pass
-     * is most of the cost, and a 3 Mbit/s recording does not show the difference.
+     * is most of the cost, and recordings have to share the CPU with the live picture.
      * Set before the first cubic_setup() and leave it. */
     int vlinear;
     int x, w;

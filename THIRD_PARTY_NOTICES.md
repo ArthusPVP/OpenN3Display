@@ -21,7 +21,7 @@ offer for it (section 5).
 - `device/pc-display/` (except `include/OMX_*.h`, see below), `device/api.h`,
   `device/scripts/`
 - `device/analog-sdr/`: `n3_analog_disp.c`, `n3_overlay_yuv.h`, `n3_guard.h`,
-  `n3_avc.h`, `n3_mp4.h`, `n3_dvr.h`, `n3_play.h`, `mod_n3_menu.c`,
+  `n3_avc.h`, `n3_avc_queue.h`, `n3_mp4.h`, `n3_dvr.h`, `n3_play.h`, `mod_n3_menu.c`,
   `n3_lk_probe.py`, `n3_lk_load.c`, `n3_lk_load.h`, `*.sh`,
   `build_userspace.ps1`, `build_hooks.ps1`, `test_n3_media.c`,
   `test_n3_overlay_yuv.c`, `test_n3_lk_load.c`
@@ -40,13 +40,14 @@ offer for it (section 5).
 - everything under `device/analog-sdr/sdr/` (`cvbs/*`, `dvr_mjpeg.h`,
   `s2_cp_offload.h`, `s2_dcf.h`, `sdr_gain.h`, `sdr_shm3.h`, `video_lock.h`,
   `sdr_command_reader.h`, `analg3n_version.h`, `n3_fast_gain.h`,
-  `n3_agc_step.h`, `s2_rate.h`, and the tests)
+  `n3_agc_step.h`, `n3_rt_budget.h`, `s2_rate.h`, and the tests)
 
 These files descend from the AnalG3N `sdr/` tree after its relicensing to
 GPL-3.0-or-later (AnalG3N commit `2365b05`, 2026-12-09), which itself grew from
 the MIT OpenDJI `sdr/` code. `sdr/s2_dcf.h` contains a circle-fit DC tracker
 that AnalG3N ported from djAI `73dd169` (MIT); the djAI notice is reproduced in
-section 4.2.
+section 4.2. The weak-signal acquisition in `sdr/cvbs/cvbs_sync.c` follows analog-n3
+`3cb70da` (GPL-3.0-or-later, Tamer Vassib).
 
 ### Third-party files kept in the repository
 
@@ -64,7 +65,7 @@ section 4.2.
 | `bin/n3_dxgi_nvenc.exe` | MIT (includes the NVIDIA header, section 4.1) | `host/dxgi-nvenc-sender/` |
 | `device/prebuilt/n3_video0_rx` | MIT | `device/video0-rx/n3_video0_rx.c` |
 | `device/prebuilt/mod_pc_display_exp.so` | MIT | `device/pc-display/` (OpenDJI MIT + Khronos OMX headers) |
-| `device/prebuilt/analog/n3_analog_disp` | MIT | `n3_analog_disp.c`, `n3_overlay_yuv.h`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h`, `n3_scale_yuv.h` |
+| `device/prebuilt/analog/n3_analog_disp` | MIT | `n3_analog_disp.c`, `n3_overlay_yuv.h`, `n3_dvr.h`, `n3_avc.h`, `n3_avc_queue.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h`, `n3_scale_yuv.h` |
 | `device/prebuilt/analog/mod_n3_menu.so` | MIT | `mod_n3_menu.c`, `n3_guard.h` |
 | `device/prebuilt/analog/n3_lk_load` | MIT | `n3_lk_load.c`, `n3_lk_load.h`; `build_userspace.ps1` |
 | `device/prebuilt/analog/die_probe`, `s2_usb3_ctl` | MIT | OpenDJI `sdr/` (https://github.com/open-dji/OpenDJI); no source or build script in this repository |

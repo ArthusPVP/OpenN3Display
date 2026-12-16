@@ -215,8 +215,12 @@ def test_a_search_ends_on_a_channel_with_a_picture() -> None:
     assert "send_tune(ic, tried->name, tried->mhz);" in tried and "channel_set(" not in tried  # not remembered yet
     found = follow[follow.index("case CHAN_FOUND:"):follow.index("case CHAN_BACK:")]
     assert found.index("channel_set(ic, tried->name,") < found.index("send_tune(ic, tried->name,")
-    # The number the choice is based on comes from the decoder.
-    assert '"hsync_on_time="' in _source("s2_sdr_daemon_n3.c") and '"hsync_on_time="' in _source("n3_hud.h")
+    assert "r.has_offset = status_offset(text, &r.offset_khz);" in reader
+    # The number the choice is based on comes from the decoder, and only with a picture.
+    daemon = _source("s2_sdr_daemon_n3.c")
+    assert re.search(r'if \(on_time\) \{\s*p = buf_str\(p, "carrier_khz="\);', daemon)
+    assert "cvbs_carrier_khz(g_cv) + (g_nf_override ? 0 : 1000 * g_finetune_nf)" in daemon
+    assert '"carrier_khz="' in _source("n3_hud.h")
 
 
 def test_old_menu_is_gone() -> None:

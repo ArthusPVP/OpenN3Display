@@ -139,6 +139,15 @@ int cvbs_fill_byte(const cvbs_t *d)
     return (int)(uint8_t)(int8_t)clampi(b, -127, 126);   /* never a marker byte (0x7f / 0x80) */
 }
 
+/* A raw step is fs / 256 of frequency, so the levels move with the tuning. On its own channel a
+ * transmitter has blank 1.2 sync heights below the middle (28 bench recordings of one transmitter,
+ * 2026-12-15: -2.72 +- 0.16 MHz with 2.3 MHz of sync). */
+int cvbs_carrier_khz(const cvbs_t *d)
+{
+    const float middle = (d->blank + 1.2f * d->sync_h) * (d->cfg.invert ? -1.0f : 1.0f);
+    return (int)m_round(middle * (float)d->cfg.fs / 256000.0f);
+}
+
 /* ---------------------------------------------------------------- geometry */
 
 static void strip_rows(const cvbs_t *d, int k, int *r0, int *r1)

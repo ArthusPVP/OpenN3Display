@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "n3_menu.h"
 
 typedef enum { WARN_NONE, WARN_WEAK, WARN_NO_SIGNAL, WARN_NOTICE } hud_warn;   /* higher wins */
 typedef struct {
@@ -133,6 +134,14 @@ static int status_int(const char *status, const char *key, long *out)
     return end != p;
 }
 
+static const uint32_t k_ui_mhz[MENU_BANDS][MENU_CHANNELS] = {   /* R F E B A */
+    { 5658, 5695, 5732, 5769, 5806, 5843, 5880, 5917 },
+    { 5740, 5760, 5780, 5800, 5820, 5840, 5860, 5880 },
+    { 5705, 5685, 5665, 5645, 5885, 5905, 5925, 5945 },
+    { 5733, 5752, 5771, 5790, 5809, 5828, 5847, 5866 },
+    { 5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725 },
+};
+
 static tuned_channel grid_place(const char *name)
 {
     static const char grid[] = "RFEBA";
@@ -152,12 +161,21 @@ static int status_tuned(const char *status, char name[4], tuned_channel *out)
     return 1;
 }
 
-/* Share of picture lines in step with the sync pulses, 0..100: about 90 on the right channel,
- * a third of that one MHz beside it, 0 without a picture (bench, 2026-12-15). */
+/* Share of picture lines in step with the sync pulses, 0..100. 0: no picture. It says nothing about
+ * the channel: 5 MHz below the right one it was 100 (bench, 2026-12-15). */
 static int status_sync(const char *status)
 {
     long v;
     return status_int(status, "hsync_on_time=", &v) && v >= 0 && v <= 100 ? (int)v : 0;
+}
+
+/* How far the transmitter's channel is above the tuned one, in kHz. 0: not known. */
+static int status_offset(const char *status, int *khz)
+{
+    long v;
+    if (!status_int(status, "carrier_khz=", &v) || v < -8000 || v > 8000) return 0;
+    *khz = (int)v;
+    return 1;
 }
 
 /* ---- scan-results.txt: one line per channel, ending in 1 when it stood out from the noise ---- */

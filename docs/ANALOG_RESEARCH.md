@@ -1076,7 +1076,7 @@ Same session as §25.4.
 
 ## 27. New menu and HUD (2026-12-15)
 
-Design: [menu and HUD](superpowers/specs/2026-12-15-analog-goggles-ui-design.md). §27.1 to §27.3 come from DJI's files, saved logs and PC tests; §27.4 is the first goggles test; §27.5 is the fixes after it, tested on the PC only.
+Design: [menu and HUD](superpowers/specs/2026-12-15-analog-goggles-ui-design.md). §27.1 to §27.3 come from DJI's files, saved logs and PC tests; §27.4 is the first goggles test; §27.5 is the first fixes and their goggles test; §27.6 is the second fix of the channel search, tested on the PC only.
 
 ### 27.1 Row types for Settings pages
 
@@ -1115,7 +1115,7 @@ Bundle `7bd0ff2`, menu installed through `analog-install-menu`, one session of a
 - **Commands:** every settings row reached `analog.cmd`. A record start without a card was refused. A push of the joystick with the menu closed opened the grid in all directions and tuned nothing.
 - **Leaving:** holding Back reverted the radio; services, `/vendor` (`ro`) and one `0x1c00` socket were checked afterwards.
 
-**Wrong picks by the channel search** (changed in §27.5). Five searches:
+**Wrong picks by the channel search** (changed in §27.6). Five searches:
 
 | VTX | Pick | Picture afterwards |
 |---|---|---|
@@ -1130,26 +1130,47 @@ Bundle `7bd0ff2`, menu installed through `analog-install-menu`, one session of a
 
 **Not checked:** the weak-signal limits on a fading signal, recording with a card, and the page shown when no joystick comes within 60 s.
 
-### 27.5 Fixes after the first test (2026-12-15, tested on the PC only)
+### 27.5 Fixes after the first test (2026-12-15)
 
-The owner reported pixelated text and a search that did not tune to the right channel. Neither fix has run on the goggles yet.
+The owner reported pixelated text and a search that did not tune to the right channel. The text fix works on the goggles; the search fix did not (test below).
 
 **Text.** The menu and HUD were drawn at 640x360 and enlarged, so each pixel became a block of 3x3 on the 1920x1080 display. `ui_draw()` now lists boxes and texts, and `ui_compose()` puts them on the finished rows with a font made for that size (36, 48 and 63 px).
 
 - The text line in recordings and the start-up, test and playback lines use the same drawing. The old 5x7 letters are gone.
 - A search shows our own card with the frequency being checked, not the receiver's 640x360 page.
 - Quality 16:9 now shows the full HUD and menu and keeps every picture line.
-- On the PC a full frame of menu rows takes 0.22 to 0.48 ms, against 0.20 to 0.34 ms before. The time on the goggles is not known; the limit for `work_us` stays 10.5 ms.
+- On the PC a full frame of menu rows takes 0.22 to 0.48 ms, against 0.20 to 0.34 ms before.
 
-**Search.** `run_live_scan` ranks by strength, and its filter is 10 MHz wide, so A1 and B8 read within 2 % of each other. The share of lines in sync separates them: 80 to 100 % on 5865 MHz and 13 to 39 % on 5866 MHz in the log of §27.4. After a scan the renderer tunes at most 6 of the channels that stood out, the strongest and its neighbours within 3 MHz first, and averages four readings of `hsync_on_time` on each.
+**Search, first try (replaced in §27.6).** `run_live_scan` ranks by strength, so A1 and B8 read within 2 % of each other. This version tuned the channels that stood out and kept the one with the most lines in sync (`hsync_on_time`), because the log of §27.4 showed 80 to 100 % on A1 and 13 to 39 % on B8.
 
-| Share of lines in sync | Result |
-|---|---|
-| 75 % or more | taken at once |
-| 50 % or more | taken when its neighbours are worse |
-| 25 % or more | taken when nothing else is better |
-| less on all of them | `No channel found`, back to the old channel |
+**Goggles test** (bundle `92fa32b`, VTX on A1 at about -30 dB, no SD card):
 
-A channel without a good picture costs 4 s. The limits come from one VTX at about -30 dB. The receiver program did not change.
+- The owner reported the text and the menu as working. `work_us` was at most 9.9 ms (limit 10.5 ms) at 59.9 fps.
+- Both searches ended on the wrong channel; the owner went back to A1 by hand:
 
-**To check on the goggles:** text sharpness, `work_us` with the menu open, a search with the VTX on A1 and one with it off, and a recording with the HUD.
+| Search | Channels tried | Ended on |
+|---|---|---|
+| 1 | B8 (30 %), A5 (no picture), F7 (100 %) | F7, 5 MHz below the VTX |
+| 2 | B8 (53 %) | B8 |
+
+- The scan read A1 at 339 in the second search, just below the limit of 346, and B8 at 1726, so A1 was never tried. A1 is the first channel of a scan; why it read low was not examined.
+- Not done: a search with the VTX off, and a recording (it was refused without a card).
+
+### 27.6 The search measures the offset (2026-12-15, tested on the PC only)
+
+**Why lines in sync say nothing about the channel.** The receiver's filter passes about 5 MHz to each side. On its own channel this VTX has the sync tip at -5.0 MHz and the black level at -2.7 MHz (28 I/Q recordings, spread 0.16 MHz), so the sync pulses sit at the edge of the filter. One MHz up (B8) they are cut off and the picture suffers. Five MHz down (F7) everything is in the middle and the picture is perfect.
+
+**What does.** The black level moves with the tuning, 1 MHz for 1 MHz. `cvbs_carrier_khz()` returns the black level plus 1.2 times the sync height, which is 0 on the right channel. The receiver writes it as `carrier_khz` in `analog.status` while there is a picture. The search tunes the strongest channels until one shows a picture, averages four readings, and moves to the channel of the 5x8 grid that fits. There it measures again.
+
+A saved 2 s recording from A1, played through the decoder:
+
+| Moved by | Estimate | Estimate with levels beyond 5.3 MHz cut |
+|---|---|---|
+| 0 | -0.04 MHz | -0.03 MHz |
+| -1 MHz (as on B8) | -1.05 MHz | -1.57 MHz |
+| +5 MHz (as on F7) | +4.94 MHz | +4.94 MHz |
+
+- Single readings were within 0.2 MHz of the average.
+- The 1.2 comes from one VTX. Another make can be off by a constant. In the simulated search every grid channel was found with an error of up to 0.4 MHz; above 0.5 MHz, pairs 1 MHz apart (A1 and B8, R3 and B1, A4 and R5) would be mixed up.
+
+**To check on the goggles:** searches with the VTX on A1, one with it off, and a recording with the HUD.

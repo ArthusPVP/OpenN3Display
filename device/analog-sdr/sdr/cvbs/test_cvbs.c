@@ -125,10 +125,11 @@ typedef struct { int fields, il, par_ok, par_seen, corrections; double conc; } r
 /* generate n samples, feed through ring + decoder; cb gets each closed field */
 static unsigned g_seed = 12345;
 static double (*g_cnr_at)(double);
+static double g_detune;                  /* raw steps of 60 kHz that the transmitter is above the tuning */
 static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *), void *ctx)
 {
     static int8_t sig[16 << 20];
-    const double blank = -29.0, sync = 22.0, gain = sync * g->S->span_ratio;
+    const double blank = -29.0 + g_detune, sync = 22.0, gain = sync * g->S->span_ratio;
     double sig_n = g->cnr_db != 0 ? pow(10.0, -g->cnr_db / 20.0) / sqrt(2.0) : 0.0, phase = 0, pi_ = 1, pq_ = 0;
     unsigned seed = g_seed;
     for (long k = 0; k < n; k++) {
@@ -341,6 +342,31 @@ static void check_ae(const cvbs_t *d, int idx, void *ctx)
     c->hi_y = line[480];
 }
 
+/* The levels move with the tuning: that tells how far off the channel is. */
+static void saw_carrier(const cvbs_t *d, int idx, void *ctx) { if (idx > 10) *(int *)ctx = cvbs_carrier_khz(d); }
+static void test_carrier(void)
+{
+    const cvbs_std_t *const std[2] = { &CVBS_STD_NTSC_M, &CVBS_STD_PAL_BG };
+    for (int s = 0; s < 2; s++)
+        for (int mhz = -1; mhz <= 5; mhz++) {
+            gen_t g = { std[s], 15.36e6, 0, 0.6, 0, 0 };
+            int khz = 99999;
+            bars = BARS;
+            g_detune = mhz * 256.0 / 15.36;
+            run(&g, (long)(0.6 * g.fs), saw_carrier, &khz);
+            CHECK(abs(khz - 1000 * mhz) < 350, "%s, transmitter %+d MHz: %d kHz", s ? "PAL" : "NTSC", mhz, khz);
+        }
+    g_detune = 0;
+    cvbs_t *d = calloc(1, cvbs_sizeof());
+    cvbs_cfg_t cfg = { 15360000u, CVBS_AUTO, CVBS_MODE_COLOR, CVBS_DEINT_BOB, 1, 1, 0 };
+    cvbs_init(d, &cfg);
+    d->blank = -42.4f; d->sync_h = 34.8f;    /* a drone on A1, bench recording, with the polarity turned over */
+    CHECK(d->cfg.invert && abs(cvbs_carrier_khz(d)) < 100, "%d", cvbs_carrier_khz(d));
+    d->blank += 16.67f;
+    CHECK(abs(cvbs_carrier_khz(d) + 1000) < 100, "%d", cvbs_carrier_khz(d));
+    free(d);
+}
+
 int main(int argc, char **argv)
 {
     n3_video_lock video = {0};
@@ -446,6 +472,7 @@ int main(int argc, char **argv)
         run(&full, (long)(0.35 * full.fs), check_ae, &fc);
         CHECK(fc.gain < 1.05f && fc.black < 0.02f, "auto-level passthrough full contrast (g=%.2f b=%.2f)", fc.gain, fc.black);
     }
+    test_carrier();
     printf(fails ? "cvbs: %d FAILED\n" : "cvbs: ALL PASS\n", fails);
     return fails != 0;
 }

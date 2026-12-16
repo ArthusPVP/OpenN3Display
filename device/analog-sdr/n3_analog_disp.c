@@ -723,6 +723,7 @@ static void *ui_reader_main(void *arg)
         read_tail(STATUS_PATH, text, sizeof text);
         r.have = status_tuned(text, r.name, &r.tuned);
         r.sync = status_sync(text);
+        r.has_offset = status_offset(text, &r.offset_khz);
         r.seq++;
         if (!stat(SCAN_RESULTS_PATH, &st) && (st.st_ino != scan.st_ino || st.st_mtim.tv_sec != scan.st_mtim.tv_sec ||
                                               st.st_mtim.tv_nsec != scan.st_mtim.tv_nsec)) {
@@ -846,12 +847,12 @@ static void channel_follow(input_ctl_t *ic, unsigned mhz, int live, uint64_t now
         channel_set(ic, ic->read.name, at, at.band < 0 ? mhz : k_ui_mhz[at.band][at.ch], now);
         break;
     case CHAN_TRY:
-        fprintf(stderr, "n3_analog_disp: search, best so far %d%%\n", ic->chan.best);
+        fprintf(stderr, "n3_analog_disp: search, last read: %d%% of lines in sync, %d kHz off\n", ic->read.sync, ic->read.offset_khz);
         hud_tuned(&ic->hud, now);
         send_tune(ic, tried->name, tried->mhz);
         break;
     case CHAN_FOUND:
-        fprintf(stderr, "n3_analog_disp: search ends, %d%% of lines in sync\n", ic->chan.best);
+        fprintf(stderr, "n3_analog_disp: search ends, %d%% of lines in sync, last read %d kHz off\n", ic->chan.best, ic->read.offset_khz);
         channel_set(ic, tried->name, grid_place(tried->name), tried->mhz, now);
         send_tune(ic, tried->name, tried->mhz);
         snprintf(text, sizeof text, "Found %s", tried->name);

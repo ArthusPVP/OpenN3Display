@@ -2,9 +2,10 @@
 /* Which channel is on: our own changes, the PC app's, and what a search ends on.
  * No files or commands.
  *
- * The receiver's scan only measures strength, and its filter is 10 MHz wide: A1 (5865) and
- * B8 (5866) read the same, and interference reads like a transmitter. So after a scan each
- * channel that stood out is tuned in turn, and the one with the cleanest picture stays. */
+ * The receiver's scan only measures strength, and its filter passes 5 MHz to each side: channels
+ * near the drone's read alike, show its picture, and interference reads like a drone. So after a
+ * scan the channels that stood out are tuned in turn until one shows a picture. The picture's black
+ * level tells how far the drone is from there, and the search moves to the channel it is on. */
 #ifndef N3_CHANNEL_H
 #define N3_CHANNEL_H
 #include "n3_hud.h"
@@ -16,6 +17,7 @@ typedef struct {
     char name[4];
     tuned_channel tuned;
     int sync;                     /* status_sync() */
+    int has_offset, offset_khz;   /* status_offset() */
     unsigned scans;               /* how often scan-results.txt changed */
     int n_hits;                   /* channels that stood out in the last scan */
     scan_hit hits[SCAN_HITS];
@@ -33,7 +35,7 @@ typedef enum {
 } chan_event;
 
 #define CHAN_TRIES 6
-#define CHAN_READS 4              /* reads, 250 ms apart, that are averaged */
+#define CHAN_READS 4              /* reads with a picture, 250 ms apart, that are averaged */
 typedef struct {
     char name[4];                 /* the channel shown */
     unsigned mhz;
@@ -45,20 +47,20 @@ typedef struct {
     unsigned scans;               /* scan reports dealt with */
     /* the channels to try after a scan */
     scan_hit tries[CHAN_TRIES], tried;
-    int n_tries, at, near;        /* the first near ones are within CHAN_NEAR_MHZ of the strongest */
+    int n_tries, at, moves;       /* moves since tries[at] */
     uint64_t try_since;
     int arrived, away;            /* the receiver was on it; reads since then on another one */
-    int reads[CHAN_READS], n_reads;
-    int score, best, best_at;
+    int n_reads, sync, khz;       /* sums over the reads with a picture */
+    scan_hit seen;                /* the best picture so far, for when the right channel shows none */
+    int best;
 } chan_state;
 #define CHAN_OWN_US 10000000ULL
 #define CHAN_SCAN_US 60000000ULL
-#define CHAN_NEAR_MHZ 3u          /* the receiver shows something of a transmitter this far away */
-#define CHAN_TRY_US 4000000ULL    /* for a channel without a good picture */
+#define CHAN_TRY_US 4000000ULL    /* for a channel without a picture */
 #define CHAN_SETTLE_US 1000000ULL
-#define CHAN_SYNC_GOOD 75         /* take it at once */
-#define CHAN_SYNC_FAIR 50         /* take it when its neighbours are worse */
-#define CHAN_SYNC_POOR 25         /* take it when nothing else is better */
+#define CHAN_SYNC_MIN 15          /* less is no picture */
+#define CHAN_MOVES 3
+#define CHAN_CLOSER_KHZ 100       /* stay unless another channel fits better by this much */
 
 /* Also ends a search. */
 static void chan_own(chan_state *c, const char *name, unsigned mhz, uint64_t now)
@@ -83,47 +85,48 @@ static int chan_busy(const chan_state *c)
     return c->scan_since || c->n_tries;
 }
 
-static unsigned chan_apart(unsigned a, unsigned b)
-{
-    return a > b ? a - b : b - a;
-}
-
-/* Fills c->tries: the strongest and its neighbours, then the rest by strength. Of the channels
- * near the strongest the one shown before the search comes first. */
+/* Fills c->tries, the strongest first. Of two names for one frequency the one in use stays. */
 static void chan_plan(chan_state *c, const ui_readings *r)
 {
-    scan_hit left[SCAN_HITS];
-    int n = r->n_hits, top = 0;
-    memcpy(left, r->hits, sizeof left);
-    c->n_tries = c->at = c->near = 0;
-    for (int i = 1; i < n; i++) if (left[i].level > left[top].level) top = i;
-    const unsigned mhz = n ? left[top].mhz : 0;
-    while (n && c->n_tries < CHAN_TRIES) {
+    int used[SCAN_HITS] = { 0 };
+    c->n_tries = c->best = 0;
+    while (c->n_tries < CHAN_TRIES) {
         int pick = -1;
-        long long rank = -1;
-        for (int i = 0; i < n; i++) {
-            const int near = chan_apart(left[i].mhz, mhz) <= CHAN_NEAR_MHZ;
-            const long long now = left[i].level + (near ? 1LL << 40 : 0) +
-                                  (near && !strcmp(left[i].name, c->name) ? 1LL << 41 : 0);
-            if (now > rank) { rank = now; pick = i; }
+        for (int i = 0; i < r->n_hits; i++)
+            if (!used[i] && (pick < 0 || r->hits[i].level > r->hits[pick].level)) pick = i;
+        if (pick < 0) break;
+        scan_hit h = r->hits[pick];
+        for (int i = 0; i < r->n_hits; i++) {
+            if (r->hits[i].mhz != h.mhz) continue;
+            used[i] = 1;
+            if (!strcmp(r->hits[i].name, c->name)) h = r->hits[i];
         }
-        const scan_hit h = left[pick];
-        left[pick] = left[--n];
-        int twice = 0;            /* F8 and R7 are one frequency */
-        for (int i = 0; i < c->n_tries; i++) twice |= c->tries[i].mhz == h.mhz;
-        if (twice) continue;
         c->tries[c->n_tries++] = h;
-        if (chan_apart(h.mhz, mhz) <= CHAN_NEAR_MHZ) c->near = c->n_tries;
     }
-    c->best = c->best_at = 0;
 }
 
-static chan_event chan_try(chan_state *c, int at, uint64_t now)
+/* The channel of the menu's grid nearest to khz, or the one tried when that fits as well. */
+static scan_hit chan_nearest(const chan_state *c, int khz)
 {
-    c->at = at;
-    c->tried = c->tries[at];
+    scan_hit best = { .mhz = 0 };
+    int apart = 1 << 30;
+    for (int i = 0; i < MENU_BANDS * MENU_CHANNELS; i++) {
+        const unsigned mhz = k_ui_mhz[i / MENU_CHANNELS][i % MENU_CHANNELS];
+        const int d = abs((int)mhz * 1000 - khz);
+        char name[4] = { "RFEBA"[i / MENU_CHANNELS], (char)('1' + i % MENU_CHANNELS), 0 };
+        if (d > apart || (d == apart && strcmp(name, c->name))) continue;
+        apart = d;
+        best = (scan_hit){ .mhz = mhz };
+        memcpy(best.name, name, sizeof name);
+    }
+    return abs((int)c->tried.mhz * 1000 - khz) <= apart + CHAN_CLOSER_KHZ ? c->tried : best;
+}
+
+static chan_event chan_try(chan_state *c, scan_hit h, uint64_t now)
+{
+    c->tried = h;
     c->try_since = now;
-    c->arrived = c->away = c->n_reads = c->score = 0;
+    c->arrived = c->away = c->n_reads = c->sync = c->khz = 0;
     return CHAN_TRY;
 }
 
@@ -145,24 +148,34 @@ static chan_event chan_look(chan_state *c, const ui_readings *r, uint64_t now)
         } else {
             c->arrived = 1;
             c->away = 0;
-            if (now - c->try_since >= CHAN_SETTLE_US) {
-                c->reads[c->n_reads++ % CHAN_READS] = r->sync;
-                int sum = 0;
-                for (int i = 0; i < CHAN_READS; i++) sum += c->reads[i];
-                if (c->n_reads >= CHAN_READS && sum / CHAN_READS > c->score) c->score = sum / CHAN_READS;
+            if (now - c->try_since >= CHAN_SETTLE_US && r->has_offset && r->sync >= CHAN_SYNC_MIN) {
+                c->n_reads++;
+                c->sync += r->sync;
+                c->khz += r->offset_khz;
             }
         }
     }
-    const int good = c->score >= CHAN_SYNC_GOOD;
-    if (!good && now - c->try_since < CHAN_TRY_US) return CHAN_SAME;
-    if (c->score > c->best) {
-        c->best = c->score;
-        c->best_at = c->at;
+    const int timeout = now - c->try_since >= CHAN_TRY_US;
+    if (c->n_reads < CHAN_READS && !timeout) return CHAN_SAME;
+    if (c->n_reads >= CHAN_READS / 2) {
+        const int sync = c->sync / c->n_reads;
+        const scan_hit to = chan_nearest(c, (int)c->tried.mhz * 1000 + c->khz / c->n_reads);
+        if (to.mhz == c->tried.mhz || c->moves == CHAN_MOVES) {
+            c->best = sync;
+            c->n_tries = 0;
+            return CHAN_FOUND;
+        }
+        if (sync > c->best) {
+            c->best = sync;
+            c->seen = c->tried;
+        }
+        c->moves++;
+        return chan_try(c, to, now);
     }
-    const int next = c->at + 1, last = next == c->n_tries;
-    if (!good && !last && !(next >= c->near && c->best >= CHAN_SYNC_FAIR)) return chan_try(c, next, now);
-    if (c->best < CHAN_SYNC_POOR) return chan_back(c, now);
-    c->tried = c->tries[c->best_at];
+    c->moves = 0;
+    if (++c->at < c->n_tries) return chan_try(c, c->tries[c->at], now);
+    if (!c->best) return chan_back(c, now);
+    c->tried = c->seen;
     c->n_tries = 0;
     return CHAN_FOUND;
 }
@@ -179,7 +192,8 @@ static chan_event chan_poll(chan_state *c, const ui_readings *r, int live, uint6
         c->scans = r->scans;
         c->scan_since = 0;
         chan_plan(c, r);
-        return c->n_tries ? chan_try(c, 0, now) : chan_back(c, now);
+        c->at = c->moves = 0;
+        return c->n_tries ? chan_try(c, c->tries[0], now) : chan_back(c, now);
     }
     if (c->n_tries) return chan_look(c, r, now);
     if (!live || !r->have || r->seq == c->seq) return CHAN_SAME;

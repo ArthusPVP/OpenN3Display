@@ -17,6 +17,7 @@ static int test_rename(const char *from, const char *to) { remove(to); return (r
 #endif
 #include "n3_conf.h"
 #include "n3_menu.h"
+#include "n3_hud.h"
 
 static const char CONF[] = "ui_test.conf";
 static void conf_put(const char *text)
@@ -299,11 +300,83 @@ static void suite_menu(void)
     menu_actions();
 }
 
+/* ---- HUD ---- */
+#define MS 1000ULL
+static hud_state tuned_at(uint64_t t)
+{
+    hud_state h = { 0 };
+    hud_tuned(&h, t);
+    return h;
+}
+static int bars(uint32_t lock, int db)
+{
+    hud_state h = tuned_at(10 * S);
+    return hud_update(&h, lock, db, 0, 0, 10 * S).bars;
+}
+static void suite_hud(void)
+{
+    static const int db[][2] = { { -44, 4 }, { -45, 4 }, { -46, 3 }, { -50, 3 }, { -55, 3 }, { -60, 2 }, { -62, 2 },
+                                 { -65, 1 }, { -68, 1 }, { -69, 0 }, { -70, 0 } };
+    for (unsigned i = 0; i < sizeof db / sizeof db[0]; i++) CHECK(bars(100, db[i][0]) == db[i][1]);
+    CHECK(bars(19, -30) == 0 && bars(0, -30) == 0 && bars(20, -30) == 4);
+
+    /* weak: 1 s below 60, until 2 s above 80 */
+    hud_state h = tuned_at(10 * S);
+    CHECK(hud_update(&h, 100, -50, 0, 0, 10 * S).warn == WARN_NONE);
+    CHECK(hud_update(&h, 59, -50, 0, 0, 11 * S).warn == WARN_NONE);
+    CHECK(hud_update(&h, 59, -50, 0, 0, 11 * S + 999 * MS).warn == WARN_NONE);
+    hud_state dip = h;
+    CHECK(hud_update(&dip, 60, -50, 0, 0, 11 * S + 999 * MS).warn == WARN_NONE); /* one good frame starts over */
+    CHECK(hud_update(&dip, 59, -50, 0, 0, 12 * S + 500 * MS).warn == WARN_NONE);
+    CHECK(hud_update(&h, 59, -50, 0, 0, 12 * S).warn == WARN_WEAK);
+    CHECK(hud_update(&h, 70, -50, 0, 0, 13 * S).warn == WARN_WEAK);
+    CHECK(hud_update(&h, 70, -50, 0, 0, 19 * S).warn == WARN_WEAK);
+    CHECK(hud_update(&h, 81, -50, 0, 0, 20 * S).warn == WARN_WEAK);
+    CHECK(hud_update(&h, 81, -50, 0, 0, 21 * S + 999 * MS).warn == WARN_WEAK);
+    CHECK(hud_update(&h, 81, -50, 0, 0, 22 * S).warn == WARN_NONE);
+    CHECK(hud_update(&h, 70, -50, 0, 0, 30 * S).warn == WARN_NONE);
+
+    /* no signal: 1 s without lock; a recording message wins */
+    CHECK(hud_update(&h, 0, -80, 0, 0, 31 * S).warn == WARN_NONE);
+    CHECK(hud_update(&h, 0, -80, 0, 0, 31 * S + 999 * MS).warn == WARN_NONE);
+    hud_view v = hud_update(&h, 0, -80, 0, 0, 32 * S);
+    CHECK(v.warn == WARN_NO_SIGNAL && !v.card && v.bars == 0);
+    CHECK(hud_update(&h, 0, -80, 0, 1, 32 * S).warn == WARN_NOTICE);
+    CHECK(hud_update(&h, 100, -40, 0, 1, 33 * S).warn == WARN_NOTICE);
+    /* a minute of static after a lock: the static stays visible */
+    h = tuned_at(10 * S);
+    hud_update(&h, 100, -40, 0, 0, 10 * S);
+    hud_update(&h, 0, -80, 0, 0, 11 * S);
+    v = hud_update(&h, 0, -80, 0, 0, 71 * S);
+    CHECK(!v.card && v.warn == WARN_NO_SIGNAL);
+
+    /* the card: nothing locked for 3 s since tuning, or no frames for 2 s */
+    h = tuned_at(10 * S);
+    CHECK(!hud_update(&h, 0, -80, 0, 0, 12 * S + 999 * MS).card);
+    CHECK(hud_update(&h, 0, -80, 0, 0, 13 * S).card);
+    CHECK(!hud_update(&h, 20, -60, 0, 0, 13 * S + 1).card);
+    CHECK(!hud_update(&h, 0, -80, 0, 0, 60 * S).card);
+    hud_tuned(&h, 61 * S);
+    CHECK(!hud_update(&h, 0, -80, 0, 0, 61 * S).card && hud_update(&h, 0, -80, 0, 0, 64 * S).card);
+    h = tuned_at(10 * S);
+    hud_update(&h, 100, -40, 0, 0, 10 * S);
+    CHECK(!hud_update(&h, 100, -40, 2 * S - 1, 0, 20 * S).card);
+    v = hud_update(&h, 100, -40, 2 * S, 0, 20 * S);
+    CHECK(v.card && v.bars == 0); /* the last lock score is as old as the last frame */
+    /* never two messages about the same thing */
+    h = tuned_at(10 * S);
+    hud_update(&h, 0, -80, 0, 0, 10 * S);
+    v = hud_update(&h, 0, -80, 0, 0, 14 * S);
+    CHECK(v.card && v.warn == WARN_NONE);
+    CHECK(hud_update(&h, 0, -80, 0, 1, 14 * S).warn == WARN_NOTICE);
+}
+
 int main(int argc, char **argv)
 {
     const char *suite = argc > 1 ? argv[1] : "";
     if (!strcmp(suite, "conf")) suite_conf();
     if (!strcmp(suite, "menu")) suite_menu();
+    if (!strcmp(suite, "hud")) suite_hud();
     printf("%s: %d checks, %d failed\n", suite, checks, failures);
     return !checks || failures;
 }

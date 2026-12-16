@@ -73,6 +73,7 @@ struct cvbs {
     int     par, il_score, vs_prev_ok, vs_prev_par;
     int64_t vs_prev_lam0, last_h;
     int v_matches, v_period;   /* half-lines between measured V pulses */
+    int v_miss;                /* fields in a row without a V-sync where it belongs */
     uint8_t lost[NAL];         /* indexed by absolute line modulo NAL */
     uint8_t held[2][CVBS_H_MAX];
     int     step[2];                 /* learned field step after a par 0 / par 1 field */

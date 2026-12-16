@@ -87,7 +87,7 @@ void cvbs_reset(cvbs_t *d)
     m_zero(d->lost, sizeof d->lost);
     d->have_grid = d->locked = 0;
     d->strip = d->weak = d->vs_done = d->adv_pending = d->pushed = 0;
-    d->vs_prev_ok = 0;
+    d->vs_prev_ok = d->v_miss = 0;
     d->yh_ok[0] = d->yh_ok[1] = 0;
     d->eh_n = d->eh_w = 0;
     d->active_h_edges = 0;
@@ -291,8 +291,21 @@ static int acquire(cvbs_t *d, const cvbs_view_t *v)
     return 1;
 }
 
-/* V-sync of the field being built (its VBI precedes strip 0); corrects origin / parity, learns field steps */
-static void vsync_check(cvbs_t *d, const cvbs_view_t *v)
+/* After a gap of whole lines every H edge still fits and only the picture is shifted. V_MISS fields in a row
+ * without a V-sync in its place, and one somewhere else in the last field: the origin is wrong. Without one
+ * anywhere (weak signal) the flywheel goes on. */
+#define V_MISS 8
+static int vsync_moved(cvbs_t *d, const cvbs_view_t *v)
+{
+    const int j = 2 * d->std->vs_line + d->std->broad_n + 8, fl = 2 * d->std->field_lines;
+    int64_t nl;
+    int np;
+    return ++d->v_miss >= V_MISS && cvbs_vsync(d, v, d->lam0, j - fl - 2 * d->std->broad_n - 10, j, j, &nl, &np);
+}
+
+/* V-sync of the field being built (its VBI precedes strip 0); corrects origin / parity, learns field steps.
+ * Returns 1 if the field origin is wrong and the lock has to go. */
+static int vsync_check(cvbs_t *d, const cvbs_view_t *v)
 {
     const int jexp = 2 * d->std->vs_line - d->par, bn = d->std->broad_n;
     int64_t nl;
@@ -304,19 +317,21 @@ static void vsync_check(cvbs_t *d, const cvbs_view_t *v)
     if (!cvbs_vsync(d, v, d->lam0, jexp - radius - 1, jexp + bn + radius, jexp, &nl, &np)) {
         d->vs_prev_ok = 0;
         if (!locked) d->v_matches = 0;
-        return;
+        return vsync_moved(d, v);
     }
     if (locked) {
         /* Half-line glitches within the window cannot change field length.
          * Only a whole-line correction with the predicted parity is usable. */
-        if (np != d->par) return;
+        if (np != d->par) return vsync_moved(d, v);
         if (nl != d->lam0) d->st.vsync_fix++;
         d->lam0 = nl;
-        return;
+        d->v_miss = 0;
+        return 0;
     }
+    d->v_miss = 0;
     if (d->vs_prev_ok && (nl - d->lam0 > 2 || d->lam0 - nl > 2)) {
         d->vs_prev_ok = d->v_matches = 0;
-        return;
+        return 0;
     }
     if (nl != d->lam0 || np != d->par) d->st.vsync_fix++;
     if (d->vs_prev_ok) {
@@ -338,6 +353,14 @@ static void vsync_check(cvbs_t *d, const cvbs_view_t *v)
     d->vs_prev_ok = 1;
     d->vs_prev_lam0 = nl;
     d->vs_prev_par = np;
+    return 0;
+}
+
+static void drop_lock(cvbs_t *d, cvbs_out_t *o)
+{
+    cvbs_reset(d);
+    d->st.slips++;
+    o->err = CVBS_E_LOST;
 }
 
 void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
@@ -367,8 +390,9 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         if (v->wr < strip_need(d, 0)) return;
         if (!d->vs_done) {
             PROF_T(tv);
-            vsync_check(d, v);
+            const int moved = vsync_check(d, v);
             PROF_ADD(0, tv);
+            if (moved) { drop_lock(d, o); return; }
             d->vs_done = 1;
         }
     }
@@ -390,6 +414,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     if (lo < d->lam_meas) lo = d->lam_meas;
 
     int tried = 0, found = 0;
+    int64_t last = d->last_h;
     PROF_T(tm);
     if (hi - lo + 1 > MEAS_MAX) lo = hi + 1 - MEAS_MAX;
     meas_job_t mj;                                       /* no initializer: the daemon has no memset */
@@ -405,7 +430,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         if (lam >= row_lam(d, 0) && lam < row_lam(d, d->rows))
             d->active_h_edges++;
         cvbs_grid_add(d, lam, mj.e[i]);
-        d->last_h = lam;
+        last = lam;
         /* The porch and tip are already medians. Reject large, isolated
          * shifts and slew the black reference from the first valid line. */
         const float delta = mj.bl[i] - d->blank;
@@ -433,12 +458,10 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     } else if (tried < (r1 - r0) / 3) {
         o->err = CVBS_E_HOLE;
     }
-    if (hi - d->last_h >= 2000) {
-        cvbs_reset(d);
-        d->st.slips++;
-        o->err = CVBS_E_LOST;
-        return;
-    }
+    /* Half a line off, the grid still meets the 5 or 6 equalizing pulses of every field: a few edges are no lock.
+     * A weak picture has more: 20 of 60 lines and up in recordings at -61 dB. */
+    if (found * 6 >= tried) d->last_h = last;
+    if (hi - d->last_h >= 2000) { drop_lock(d, o); return; }
 
     /* render: load the strip's lines (parallel), burst PLL per row (sequential), rows (parallel) */
     strip_job_t job = { d, v, row_lam(d, r0) - cd, r0 };

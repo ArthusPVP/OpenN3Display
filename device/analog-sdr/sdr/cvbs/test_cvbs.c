@@ -129,6 +129,7 @@ static unsigned g_seed = 12345;
 static double (*g_cnr_at)(double);
 static double g_tilt;                    /* drift of all levels along a field (AC-coupled transmitter), +- codes */
 static double g_detune;                  /* raw steps of 60 kHz that the transmitter is above the tuning */
+static double g_gap;                     /* lines missing from the stream after 0.15 s, without a mark */
 static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *), void *ctx)
 {
     static int8_t sig[16 << 20];
@@ -136,7 +137,7 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
     double sig_n = g->cnr_db != 0 ? pow(10.0, -g->cnr_db / 20.0) / sqrt(2.0) : 0.0, phase = 0, pi_ = 1, pq_ = 0;
     unsigned seed = g_seed;
     for (long k = 0; k < n; k++) {
-        double code = blank + gain * level(g, 3e-3 + k / g->fs);
+        double code = blank + gain * level(g, 3e-3 + k / g->fs + (k >= (long)(0.15 * g->fs) ? g_gap / g->S->fh : 0.0));
         code += g_tilt * sin(2 * M_PI * g->S->fh * 2.0 / (g->S->id == CVBS_PAL ? 625 : 525) * k / g->fs);
         if (g_cnr_at && k % 1024 == 0) sig_n = pow(10.0, -g_cnr_at(k / g->fs) / 20.0) / sqrt(2.0);
         if (sig_n > 0.0) {
@@ -410,6 +411,42 @@ static void test_carrier(void)
     free(d);
 }
 
+/* The stream can miss a piece without a mark (a short radio dropout, a capture). The old line grid then fits by
+ * chance: half a line off it still meets the equalizing pulses, a whole number of lines off it meets every line,
+ * but the picture is shifted. Both have to end. */
+typedef struct { const gen_t *g; double off; int on, fields, back; } gap_t;
+static void see_gap(const cvbs_t *d, int idx, void *ctx)
+{
+    gap_t *c = (gap_t *)ctx;
+    const int nl = c->g->S->id == CVBS_PAL ? 625 : 525;
+    const double t = cvbs_gt(d, d->lam0);
+    if (t < 0.15 * c->g->fs) return;
+    /* half lines from where line 0 of this field belongs */
+    const double h = ((t / c->g->fs + 3e-3) * c->g->S->fh + g_gap) * 2.0 - (d->par ? nl + 1 : 0);
+    (void)idx;
+    c->fields++;
+    c->off = remainder(h, 2.0 * nl);
+    c->on = 100 * d->active_h_edges / d->rows;
+    if (fabs(c->off) > 0.3 || c->on < 90) c->back = c->fields;      /* the last field that was wrong */
+}
+
+static void test_gaps(void)
+{
+    const cvbs_std_t *const std[2] = { &CVBS_STD_NTSC_M, &CVBS_STD_PAL_BG };
+    static const double gaps[] = { 0.0, 80.25, 37.5, 120.5, 12.0, 100.0, 262.0, 263.0, 312.0, 313.0 };
+    for (int s = 0; s < 2; s++)
+        for (unsigned i = 0; i < sizeof gaps / sizeof *gaps; i++) {
+            gen_t g = { std[s], 15.36e6, 0, 0.6, 0, 0 };
+            gap_t c = { &g, 0.0, 0, 0, 0 };
+            g_gap = gaps[i];
+            run(&g, (long)(0.5 * g.fs), see_gap, &c);
+            printf("%s gap of %.2f lines: right after %d fields\n", s ? "PAL" : "NTSC", gaps[i], c.back);
+            CHECK(c.fields > 8 && c.on >= 90, "%s, gap of %.2f lines: %d%% of the lines in sync", s ? "PAL" : "NTSC", gaps[i], c.on);
+            CHECK(fabs(c.off) < 0.3, "%s, gap of %.2f lines: picture off by %.1f half lines", s ? "PAL" : "NTSC", gaps[i], c.off);
+        }
+    g_gap = 0.0;
+}
+
 int main(int argc, char **argv)
 {
     n3_video_lock video = {0};
@@ -515,6 +552,7 @@ int main(int argc, char **argv)
         run(&full, (long)(0.35 * full.fs), check_ae, &fc);
         CHECK(fc.gain < 1.05f && fc.black < 0.02f, "auto-level passthrough full contrast (g=%.2f b=%.2f)", fc.gain, fc.black);
     }
+    test_gaps();
     test_level_drift();
     test_carrier();
     printf(fails ? "cvbs: %d FAILED\n" : "cvbs: ALL PASS\n", fails);

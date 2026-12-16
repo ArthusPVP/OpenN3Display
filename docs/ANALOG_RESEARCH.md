@@ -1738,4 +1738,20 @@ With the repaired hook, `08c93542...` (22,603 bytes), in DUAL on the goggles:
 
 The weak-signal readings and the 25-minute run were made before the repair.
 
-**Open, not from the tracker: the decoder can lock in the wrong place.** After one of the recordings, which interrupt the stream for about 0.1 s, `hsync_on_time` stayed at 2 % for about 15 s with a clean signal, until the next recording. The strip counters showed `err=128,0,0,512`: 4 of 5 strips weak, and no new acquisition. An earlier log, with the shipped hook and the tracker off, has the same pattern. `cvbs_step()` counts weak strips in `d->weak`, but nothing acts on that count, and a single stray edge is enough to renew `last_h`, the only thing that ends a lock. Not repaired yet.
+**Not from the tracker: the decoder could keep a wrong lock.** After one of the recordings, which interrupt the stream for about 0.1 s, `hsync_on_time` stayed at 2 % for about 15 s with a clean signal, until the next recording. An earlier log, with the shipped hook and the tracker off, has the same pattern. Cause and repair: §33.6.
+
+### 33.6 Wrong lock after a gap in the stream (2026-12-16)
+
+When a piece of the stream is missing without a mark, the decoder carries on with its old line grid. It only dropped the lock after 2,000 lines without any matching edge. Replaying a recording from the goggles with a piece cut out showed two cases that never ended:
+
+| Missing piece | What happened | Share of gap lengths |
+|---|---|---|
+| A whole number of lines and a half | The grid is half a line off and still meets the 5 or 6 equalizing pulses of each field. That renewed the lock every field. `hsync_on_time` 0-2 % | about 3 % (a window of about 2 us in a 64 us line) |
+| A whole number of lines | Every line fits, but the picture is shifted up or down. `hsync_on_time` 97-99 %, so no counter shows it. The V-sync check only looked 3 lines around the old place | about 3 % |
+
+Repair in `cvbs.c`:
+
+- An edge renews the lock only if at least 1 in 6 lines of the strip match. The wrong lock had 6 of 60. Weak recordings with the right lock, at about -61 dB, mostly had 20 of 60 or more.
+- After 8 fields in a row without a V-sync in its place, the decoder looks for one in the rest of the last field. If it finds one, it starts over. If not (weak signal), it carries on as before.
+
+**Verified on the PC only:** `test_cvbs.c` has 10 gap lengths for NTSC and PAL each, 16 checks failed before. Two recordings with 120 gaps each: the picture was right again after 156 ms at most in the first case and after 8 fields in the second. 39 recordings without a gap, strong and weak, decode to the same picture to the byte. Not yet run on the goggles.

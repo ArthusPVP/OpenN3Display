@@ -325,7 +325,7 @@ class AnalogPage(Page):
 
 LIVE_HINT = Strip(
     "On the goggles",
-    "OK opens the menu. Left and right change channel, up and down change band. Hold Back for the DJI screen.",
+    "OK opens the menu. Push the joystick to pick a channel, then press OK. Hold Back for the DJI screen.",
 )
 
 # ------------------------------------------------------------------ Stream

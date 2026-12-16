@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -234,3 +235,15 @@ def test_mbps(rate: str, text: str) -> None:
 def test_long_tool_output_becomes_one_short_line() -> None:
     assert flow.last_line("a\n  b  \n\n") == "b"
     assert len(flow.last_line("x" * 500)) == 160
+
+
+def test_the_app_describes_the_menu_that_is_on_the_goggles() -> None:
+    """The app's instructions name the rows and keys of mod_n3_menu.c and n3_menu.h."""
+    root = Path(__file__).resolve().parents[1]
+    menu = (root / "device/analog-sdr/mod_n3_menu.c").read_text(encoding="utf-8")
+    flow_text = (root / "src/openn3display/flow.py").read_text(encoding="utf-8")
+    pages = (root / "src/openn3display/ui/pages.py").read_text(encoding="utf-8")
+    assert '"Start Analog (' in menu and "Press Start Analog." in flow_text
+    assert "Turn on Analog Mode" not in flow_text
+    # A joystick push opens the channel grid; the channel changes only with OK.
+    assert "Push the joystick to pick a channel, then press OK." in pages

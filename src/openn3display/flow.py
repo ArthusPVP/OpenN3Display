@@ -371,7 +371,7 @@ def _done_view(m: Model) -> View:
         numbers=(
             "Open Settings > Analog.",
             "Pick your band and channel.",
-            "Turn on Analog Mode. Hold Back to return to O4.",
+            "Press Start Analog. Hold Back to return to O4.",
         ),
         buttons=(("Open Analog controls", "home", "main"),),
     )

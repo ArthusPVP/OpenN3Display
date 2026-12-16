@@ -1245,7 +1245,7 @@ The eight captures of §27.9 through the decoder, bright patch, rows 56-59 again
 
 - **Averaging length:** 8 and 12 lines make the black level jitter more on a weak signal. 24 lines leave more unevenness in the test picture (3.2 of 219, against 2.5 with 16).
 - **Cost of following each line:** with noise added to the captures at 0.35 of the carrier, the black level of a row varies by 1.1 of 219 from field to field, against 0.8 before. It changes slowly over many rows, at most 0.16 from one row to the next on average.
-- Decode time on the PC is the same. The ARM64 daemon compiles without warnings; it has not run on the goggles, and `device/prebuilt/analog/` was not rebuilt.
+- Decode time on the PC is the same. The ARM64 daemon compiles without warnings; it has not run on the goggles yet. `device/prebuilt/analog/` has it since the merge of 2026-12-16.
 - Test: `test_level_drift` in `test_cvbs.c` (NTSC and PAL, drift up and down). The old decoder fails it with steps of 2.0 to 3.1.
 
 **Found on the way, fixed in §24.4 (PC only):** the decoder could not lock onto a synthetic NTSC picture that is evenly 85 % white. `cvbs_acquire` set its first threshold 35 % of the way from sync to the median level. When more than half the picture was brighter than about 75 % white, that landed above black. Once locked, a bright picture should not be affected. Not checked with a camera.

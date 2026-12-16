@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* test_cvbs_weak.c - lock on weak signals, no lock on noise. Uses the generator of test_cvbs.c.
+/* test_cvbs_weak.c - lock on weak signals and whatever the picture shows, no lock on noise. Uses the generator of test_cvbs.c.
  *   cc -O3 test_cvbs_weak.c cvbs.c cvbs_line.c cvbs_field.c cvbs_yuv.c -lm -o test_cvbs_weak && ./test_cvbs_weak */
 #define main test_cvbs_main
 #include "test_cvbs.c"
@@ -48,6 +48,31 @@ static void levels(const cvbs_t *d, int idx, void *ctx)
     l->std_ok += d->std->id == l->want->id;
 }
 
+/* The camera may look at bright sky or a white wall when Analog starts or the signal comes back: the lock must not
+ * depend on the picture. */
+static void test_even_pictures(void)
+{
+    const cvbs_std_t *S[2] = { &CVBS_STD_NTSC_M, &CVBS_STD_PAL_BG };
+    static const int white[] = { 0, 90, 100 }, cnr[] = { 0, 20, 10 };     /* 0 dB: clean */
+    for (int pal = 0; pal < 2; pal++)
+        for (int c = 0; c < 3; c++)
+            for (int w = 0; w < 3; w++) {
+                gen_t g = { S[pal], 15.36e6, cnr[c], 0.6, 0, 100 + white[w] };
+                lvl_t l = { 0, 0, 0, 0, S[pal] };
+                g_seed = 777u;
+                run_t r = run(&g, (long)(0.3 * g.fs), levels, &l);
+                const double sync = l.n ? l.sync / l.n : 0.0, blank = l.n ? l.blank / l.n : 0.0;
+                printf("%s %3d %% white, %2d dB: %d fields, sync %.1f, blank %.1f\n", pal ? "PAL" : "NTSC", white[w], cnr[c],
+                       r.fields, sync, blank);
+                CHECK(r.fields >= (pal ? 10 : 12), "%s %d %% white at %d dB: %d fields", pal ? "PAL" : "NTSC", white[w],
+                      cnr[c], r.fields);
+                CHECK(l.std_ok == l.n && r.par_ok >= r.par_seen - 2, "%s %d %% white at %d dB: standard or field order",
+                      pal ? "PAL" : "NTSC", white[w], cnr[c]);
+                CHECK(l.n && fabs(sync - 22.0) < 2.2 && fabs(blank + 29.0) < 2.2, "%s %d %% white at %d dB: levels",
+                      pal ? "PAL" : "NTSC", white[w], cnr[c]);
+            }
+}
+
 int main(void)
 {
     const cvbs_std_t *S[2] = { &CVBS_STD_NTSC_M, &CVBS_STD_PAL_BG };
@@ -70,6 +95,7 @@ int main(void)
             }
         }
     }
+    test_even_pictures();
     for (unsigned k = 0; k < 8; k++) {                  /* no carrier: the picture must stay off */
         gen_t g = { S[k & 1], 15.36e6, -60, 0.6, 0, 0 };
         g_seed = 4242u + 7919u * k;

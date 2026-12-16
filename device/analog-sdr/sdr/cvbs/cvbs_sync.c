@@ -292,18 +292,24 @@ int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v)
     }
     acq_smooth(d->acq + (n - nq), (int)nq);
 
-    /* levels: 1st / 50th percentile (of the newest 10 ms), then refine from the sync pulses found with it */
+    /* levels from percentiles of the newest 10 ms, then refined from the sync pulses found with them. p1 is the sync
+     * tip. Sync takes 7-9 % of the time and blanking reaches to 16 % or more, so p13 is blanking whatever the picture
+     * shows. The median is picture: alone it put the threshold above blanking when most of the picture was bright.
+     * A limit of 0.6 instead of 0.8 cost locks at 4-6 dB (docs/ANALOG_RESEARCH.md, "Bright pictures"). */
     uint32_t h[256], cnt = 0;
     m_zero(h, sizeof h);
     for (uint64_t i = n - nq; i < n; i += 3) { h[(uint8_t)(d->acq[i] + 128)]++; cnt++; }
-    int p1 = -1000, p50 = -1000;
+    int p1 = -1000, p13 = -1000, p50 = -1000;
     for (uint32_t i = 0, acc = 0; i < 256; i++) {
         acc += h[i];
         if (p1 == -1000 && acc > cnt / 100) p1 = (int)i - 128;
+        if (p13 == -1000 && acc > cnt * 13 / 100) p13 = (int)i - 128;
         if (acc > cnt / 2) { p50 = (int)i - 128; break; }
     }
     if (p50 - p1 < 6) { DBG("acq: p1 %d p50 %d n %llu\n", p1, p50, (unsigned long long)n); return 0; }
     float thr = (float)p1 + 0.35f * (float)(p50 - p1);
+    const float top = (float)p1 + 0.8f * (float)(p13 - p1);
+    if (thr > top) thr = top;
     {   /* line rhythm in the newest 10 ms: >= 10 edge pairs one line apart (either standard) */
         int nqe = h_edges(d->acq + (n - nq), (int)nq, thr, spu, e, 4096), per = 0;
         for (int i = 1; i < nqe; i++) {

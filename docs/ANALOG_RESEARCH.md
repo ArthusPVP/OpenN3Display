@@ -999,6 +999,26 @@ Simulated, 12 runs of 0.5 s per level (6 for the old decoder), PAL and NTSC:
 
 analog-n3 `74d2d12` holds the sync height within 10 % of a ~4 s average. We simulated 0.4 s fades to between 12 and 1 dB. Our sync height, which follows each line at 1/64 and ignores jumps above 30 %, stayed within 10 % in all 36 runs, so the limit would not have acted. Not needed unless a recording from the goggles shows the fault.
 
+### 24.4 Bright pictures (2026-12-16, PC only)
+
+The decoder could not lock while most of the picture was bright. `cvbs_acquire` set its first threshold 35 % of the way from the sync tip to the median level. When more than half of the last 10 ms was bright, that landed above blanking and no sync edge was found. A picture that is already locked does not use this threshold.
+
+Simulated, evenly bright picture, 16 window positions per brightness. Highest brightness at which every try locked:
+
+| | Clean | 25 dB | 20 dB | Now, all three |
+|---|---|---|---|---|
+| NTSC | 73 % | 81 % | 83 % | 100 % |
+| PAL | 78 % | 87 % | 89 % | 100 % |
+
+With bright sky over the upper two thirds and dark ground below, about half of the window positions failed, so lock came later instead of never.
+
+**Fix.** The threshold is now at most 80 % of the way from the sync tip to the 13th percentile. Sync takes 7-9 % of the time and blanking reaches to 16 % or more, so that percentile is blanking whatever the picture shows.
+
+- **Weak signal:** unchanged within the spread: 5,722 of 16,800 tries locked, against 5,725 before (4 to 10 dB, 15.36 and 30.72 MSPS). Limits from 75 to 90 % behave the same. 60 % lost more than half of the locks at 4 dB.
+- **Empty channel:** no false lock in 12,000 tries on noise and on carriers without video, and none got past the first check. A try takes the same time as before on the PC (about 0.3 ms).
+- **Test:** `test_even_pictures` in `test_cvbs_weak.c`. The old decoder fails it.
+- **Not checked:** a real camera, and the goggles. `device/prebuilt/analog/` was not rebuilt.
+
 ## 25. MP4 recording quality and smoothness (2026-12-15)
 
 Live results are in §25.4. Without an SD card nothing is recorded any more (§25.5).

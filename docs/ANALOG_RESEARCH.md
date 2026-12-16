@@ -1076,7 +1076,7 @@ Same session as §25.4.
 
 ## 27. New menu and HUD (2026-12-15)
 
-Design: [menu and HUD](superpowers/specs/2026-12-15-analog-goggles-ui-design.md). Everything here comes from DJI's files, saved logs and PC tests. Nothing of it has run on the goggles yet.
+Design: [menu and HUD](superpowers/specs/2026-12-15-analog-goggles-ui-design.md). §27.1 to §27.3 come from DJI's files, saved logs and PC tests; §27.4 is the first goggles test.
 
 ### 27.1 Row types for Settings pages
 
@@ -1106,6 +1106,26 @@ If `Action4` or `Switch4` is missing, the row is a list as before. Without `Labe
 - Without a picture lock it sends static as ARGB, also with the Hybrid decoder.
 - A transmitting drone at -35 to -30 dB can need 8 s to lock (logs of 2026-12-14). The "Is your drone on" card therefore waits 12 s at a strong signal and 3 s at a weak one.
 
-### 27.4 Still to check on the goggles
+### 27.4 First goggles test (2026-12-15)
 
-The button, switch and label rows, and whether the title of Start Analog follows a channel change; whether Settings may replace `analog.conf` in `/data/dji/analog` under SELinux (if not, the row keeps its old value); the loading page turning into the menu; `work_us` with the menu open (limit 10.5 ms); reading the system log in a start from Settings; signal bars and the weak-signal limits on a real signal; readability.
+Bundle `7bd0ff2`, menu installed through `analog-install-menu`, one session of about 10 min started from Settings > Analog, VTX on A1 (5865 MHz) at about -30 dB, Hybrid, 4:3, no SD card. The screen was judged by the owner; the rest is from the logs.
+
+- **Reported by the owner as working:** the Settings page with its button, switch and label rows, the title of Start Analog following the channel, the test picture, the HUD and the in-flight menu. `Action4`, `Switch4` and `Label4` were all found.
+- **Speed:** 59.9 fps with the menu open. `work_us` was typically 8.2 ms and at most 9.0 ms (limit 10.5 ms); with the menu closed 8.9 ms. The rate dipped for a moment when the video system, the antenna or the channel changed.
+- **Commands:** every settings row reached `analog.cmd`. A record start without a card was refused. A push of the joystick with the menu closed opened the grid in all directions and tuned nothing.
+- **Leaving:** holding Back reverted the radio; services, `/vendor` (`ro`) and one `0x1c00` socket were checked afterwards.
+
+**Open: the channel search.** Five searches:
+
+| VTX | Pick | Picture afterwards |
+|---|---|---|
+| on | B8 (5866) | no lock for about 4 s, later lost again for about 4 s |
+| on | A1 (5865) | locked at once |
+| off | A6 (5765), -52 dBm, 4 hits | none; the menu took A6 over |
+| on | B8 (5866) | no lock for about 20 s |
+| on | A1 (5865) | locked at once |
+
+- With the VTX off, something at 5765 MHz passed the receiver's test for a hit (twice the median level plus a fixed amount). "No channel found" therefore never appeared, and the old channel did not come back.
+- A1 and B8 read the same level, so either can win. In the 2 s log lines of the session the picture was locked in 229 of 236 on 5865 MHz and in 8 of 23 on 5866 MHz. That points to the 1 MHz offset, but it is one VTX and the cause was not examined.
+
+**Not checked:** the weak-signal limits on a fading signal, recording with a card, and the page shown when no joystick comes within 60 s.

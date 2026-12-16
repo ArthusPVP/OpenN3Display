@@ -4,11 +4,11 @@ All notable changes to **OpenN3Display** are documented in this file.
 
 ## Unreleased
 
-- New Analog menus and HUD on the goggles, tested on the PC only so far ([§27](docs/ANALOG_RESEARCH.md#27-new-menu-and-hud-2026-12-15)):
+- New Analog menus and HUD on the goggles. One goggles test: 59.9 fps with the menu open, at most 9.0 ms of work per frame ([§27.4](docs/ANALOG_RESEARCH.md#274-first-goggles-test-2026-12-15)):
   - The in-flight menu is a panel on the left side, so the middle of the picture stays free. OK opens it, the joystick moves, and Back only goes back. A joystick push in flight opens a channel grid instead of tuning at once. A double tap on Back no longer leaves Analog; holding Back for 1.2 s still does.
   - Until the joystick is ready the menu shows `Loading menu`. If it doesn't come within 60 s, OK can still start and stop a recording.
   - The HUD sits in the corners: signal bars, channel, recording time and the goggles' battery voltage. Weak signal, no signal and recording problems are shown in plain words.
-  - The last channel is remembered for the next start, also after a scan or a change from the PC. A scan that finds nothing goes back to the channel you had.
+  - The last channel is remembered for the next start, also after a scan or a change from the PC. A scan that finds nothing goes back to the channel you had. Known problem: interference can count as a find, and a neighbour 1 MHz away can be picked instead of your channel.
   - Settings > Analog has a Start button that names the channel, plus picture shape, recording format, status line and test picture.
 - Added a firmware-gated Analog UI guard to the N3 menu library. The launcher requires a matching acknowledgement before keeping DJI's UI alive. It retains the two-button path for existing installs. On battery the guard also blocks DJI's idle and "goggles not moving" suspend, which otherwise blanks the display. This was verified untethered: the same motion event suspended the stock menu and was dropped during Analog. [Log evidence](docs/ANALOG_RESEARCH.md#217-untethered-guard-test-2026-12-14-battery-started-from-settings--analog)
 - Added a separate VC8000E AVC worker, front-indexed MP4 output and an Analog quick-menu clip player. Automatic mode uses MP4 and falls back to MJPEG AVI. Both writers check the 256 MiB reserve.

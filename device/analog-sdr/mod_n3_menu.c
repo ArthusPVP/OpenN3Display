@@ -8,12 +8,17 @@
  * DuMenuItemsItemCollection::MenuItemDataByEnum (VMT slot 11) to add a native
  * DJI-styled "Analog" submenu inside Settings:
  *   Settings > Analog
- *     - Analog Mode : Off / Launch Analog
- *     - Band        : R / F / E / B / A
- *     - Channel     : 1 .. 8 (shows live MHz)
+ *     - Start Analog  : button, named after the chosen channel
+ *     - Band          : R / F / E / B / A
+ *     - Channel       : 1 .. 8 (shows live MHz)
+ *     - Before you fly: Picture shape, Recording, Status line (analog.conf)
+ *     - Test picture  : button, 6 s
  *
- * Selecting "Launch Analog" writes /data/local/tmp/odji/menu_trigger so the
+ * "Start Analog" writes /data/local/tmp/odji/menu_trigger so the
  * supervisor requests guarded Analog with legacy stop/start fallback.
+ * Button, switch and label rows are called the way DJI's own
+ * DuMenuItemsItemCollection_MenuItemDataByEnum calls them. Without one of
+ * those symbols the row falls back to the list type used since the first version.
  *
  * Safety:
  *   - Kill switch: /data/local/tmp/odji/no_menu disables all hooks immediately.
@@ -38,12 +43,20 @@
 #include <unistd.h>
 
 #define ID_ANALOG_MENU    0x400
-#define ID_ANALOG_MODE    0x401
+#define ID_ANALOG_MODE    0x401   /* fallback for Start Analog and Test picture */
 #define ID_ANALOG_BAND    0x402
 #define ID_ANALOG_CH      0x403
-#define ID_ANALOG_MODE_RG 0x411
-#define ID_ANALOG_BAND_RG 0x412
-#define ID_ANALOG_CH_RG   0x413
+#define ID_ANALOG_START   0x404
+#define ID_ANALOG_LABEL   0x405
+#define ID_ANALOG_SHAPE   0x406
+#define ID_ANALOG_REC     0x407
+#define ID_ANALOG_STATUS  0x408
+#define ID_ANALOG_TEST    0x409
+#define ID_OPTIONS        0x010   /* added to a list row's id: its page of options */
+
+/* Row types, from DuThemedControlsMenuItemProvider_NewItem */
+enum { ROW_LABEL = 0x00, ROW_SWITCH = 0x02, ROW_LIST = 0x03, ROW_SUBMENU = 0x04, ROW_OPTIONS = 0x07,
+       ROW_ACTION = 0x12 };
 
 #define VMT_SLOT_DEFINE_MENU  11
 #define VMT_SLOT_ITEM_DATA    11
@@ -56,6 +69,9 @@
 #define PATH_MENU_TRIGGER "/data/local/tmp/odji/menu_trigger"
 #define PATH_MENU_LOG     "/data/local/tmp/odji/n3_menu.log"
 #define PATH_CHOICE_CONF  "/data/dji/analog/choice.conf"
+#define PATH_ANALOG_CONF  "/data/dji/analog/analog.conf"
+
+#include "n3_conf.h"
 
 static const char k_bands[5] = { 'R', 'F', 'E', 'B', 'A' };
 static const char *k_band_labels[5] = {
@@ -84,6 +100,10 @@ typedef void *(*fn_add_submenu_t)(void *item, void *title, const void *menu_vmt,
 typedef void *(*fn_submenu3_t)(void *coll, void *title, int type, void *arg);
 typedef void *(*fn_selector5_t)(void *coll, void *title, int type, void *ds, ew_ref_t *ref,
                                 void *slot_obj, void *slot_fn);
+/* Action4: icon may be NULL; the press is called as fn(obj, sender), obj a live EW object. */
+typedef void *(*fn_action4_t)(void *coll, void *title, int type, void *icon, void *obj, void *fn);
+/* Switch4 and Label4: ref is the value shown; obj and fn may be NULL. */
+typedef void *(*fn_ref_row4_t)(void *coll, void *title, int type, ew_ref_t *ref, void *obj, void *fn);
 typedef void  (*fn_define_menu_t)(void *tree);
 typedef void *(*fn_item_data_t)(void *coll, int enum_id);
 
@@ -95,6 +115,9 @@ static fn_add_submenu_t g_add_submenu  = NULL;
 static fn_submenu3_t    g_submenu3     = NULL;
 static fn_selector5_t   g_selector5    = NULL;
 static fn_selector5_t   g_radiogroup5  = NULL;
+static fn_action4_t     g_action4      = NULL;  /* these three are optional */
+static fn_ref_row4_t    g_switch4      = NULL;
+static fn_ref_row4_t    g_label4       = NULL;
 static const void      *g_vmt_level3   = NULL;
 static const uint64_t  *g_vmt_selds    = NULL;
 static fn_item_data_t   g_orig_item    = NULL;
@@ -104,10 +127,14 @@ static void            *g_tree_vmts[MAX_TREES];
 static fn_define_menu_t g_orig_defines[MAX_TREES];
 static int              g_num_trees = 0;
 
-/* Cloned SelectorDataSource VMTs (mode, band, channel) */
+/* Cloned SelectorDataSource VMTs, one per list; g_ds_vmt_obj backs buttons, switch and label */
 static uint64_t g_ds_vmt_mode[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_band[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_ch[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_shape[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_rec[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_status[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_obj[VMT_DS_QWORDS];
 
 static int g_sel_band = 0; /* R */
 static int g_sel_ch   = 4; /* Ch 5 (5806 MHz) */
@@ -124,8 +151,14 @@ static void mlog(const char *msg)
     }
 }
 
+/* Reads the file again only when it changed: the renderer also writes it, after a
+ * channel change in flight. */
 static void load_choice(void)
 {
+    static struct timespec seen;
+    struct stat st;
+    if (stat(PATH_CHOICE_CONF, &st) != 0) return;
+    if (st.st_mtim.tv_sec == seen.tv_sec && st.st_mtim.tv_nsec == seen.tv_nsec) return;
     int fd = open(PATH_CHOICE_CONF, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return;
     char buf[32];
@@ -141,6 +174,7 @@ static void load_choice(void)
     if (end == ch_str || (*end && *end != '\n' && *end != '\r')) return;
     if (b >= 0 && b < 5) g_sel_band = (int)b;
     if (c >= 0 && c < 8) g_sel_ch = (int)c;
+    seen = st.st_mtim;
 }
 
 static void save_choice(void)
@@ -189,35 +223,74 @@ static void *ds_ch_name(void *self, int idx)
     return g_ew_str(buf);
 }
 
+static int ds_shape_size(void *self) { (void)self; return 2; }
+static void *ds_shape_name(void *self, int idx) { (void)self; return g_ew_str(idx == 1 ? "4:3" : "16:9"); }
+
+/* List order MP4, MP4 + HUD, AVI; dvr_mode is 0, 2, 1. The table is its own inverse. */
+static const int k_rec_modes[3] = { 0, 2, 1 };
+static int ds_rec_size(void *self) { (void)self; return 3; }
+static void *ds_rec_name(void *self, int idx)
+{
+    (void)self;
+    return g_ew_str(idx == 1 ? "MP4 + HUD" : idx == 2 ? "AVI" : "MP4");
+}
+
+static int ds_status_size(void *self) { (void)self; return 2; }
+static void *ds_status_name(void *self, int idx) { (void)self; return g_ew_str(idx == 1 ? "Off" : "On"); }
+
 /* ---- Property Getters / Setters ---- */
+
+static void write_trigger(const char *cmd)
+{
+    int fd = open(PATH_MENU_TRIGGER ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return;
+    (void)write(fd, cmd, strlen(cmd));
+    close(fd);
+    rename(PATH_MENU_TRIGGER ".tmp", PATH_MENU_TRIGGER);
+}
+
+static void start_analog(void *obj, void *sender)
+{
+    (void)obj; (void)sender;
+    char cmd[96];
+    snprintf(cmd, sizeof cmd, "start %c %d %u\n",
+             k_bands[g_sel_band], g_sel_ch + 1, k_freqs[g_sel_band][g_sel_ch]);
+    mlog("Settings > Analog > Start Analog triggered!");
+    write_trigger(cmd);
+}
+
+static void start_test(void *obj, void *sender)
+{
+    (void)obj; (void)sender;
+    mlog("Settings > Analog > Test picture (6s) triggered!");
+    write_trigger("synth 6\n");
+}
+
+static void *start_title(void)
+{
+    load_choice();
+    char buf[48];
+    snprintf(buf, sizeof buf, "Start Analog (%c%d, %u MHz)",
+             k_bands[g_sel_band], g_sel_ch + 1, k_freqs[g_sel_band][g_sel_ch]);
+    return g_ew_str(buf);
+}
+
+static void *get_no_text(void *obj) { (void)obj; return g_ew_str(""); }
 
 static int get_mode(void *obj) { (void)obj; return g_sel_mode; }
 static void set_mode(void *obj, int val)
 {
-    (void)obj;
-    if (val == 1 || val == 2) {
-        char cmd[96];
-        if (val == 1) {
-            snprintf(cmd, sizeof cmd, "start %c %d %u\n",
-                     k_bands[g_sel_band], g_sel_ch + 1, k_freqs[g_sel_band][g_sel_ch]);
-            mlog("Settings > Analog > Launch Analog triggered!");
-        } else {
-            snprintf(cmd, sizeof cmd, "synth 6\n");
-            mlog("Settings > Analog > Test Color Bars (6s) triggered!");
-        }
-        int fd = open(PATH_MENU_TRIGGER ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0666);
-        if (fd >= 0) {
-            (void)write(fd, cmd, strlen(cmd));
-            close(fd);
-            rename(PATH_MENU_TRIGGER ".tmp", PATH_MENU_TRIGGER);
-        }
-        g_sel_mode = 0;
-    } else {
-        g_sel_mode = 0;
-    }
+    if (val == 1) start_analog(obj, NULL);
+    if (val == 2) start_test(obj, NULL);
+    g_sel_mode = 0;
 }
 
-static int get_band(void *obj) { (void)obj; return g_sel_band; }
+static int get_band(void *obj)
+{
+    (void)obj;
+    load_choice();
+    return g_sel_band;
+}
 static void set_band(void *obj, int val)
 {
     (void)obj;
@@ -227,7 +300,12 @@ static void set_band(void *obj, int val)
     }
 }
 
-static int get_ch(void *obj) { (void)obj; return g_sel_ch; }
+static int get_ch(void *obj)
+{
+    (void)obj;
+    load_choice();
+    return g_sel_ch;
+}
 static void set_ch(void *obj, int val)
 {
     (void)obj;
@@ -236,6 +314,36 @@ static void set_ch(void *obj, int val)
         save_choice();
     }
 }
+
+/* analog.conf is the renderer's own settings file; it reads it when Analog starts. */
+static int get_shape(void *obj) { (void)obj; return conf_get_int(PATH_ANALOG_CONF, "aspect169", 1) ? 0 : 1; }
+static void set_shape(void *obj, int val)
+{
+    (void)obj;
+    if (val == 0 || val == 1) (void)conf_set_int(PATH_ANALOG_CONF, "aspect169", !val);
+}
+
+static int get_rec(void *obj)
+{
+    (void)obj;
+    int mode = conf_get_int(PATH_ANALOG_CONF, "dvr_mode", 0);
+    return mode >= 0 && mode < 3 ? k_rec_modes[mode] : 0;
+}
+static void set_rec(void *obj, int val)
+{
+    (void)obj;
+    if (val >= 0 && val < 3) (void)conf_set_int(PATH_ANALOG_CONF, "dvr_mode", k_rec_modes[val]);
+}
+
+static int get_status(void *obj) { (void)obj; return conf_get_int(PATH_ANALOG_CONF, "osd", 1) != 0; }
+static void set_status(void *obj, int val)
+{
+    (void)obj;
+    (void)conf_set_int(PATH_ANALOG_CONF, "osd", val != 0);
+}
+/* The same as a list: 0 On, 1 Off */
+static int get_status_idx(void *obj) { return !get_status(obj); }
+static void set_status_idx(void *obj, int val) { set_status(obj, val == 0); }
 
 static void *make_ds(uint64_t *dst_vmt, void *fn_size, void *fn_name)
 {
@@ -252,6 +360,39 @@ static void *make_ds(uint64_t *dst_vmt, void *fn_size, void *fn_name)
         *(void **)((uint8_t *)obj + 0x18) = dst_vmt;
     }
     return obj;
+}
+
+/* Any live EW object will do as the owner of a button's slot or a value. */
+static void *make_obj(void) { return make_ds(g_ds_vmt_obj, (void *)ds_mode_size, (void *)ds_mode_name); }
+
+static const struct {
+    int id;
+    const char *title;
+    uint64_t *vmt;
+    void *size, *name, *get, *set;
+} k_lists[] = {
+    { ID_ANALOG_MODE, "Analog Mode", g_ds_vmt_mode, (void *)ds_mode_size, (void *)ds_mode_name,
+      (void *)get_mode, (void *)set_mode },
+    { ID_ANALOG_BAND, "Band", g_ds_vmt_band, (void *)ds_band_size, (void *)ds_band_name,
+      (void *)get_band, (void *)set_band },
+    { ID_ANALOG_CH, "Channel", g_ds_vmt_ch, (void *)ds_ch_size, (void *)ds_ch_name,
+      (void *)get_ch, (void *)set_ch },
+    { ID_ANALOG_SHAPE, "Picture shape", g_ds_vmt_shape, (void *)ds_shape_size, (void *)ds_shape_name,
+      (void *)get_shape, (void *)set_shape },
+    { ID_ANALOG_REC, "Recording", g_ds_vmt_rec, (void *)ds_rec_size, (void *)ds_rec_name,
+      (void *)get_rec, (void *)set_rec },
+    { ID_ANALOG_STATUS, "Status line", g_ds_vmt_status, (void *)ds_status_size, (void *)ds_status_name,
+      (void *)get_status_idx, (void *)set_status_idx },
+};
+
+/* Each SubMenuSelectorMenuItem (ROW_LIST) MUST have a child submenu containing a
+ * RadioGroupMenuItem (ROW_OPTIONS) so clicking it renders the selectable options list. */
+static void add_list(void *menu, const char *title, int id)
+{
+    void *item = g_add_item2(menu, g_ew_str(title), id);
+    if (!item) return;
+    void *page = g_add_submenu(item, g_ew_str(title), g_vmt_level3, g_ew_str(title));
+    if (page) g_add_item2(page, g_ew_str(""), id | ID_OPTIONS);
 }
 
 /* ---- Hooked Embedded Wizard VMT functions ---- */
@@ -304,60 +445,45 @@ static void hook_define_menu(void *tree)
     void *sub_analog = g_add_submenu(item_analog, g_ew_str("Analog"), g_vmt_level3, g_ew_str("Analog FPV"));
     if (!sub_analog) return;
 
-    /* Each SubMenuSelectorMenuItem (type=3) MUST have a child submenu containing a
-     * RadioGroupMenuItem (type=7) so clicking it renders the selectable options list. */
-    void *it_mode = g_add_item2(sub_analog, g_ew_str("Analog Mode"), ID_ANALOG_MODE);
-    if (it_mode) {
-        void *s_mode = g_add_submenu(it_mode, g_ew_str("Analog Mode"), g_vmt_level3, g_ew_str("Analog Mode"));
-        if (s_mode) g_add_item2(s_mode, g_ew_str(""), ID_ANALOG_MODE_RG);
-    }
-    void *it_band = g_add_item2(sub_analog, g_ew_str("Band"), ID_ANALOG_BAND);
-    if (it_band) {
-        void *s_band = g_add_submenu(it_band, g_ew_str("Band"), g_vmt_level3, g_ew_str("Band"));
-        if (s_band) g_add_item2(s_band, g_ew_str(""), ID_ANALOG_BAND_RG);
-    }
-    void *it_ch = g_add_item2(sub_analog, g_ew_str("Channel"), ID_ANALOG_CH);
-    if (it_ch) {
-        void *s_ch = g_add_submenu(it_ch, g_ew_str("Channel"), g_vmt_level3, g_ew_str("Channel"));
-        if (s_ch) g_add_item2(s_ch, g_ew_str(""), ID_ANALOG_CH_RG);
-    }
+    if (g_action4)
+        g_add_item2(sub_analog, g_ew_str("Start Analog"), ID_ANALOG_START);
+    else
+        add_list(sub_analog, "Analog Mode", ID_ANALOG_MODE);
+    add_list(sub_analog, "Band", ID_ANALOG_BAND);
+    add_list(sub_analog, "Channel", ID_ANALOG_CH);
+    if (g_label4) g_add_item2(sub_analog, g_ew_str("Before you fly"), ID_ANALOG_LABEL);
+    add_list(sub_analog, "Picture shape", ID_ANALOG_SHAPE);
+    add_list(sub_analog, "Recording", ID_ANALOG_REC);
+    if (g_switch4)
+        g_add_item2(sub_analog, g_ew_str("Status line"), ID_ANALOG_STATUS);
+    else
+        add_list(sub_analog, "Status line", ID_ANALOG_STATUS);
+    if (g_action4) g_add_item2(sub_analog, g_ew_str("Test picture"), ID_ANALOG_TEST);
     mlog("Appended native Settings > Analog menu with RadioGroup submenus!");
 }
 
 static void *hook_menu_item_data(void *coll, int id)
 {
-    if (id == ID_ANALOG_MENU) {
-        return g_submenu3(coll, g_ew_str("Analog"), 4, NULL);
+    if (id == ID_ANALOG_MENU)
+        return g_submenu3(coll, g_ew_str("Analog"), ROW_SUBMENU, NULL);
+    if (id == ID_ANALOG_START && g_action4)
+        return g_action4(coll, start_title(), ROW_ACTION, NULL, make_obj(), (void *)start_analog);
+    if (id == ID_ANALOG_TEST && g_action4)
+        return g_action4(coll, g_ew_str("Test picture (6 s)"), ROW_ACTION, NULL, make_obj(), (void *)start_test);
+    if (id == ID_ANALOG_LABEL && g_label4) {
+        ew_ref_t ref = { make_obj(), (void *)get_no_text, NULL };
+        return g_label4(coll, g_ew_str("Before you fly"), ROW_LABEL, &ref, NULL, NULL);
     }
-    if (id == ID_ANALOG_MODE) {
-        void *ds = make_ds(g_ds_vmt_mode, (void *)ds_mode_size, (void *)ds_mode_name);
-        ew_ref_t ref = { ds, (void *)get_mode, (void *)set_mode };
-        return g_selector5(coll, g_ew_str("Analog Mode"), 3, ds, &ref, NULL, NULL);
+    if (id == ID_ANALOG_STATUS && g_switch4) {
+        ew_ref_t ref = { make_obj(), (void *)get_status, (void *)set_status };
+        return g_switch4(coll, g_ew_str("Status line"), ROW_SWITCH, &ref, NULL, NULL);
     }
-    if (id == ID_ANALOG_MODE_RG) {
-        void *ds = make_ds(g_ds_vmt_mode, (void *)ds_mode_size, (void *)ds_mode_name);
-        ew_ref_t ref = { ds, (void *)get_mode, (void *)set_mode };
-        return g_radiogroup5(coll, NULL, 7, ds, &ref, NULL, NULL);
-    }
-    if (id == ID_ANALOG_BAND) {
-        void *ds = make_ds(g_ds_vmt_band, (void *)ds_band_size, (void *)ds_band_name);
-        ew_ref_t ref = { ds, (void *)get_band, (void *)set_band };
-        return g_selector5(coll, g_ew_str("Band"), 3, ds, &ref, NULL, NULL);
-    }
-    if (id == ID_ANALOG_BAND_RG) {
-        void *ds = make_ds(g_ds_vmt_band, (void *)ds_band_size, (void *)ds_band_name);
-        ew_ref_t ref = { ds, (void *)get_band, (void *)set_band };
-        return g_radiogroup5(coll, NULL, 7, ds, &ref, NULL, NULL);
-    }
-    if (id == ID_ANALOG_CH) {
-        void *ds = make_ds(g_ds_vmt_ch, (void *)ds_ch_size, (void *)ds_ch_name);
-        ew_ref_t ref = { ds, (void *)get_ch, (void *)set_ch };
-        return g_selector5(coll, g_ew_str("Channel"), 3, ds, &ref, NULL, NULL);
-    }
-    if (id == ID_ANALOG_CH_RG) {
-        void *ds = make_ds(g_ds_vmt_ch, (void *)ds_ch_size, (void *)ds_ch_name);
-        ew_ref_t ref = { ds, (void *)get_ch, (void *)set_ch };
-        return g_radiogroup5(coll, NULL, 7, ds, &ref, NULL, NULL);
+    for (size_t i = 0; i < sizeof k_lists / sizeof k_lists[0]; i++) {
+        if ((id & ~ID_OPTIONS) != k_lists[i].id) continue;
+        void *ds = make_ds(k_lists[i].vmt, k_lists[i].size, k_lists[i].name);
+        ew_ref_t ref = { ds, k_lists[i].get, k_lists[i].set };
+        return id & ID_OPTIONS ? g_radiogroup5(coll, NULL, ROW_OPTIONS, ds, &ref, NULL, NULL)
+                               : g_selector5(coll, g_ew_str(k_lists[i].title), ROW_LIST, ds, &ref, NULL, NULL);
     }
     return g_orig_item(coll, id);
 }
@@ -457,6 +583,9 @@ static void mod_n3_menu_init(void)
     g_submenu3    = (fn_submenu3_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionItemCollection_SubMenu3");
     g_selector5   = (fn_selector5_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionItemCollection_Selector5");
     g_radiogroup5 = (fn_selector5_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionItemCollection_RadioGroup5");
+    g_action4     = (fn_action4_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionItemCollection_Action4");
+    g_switch4     = (fn_ref_row4_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionItemCollection_Switch4");
+    g_label4      = (fn_ref_row4_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionItemCollection_Label4");
     g_vmt_level3  = dlsym(RTLD_DEFAULT, "__vmt_DuThemedControlsLevel3Menu");
     g_vmt_selds   = (const uint64_t *)dlsym(RTLD_DEFAULT, "__vmt_MxBindableMenuItemSelectorDataSource");
     uint64_t *vmt_coll = (uint64_t *)dlsym(RTLD_DEFAULT, "__vmt_DuMenuItemsItemCollection");
@@ -466,6 +595,10 @@ static void mod_n3_menu_init(void)
         mlog("Missing Embedded Wizard symbol(s) — standing down safely");
         return;
     }
+
+    if (!g_action4) mlog("Action4 missing: Start Analog is the Analog Mode list");
+    if (!g_switch4) mlog("Switch4 missing: Status line is a list");
+    if (!g_label4) mlog("Label4 missing: no Before you fly label");
 
     /* Hook DuMenuItemsItemCollection::MenuItemDataByEnum (slot 11) */
     if (make_page_rw(&vmt_coll[VMT_SLOT_ITEM_DATA]) == 0) {

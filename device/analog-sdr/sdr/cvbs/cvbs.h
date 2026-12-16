@@ -101,6 +101,7 @@ uint64_t cvbs_need(const cvbs_t *d);
 void     cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o);
 void     cvbs_close_field(cvbs_t *d, cvbs_out_t *o);    /* deadline: conceal the rest, close now */
 int      cvbs_fill_byte(const cvbs_t *d);                /* raw ring byte for blank (gap fill) */
+int      cvbs_carrier_khz(const cvbs_t *d);              /* transmitter channel minus tuned frequency, about +-300 */
 const cvbs_stats_t *cvbs_stats(const cvbs_t *d);
 
 const uint32_t *cvbs_field(const cvbs_t *d, int *rows, int *parity);   /* HYBRID: YUV rows, cast to bytes */

@@ -369,6 +369,7 @@ static void avc_status(int active, const char *state) {
 
 static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int osd, uint64_t *ts_us) {
     static uint32_t canvas[CANVAS_W * CANVAS_H];
+    static ui_list ui;
     if (!r) {
         render_synth_frame(canvas, seq);
         render_nv12(canvas, CANVAS_H, CANVAS_W, NULL, NULL, b->pBuffer);
@@ -378,30 +379,29 @@ static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int 
     const sdr_shm3_slot_t sl = r->sl;
     /* The daemon's publish time of this frame, not the time this worker got to it. */
     *ts_us = sl.ts_us ? sl.ts_us : now_us();
-    char banner[64];
-    if (osd)
-        snprintf(banner, sizeof banner, "ANALOG  %uMHZ  RSSI %dDB", r->freq_mhz, r->signal_db);
+    ui.areas = ui.count = 0;
+    if (osd) {
+        char line[64];
+        snprintf(line, sizeof line, "Analog  %u MHz  %d dB", r->freq_mhz, r->signal_db);
+        ui_banner(&ui, line);
+    }
     if (sl.fmt & SHM3_FMT_YUV) {
-        yuv_overlay ov = {.canvas = canvas};
+        live_overlay ov = { .strip = { .canvas = canvas }, .ui = &ui };
         if (osd) {
             memcpy(canvas, r->ovl, sizeof r->ovl);
-            memset(canvas + (CANVAS_H - 23) * CANVAS_W, 0, 15 * CANVAS_W * sizeof *canvas);
-            draw_osd_banner(canvas, banner);
-            ov.rect[ov.count++] =
-                (overlay_rect){CANVAS_H - 23, CANVAS_H - 8, 10, 26 + 6 * strlen(banner)};
-            ov.rect[ov.count++] = (overlay_rect){0, SHM3_OVL_H, 0, SHM3_OVL_W};
+            ov.strip.rect[ov.strip.count++] = (overlay_rect){0, SHM3_OVL_H, 0, SHM3_OVL_W};
         }
         render_yuv_finish(r->pixels, sl.h, sl.stride, sl.fmt, wide, b->pBuffer, &ov, 0, 1);
-    } else if (wide) {
+        return;
+    }
+    if (wide) {
         /* QUALITY (ARGB) 16:9: scale the native 480/576 lines straight to 1080 like the live
          * picture does, not through the 640x360 canvas (audit P1-2: 360-line recordings). */
-        render_nv12(r->pixels, sl.h, sl.stride, osd ? r->ovl : NULL, osd ? banner : NULL, b->pBuffer);
+        render_nv12(r->pixels, sl.h, sl.stride, osd ? r->ovl : NULL, &ui, b->pBuffer);
     } else {
         /* 4:3 pillarbox: same 640x360 canvas as the live 4:3 QUALITY picture. */
         resample_shm3_to_640x360(r->pixels, sl.w, sl.h, sl.stride, osd ? r->ovl : NULL, wide, 0, canvas);
-        if (osd)
-            draw_osd_banner(canvas, banner);
-        render_nv12(canvas, CANVAS_H, CANVAS_W, NULL, NULL, b->pBuffer);
+        render_nv12(canvas, CANVAS_H, CANVAS_W, NULL, &ui, b->pBuffer);
     }
 }
 /* The daemon re-creates the SHM file on a restart; follow the new inode so a

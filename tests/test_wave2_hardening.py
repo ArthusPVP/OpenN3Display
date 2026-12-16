@@ -78,10 +78,9 @@ def test_bw5_is_experimental_and_refused_in_guarded_mode() -> None:
     # A saved 20 MHz setting is never replayed, and the renderer never sends a bw command.
     assert "rf_bw=" not in _c_func(disp, "static void save_analog_conf(")
     assert "set-bw %d" not in disp and "nset-bw" not in load
-    row = disp[disp.index("ic->menu_cursor == BW_ROW) {"):]
-    assert "send_analog_cmd" not in row[:row.index("} else if")]
+    assert "set-bw" not in disp.replace("Never set-bw here", "")
     assert 'ODJI_DIR "/bw5_experimental"' in daemon and 'ODJI_DIR "/bw5_active"' in daemon
-    assert '"/data/local/tmp/odji/bw5_active"' in disp and "20 MHZ EXPERIMENTAL" in disp
+    assert '"/data/local/tmp/odji/bw5_active"' in disp and "20 MHz (test)" in disp
     # The guard attaches after the stream is up, so the launcher must rule it out up front.
     launcher = _read("n3_analog_launcher.sh")
     eligible = launcher[launcher.index("guard_eligible() {"):]
@@ -298,14 +297,19 @@ exit 0
     assert res.returncode == 0, (res.returncode, res.stderr.decode())
 
 
-def test_open_menu_rows_are_scaled_once() -> None:
+def test_rows_under_the_menu_or_hud_are_scaled_once() -> None:
     """Bench, 2026-12-14: rows pre-staged under the open quick menu were re-scaled with it
     on one thread (scale_us 1.4 -> 12.1 ms, work_us 16.0 ms of a 16.7 ms frame)."""
     disp = _read("n3_analog_disp.c")
-    top = int(re.search(r"#define MENU_TOP (\d+)", disp).group(1))
-    assert "#define PRESTAGE_ROWS_MENU ((MENU_TOP * 3) & ~1)" in disp and top * 3 < 1010
     call = disp[disp.index("prestage_us += try_prestage_yuv("):]
-    assert "ic.menu_open ? PRESTAGE_ROWS_MENU : PRESTAGE_ROWS" in call[:call.index(";")]
+    assert "ui_rows," in call[:call.index(";")]
+    live = disp[disp.index("if (sfmt & SHM3_FMT_YUV) {\n            if (sw"):]
+    live = live[:live.index("} else if")]
+    # The limit comes from what is on screen now, before the receiver's strip at row 0 is added.
+    assert (live.index("ui_rows = overlay_first_row(ui.area, ui.areas,") < live.index("SHM3_OVL_H, 0, SHM3_OVL_W"))
+    # A panel that just opened over many prepared rows: start again on all threads.
+    drop = live.index("staged.done_y - ui_rows > RESTAGE_MAX")
+    assert live.index("ui_rows = overlay_first_row(") < drop < live.index("int y_from = staged_ok")
     stage = disp[disp.index("static uint64_t try_prestage_yuv("):]
     assert stage.index("if (upto > max_rows) upto = max_rows;") < stage.index("cubic_render_rows(")
 
@@ -334,7 +338,7 @@ def test_overlay_compose_is_cached_and_prepared_before_dispatch() -> None:
     assert '#include "n3_overlay_yuv.h"' in disp
     assert "static void compose_yuv_row(" not in disp
     finish = disp[disp.index("static void render_yuv_finish("):]
-    assert finish.index("overlay_yuv_prepare(overlay)") < finish.index("pthread_cond_signal") < finish.index("cubic_render_rows")
+    assert finish.index("overlay_yuv_prepare(&overlay->strip)") < finish.index("pthread_cond_signal") < finish.index("cubic_render_rows")
     header = _read("n3_overlay_yuv.h")
     assert header.startswith("/* SPDX-License-Identifier: MIT */")
     assert "47 * red + 157 * green + 16 * blue" in header
@@ -483,9 +487,10 @@ def test_on_boot_clears_locks_and_pid_files() -> None:
 def test_renderer_shows_no_signal_and_remaps_shm() -> None:
     disp = _read("n3_analog_disp.c")
     assert "const uint64_t STALE_FRAME_US = 150000ULL;" in disp
-    stale = disp[disp.index("if (now - last_frame_us >= STALE_FRAME_US"):]
+    assert "const uint64_t stale_after = shm->mode == 2u ? SCAN_STEP_US : STALE_FRAME_US;" in disp
+    stale = disp[disp.index("if (now - last_frame_us >= stale_after"):]
     stale = stale[:stale.index("continue;")]
-    assert "NO SIGNAL" in stale and "draw_quick_menu" in stale and "disp_push" in stale
+    assert "0xff101010u" in stale and "ui_draw(&ui, &view);" in stale and "disp_push" in stale
     remap = disp[disp.index("struct stat path_st;"):]
     remap = remap[:remap.index("continue;")]
     assert "path_st.st_ino != mapped_st.st_ino" in remap and "munmap(shm" in remap
@@ -519,7 +524,7 @@ def test_hybrid_default_with_one_time_migration_and_full_height_quality_mp4() ->
     assert "while (fp && fgets(" in load and "if (!fp) return;" not in load
     assert "conf_v=%d" in _c_func(disp, "static void save_analog_conf(")
     avc = _read("n3_avc.h")
-    wide = avc[avc.index("} else if (wide) {"):]
+    wide = avc[avc.index("    if (wide) {"):]
     assert "render_nv12(r->pixels, sl.h, sl.stride" in wide[:400]
 
 

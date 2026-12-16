@@ -187,4 +187,5 @@ jobs:
             LICENSE
             THIRD_PARTY_NOTICES.md
             device/analog-sdr/sdr/LICENSE
+            device/analog-sdr/LICENSE-Roboto.txt
             SOURCE.txt

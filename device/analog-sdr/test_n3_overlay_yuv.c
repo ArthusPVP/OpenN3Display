@@ -174,6 +174,24 @@ int main(void)
     overlay_yuv_prepare(&ov);
     compare(&ov, base);
 
+    /* 5b. Panel, warning, bottom row and the receiver's strip: four areas. */
+    draw(canvas, 1);
+    ov.count = 0;
+    ov.rect[ov.count++] = (overlay_rect){34, 300, 20, 292};
+    ov.rect[ov.count++] = (overlay_rect){298, 320, 350, 561};
+    ov.rect[ov.count++] = (overlay_rect){326, 350, 20, 620};
+    ov.rect[ov.count++] = bar;
+    assert(ov.count == OVERLAY_MAX_RECTS);
+    overlay_yuv_prepare(&ov);
+    compare(&ov, base);
+
+    /* Display rows that may be prepared before the overlay is known. */
+    assert(overlay_first_row(ov.rect, 3, 1010) == 102);
+    assert(overlay_first_row(ov.rect + 2, 1, 1010) == 978);
+    assert(overlay_first_row(&(overlay_rect){337, 352, 10, 140}, 1, 1080) == 1010); /* even */
+    assert(overlay_first_row(ov.rect, 0, 1010) == 1010);
+    assert(overlay_first_row(&(overlay_rect){350, 352, 10, 140}, 1, 1010) == 1010);
+
     /* 6. Fully transparent rect: no writes at all. */
     memset(canvas, 0, CANVAS_W * CANVAS_H * sizeof *canvas);
     ov.count = 0;

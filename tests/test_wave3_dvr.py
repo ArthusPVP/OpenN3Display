@@ -206,7 +206,7 @@ def test_orphans_cleaned_only_when_unrecoverable() -> None:
 def test_display_thread_never_scans_opens_or_spawns() -> None:
     disp = _source("n3_analog_disp.c")
     dvr = _source("n3_dvr.h")
-    menu = _function(disp, "apply_menu_change")
+    menu = _function(disp, "run_action")
     bare_browse = re.compile(r"(?<!\w)browse\(\)")
     assert not bare_browse.search(menu) and "dvr_browse()" in menu and "svc_busy()" in menu
     assert "posix_spawn" not in disp
@@ -219,7 +219,8 @@ def test_display_thread_never_scans_opens_or_spawns() -> None:
     assert "posix_spawn" in _function(dvr, "svc_spawn")
     assert "replay_open(" in _function(dvr, "svc_open")
     svc = _function(dvr, "svc_main")
-    assert "SCHED_OTHER" in svc and "browse()" in svc and "svc_spawn()" in svc
+    assert "background_thread();" in svc and "browse()" in svc and "svc_spawn()" in svc
+    assert "SCHED_OTHER" in _function(dvr, "background_thread")
 
 
 def test_recorder_watchdog_runs_continuously() -> None:
@@ -240,9 +241,13 @@ def test_osd_notice_for_stop_rollover_and_error() -> None:
     for text in ("REC NEW FILE", "REC SAVED", "REC STOPPED", "REC STALLED", "REC ERROR - AVI STOPPED",
                  "MP4 START FAILED"):
         assert text in dvr, text
+    # The log keeps those; the pilot reads a sentence.
+    for text in ("Saved ", "New file ", "Recording stopped", "Recording failed", "Recording stalled, restarting",
+                 "MP4 failed, recording AVI", "Clip can't be opened", "No SD card, not recording"):
+        assert f'"{text}' in dvr, text
     disp = _source("n3_analog_disp.c")
-    assert "dvr_notice_text()" in disp and "int banner = ic.show_osd || worker || notice;" in disp
-    assert "if (ic.show_osd || worker) {" not in disp
+    view = _function(disp, "ui_now")
+    assert "dvr_notice_text()" in view and "notice ? WARN_NOTICE" in view and "notice != NULL, now)" in view
     assert "avi_error = !!(shm->hud_meta & (1u << 28));" in disp
 
 

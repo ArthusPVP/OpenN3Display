@@ -1304,3 +1304,117 @@ It writes 8 words, all in radio RAM. It refuses, and writes nothing, when an ent
   Single antennas had bad spells at different times, and DUAL rode through them. At -30 dB there was no visible difference.
 
 **Not checked:** a long DUAL run, movement or flight, the undo through `CMD_RESTORE_DIGITAL` on hardware, and an O4 link to an aircraft afterwards. `readmem 61180420 4` shows what the hook did. Low byte: 0 not needed, 1 same mode already, 2 moved, 3 unknown entry, 4 result does not match, 5 filter cannot move, 6 write failed. The next two bytes are the modes found for ANT2 and ANT3.
+
+## 29. New menu and HUD (2026-12-15)
+
+Design: [menu and HUD](superpowers/specs/2026-12-15-analog-goggles-ui-design.md). §29.1 to §29.3 come from DJI's files, saved logs and PC tests; §29.4 is the first goggles test; §29.5 is the first fixes and their goggles test; §29.6 is the second fix of the channel search and its goggles test.
+
+### 29.1 Row types for Settings pages
+
+Read from DJI's own calls in `DuMenuItemsItemCollection_MenuItemDataByEnum` and from `DuThemedControlsMenuItemProvider_NewItem`.
+
+| Type | Row | Function | Used before |
+|---|---|---|---|
+| `0x00` | Label | `MxMenuDefinitionItemCollection_Label4` | no |
+| `0x02` | Switch | `..._Switch4` | no |
+| `0x03` | List | `..._Selector5`, needs a child page with one `0x07` row | yes |
+| `0x04` | Page | `..._SubMenu3` | yes |
+| `0x07` | Options of a list | `..._RadioGroup5` | yes |
+| `0x12` | Button | `..._Action4` | no |
+
+If `Action4` or `Switch4` is missing, the row is a list as before. Without `Label4` the label is left out.
+
+### 29.2 Goggles battery during Analog
+
+- `/blackbox/system/system.log` gets a `cur_vol:` line about every 2 s. In the saved Analog session of 2026-12-14 the voltage fell from 8.06 to 7.74 V while the percentage stayed at 87, so only the voltage is shown.
+- The last 64 KiB of that log hold a voltage line in 85.4 % of reads, 128 KiB in 91.6 %, 256 KiB in 96.8 % and 512 KiB in 99.8 %. The renderer reads 256 KiB every 30 s on a background thread.
+- The first reading is shown only after a second one differs from it, because the age of a single line is unknown. A reading older than 2 minutes is not shown.
+
+### 29.3 What the receiver does that the menu must know
+
+- It throws away commands that arrive during a scan, so the menu takes no keys until the scan is over (holding Back still leaves). A scan without a hit stays on the strongest noise; the menu then tunes back.
+- `scan-results.txt` is written at the end of a scan. `analog.status` changes about once a second and names R5 until the first `set-mode`.
+- Without a picture lock it sends static as ARGB, also with the Hybrid decoder.
+- A transmitting drone at -35 to -30 dB can need 8 s to lock (logs of 2026-12-14). The "Is your drone on" card therefore waits 12 s at a strong signal and 3 s at a weak one.
+
+### 29.4 First goggles test (2026-12-15)
+
+Bundle `7bd0ff2`, menu installed through `analog-install-menu`, one session of about 10 min started from Settings > Analog, VTX on A1 (5865 MHz) at about -30 dB, Hybrid, 4:3, no SD card. The screen was judged by the owner; the rest is from the logs.
+
+- **Reported by the owner as working:** the Settings page with its button, switch and label rows, the title of Start Analog following the channel, the test picture, the HUD and the in-flight menu. `Action4`, `Switch4` and `Label4` were all found.
+- **Speed:** 59.9 fps with the menu open. `work_us` was typically 8.2 ms and at most 9.0 ms (limit 10.5 ms); with the menu closed 8.9 ms. The rate dipped for a moment when the video system, the antenna or the channel changed.
+- **Commands:** every settings row reached `analog.cmd`. A record start without a card was refused. A push of the joystick with the menu closed opened the grid in all directions and tuned nothing.
+- **Leaving:** holding Back reverted the radio; services, `/vendor` (`ro`) and one `0x1c00` socket were checked afterwards.
+
+**Wrong picks by the channel search** (changed in §29.6). Five searches:
+
+| VTX | Pick | Picture afterwards |
+|---|---|---|
+| on | B8 (5866) | no lock for about 4 s, later lost again for about 4 s |
+| on | A1 (5865) | locked at once |
+| off | A6 (5765), -52 dBm, 4 hits | none; the menu took A6 over |
+| on | B8 (5866) | no lock for about 20 s |
+| on | A1 (5865) | locked at once |
+
+- With the VTX off, something at 5765 MHz passed the receiver's test for a hit (twice the median level plus a fixed amount). "No channel found" therefore never appeared, and the old channel did not come back.
+- A1 and B8 read the same level, so either can win. In the 2 s log lines of the session the picture was locked in 229 of 236 on 5865 MHz and in 8 of 23 on 5866 MHz. That points to the 1 MHz offset, but it is one VTX.
+
+**Not checked:** the weak-signal limits on a fading signal, recording with a card, and the page shown when no joystick comes within 60 s.
+
+### 29.5 Fixes after the first test (2026-12-15)
+
+The owner reported pixelated text and a search that did not tune to the right channel. The text fix works on the goggles; the search fix did not (test below).
+
+**Text.** The menu and HUD were drawn at 640x360 and enlarged, so each pixel became a block of 3x3 on the 1920x1080 display. `ui_draw()` now lists boxes and texts, and `ui_compose()` puts them on the finished rows with a font made for that size (36, 48 and 63 px).
+
+- The text line in recordings and the start-up, test and playback lines use the same drawing. The old 5x7 letters are gone.
+- A search shows our own card with the frequency being checked, not the receiver's 640x360 page.
+- Quality 16:9 now shows the full HUD and menu and keeps every picture line.
+- On the PC a full frame of menu rows takes 0.22 to 0.48 ms, against 0.20 to 0.34 ms before.
+
+**Search, first try (replaced in §29.6).** `run_live_scan` ranks by strength, so A1 and B8 read within 2 % of each other. This version tuned the channels that stood out and kept the one with the most lines in sync (`hsync_on_time`), because the log of §29.4 showed 80 to 100 % on A1 and 13 to 39 % on B8.
+
+**Goggles test** (bundle `92fa32b`, VTX on A1 at about -30 dB, no SD card):
+
+- The owner reported the text and the menu as working. `work_us` was at most 9.9 ms (limit 10.5 ms) at 59.9 fps.
+- Both searches ended on the wrong channel; the owner went back to A1 by hand:
+
+| Search | Channels tried | Ended on |
+|---|---|---|
+| 1 | B8 (30 %), A5 (no picture), F7 (100 %) | F7, 5 MHz below the VTX |
+| 2 | B8 (53 %) | B8 |
+
+- The scan read A1 at 339 in the second search, just below the limit of 346, and B8 at 1726, so A1 was never tried. A1 is the first channel of a scan; why it read low was not examined.
+- Not done: a search with the VTX off, and a recording (it was refused without a card).
+
+### 29.6 The search measures the offset (2026-12-15)
+
+**Why lines in sync say nothing about the channel.** The receiver's filter passes about 5 MHz to each side. On its own channel this VTX has the sync tip at -5.0 MHz and the black level at -2.7 MHz (28 I/Q recordings, spread 0.16 MHz), so the sync pulses sit at the edge of the filter. One MHz up (B8) they are cut off and the picture suffers. Five MHz down (F7) everything is in the middle and the picture is perfect.
+
+**What does.** The black level moves with the tuning, 1 MHz for 1 MHz. `cvbs_carrier_khz()` returns the black level plus 1.2 times the sync height, which is 0 on the right channel. The receiver writes it as `carrier_khz` in `analog.status` while there is a picture. The search tunes the strongest channels until one shows a picture, averages four readings, and moves to the channel of the 5x8 grid that fits. There it measures again.
+
+A saved 2 s recording from A1, played through the decoder:
+
+| Moved by | Estimate | Estimate with levels beyond 5.3 MHz cut |
+|---|---|---|
+| 0 | -0.04 MHz | -0.03 MHz |
+| -1 MHz (as on B8) | -1.05 MHz | -1.57 MHz |
+| +5 MHz (as on F7) | +4.94 MHz | +4.94 MHz |
+
+- Single readings were within 0.2 MHz of the average.
+- The 1.2 comes from one VTX. Another make can be off by a constant. In the simulated search every grid channel was found with an error of up to 0.4 MHz; above 0.5 MHz, pairs 1 MHz apart (A1 and B8, R3 and B1, A4 and R5) would be mixed up.
+
+**Goggles test** (bundle `0118500`, the same VTX on A1 at about -30 dB):
+
+| Search | VTX | Channels tuned, with the last reading there | Result |
+|---|---|---|---|
+| 1 | on | B8 (-2.6 MHz), A1 | A1 |
+| 2 | on | B8 (no usable picture), F7 (+5.1 MHz), A1 | A1 |
+| 3, from R1 | on | B8 (-2.7 MHz), A1 | A1 |
+| 4 | off | none: nothing stood out | `No channel found`, back to A1 |
+
+- The receiver's own pick was B8 in all three searches with the VTX on.
+- On A1 the last reading was +0.16 to +0.28 MHz. On B8 it was 1 to 1.2 MHz lower than in the replay, so the cut-off sync pulses pull it further down than the model above. A1 was still the nearest channel, and a wrong move is measured again from the new channel.
+- `work_us` was at most 9.1 ms.
+
+**Not checked:** other transmitters, a drone on a channel other than A1, a weak signal, a search with the VTX off in which interference stands out, and a recording with the HUD (no SD card).

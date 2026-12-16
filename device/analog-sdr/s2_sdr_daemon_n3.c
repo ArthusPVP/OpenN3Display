@@ -1717,6 +1717,7 @@ static volatile u32   g_bb_ch             = 5u;
 static volatile u32 g_st_dec_us = 0u, g_st_conc_pct = 0u, g_st_fp16 = 0u, g_st_chain = 0u, g_st_dual_fb = 0u;
 static volatile u32 g_st_valid = 0u;
 static volatile u32 g_st_on_time = 0u;
+static volatile s32 g_st_carrier_khz = 0; /* the transmitter beside the tuned channel; means something while on_time > 0 */
 
 static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 uptime_s)
 {
@@ -1744,7 +1745,11 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
     p = buf_str(p, "tuned_ch=");   p = buf_u64(p, __atomic_load_n(&g_bb_ch, __ATOMIC_RELAXED));   p = buf_str(p, "\n");
     p = buf_str(p, "version=" ANALG3N_VERSION "\n");
     if (__atomic_load_n(&g_st_valid, __ATOMIC_RELAXED)) {
-        p = buf_str(p, "hsync_on_time="); p = buf_u64(p, __atomic_load_n(&g_st_on_time, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+        const u32 on_time = __atomic_load_n(&g_st_on_time, __ATOMIC_RELAXED);
+        p = buf_str(p, "hsync_on_time="); p = buf_u64(p, on_time); p = buf_str(p, "\n");
+        if (on_time) {
+            p = buf_str(p, "carrier_khz="); p = buf_s64(p, __atomic_load_n(&g_st_carrier_khz, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+        }
         p = buf_str(p, "fps=");        p = buf_u64(p, (u64)g_live_fps);                                        p = buf_str(p, "\n");
         p = buf_str(p, "dec_us=");     p = buf_u64(p, (u64)__atomic_load_n(&g_st_dec_us, __ATOMIC_RELAXED));   p = buf_str(p, "\n");
         p = buf_str(p, "conc_pct=");   p = buf_u64(p, (u64)__atomic_load_n(&g_st_conc_pct, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
@@ -3406,6 +3411,8 @@ static void demod_worker_main(void)
 
         if (o.field_done) {
             n3_video_lock_field(&video_lock, t1, epoch_us, (unsigned)o.hsync_on_time);
+            /* The fine tuning is not part of the channel the status names. */
+            __atomic_store_n(&g_st_carrier_khz, cvbs_carrier_khz(g_cv) + (g_nf_override ? 0 : 1000 * g_finetune_nf), __ATOMIC_RELAXED);
             __atomic_store_n(&g_st_on_time, (u32)o.hsync_on_time, __ATOMIC_RELAXED);
             int rows = 0;
             cvbs_field(g_cv, &rows, NULL);

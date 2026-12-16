@@ -98,8 +98,11 @@ class Theme:
             if self._sheet is None:
                 path = Path(__file__).resolve().parent / "assets" / f"sheet-{percent}.png"
                 self._sheet = tk.PhotoImage(master=self.root, file=str(path))
-            x, y, w, h = (round(v * percent / 100) for v in sprites.box(name))
-            img = tk.PhotoImage(master=self.root, width=w, height=h)
-            img.tk.call(img, "copy", self._sheet, "-from", x, y, x + w, y + h)
+            x, y, w, h = sprites.box(name)
+            # Round the edges, not the sizes: at 125 % a rounded size reaches one pixel into the
+            # next picture, or outside the sheet, which Tk refuses.
+            left, top, right, bottom = (round(v * percent / 100) for v in (x, y, x + w, y + h))
+            img = tk.PhotoImage(master=self.root, width=round(w * percent / 100), height=round(h * percent / 100))
+            img.tk.call(img, "copy", self._sheet, "-from", left, top, right, bottom)
             self._pictures[name] = img
         return img

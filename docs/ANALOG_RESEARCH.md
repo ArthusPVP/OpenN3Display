@@ -1418,3 +1418,33 @@ A saved 2 s recording from A1, played through the decoder:
 - `work_us` was at most 9.1 ms.
 
 **Not checked:** other transmitters, a drone on a channel other than A1, a weak signal, a search with the VTX off in which interference stands out, and a recording with the HUD (no SD card).
+
+## 30. Log writes and freezes (2026-12-15)
+
+Built and tested on the PC only. Nothing in this section has run on the goggles.
+
+**Why.** The daemon's log is a file on `/data`. analog-n3 measured log writes there of up to 147 ms (`032e1bb`), made by the thread that decodes the video. Ours did the same: the decode thread wrote `[perf]` about every 2 s, and the USB thread wrote its own lines. analog-n3 also saw 2 freezes of 290-520 ms in 30 min from a different cause, the picture file on the same disk. We have never measured whether we get those.
+
+**Change.**
+
+- **Log.** Both threads put their lines in a 16 KiB ring each (`sdr/n3_log_ring.h`), and `aux_worker_main` writes them. A full ring drops the line and counts it; the video never waits. Until that thread runs, and in all other threads, lines are written directly. If the daemon is killed, lines still in the ring are lost.
+- **Freeze counter** (`sdr/n3_freeze.h`). A freeze is more than 100 ms between two finished pictures. A lost signal does not count. Restarts of the stream (channel change, antenna check, radio recovery) are counted apart as `restarts=`. The count does not include pauses inside the renderer.
+- **Memory.** Pages the daemon uses stay in RAM (`mlockall` with `MCL_ONFAULT`, and `mlock2` for the picture file). The AVI recorder's buffers (about 5 MB), the spectrum page and the capture buffer are left out, which analog-n3 does not do.
+
+**Reading the log.**
+
+| Text | Meaning |
+|---|---|
+| `[freeze] ms=412 cause=picture-file` | One freeze. `file_ms`, `wait_ms` and `dec_ms` are the longest single picture write, wait for radio data and decode step in it |
+| `cause=stream` | No radio data came. A high `poll_ms` points at the USB thread, a low one at the radio |
+| `cause=other` | None of the three was slow, so the thread did not get to run |
+| `freezes=`, `freeze_max_ms=` | Total and longest since the daemon started; in `[perf]` and `analog.status` |
+| `poll_ms=` in `[perf]` | Longest the USB thread spent on commands between two reads. The first line after a start includes the radio setup |
+| `majflt=` | Pages the decode thread had to read back from the disk |
+| `[mem] ... VmLck: log_max_ms= log_drops=` | Once a minute: locked memory, slowest log write, dropped lines |
+
+**On the goggles, check:**
+
+1. `[mem] lock rc=0`, and `VmLck` well below 22 MB. It should not grow much while an AVI clip is recorded.
+2. `log_drops=0`, 60 fps, and `dec_us` at 6.4-6.9 ms, as measured with the older daemons.
+3. `freezes=` over 30 min. `cause=picture-file` is the case for moving the picture file off the disk; no freezes means that work is not needed.

@@ -186,6 +186,7 @@ struct linux_dirent64 {
 #define CMD_SET_RX_GAIN      16u
 #define CP_CTRL_ADDR         0x611ff000u  /* Sparrow2 AP<->CP control block (s2_cp_offload.h) */
 #define ODJI_CAP_BW5         (1u << 0)    /* CMD_PING status: the hooks support 20 MHz (s2_cp_offload.h) */
+#define ODJI_CAP_DCFIT       (1u << 1)    /* ... and the DC tracker that keeps V-sync intact */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
 
 struct __attribute__((packed)) odji_req {
@@ -2845,15 +2846,17 @@ static void dump_note(u64 wr, u32 status)
  * strip decoder leaves rows inside a hole to the concealment instead of losing the field. */
 #define FM_FLAG_GAP_FILL 8192u
 static volatile u32 g_gapfill = 1u;
-/* Fitted DC for the CP offload (analog.cmd: set-dcfit 0|1). Default OFF on N3:
- *   - The AP hook shipped so far has the djAI circle fit. Its +/-6% radius gate misfires on the 27 us
- *     broad V-sync pulses, which sit on Sparrow2's 10 MHz filter skirt, and V-sync collapses
- *     (CVBS_E_NOVSYNC lockup).
- *   - The chord fit now in s2_dcf.h keeps V-sync intact and runs on the goggles with one
- *     antenna and with both (strong signal; docs/ANALOG_RESEARCH.md 27.9, 33.4). It needs a hook
- *     from build_hooks.ps1. Not tested yet: PAL. */
+/* Fitted DC for the CP offload: removes the dashed lines (docs/ANALOG_RESEARCH.md 27, 33.4, 33.7).
+ * On by default, but only with a hook that reports ODJI_CAP_DCFIT. Older hooks have the djAI circle
+ * fit behind the same flag; it misfires on the 27 us broad V-sync pulses and V-sync collapses.
+ * Off: set-dcfit 0 in analog.cmd for this session, the file no_dcfit for good. Not tested yet: PAL. */
 #define FM_FLAG_DC_FIT 16384u
-static volatile u32 g_dcfit = 0u;
+#define PATH_NO_DCFIT ODJI_DIR "/no_dcfit"
+static volatile u32 g_dcfit = 1u;
+static int dcfit_on(void)
+{
+    return g_dcfit && (g_hook_caps & ODJI_CAP_DCFIT) ? 1 : 0;
+}
 /* 24 KiB USB TX requests in the hook (ported from djAI): 12x fewer USB transfers. */
 #define FM_FLAG_BIGREQ 4096u
 static volatile u32 g_bigreq = 1u;
@@ -3763,6 +3766,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " m7lag_us="); pp = buf_u64(pp, (u64)(txd & 63u) * 250u);
                 pp = buf_str(pp, " pf="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_cp_ready, __ATOMIC_RELAXED));
+                pp = buf_str(pp, " dcfit="); pp = buf_u64(pp, (u64)dcfit_on());
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " rtdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_rt_drops, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " freezes="); pp = buf_u64(pp, (u64)fz.count);
@@ -4346,7 +4350,10 @@ int c_main(int argc, char **argv)
                                 /* Already analog (menu apply re-sends this line): SET_BW stops the
                                  * warm DMA on the M7, a sample gap the worker is never told about. */
                                 if (fresh) {
-                                    if (!was_analog) pick_startup_bw();
+                                    if (!was_analog) {
+                                        pick_startup_bw();
+                                        g_dcfit = path_exists(PATH_NO_DCFIT) ? 0u : 1u;
+                                    }
                                     s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
                                 }
                                 /* On fresh Switch-Aircraft / Analog entry without explicit freq,
@@ -4833,11 +4840,11 @@ int c_main(int argc, char **argv)
                 fm_flags |= cp_on ? 64u : 32u;
             }
 #ifdef N3_FAST_GAIN_BENCH
-            if (!is_probe && cp_on && !g_dcfit && !fast_fault && g_rf_gain_mode == 0)
+            if (!is_probe && cp_on && !dcfit_on() && !fast_fault && g_rf_gain_mode == 0)
                 fm_flags |= N3_FAST_REQUEST;
 #endif
             if (!is_probe && g_gapfill) fm_flags |= FM_FLAG_GAP_FILL;
-            if (!is_probe && g_dcfit)   fm_flags |= FM_FLAG_DC_FIT;
+            if (!is_probe && cp_on && dcfit_on()) fm_flags |= FM_FLAG_DC_FIT;
             if (g_bigreq)               fm_flags |= FM_FLAG_BIGREQ;
             if (is_probe && now_us() < g_div_stale_until_us) {
                 g_ant_probe_rem = 0u; /* frozen-scan cooldown: don't burn worker on stale probes */

@@ -2,19 +2,19 @@
 # Build the Sparrow2 Cortex-M7 radio hooks (s2_ap_hook.bin, s2_cp_hook_n3.bin) from source.
 #
 # Output goes to build/hooks/ (gitignored). The shipped device/prebuilt/analog/*.bin
-# are NOT touched unless -Install is passed.
+# are NOT touched unless -Install names the hook to ship, e.g. -Install s2_ap_hook.
 #
-# Provenance note (2026-12-14): the committed s2_ap_hook.bin (d711dff) and
-# s2_cp_hook_n3.bin were built by an unrecorded command line. Neither arm-none-eabi-gcc
-# 14.2 nor clang reproduces them byte-for-byte from their source commits, and
-# s2_ap_hook.c changed again afterwards (320698a, 016d653) without a rebuild. A binary
-# from this script therefore differs from the shipped one by more than the latest
-# source edits: bench-verify it (n3-analog-bench) before passing -Install.
+# Provenance note: the shipped s2_ap_hook.bin comes from this script since 2026-12-16
+# (docs/ANALOG_RESEARCH.md 33.7). The shipped s2_cp_hook_n3.bin is older and was built by an
+# unrecorded command line: neither arm-none-eabi-gcc 14.2 nor clang reproduces it, and its
+# source changed afterwards. A CP hook from this script therefore differs from the shipped one
+# by more than the latest edits: bench-verify it (n3-analog-bench) before -Install s2_cp_hook_n3.
 #
 # Flags follow the AnalG3N/analog-n3 sdr/build.sh hook recipe. The N3 AP hook needs
 # -DENABLE_CP_OFFLOAD (CP offload + RFIC gain path) and -I sdr (s2_cp_offload.h).
 param(
-    [switch]$Install
+    [ValidateSet('s2_ap_hook', 's2_cp_hook_n3')]
+    [string[]]$Install = @()
 )
 $ErrorActionPreference = 'Stop'
 
@@ -56,18 +56,18 @@ try {
     }
 
     if (-not $Install) {
-        Write-Host 'Built into build/hooks/ only. device/prebuilt/analog/ unchanged (pass -Install after a bench check).'
+        Write-Host 'Built into build/hooks/ only. device/prebuilt/analog/ unchanged (pass -Install <hook> after a bench check).'
         return
     }
     $prebuilt = 'device/prebuilt/analog'
-    foreach ($h in $hooks) { Copy-Item -LiteralPath "$out/$($h.Name).bin" -Destination $prebuilt -Force }
+    foreach ($name in $Install) { Copy-Item -LiteralPath "$out/$name.bin" -Destination $prebuilt -Force }
     $manifest = (Resolve-Path "$prebuilt/SHA256SUMS.txt").Path
     $lines = foreach ($line in Get-Content $manifest) {
         $name = ($line -split '\s+')[1]
         "$((Get-FileHash "$prebuilt/$name" -Algorithm SHA256).Hash.ToLowerInvariant())  $name"
     }
     [IO.File]::WriteAllText($manifest, ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)
-    Write-Host "Installed hooks into $prebuilt and refreshed SHA256SUMS.txt"
+    Write-Host "Installed $($Install -join ', ') into $prebuilt and refreshed SHA256SUMS.txt"
 } finally {
     Pop-Location
 }

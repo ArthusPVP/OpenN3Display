@@ -358,7 +358,8 @@ static uint32_t hook_caps(void)
 {
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
     const cp_ctrl_t *cp = (const cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
-    if (cp->cp_ready == CP_READY_MAGIC && cp->bench[CP_CAPS_WORD] == CP_CAPS_30M) return ODJI_CAP_BW5;
+    if (cp->cp_ready == CP_READY_MAGIC && cp->bench[CP_CAPS_WORD] == CP_CAPS_30M) return ODJI_CAP_DCFIT | ODJI_CAP_BW5;
+    return ODJI_CAP_DCFIT;
 #endif
     return 0u;
 }
@@ -2204,7 +2205,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 detect_dual_dup2((const uint32_t *)(uintptr_t)(ring_base + ((prev_wr - 4096u) & ~31u))))
                 cls = 1u;   /* 15.36 MSPS with duplicated beats, handled below as dup2 */
             x2 = (cls == 2u) ? 1 : 0;
-            if (cls == 0u || (x2 && (!use_cp || dual_mrc || decim2_bw || hook_caps() == 0u))) {
+            if (cls == 0u || (x2 && (!use_cp || dual_mrc || decim2_bw || !(hook_caps() & ODJI_CAP_BW5)))) {
                 rxdfe_stop_dma(base);
                 n3_set_seize_suppress(0);
                 send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000006u, NULL, 0u);

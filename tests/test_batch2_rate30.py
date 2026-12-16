@@ -305,7 +305,7 @@ def test_ap_hook_classifies_the_rate_before_streaming() -> None:
     refuse = fn.index("0xe0000006u")
     assert arm < probe < refuse < fn.index("CP_OP_RESET_STATE") < fn.index("CMD_IQ_FIELD_FM;")
     gate = fn[probe:refuse]
-    assert "dual_mrc || decim2_bw || hook_caps() == 0u" in gate
+    assert "dual_mrc || decim2_bw || !(hook_caps() & ODJI_CAP_BW5)" in gate
     assert "rxdfe_stop_dma(base);" in gate and "n3_set_seize_suppress(0);" in gate
     # The meter publishes the unfiltered reading and can no longer clamp on 2x nominal.
     assert "g_diag[7] = meas;" in fn and "rate_nom_q20 << 1" not in fn
@@ -331,7 +331,13 @@ def test_daemon_bandwidth_is_startup_only() -> None:
 
 
 def test_capability_bit_matches_in_hook_and_daemon() -> None:
-    pat = r"#define ODJI_CAP_BW5\s+\((1u << \d+)\)"
-    assert re.search(pat, _read("sdr/s2_cp_offload.h"))[1] == re.search(pat, _read("s2_sdr_daemon_n3.c"))[1]
+    bits = []
+    for cap in ("ODJI_CAP_BW5", "ODJI_CAP_DCFIT"):
+        pat = rf"#define {cap}\s+\((1u << \d+)\)"
+        bits.append(re.search(pat, _read("sdr/s2_cp_offload.h"))[1])
+        assert bits[-1] == re.search(pat, _read("s2_sdr_daemon_n3.c"))[1]
+    assert len(set(bits)) == 2
     hook = _read("s2_ap_hook.c")
+    # Each bit means one thing: "not 0" no longer says that 20 MHz works.
+    assert "hook_caps() == 0u" not in hook and "hook_caps() != 0u" not in hook
     assert "send_rsp(opened, CMD_PING, hook_caps(), info" in hook

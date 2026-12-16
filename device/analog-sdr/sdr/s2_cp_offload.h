@@ -42,6 +42,7 @@
 
 /* CMD_PING status bits from the AP hook (older hooks answer 0). */
 #define ODJI_CAP_BW5        (1u << 0)     /* 20 MHz: separate ring, rate check, 30.72 -> 15.36 MSPS */
+#define ODJI_CAP_DCFIT      (1u << 1)     /* FM flag 16384 is the chord fit of s2_dcf.h, which keeps V-sync intact */
 
 /* Job flags (bitmask) */
 #define CP_FLG_DUAL_MRC     (1u << 0)  /* 2-antenna instantaneous 360-deg coherent MRC (ANT2+ANT3) */

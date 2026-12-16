@@ -1096,7 +1096,7 @@ Same session as §25.4.
 
 ## 27. Dashed lines across the picture (2026-12-15)
 
-Short dashed or wavy bands, about three TV lines high and up to as wide as the picture, one or two at a time. **Cause: the DC offset of the radio signal jumps twice per millisecond, and our DC tracker cannot follow (§27.6).** The DC control words do not stop the jumps. A new tracker in the AP hook source fixes it on the captures (§27.8) and on the goggles (§27.9, §33.3 to §33.5). It is off by default, and the shipped hook does not have it.
+Short dashed or wavy bands, about three TV lines high and up to as wide as the picture, one or two at a time. **Cause: the DC offset of the radio signal jumps twice per millisecond, and our DC tracker cannot follow (§27.6).** The DC control words do not stop the jumps. A new tracker in the AP hook source fixes it on the captures (§27.8) and on the goggles (§27.9, §33.3 to §33.5). It ships since 16 December and is on by default (§33.7).
 
 ### 27.1 What is known
 
@@ -1181,7 +1181,7 @@ The I/Q was demodulated as on the CP, with different DC trackers. Spikes are sam
 
 ### 27.8 The new tracker (`sdr/s2_dcf.h`)
 
-It replaces the djAI circle fit behind the same switch (`set-dcfit 1`, default 0), in the source only. The shipped `s2_ap_hook.bin` still has the old fit, so leave the switch off with it.
+It replaces the djAI circle fit behind the same switch (`set-dcfit 1`, default 0), in the source only. The shipped `s2_ap_hook.bin` still has the old fit, so leave the switch off with it. (Until 2026-12-16; see §33.7.)
 
 **Why the old fit ruined V-sync.** At sync level the carrier sits on the filter's skirt and its circle shrinks: median 0.37 of the normal radius, 0.14-0.30 in the broad pulses. The old fit accepts only samples near one radius.
 
@@ -1255,7 +1255,7 @@ The eight captures of §27.9 through the decoder, bright patch, rows 56-59 again
 ### 27.11 Next
 
 1. On the goggles, in one session: the new decoder with the tracker on and off, then a weak signal and DUAL. Done on 2026-12-16 (§33.3 to §33.5).
-2. Then decide on the default and on shipping the hook. Until then `g_dcfit` stays 0: the shipped hook still has the old fit.
+2. Then decide on the default and on shipping the hook. Until then `g_dcfit` stays 0: the shipped hook still has the old fit. (Decided on 2026-12-16, see §33.7.)
 
 Scripts and captures: `build/bench/dcq/` (`dctrack.py`, `step.py`, `fixsim*.py`, `proto*.py`, `ctest.py`, `stepseg.py`, `replay_dcf.c`, `iq/`, and `live/` for the goggles test: `home.sh`, `run4.sh`, `fm.py`, `dec.c`, `dec_log.c`, `lev.c`), not in git.
 
@@ -1305,7 +1305,7 @@ It writes 8 words, all in radio RAM. It refuses, and writes nothing, when an ent
 
   Single antennas had bad spells at different times, and DUAL rode through them. At -30 dB there was no visible difference.
 
-**Combined with the DC tracker of §27 (2026-12-16):** the source now has both changes, and a hook with both builds to 22,423 of 24,576 bytes. That hook has not run on the goggles: the results above are without the new tracker, with the `fa44fe9` daemon and CP hook. It ran later the same day, see §33.3 and §33.4. The bundle still ships the old `s2_ap_hook.bin`, without either change.
+**Combined with the DC tracker of §27 (2026-12-16):** the source now has both changes, and a hook with both builds to 22,423 of 24,576 bytes. That hook has not run on the goggles: the results above are without the new tracker, with the `fa44fe9` daemon and CP hook. It ran later the same day, see §33.3 and §33.4. The bundle ships both changes since §33.7.
 
 **Not checked:** a long DUAL run, movement or flight, the undo through `CMD_RESTORE_DIGITAL` on hardware, and an O4 link to an aircraft afterwards. `readmem 61180420 4` shows what the hook did. Low byte: 0 not needed, 1 same mode already, 2 moved, 3 unknown entry, 4 result does not match, 5 filter cannot move, 6 write failed. The next two bytes are the modes found for ANT2 and ANT3.
 
@@ -1712,7 +1712,7 @@ One run without a lost block does not prove that it can't happen: the version be
 
 **Switching to DUAL** lost 42 blocks in one start, all of them ring overruns, and 39 in another. In two other starts it lost none. The tracker was off at that moment. The cause was not looked up.
 
-**Still open before shipping:** PAL, a start after a power-on with this hook, and an O4 link to an aircraft afterwards. The weak signal followed, see §33.5. The switch stays off by default and the shipped hook is unchanged.
+**Still open before shipping:** PAL, a start after a power-on with this hook, and an O4 link to an aircraft afterwards. The weak signal followed, see §33.5. The owner decided to ship it the same day, see §33.7.
 
 ### 33.5 Tracker with a weak signal (2026-12-16)
 
@@ -1767,3 +1767,13 @@ Repair in `cvbs.c`:
 - The old decoder kept its lock after 6 of 60 gaps with 88-99 % of lines in sync. That fits the shifted picture, but the goggles do not measure a shift, so it is not proven.
 - The half-line case did not come up in the old decoder's run, so its repair is shown on the PC only.
 - Run 1 had five reports with more than one restart. No signal was recorded at those moments, so the cause is not known. The signal was 2.5 dB weaker. To see whether the new rules let go too easily, three recordings were looped to 20 s with fades of 2 to 400 ms made of real no-signal samples: the share of good fields was the same for both decoders to within 0.6 points.
+
+### 33.7 The tracker ships and is on by default (2026-12-16)
+
+The owner decided to ship it before the checks listed at the end of this section.
+
+- **Hook:** `s2_ap_hook.bin` is now `50cdab00...`, 22,603 of 24,576 bytes, built by `build_hooks.ps1`. Compared with `08c93542...`, which ran on the goggles (§33.5), only the answer to `CMD_PING` differs in the disassembly. It also brings the two-antenna format fix of §28. The CP hook is unchanged (`ced16e7e...`).
+- **Safe with an older hook:** the hook reports `ODJI_CAP_DCFIT`. Without it the daemon never sends the flag, because older hooks have the circle fit that breaks V-sync (§11.5). Before, `hook_caps() == 0` meant "no 20 MHz"; that check now looks at its own bit. The shipped CP hook has no 20 MHz support, so that stays off.
+- **Turning it off:** `set-dcfit 0` in `analog.cmd` for the session, or the file `/data/local/tmp/odji/no_dcfit` from the next Analog start on. `[perf]` shows `dcfit=1` while it runs.
+
+**Not tested when it was added:** PAL, a start after a power-on, an O4 link to an aircraft afterwards, and a start with the tracker on from the first block (until now it was switched on while running).

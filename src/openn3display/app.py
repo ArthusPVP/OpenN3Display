@@ -28,6 +28,7 @@ from .device import DeviceController
 from .diagnostics import RotatingLogWriter, export_support_bundle, log_file_path
 from .flow import Live, Model, Strip, device_rows, last_line, side
 from .gpu_probe import detect_best_encoder
+from .hotkey import GlobalHotkey
 from .install import MIN_BATTERY, Goggles, Installer, Outcome, steps
 from .state import AppState, DeviceTaskRunner, StateMachine
 from .streamer import StreamStats, StreamWorker
@@ -101,7 +102,7 @@ class OpenN3DisplayApp(tk.Tk):
         self._started_device = False
         self._fsm = StateMachine()
         self._tasks = DeviceTaskRunner(self._fsm)
-        self._hotkey_registered = False
+        self._hotkey = GlobalHotkey()
 
         self.m = Model()
         self._page = "Analog"
@@ -276,10 +277,17 @@ class OpenN3DisplayApp(tk.Tk):
     def _drain_queues(self) -> None:
         if self._closing:
             return
-        self._poll_global_hotkey()
-        if time.monotonic() < self._resizing_until:
-            self._safe_after(150, self._drain_queues)
-            return
+        resizing = time.monotonic() < self._resizing_until
+        try:
+            if self._hotkey.pressed():
+                self._on_hotkey()
+            if not resizing:
+                self._show_news()
+        finally:  # one error must not end the log, the statistics and the shortcut
+            self._safe_after(150 if resizing else 100, self._drain_queues)
+
+    def _show_news(self) -> None:
+        """Put new log lines and the latest stream statistics on the pages."""
         lines = []
         while not self._log_queue.empty():
             lines.append(self._log_queue.get_nowait())
@@ -293,32 +301,20 @@ class OpenN3DisplayApp(tk.Tk):
             latest = self._stats_queue.get_nowait()
         if latest is not None:
             self._stream.show_stats(latest)
-        self._safe_after(100, self._drain_queues)
 
     def _register_global_hotkey(self) -> None:
         """Ctrl+Alt+S starts and stops the stream, also inside a full-screen game."""
-        if sys.platform != "win32":
-            return
-        try:
-            self._hotkey_registered = bool(ctypes.windll.user32.RegisterHotKey(None, 0x4E33, 0x4003, 0x53))
-        except Exception:
-            pass
+        self._hotkey = GlobalHotkey()
+        if not self._hotkey.start():
+            self._log("Ctrl+Alt+S doesn't work now: another program, or a second copy of this app, uses it.")
 
-    def _poll_global_hotkey(self) -> None:
-        if not self._hotkey_registered or sys.platform != "win32":
-            return
-        from ctypes import wintypes
-
-        msg = wintypes.MSG()
-        while ctypes.windll.user32.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 0x0001):
-            if msg.wParam != 0x4E33:
-                continue
-            if self._streaming:
-                self._log("Ctrl+Alt+S: stopping the stream.")
-                self._on_stop_stream()
-            else:
-                self._log("Ctrl+Alt+S: starting the stream.")
-                self._on_start_stream()
+    def _on_hotkey(self) -> None:
+        if self._streaming:
+            self._log("Ctrl+Alt+S: stopping the stream.")
+            self._on_stop_stream()
+        else:
+            self._log("Ctrl+Alt+S: starting the stream.")
+            self._on_start_stream()
 
     # ------------------------------------------------------------ Buttons --
 
@@ -827,7 +823,10 @@ class OpenN3DisplayApp(tk.Tk):
                 self._notify("The goggles are busy", "Wait until the current step has finished.")
             return
         cfg = self.cfg
-        save_settings(cfg)
+        try:
+            save_settings(cfg)
+        except OSError as exc:  # every change was saved already, so this copy is only a spare
+            self._log(f"Couldn't save the settings: {exc}")
         self._started_device = False
         self._status_epoch += 1
         self._page = "Stream"  # the shortcut works from any page
@@ -1076,12 +1075,7 @@ class OpenN3DisplayApp(tk.Tk):
                 "Wait until this step has finished, then close the app.",
             )
             return
-        if self._hotkey_registered and sys.platform == "win32":
-            try:
-                ctypes.windll.user32.UnregisterHotKey(None, 0x4E33)
-            except Exception:
-                pass
-            self._hotkey_registered = False
+        self._hotkey.stop()
         if self._stream_worker:
             self._stream_worker.stop()
         if self._tasks.has_active_exclusive:

@@ -159,22 +159,31 @@ class ModManager:
         )
 
     def backup_vendor_partitions(self, backup_dir: str | None = None) -> tuple[bool, str]:
-        """Read-only dump of `/dev/block/by-name/vendor` and `vendor_2` with SHA-256 manifest."""
-        bdir = Path(backup_dir or self.cfg.backup_dir)
-        bdir.mkdir(parents=True, exist_ok=True)
-        manifest_path = bdir / "manifest.json"
-        if manifest_path.is_file():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except Exception:
-                manifest = {"created_by": "OpenN3Display", "device_class": "e3t", "partitions": {}}
-        else:
-            manifest = {"created_by": "OpenN3Display", "device_class": "e3t", "partitions": {}}
+        """Read-only dump of `/dev/block/by-name/vendor` and `vendor_2` with SHA-256 manifest.
 
-        parts = manifest.setdefault("partitions", {})
+        A complete backup is never replaced: it may be the only copy from before the menu was installed.
+        """
+        bdir = Path(backup_dir or self.cfg.backup_dir)
+        ok, _details = verify_vendor_backups(str(bdir))
+        if ok:
+            return True, f"The backup in {bdir} is complete and was kept. Choose another folder to make a new one."
+        bdir.mkdir(parents=True, exist_ok=True)
+        temps = {name: bdir / f".{name}.img.tmp" for name in ("vendor", "vendor_2")}
+        try:
+            return self._dump_vendor(bdir, temps)
+        finally:
+            for tmp in temps.values():
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _dump_vendor(self, bdir: Path, temps: dict[str, Path]) -> tuple[bool, str]:
+        """Read both partitions, then put both images and the manifest in place together."""
+        parts: dict[str, dict[str, object]] = {}
         backed_up: list[str] = []
 
-        for name in ("vendor", "vendor_2"):
+        for name, tmp_img in temps.items():
             dev_node = f"/dev/block/by-name/{name}"
             self._log(f"Computing device SHA-256 for {dev_node} (read-only)...")
             r_sha = self.dev.shell(f"sha256sum {dev_node}", timeout=60.0)
@@ -182,8 +191,6 @@ class ModManager:
                 return False, f"Failed reading {dev_node} SHA-256: {r_sha.stderr or r_sha.stdout}"
             dev_sha = r_sha.stdout.strip().split()[0].lower()
 
-            out_img = bdir / f"{name}.img"
-            tmp_img = bdir / f".{name}.img.tmp"
             self._log(f"Streaming {dev_node} -> {tmp_img.name} (zero writes to goggles)...")
             flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
             import subprocess
@@ -234,38 +241,26 @@ class ModManager:
                         proc.communicate(timeout=5.0)
                     except Exception:
                         pass
-                try:
-                    if tmp_img.exists():
-                        tmp_img.unlink()
-                except OSError:
-                    pass
                 return False, f"Backup stream interrupted for {name}: {exc}"
             finally:
                 if watchdog is not None:
                     watchdog.cancel()
 
             if proc.returncode != 0 or total == 0:
-                try:
-                    if tmp_img.exists():
-                        tmp_img.unlink()
-                except OSError:
-                    pass
                 return False, f"Backup dump failed for {name} (rc={proc.returncode}, bytes={total}): {err_b.decode('utf-8', 'replace')}"
             host_sha = h.hexdigest().lower()
             if host_sha != dev_sha:
-                try:
-                    if tmp_img.exists():
-                        tmp_img.unlink()
-                except OSError:
-                    pass
                 return False, f"Backup SHA-256 mismatch for {name}: device={dev_sha[:12]} host={host_sha[:12]}"
 
-            tmp_img.replace(out_img)
             parts[name] = {"size": total, "sha256": host_sha}
             backed_up.append(f"{name}.img ({total // (1024 * 1024)} MiB, sha256={host_sha[:12]})")
 
+        manifest = {"created_by": "OpenN3Display", "device_class": "e3t", "partitions": parts}
+        manifest_path = bdir / "manifest.json"
         tmp_manifest = bdir / ".manifest.json.tmp"
         tmp_manifest.write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+        for name, tmp_img in temps.items():
+            tmp_img.replace(bdir / f"{name}.img")
         tmp_manifest.replace(manifest_path)
         self._log(f"Saved verified vendor backup manifest: {manifest_path}")
         return True, "Backed up & verified: " + ", ".join(backed_up)

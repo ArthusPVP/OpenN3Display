@@ -1109,7 +1109,7 @@ class DeviceController:
             if not ok_adb:
                 return False, msg_adb
 
-        compat = check_device_compatibility(self)
+        compat = check_device_compatibility(self, allow_unknown_firmware=False)
         if not compat.ok:
             return False, compat.reason
 

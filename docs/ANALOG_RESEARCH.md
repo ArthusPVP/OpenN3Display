@@ -1073,3 +1073,51 @@ Same session as §25.4.
 - **Gain table (§23.4).** All 14 steps were tried on five channels. From index 5 up, the level on an empty channel mostly reads -72 to -82 dB after the gain is subtracted, so noise rises with the gain and more gain should not add range. At index 0-4 that noise is below what the reading can resolve. The step from index 4 to 5 is therefore roughly 10 dB larger than the 2 dB `compute_rssi_dbm` assumes, and `signal_db` reads too low below index 5. A weak VTX was not available to confirm the range part.
 - **`bw=5` at 15.36 MSPS** (test hooks, removed afterwards). 2 of 6 starts came up at this rate, the other 4 at 30.72 MSPS. Two clips against two at `bw=4`: noise 4.9-5.2 against 5.2-5.8, and detail from 0.5 to 4.2 MHz within the spread between runs. No visible gain on a strong signal.
 - **Still open:** lock on a weak signal.
+
+## 28. Two antennas in one format (2026-12-15)
+
+Tested on the goggles with a temporary hook on 15-16 December. The shipped radio hooks are unchanged. (Section 27 is on another branch.)
+
+**Problem.** The radio measures each antenna's delay at start-up and stores it as a whole number of samples (the "path mode", 2 or 3) plus a 4-tap filter. When ANT2 and ANT3 get different modes, DUAL arrives as 16 bytes per sample (`dup=1`), which the combiner is too slow for. The daemon then retunes once and falls back to one antenna. analog-n3 counted `dup=1` in 8 of 14 starts on its unit. On our unit it was 10 of 16 starts.
+
+**Change** (`sdr/n3_path_align.h`, called from `s2_ap_hook.c`):
+
+1. The hook sees the 16-byte format at a DUAL start and arms the fix. Sessions with one antenna, and DUAL starts in the 8-byte format, never write to the calibration.
+2. The daemon already retunes once on `dup=1`. Right before that channel switch the hook moves the mode-3 antenna to mode 2 and shifts its taps by one: `(a b c d)` becomes `(0 a b c+d)`. The total delay stays the same.
+3. If the format is still 16 bytes after that, the daemon falls back to one antenna, as before.
+4. `CMD_RESTORE_DIGITAL` puts the original words back before DJI gets the radio. Words the radio has measured again in the meantime are left alone. The normal stop does not use this command: it resets the radio, which measures the delays again.
+
+It writes 8 words, all in radio RAM. It refuses, and writes nothing, when an entry is uncalibrated, the mode is unknown, the measured result does not match the table, or the last tap is larger than 1/32 of the filter's sum. It reads every word back and undoes the move if one did not stick.
+
+**PC tests.** With two example filters the delay and level stay within 1 degree and 0.1 dB up to 5 MHz. The tests also cover each refusal, the undo, the return to DJI, and the order of the calls in the hook. The filter values in the tests are made up. The real ones have the same shape but sum to 512 instead of 256, for example `(-2 507 9 -2)`.
+
+**Differences from the other projects.** tinkerglass and analog-n3 move every mode-3 antenna on every analog start and do not put the delays back. analog-n3 also switches off the radio's quick zero-point correction in the same function. That is left out here.
+
+**On the goggles** (A1, NTSC, fa44fe9 bundle, hook from this branch in a temporary folder):
+
+- The addresses are right. In the session checked first, the measured results matched the table for all four antennas.
+- The modes differ from start to start. ANT2 and ANT3 had different modes in 10 of 16 starts, in both directions.
+
+  | Hook | Starts | Different modes | Ended in DUAL at 8 B/sample |
+  |---|---|---|---|
+  | Without the change | 3 | 3 | 0 of 3: one retune, then one antenna |
+  | With the change | 13 | 7 | 7 of 7 after one retune; the other 6 were untouched |
+
+- DUAL ran at 60 fps with `dup=0` and no overruns in every sample after the retune. The retune itself costs about 40 fields, once.
+- Writing the table alone does not work. The radio copies the measured result over it at the next channel switch, so both must be written. Putting both back by hand also held.
+- Moving an antenna does not change its own picture. ANT3 alone, alternating five times: 83 % of lines on time in its own mode and 85 % moved, with picture noise within the spread between runs.
+- The signal dropped from about -30 to about -50 dB during the session, for an unknown reason. Antenna choices alternated, 8 s each, after a 4 s wait. "Seconds under 80 %" counts one-second samples:
+
+  | Session | Antennas | Lines on time | Worst | Seconds under 80 % |
+  |---|---|---|---|---|
+  | Same mode, 8 rounds | DUAL | 92.8 % | 67 % | 3 of 64 |
+  | | ANT2 | 80.4 % | 0 % | 16 of 64 |
+  | | ANT3 | 81.5 % | 4 % | 16 of 64 |
+  | Moved, 6 rounds | DUAL | 84.3 % | 62 % | 12 of 48 |
+  | | AUTO | 77.6 % | 28 % | 22 of 48 |
+  | | ANT2 | 71.3 % | 0 % | 15 of 48 |
+  | | ANT3 | 77.7 % | 43 % | 23 of 48 |
+
+  Single antennas had bad spells at different times, and DUAL rode through them. At -30 dB there was no visible difference.
+
+**Not checked:** a long DUAL run, movement or flight, the undo through `CMD_RESTORE_DIGITAL` on hardware, and an O4 link to an aircraft afterwards. `readmem 61180420 4` shows what the hook did. Low byte: 0 not needed, 1 same mode already, 2 moved, 3 unknown entry, 4 result does not match, 5 filter cannot move, 6 write failed. The next two bytes are the modes found for ANT2 and ANT3.

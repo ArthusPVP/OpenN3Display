@@ -1188,11 +1188,38 @@ static int serve_tcp(rx_ctx_t *c, int port, int grace_ms, int restore_ui)
     return act == V0_ACT_RESTORE_EXIT;
 }
 
-/* Bring the stock DJI UI back after this process exits, without the PC.
+/* Asks the menu supervisor for the DJI UI, so that it returns with Settings > Analog.
+ * Same text as MENU_UI_SH in src/openn3display/device.py, which explains it. */
+#define MENU_UI_SH \
+    "sock() { grep -c 0x1c00 /proc/net/unix; }\n" \
+    "menu_ui() {\n" \
+    "cd /data/local/tmp/odji 2>/dev/null && [ -f /vendor/mod_n3_menu.so ] && [ ! -e no_menu ] || return 1\n" \
+    "[ \"$(getprop init.svc.dji_glasses)\" != running ] || return 1\n" \
+    "b=$(cat /proc/sys/kernel/random/boot_id); hb=\n" \
+    "[ ! -e menu_helper.lock ] || read hb _ < menu_helper.lock\n" \
+    "{ [ -s menu_helper.pid ] && [ \"$hb\" = \"$b\" ]; } || { [ -s menu_supervisor.pid ] && [ -e \"boot_$b.done\" ]; } || return 1\n" \
+    "i=0\n" \
+    "while [ \"$(sock)\" != 0 ]; do\n" \
+    "[ $i -lt 25 ] || { [ \"$(sock)\" = 1 ]; return; }\n" \
+    "sleep 0.2; i=$((i+1))\n" \
+    "done\n" \
+    "[ -e glasses_start ] || [ -e glasses_launch.lock ] || echo 1 > glasses_start\n" \
+    "i=0\n" \
+    "while [ $i -lt 110 ]; do\n" \
+    "sleep 0.2; i=$((i+1))\n" \
+    "[ ! -e glasses_start ] && [ \"$(sock)\" = 1 ] || continue\n" \
+    "sleep 3; break\n" \
+    "done\n" \
+    "rm -f glasses_start\n" \
+    "[ \"$(sock)\" = 1 ]\n" \
+    "}\n"
+
+/* Bring the DJI UI back after this process exits, without the PC.
  * The child closes every inherited descriptor and immediately execs a small
  * shell (dropping all ION/display mappings), which waits for the receiver to
- * exit and release VIDEO0, then runs `setprop dji.glasses_service 1`. Its argv[0]
- * is "n3_v0_restore" so a new host start can cancel it (`pkill -f`).
+ * exit and release VIDEO0, then asks for the UI with the Analog menu, or runs
+ * `setprop dji.glasses_service 1` if there is none. Its argv[0] is "n3_v0_restore"
+ * so a new host start can cancel it (`pkill -f`).
  * Only used when the session ended on its own (no client came back within the
  * reconnect grace period, or none ever connected): a SIGTERM/SIGINT means the
  * host is driving the teardown and restores the UI itself (a self-restore there
@@ -1209,7 +1236,8 @@ static void spawn_stock_ui_restore(void)
     for (int fd = 3; fd < 1024; fd++) close(fd);
     execl("/system/bin/sh", "sh", "-c",
           "i=0; while [ -d /proc/$1 ] && [ $i -lt 60 ]; do usleep 50000 2>/dev/null || sleep 1; i=$((i+1)); done; "
-          "usleep 300000 2>/dev/null; setprop dji.glasses_service 1",
+          "usleep 300000 2>/dev/null; "
+          MENU_UI_SH "menu_ui || setprop dji.glasses_service 1",
           "n3_v0_restore", ppid, (char *)NULL);
     _exit(127);
 }

@@ -18,6 +18,8 @@ def main() -> int:
         "restore",
         "verify-backups",
         "backup-vendor",
+        "analog-status",
+        "analog-update",
         "analog-install",
         "analog-uninstall",
         "analog-install-menu",

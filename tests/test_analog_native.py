@@ -142,25 +142,10 @@ bg_services_restore
 
 
 def test_generated_analog_boot_hook_claims_each_boot_once(tmp_path: Path) -> None:
-    from types import SimpleNamespace
-    from unittest.mock import MagicMock
-
-    from openn3display.analog import AnalogController
-    from openn3display.config import StreamConfig
+    from openn3display.bundle import BOOT_HOOK_TEXT
 
     shell = _posix_shell()
-
-    controller = AnalogController(StreamConfig())
-    controller._ensure_adb = MagicMock(return_value=(True, ""))
-    controller.dev = MagicMock()
-    controller.dev.adb.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
-    assert controller.install_bundle()[0]
-    heredoc = next(
-        c.args[0]
-        for c in controller.dev.shell.call_args_list
-        if c.args[0].startswith("cat > /data/dji/on_boot.sh")
-    )
-    hook = heredoc.split("\n", 1)[1].split("\nEOF\n", 1)[0]
+    hook = BOOT_HOOK_TEXT
     assert "n3_menu_supervisor.sh </dev/null" in hook
     hook = (
         hook.replace("/data/local/tmp", "./tmp")

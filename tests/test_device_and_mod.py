@@ -456,6 +456,7 @@ def test_start_receiver_video0_detects_early_process_exit(monkeypatch):
         return t[0]
 
     monkeypatch.setattr("openn3display.device.time.monotonic", fast_mono)
+    monkeypatch.setattr("openn3display.stream_checks.run_checks", lambda *_a: (True, ""))
     ok, msg = dev.start_receiver()
     assert ok is False
     assert "exited before LISTEN" in msg

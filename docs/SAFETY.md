@@ -31,12 +31,12 @@ OpenN3Display enforces five automated safety guards before any `/vendor` write:
 ## Recovery Procedures
 
 ### Restore Stock Goggle UI (if stream crashes or USB disconnects)
-From the GUI, click **Restore Stock UI**, or run:
+On the **Device** page, click **Restore** next to **DJI screen**, or run `openn3display restore`. Both bring back **Settings > Analog** too, if it is installed. Without the app, and only while the goggles show no DJI screen (with the Analog menu running, this would start a second one):
 ```powershell
 adb shell "setprop dji.glasses_service 1"
 adb shell "getprop dji.glasses_service; getprop init.svc.dji_glasses"
 ```
-Expected output: `1` and `running`. If the PC link drops, the receiver restores the stock UI by itself: after 3 s when the connection closes, or about 15 s when it goes silent. If USB is unplugged or the receiver hangs, a normal power-cycle of the goggles always restores stock UI cleanly because nothing loads `mod_pc_display_exp.so` or `n3_video0_rx` at boot.
+Expected output: `1` and `running`. If the PC link drops, the receiver brings the DJI screen back by itself, with Settings > Analog if it is installed: after 3 s when the connection closes, or about 15 s when it goes silent. If USB is unplugged or the receiver hangs, a normal power-cycle of the goggles always restores stock UI cleanly because nothing loads `mod_pc_display_exp.so` or `n3_video0_rx` at boot.
 
 ### Persistent Root (`/cache/upgrade_test`) Safety, Backups & Recovery
 **Session ADB vs. Persistent Root:**
@@ -45,8 +45,8 @@ Expected output: `1` and `running`. If the PC link drops, the receiver restores 
 
 **Safety & Verification:**
 1. **Firmware Check & Pre-Install Backup:** Before writing, OpenN3Display verifies `e3t_zv300` / `01.00.0900` compatibility and snapshots any existing `/cache/upgrade_test/` trigger files into `~/.openn3display/persist-backups/<timestamp>/` (with `manifest.json` + `RECOVERY.txt`).
-2. **Post-Install Reboot Verification:** After installing, reboot your goggles once untethered, reconnect USB-C, and run `openn3display persist-status` (or **Refresh Status**) to confirm `ARMED` and a fresh `rearmed_boot_*` entry in `persist.log`.
-3. **1-Click Uninstall:** Click **Uninstall** under **Persistent Root** in the **Device** tab, or run:
+2. **Post-Install Reboot Verification:** After installing, reboot your goggles once untethered, reconnect USB-C, and run `openn3display persist-status` (or click **Check again** on the **Device** page) to confirm `ARMED` and a fresh `rearmed_boot_*` entry in `persist.log`.
+3. **Uninstall:** the app removes Persistent Root together with Analog (**Uninstall** on the **Device** page). To remove only Persistent Root, run:
 ```powershell
 openn3display uninstall-persist
 ```
@@ -56,11 +56,12 @@ openn3display uninstall-persist
 ### Optional Native DJI `Settings → Analog` Menu (`/vendor/mod_n3_menu.so` & `/vendor/odji_*`) Safety & Removal
 PC-tethered 5.8 GHz Analog mode runs 100% from `/data/dji/analog/` with **zero `/vendor` writes**. Only the optional standalone native DJI **`Settings → Analog`** menu writes `/vendor/mod_n3_menu.so` plus flat helper binaries (`/vendor/odji_die_probe`, `/vendor/odji_s2_usb3_ctl`, `/vendor/odji_s2_sdr_daemon`, `/vendor/odji_n3_analog_disp`, `/vendor/odji_n3_lk_load`, required so cold-boot `u:r:start_dji_system:s0` can execute them under N3 Enforcing SELinux without a PC — never touching any stock `.so`):
 - **Pre-write checks:** `device/compatibility.json` hardware/firmware compatibility check, verified `/vendor` partition backups (`C:\n3-backup`), offline ELF64/AArch64 validation (`elf_validate.py`), battery `>= 40%`, graceful `setprop dji.glasses_service 0` → `SIGTERM` stop before install, two-phase transactional staging + rollback, guaranteed `finally: mount -o remount,ro /vendor` + `_vendor_is_ro()` verification, and SHA-256/MD5 + `0x1c00` bind verification (auto-restores stock UI on any failure).
-- **Interrupted install or removal:** the goggles own the `/vendor` write window. A guard script on the device remounts `/vendor` read-only when the PC reports it is done or after 180 s, and it ignores the hangup when the PC sleeps, adb restarts or the cable is pulled. The old files stay next to the new ones as `/vendor/.odji_prev_*` until the new state passes its SHA-256 and UI checks. If a change was cut off, run **Install Bundle / Menu** or **Remove Menu** again: the app first finishes the old change if it had been verified, or rolls it back if not. The interrupted cases are covered by offline tests and have not been tried on hardware. If the goggles lose power during the window, `/vendor` is mounted read-only again at the next boot.
+- **Interrupted install or removal:** the goggles own the `/vendor` write window. A guard script on the device remounts `/vendor` read-only when the PC reports it is done or after 180 s, and it ignores the hangup when the PC sleeps, adb restarts or the cable is pulled. The old files stay next to the new ones as `/vendor/.odji_prev_*` until the new state passes its SHA-256 and UI checks. If a change was cut off, click **Repair** (or **Uninstall**) in the app, or run `openn3display analog-update`: the app first finishes the old change if it had been verified, or rolls it back if not. The interrupted cases are covered by offline tests and have not been tried on hardware. If the goggles lose power during the window, `/vendor` is mounted read-only again at the next boot.
 - **No change while Analog runs:** menu changes are refused while an Analog or DVR process, its PID file or a fresh `analog.status` is present, and the app window will not close during a `/vendor` change.
 - **DVR storage reserve guard:** On-goggles recording enforces `SYS_statfs` free-space reserves (`>= 256 MiB` free on SD/DCIM targets, `>= 150 MiB` free on `/data/local/tmp/odji/dvr`) and cleanly finalizes clips before cutoff or daemon exit.
 - **Runtime failsafes:** Instant kill switch (`touch /data/local/tmp/odji/no_menu` disables all hooks on next launch) + 3-restart crash guard (if `dji_glasses` restarts 3 times within 30s, hooks automatically stand down to 100% stock UI) + stale-PID fallback to `setprop dji.glasses_service 1`.
-- **1-click removal:** Click **Remove Menu** (`openn3display analog-remove-menu`), or **Uninstall Everything** (`openn3display analog-uninstall-all`) to auto-stop active Analog, remove `/vendor/mod_n3_menu.so`, `/vendor/odji_*`, `/data/dji/analog/`, `/data/dji/on_boot.sh`, and `/cache/upgrade_test/persist.sh`, verify `/vendor` `ro`, and restore 100% stock DJI UI.
+- **Updates of `/data/dji/analog`:** the new files are copied next to the old ones and checked by SHA-256 before anything is switched. The old files stay until the new menu has passed its checks, and go back if the switch fails. If the cable is pulled in between, the next install finishes or undoes the change first. The interrupted cases are covered by offline tests and have not been tried on hardware.
+- **Removal:** `openn3display analog-remove-menu` removes only the menu. **Uninstall** in the app (`openn3display analog-uninstall-all`) does everything: stop active Analog, remove `/vendor/mod_n3_menu.so`, `/vendor/odji_*`, `/data/dji/analog/`, `/data/dji/on_boot.sh`, and `/cache/upgrade_test/persist.sh`, verify `/vendor` `ro`, and restore 100% stock DJI UI.
 
 ### Completely Remove `/vendor/mod_pc_display_exp.so` (Legacy OMX Users Only)
 The current GUI never writes to `/vendor`. If you previously installed the optional OMX mod via CLI, remove it via `ModManager` or manually:

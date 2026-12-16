@@ -530,16 +530,11 @@ def test_build_userspace_regenerates_the_stamp() -> None:
 # ---------------------------------------------------------------- P2-3: install / uninstall
 
 
-def test_install_bundle_pushes_the_stamp() -> None:
-    ctl = AnalogController(StreamConfig())
-    ctl._ensure_adb = MagicMock(return_value=(True, "ok"))  # type: ignore[method-assign]
-    ctl.dev = MagicMock()
-    ctl.dev.adb.return_value = MagicMock(returncode=0, stdout="", stderr="")
-    ctl.dev.shell.return_value = MagicMock(returncode=0, stdout="", stderr="")
+def test_install_bundle_puts_the_stamp_in_place(ctl: AnalogController, goggles: Any) -> None:
     ok, msg = ctl.install_bundle(enable_boot_sync=False)
     assert ok, msg
-    pushes = [c.args for c in ctl.dev.adb.call_args_list if c.args[0] == "push"]
-    assert ("push", str(bundled_analog_dir() / STAMP_NAME), f"/data/dji/analog/{STAMP_NAME}") in pushes
+    installed = goggles.path(f"/data/dji/analog/{STAMP_NAME}").read_bytes()
+    assert installed == (bundled_analog_dir() / STAMP_NAME).read_bytes()
 
 
 def _vendor_txn(tmp_path: Path) -> tuple[Path, Path, Any]:
@@ -685,14 +680,13 @@ def test_uninstall_everything_sees_a_leftover_vendor_stamp() -> None:
     assert ok
 
 
-def test_install_native_menu_validates_only_the_binaries_as_elf() -> None:
-    ctl = AnalogController(StreamConfig())
+def test_install_native_menu_validates_only_the_binaries_as_elf(ctl: AnalogController) -> None:
     seen: list[str] = []
     with patch("openn3display.elf_validate.validate_executable", side_effect=lambda p: seen.append(Path(p).name)), \
          patch("openn3display.elf_validate.validate_library", side_effect=lambda p: seen.append(Path(p).name)):
-        ctl.install_bundle = MagicMock(return_value=(True, "ok"))  # type: ignore[method-assign]
+        ctl.menu_preflight = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
         ctl._change_menu = MagicMock(return_value=(True, "installed"))  # type: ignore[method-assign]
         ok, msg = ctl.install_native_menu()
     assert ok, msg
     assert sorted(seen) == sorted(MENU_BINARIES)
-    ctl.install_bundle.assert_called_once_with(enable_boot_sync=True)
+    assert ctl.inspect().data == "same"

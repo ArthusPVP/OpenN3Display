@@ -209,16 +209,12 @@ def test_loader_ships_in_the_bundle_and_in_the_menu_set() -> None:
     assert data[:4] == b"\x7fELF" and data[18:20] == b"\xb7\x00"  # AArch64
 
 
-def test_install_pushes_the_checksum_list_for_the_loader() -> None:
-    ctl = AnalogController(StreamConfig())
-    ctl.dev = MagicMock()
-    ctl.dev.adb.return_value = MagicMock(returncode=0, stdout="", stderr="")
-    with patch.object(ctl, "_ensure_adb", return_value=(True, "ok")):
-        ok, _ = ctl.install_bundle(enable_boot_sync=False)
-    assert ok
-    pushed = [c.args[2] for c in ctl.dev.adb.call_args_list if c.args[0] == "push"]
-    assert f"{analog_mod.DEVICE_ANALOG_HOME}/SHA256SUMS.txt" in pushed
-    assert f"{analog_mod.DEVICE_ANALOG_HOME}/n3_lk_load" in pushed
+def test_install_puts_the_checksum_list_next_to_the_loader(ctl: AnalogController, goggles) -> None:
+    failed = goggles.path("/data/local/tmp/odji/native_loader.failed")
+    failed.touch()
+    assert ctl.install_bundle(enable_boot_sync=False)[0]
+    home = goggles.path(analog_mod.DEVICE_ANALOG_HOME)
+    for name in ("SHA256SUMS.txt", "n3_lk_load"):
+        assert (home / name).read_bytes() == (bundled_analog_dir() / name).read_bytes()
     # A new bundle gets a new try with the native loader.
-    shell = " ".join(c.args[0] for c in ctl.dev.shell.call_args_list)
-    assert "rm -f /data/local/tmp/odji/native_loader.failed" in shell
+    assert not failed.exists()

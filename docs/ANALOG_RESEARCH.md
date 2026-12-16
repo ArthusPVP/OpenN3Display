@@ -1303,6 +1303,8 @@ It writes 8 words, all in radio RAM. It refuses, and writes nothing, when an ent
 
   Single antennas had bad spells at different times, and DUAL rode through them. At -30 dB there was no visible difference.
 
+**Combined with the DC tracker of §27 (2026-12-16):** the source now has both changes, and a hook with both builds to 22,423 of 24,576 bytes. That hook has not run on the goggles: the results above are without the new tracker, with the `fa44fe9` daemon and CP hook. The bundle still ships the old `s2_ap_hook.bin`, without either change.
+
 **Not checked:** a long DUAL run, movement or flight, the undo through `CMD_RESTORE_DIGITAL` on hardware, and an O4 link to an aircraft afterwards. `readmem 61180420 4` shows what the hook did. Low byte: 0 not needed, 1 same mode already, 2 moved, 3 unknown entry, 4 result does not match, 5 filter cannot move, 6 write failed. The next two bytes are the modes found for ANT2 and ANT3.
 
 ## 29. New menu and HUD (2026-12-15)
@@ -1446,5 +1448,5 @@ Built and tested on the PC only. Nothing in this section has run on the goggles.
 **On the goggles, check:**
 
 1. `[mem] lock rc=0`, and `VmLck` well below 22 MB. It should not grow much while an AVI clip is recorded.
-2. `log_drops=0`, 60 fps, and `dec_us` at 6.4-6.9 ms, as measured with the older daemons.
+2. `log_drops=0`, 60 fps, `dec_us` about 6400-6900 (§19, §21.6, §25.4) and `ren_us` about 400-1100 (§19). Those runs used older builds.
 3. `freezes=` over 30 min. `cause=picture-file` is the case for moving the picture file off the disk; no freezes means that work is not needed.

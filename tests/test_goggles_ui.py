@@ -36,7 +36,7 @@ def ui_test(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return exe
 
 
-@pytest.mark.parametrize("suite", ["conf"])
+@pytest.mark.parametrize("suite", ["conf", "menu"])
 def test_native(ui_test: Path, tmp_path: Path, suite: str) -> None:
     out = subprocess.run([ui_test, suite], cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stdout + out.stderr

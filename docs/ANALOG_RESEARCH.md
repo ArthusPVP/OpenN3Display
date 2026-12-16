@@ -1754,4 +1754,16 @@ Repair in `cvbs.c`:
 - An edge renews the lock only if at least 1 in 6 lines of the strip match. The wrong lock had 6 of 60. Weak recordings with the right lock, at about -61 dB, mostly had 20 of 60 or more.
 - After 8 fields in a row without a V-sync in its place, the decoder looks for one in the rest of the last field. If it finds one, it starts over. If not (weak signal), it carries on as before.
 
-**Verified on the PC only:** `test_cvbs.c` has 10 gap lengths for NTSC and PAL each, 16 checks failed before. Two recordings with 120 gaps each: the picture was right again after 156 ms at most in the first case and after 8 fields in the second. 39 recordings without a gap, strong and weak, decode to the same picture to the byte. Not yet run on the goggles.
+**Verified on the PC only:** `test_cvbs.c` has 10 gap lengths for NTSC and PAL each, 16 checks failed before. Two recordings with 120 gaps each: the picture was right again after 156 ms at most in the first case and after 8 fields in the second. 39 recordings without a gap, strong and weak, decode to the same picture to the byte. Six more recordings with 60 random gaps each: the old decoder ended stuck or shifted in 24 of 360, the new one in none.
+
+**On the goggles**, shipped hook, loaded from a temporary folder, 60 recordings (`bbdump 1`) per run, sync read about 3.4 s after each:
+
+| Run | Mean signal | Below 50 % in sync | Below 90 % | Lock kept after the gap |
+|---|---|---|---|---|
+| New decoder, run 1 | -46.5 dB | 2 | 7 | 0 |
+| Old decoder | -44.0 dB | 0 | 1 | 6 |
+| New decoder, run 2 | -44.2 dB | 0 | 0 | 0 |
+
+- The old decoder kept its lock after 6 of 60 gaps with 88-99 % of lines in sync. That fits the shifted picture, but the goggles do not measure a shift, so it is not proven.
+- The half-line case did not come up in the old decoder's run, so its repair is shown on the PC only.
+- Run 1 had five reports with more than one restart. No signal was recorded at those moments, so the cause is not known. The signal was 2.5 dB weaker. To see whether the new rules let go too easily, three recordings were looped to 20 s with fades of 2 to 400 ms made of real no-signal samples: the share of good fields was the same for both decoders to within 0.6 points.

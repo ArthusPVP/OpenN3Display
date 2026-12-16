@@ -22,6 +22,9 @@
 #include <stddef.h>
 #include "s2_ring_snap.h"
 #include "sdr/s2_rate.h"
+#ifndef TARGET_G3_1400
+#include "sdr/n3_path_align.h"
+#endif
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
 #include "s2_cp_offload.h"
 #if defined(N3_FAST_GAIN_BENCH) && !defined(TARGET_G3_1400)
@@ -176,6 +179,10 @@ static uint8_t  g_rx_buf[2048];
  * 8192): [5] gaps filled, [6] output bytes of the last fill, [7] last measured ring rate, unfiltered
  * (B / 2^20 DWT cycles, readmem 6118001c 4: ~206,488 = 15.36 MSPS x 8 B, ~412,977 = twice that). */
 static uint32_t g_diag[8 + 16 * 16] __attribute__((section(".bss.odji_diag")));
+#ifndef TARGET_G3_1400
+/* Right behind g_diag (s2_ap_hook.ld): "readmem 61180420 4" is its report word. */
+static path_align_t g_path_align __attribute__((section(".bss.odji_path_align")));
+#endif
 static uint8_t  g_stream_buf[65536]; /* 64 KiB TX packing buffer in former LK SRAM */
 #define FM_FIELD_MAX_BYTES 327680u   /* 320 KiB = 21.33 ms @ 15.36 MSPS = full 288-line PAL / 240-line NTSC field */
 static uint8_t  g_fm_field[FM_FIELD_MAX_BYTES];
@@ -880,6 +887,7 @@ static void restore_digital_stock(void)
     REG32(G3_SCAN_SLOT1_B)  = 0x00050856u;
 #else
     n3_set_seize_suppress(0);
+    path_align_restore(&g_path_align); /* DJI's own antenna delays back before its next switch */
     set_bw_code(5u);
     REG32(L1C_SCAN_SLOT0) = 0x0a000200u;
     REG32(L1C_SCAN_SLOT1) = 0x00010856u;
@@ -917,6 +925,7 @@ static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
     if (n3_hold_orig == 0x7320e040u) {
         REG32(0x73029db0u) = 0x7320d040u;
     }
+    path_align_apply(&g_path_align);   /* only after a 16 B/sample DUAL start; read at this switch */
     uint32_t w0 = (REG32(L1C_SCAN_SLOT0) & 0x0000ffffu) | (nf << 16);
     uint32_t w1 = (REG32(L1C_SCAN_SLOT1) & 0xffff0000u) | nf;
     REG32(L1C_SCAN_SLOT0) = w0;
@@ -2254,6 +2263,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 const uint32_t *psrc = (const uint32_t *)(uintptr_t)(ring_base + probe_off);
                 if (dual_mrc) {
                     dup2 = detect_dual_dup2(psrc);
+#ifndef TARGET_G3_1400
+                    if (dup2) path_align_arm(&g_path_align); /* the daemon's retune then fixes it */
+#endif
                     uint32_t ws    = dup2 ? 4u : 2u;
                     uint32_t b_off = dup2 ? 3u : 1u;
                     fm_ma_ab[0] = fm_seed_dc_env(psrc + 0u,    ws, &fm_dc_q10[0], &fm_dc_q10[1]);

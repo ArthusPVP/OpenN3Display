@@ -1248,7 +1248,7 @@ The eight captures of §27.9 through the decoder, bright patch, rows 56-59 again
 - Decode time on the PC is the same. The ARM64 daemon compiles without warnings; it has not run on the goggles, and `device/prebuilt/analog/` was not rebuilt.
 - Test: `test_level_drift` in `test_cvbs.c` (NTSC and PAL, drift up and down). The old decoder fails it with steps of 2.0 to 3.1.
 
-**Found on the way, not fixed:** the decoder could not lock onto a synthetic NTSC picture that is evenly 85 % white. `cvbs_acquire` sets its first threshold 35 % of the way from sync to the median level. When more than half the picture is brighter than about 75 % white, that lands above black. Once locked, a bright picture should not be affected. Not checked with a camera.
+**Found on the way, fixed in §24.4 (PC only):** the decoder could not lock onto a synthetic NTSC picture that is evenly 85 % white. `cvbs_acquire` set its first threshold 35 % of the way from sync to the median level. When more than half the picture was brighter than about 75 % white, that landed above black. Once locked, a bright picture should not be affected. Not checked with a camera.
 
 ### 27.11 Next
 
@@ -1256,3 +1256,51 @@ The eight captures of §27.9 through the decoder, bright patch, rows 56-59 again
 2. Then decide on the default and on shipping the hook. Until then `g_dcfit` stays 0: the shipped hook still has the old fit.
 
 Scripts and captures: `build/bench/dcq/` (`dctrack.py`, `step.py`, `fixsim*.py`, `proto*.py`, `ctest.py`, `stepseg.py`, `replay_dcf.c`, `iq/`, and `live/` for the goggles test: `home.sh`, `run4.sh`, `fm.py`, `dec.c`, `dec_log.c`, `lev.c`), not in git.
+
+## 28. Two antennas in one format (2026-12-15)
+
+Tested on the goggles with a temporary hook on 15-16 December. The shipped radio hooks are unchanged.
+
+**Problem.** The radio measures each antenna's delay at start-up and stores it as a whole number of samples (the "path mode", 2 or 3) plus a 4-tap filter. When ANT2 and ANT3 get different modes, DUAL arrives as 16 bytes per sample (`dup=1`), which the combiner is too slow for. The daemon then retunes once and falls back to one antenna. analog-n3 counted `dup=1` in 8 of 14 starts on its unit. On our unit it was 10 of 16 starts.
+
+**Change** (`sdr/n3_path_align.h`, called from `s2_ap_hook.c`):
+
+1. The hook sees the 16-byte format at a DUAL start and arms the fix. Sessions with one antenna, and DUAL starts in the 8-byte format, never write to the calibration.
+2. The daemon already retunes once on `dup=1`. Right before that channel switch the hook moves the mode-3 antenna to mode 2 and shifts its taps by one: `(a b c d)` becomes `(0 a b c+d)`. The total delay stays the same.
+3. If the format is still 16 bytes after that, the daemon falls back to one antenna, as before.
+4. `CMD_RESTORE_DIGITAL` puts the original words back before DJI gets the radio. Words the radio has measured again in the meantime are left alone. The normal stop does not use this command: it resets the radio, which measures the delays again.
+
+It writes 8 words, all in radio RAM. It refuses, and writes nothing, when an entry is uncalibrated, the mode is unknown, the measured result does not match the table, or the last tap is larger than 1/32 of the filter's sum. It reads every word back and undoes the move if one did not stick.
+
+**PC tests.** With two example filters the delay and level stay within 1 degree and 0.1 dB up to 5 MHz. The tests also cover each refusal, the undo, the return to DJI, and the order of the calls in the hook. The filter values in the tests are made up. The real ones have the same shape but sum to 512 instead of 256, for example `(-2 507 9 -2)`.
+
+**Differences from the other projects.** tinkerglass and analog-n3 move every mode-3 antenna on every analog start and do not put the delays back. analog-n3 also switches off the radio's quick zero-point correction in the same function. That is left out here.
+
+**On the goggles** (A1, NTSC, fa44fe9 bundle, hook from this branch in a temporary folder):
+
+- The addresses are right. In the session checked first, the measured results matched the table for all four antennas.
+- The modes differ from start to start. ANT2 and ANT3 had different modes in 10 of 16 starts, in both directions.
+
+  | Hook | Starts | Different modes | Ended in DUAL at 8 B/sample |
+  |---|---|---|---|
+  | Without the change | 3 | 3 | 0 of 3: one retune, then one antenna |
+  | With the change | 13 | 7 | 7 of 7 after one retune; the other 6 were untouched |
+
+- DUAL ran at 60 fps with `dup=0` and no overruns in every sample after the retune. The retune itself costs about 40 fields, once.
+- Writing the table alone does not work. The radio copies the measured result over it at the next channel switch, so both must be written. Putting both back by hand also held.
+- Moving an antenna does not change its own picture. ANT3 alone, alternating five times: 83 % of lines on time in its own mode and 85 % moved, with picture noise within the spread between runs.
+- The signal dropped from about -30 to about -50 dB during the session, for an unknown reason. Antenna choices alternated, 8 s each, after a 4 s wait. "Seconds under 80 %" counts one-second samples:
+
+  | Session | Antennas | Lines on time | Worst | Seconds under 80 % |
+  |---|---|---|---|---|
+  | Same mode, 8 rounds | DUAL | 92.8 % | 67 % | 3 of 64 |
+  | | ANT2 | 80.4 % | 0 % | 16 of 64 |
+  | | ANT3 | 81.5 % | 4 % | 16 of 64 |
+  | Moved, 6 rounds | DUAL | 84.3 % | 62 % | 12 of 48 |
+  | | AUTO | 77.6 % | 28 % | 22 of 48 |
+  | | ANT2 | 71.3 % | 0 % | 15 of 48 |
+  | | ANT3 | 77.7 % | 43 % | 23 of 48 |
+
+  Single antennas had bad spells at different times, and DUAL rode through them. At -30 dB there was no visible difference.
+
+**Not checked:** a long DUAL run, movement or flight, the undo through `CMD_RESTORE_DIGITAL` on hardware, and an O4 link to an aircraft afterwards. `readmem 61180420 4` shows what the hook did. Low byte: 0 not needed, 1 same mode already, 2 moved, 3 unknown entry, 4 result does not match, 5 filter cannot move, 6 write failed. The next two bytes are the modes found for ANT2 and ANT3.

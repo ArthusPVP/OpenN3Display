@@ -24,6 +24,7 @@ SECTIONS
     .bss (NOLOAD) : {
         __bss_start = .;
         KEEP(*(.bss.odji_diag))
+        KEEP(*(.bss.odji_path_align))
         *(.bss .bss.*)
         *(COMMON)
         __bss_end = .;

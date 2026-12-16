@@ -42,20 +42,22 @@ flowchart LR
 
 ## Features
 
-- **Sleek Minimalistic Windows GUI (`OpenN3Display.exe`)** — 4 focused tabs (`Stream · Analog · Device · Logs`), obsidian dark theme, 83 FPS zero-jitter native Win32 resize:
-  - **Interactive First-Time Setup Checklist & Animated Activity Loader:** Auto-scans USB/MI_04 driver, ADB, RNDIS/Plug-and-Play, and Persistent Root on launch with inline 1-click action buttons, auto-collapses once ready, and displays a live animated top progress bar + spinner whenever background commands are running.
+- **Guided Windows app (`OpenN3Display.exe`)** with four pages: `Analog · Stream · Device · Logs`.
+  - **Guided setup:** the app sees the goggles on USB before any driver is installed, then walks through connecting, checking, installing and the restart. Firmware, battery and the installed version appear once ADB is on.
+  - **Install, Update or Repair:** the app compares the files on the goggles with its own copy and offers only what is needed. An update keeps your channel, picture settings and recordings, needs no uninstall first, and puts the old version back if it fails before the new one is in place.
+  - **Checks before streaming:** USB, ADB, firmware, Analog, encoder and network are checked while the DJI screen is still on. The first problem is shown with a button that fixes it.
   - **Stream:** One-click Start / Stop (`Ctrl+Alt+S` global hotkey works from inside fullscreen sims), `RNDIS USB (25–30 ms)` or `USB Plug-and-Play (No IP Setup)`, bitrate, monitor index, auto-detected GPU encoder (`dxgi-nvenc`, `d3d11-nvenc`, `qsv-zc`, `amf-d3d11`), native on-goggles **Battery % & SoC Temp `gfx0` OSD** (invisible on PC monitor), and live FPS / Mbps / TCP send cards. The native sender shows the newest frame, caps its rate at the stream FPS and reconnects after a short link drop; if the link stays down, the goggles return to the stock UI by themselves.
   - **Analog FPV on N3 firmware `01.00.0900` (`59.9–60.0 FPS` Full Color, MP4 & AVI DVR)**
     - Launch runs independently of the ADB connection (`compatibility.json` checked up front; fails closed on unsupported hardware/firmware). The app checks the session log for up to 60 seconds; antenna selection starts in `AUTO` every session and pauses `dji_gfsk_agent`, `sys_perf_log`, and `dji.media_server` cleanly (restoring all three on exit; `N3_KEEP_GFSK=1`, `N3_KEEP_PERF=1`, `N3_KEEP_MEDIA=1` opt-outs).
-    - Guided **Analog Setup Checklist** + 4 live KPI cards (**ANALOG STATUS**, **CHANNEL**, **SPARROW2 RF**, **NATIVE MENU**: `Persistent ✓` / `Session Only` / `Not Installed`), unified **`Uninstall Everything`** (`openn3display analog-uninstall-all`), and one-click `Record DVR` / `Stop DVR` / `Pull Last AVI`.
+    - Channel buttons that tune while Analog runs, a Raceband scan, recording, copying the last clip to the PC, and **Uninstall** (`openn3display analog-uninstall-all`).
     - Volatile RAM-only Sparrow2 bring-up with **N3 `01.00.0900` 624 MHz CP `15.36 MSPS` DSP offload** (`s2_cp_hook_n3.bin`, L1D-cached SHARERAM), **2-word L1C2 Mute-Lock** (`0x73029d94`/`0x73029db0`), **48-byte zero-seize + SHARERAM ring-isolation stub** (`0x73052e1e → 0x73068000`, DTCM gate `0x7124fff0`), **zero-collision `0x73240000..0x7330bfff` DMA ring** (`0` stripes), **24 KiB USB TX pool**, **44 dB hardware RFIC AGC**, 10 MHz RF bandwidth (20 MHz is a bench-only start option that needs unshipped radio hooks), **OpenGoggles 32-bin `p2/p98` `auto-level`**, **`set-vmode fast`** (`7.68 MSPS` monochrome, `dec_us = 3.29–3.31 ms`), and 3-line adaptive comb-filter color decoder (`sdr/cvbs/`, FP16 NEON, `640×480` weave default).
     - Direct 1080p `/dev/dji_display` SHM v3 renderer (`n3_analog_disp`) supporting **`QUALITY` (`vst3q_u8`, `2.06–2.12 ms` blit)** and **`HYBRID` (`n3_scale_yuv.h` 4-tap Catmull-Rom NEON YUV + strip pre-staging, default; `59.9–60.0 FPS` live at `7.4–7.5 ms` (16:9) / `9.2 ms` (4:3) of scaling work per `16.7 ms` frame, at most `9.7 ms` with the previous menu open)**, persistent `/data/dji/analog/analog.conf`, **crash-safe 1080p hardware H.264 MP4 DVR** (`~60` recorded fps, needs an SD card) with an **ARM64 `DVR_NEON` MJPEG-in-AVI fallback** (`640×360`, `~24–47` encoded fps on a real-time grid, `SYS_statfs` reserve guard + `REC MM:SS` pill), on-goggles clip replay (MP4 replay is slow motion, `~20 fps`), and an **in-flight menu** on the left side of the picture. OK opens it, the 5D joystick moves and changes values, Back goes back, and holding Back for 1.2 s leaves Analog. Its pages are Record, Channel (a grid of all 40 channels), Find my channel, Picture, Recordings and Advanced. Pushing the joystick in flight opens the channel grid and changes nothing until you press OK. The menu shows `Loading menu` until DJI's joystick is ready, about 24 s after the start. The HUD shows signal bars, channel, recording time and the goggles' battery voltage in the corners, and says so when the signal is weak or gone. Also included: a Raceband R1–R8 spectrum scanner and a 1080p60 synthetic color-bars test. If the stream stops, the old picture is replaced by grey and a `No signal` message. The new menu and HUD had one test on the goggles; the channel search can still pick a neighbouring or empty channel ([results](docs/ANALOG_RESEARCH.md#274-first-goggles-test-2026-12-15)).
     - Optional transactional **Native DJI `Settings → Analog` Menu** (`mod_n3_menu.so` + `/vendor/odji_*` helpers verified with SHA-256 + ELF64 validation + verified vendor backups) for untethered cold-boot standalone launch with Persistent Root, and 1-click removal.
-  - **Auto-Saved Rotating Logs & 1-Click Support Bundle (NEW in v0.3.0):** All session logs auto-save to `~/.openn3display/openn3display.log` (2 MiB rotating), and the **Logs** tab provides **`Export Support Bundle (.zip)`** to collect PC + goggles logs into a single ZIP for troubleshooting.
+  - **Auto-Saved Rotating Logs & 1-Click Support Bundle (NEW in v0.3.0):** All session logs auto-save to `~/.openn3display/openn3display.log` (2 MiB rotating), and the **Logs** page saves a support report (`.zip`) that collects PC + goggles logs for troubleshooting.
   - **1-Click Untethered Persistent Root (Zero `/vendor` Writes):** Installs self-rearming `/cache/upgrade_test/persist.sh` (`u:r:start_dji_system:s0`) so N3 (`01.00.0900`) boots with root ADB + `/data/dji/on_boot.sh` automatically — no Zadig needed on any other PC once installed, and 1-click uninstall back to 100% stock.
   - **1-Click `USB Driver (MI_04)` & `Auto-Setup RNDIS`:** Verifies `MI_04` WinUSB status (launches bundled official Zadig 2.9 only if needed) and auto-detects the DJI RNDIS adapter name.
-  - **Safe Auto-Restore:** Stopping the stream, cancelling startup, closing the window, or hitting any error automatically restores the stock goggle UI (`setprop dji.glasses_service 1`) and verifies `init.svc.dji_glasses == running` + `@/duss/mb/0x1c00`.
-- **Headless CLI** (`openn3display stream | status | probe-gpu | enable-adb | install-persist | uninstall-persist | persist-status | restore | backup-vendor | verify-backups | analog-install | analog-uninstall | analog-install-menu | analog-remove-menu | analog-uninstall-all | analog-start | analog-stop | analog-tune | analog-scan | analog-synth | analog-dvr`).
+  - **Safe Auto-Restore:** Stopping the stream, cancelling startup, closing the window, or hitting any error automatically brings the DJI screen back and verifies it (`@/duss/mb/0x1c00`). With the Analog menu installed it comes back with **Settings > Analog**; otherwise, or if the menu does not answer, the stock UI is started (`setprop dji.glasses_service 1`).
+- **Headless CLI** (`openn3display stream | status | probe-gpu | enable-adb | install-persist | uninstall-persist | persist-status | restore | backup-vendor | verify-backups | analog-status | analog-update | analog-install | analog-uninstall | analog-install-menu | analog-remove-menu | analog-uninstall-all | analog-start | analog-stop | analog-tune | analog-scan | analog-synth | analog-dvr`).
 - **Complete On-Device & Host Source:** Clean-room MIT C++ `host/dxgi-nvenc-sender/`, MIT C `device/video0-rx/`, MIT C `device/analog-sdr/` (`n3_analog_disp.c`, `mod_n3_menu.c`, `n3_menu_supervisor.sh`, `n3_analog_launcher.sh`), and legacy OMX `device/pc-display/`.
 - **GPL SDR components** include the N3 daemon, CVBS decoder and radio hooks. Run `.\device\analog-sdr\build_userspace.ps1` with NDK 26.1.10909125 to rebuild and strip the daemon and renderer, sync LF launchers and refresh checksums. The script leaves the AP and CP hooks unchanged.
 
@@ -66,8 +68,8 @@ flowchart LR
 ### Option A — Portable Self-Contained Package (Recommended)
 1. Download or build `OpenN3Display-Portable-Windows-x64.zip` (`.\build_exe.ps1 -Portable`) and unzip it anywhere — **no Python, FFmpeg, or ADB install needed**.
 2. Boot your Goggles N3 (`01.00.0900`, **OTG Wired Connection = OFF**), connect via USB-C, and run `OpenN3Display.exe`.
-3. Follow the live **First-Time Setup Checklist** on the **Stream** tab (1-click `Install Driver` if first time on this PC, `Enable ADB`, `Setup RNDIS`, and optional `Install` Persistent Root).
-4. Once green (`✓ All set`), click **`▶ Start Streaming`** (or press **`Ctrl+Alt+S`**). Click **`■ Stop & Restore`** when finished.
+3. The app finds the goggles by itself. Click **Install driver** if it asks for one, then **Connect**.
+4. For Analog, click **Install** on the **Analog** page and restart the goggles when asked. For your PC screen, open **Stream** and click **Start streaming** (or press **`Ctrl+Alt+S`**).
 
 ### Option B — Run from Source
 ```powershell
@@ -91,15 +93,14 @@ python -m openn3display
 
 ### Upgrading from a Previous Version
 1. **Replace the PC App:** Download and unzip the new `OpenN3Display-Portable-Windows-x64.zip` (your saved settings in `%USERPROFILE%\.openn3display\settings.json` are preserved automatically).
-2. **Connect your Goggles N3** over USB-C and open the new `OpenN3Display.exe`:
-   - **Persistent Root:** No action needed — stays intact across upgrades.
-   - **PC Streaming (`VIDEO0 Zero-Copy`):** Auto-updates automatically the next time you click **`▶ Start Streaming`**.
-   - **5.8 GHz Analog Bundle & Native Menu:** Open the **Analog** tab → click **`Install Bundle / Menu`** (or `openn3display analog-install` / `analog-install-menu`). If upgrading from an older version or cleaning up completely, click **`Uninstall Everything`** (`openn3display analog-uninstall-all`) first, then disconnect/reboot if switching back to stock.
-3. **Reboot the goggles** once after updating the Native Menu.
+2. **Connect your Goggles N3** over USB-C and open the new `OpenN3Display.exe`. If the goggles have an older version, the **Analog** page shows **Update now**. Do not uninstall first. The command line does the same with `openn3display analog-update`, and `openn3display analog-status` only compares the versions.
+3. **Restart the goggles** when the app asks. It checks that Analog came back.
+
+PC streaming needs no update step: its receiver is refreshed each time you start a stream.
 
 ### Full Uninstall (Restore 100% Stock)
 Connect goggles over USB-C and run either:
-- **GUI:** **Analog tab → `Uninstall Everything`** (auto-stops active Analog, removes `/vendor/mod_n3_menu.so` & `/vendor/odji_*`, `/data/dji/analog/`, `/data/dji/on_boot.sh`, and `/cache/upgrade_test/persist.sh`), then disconnect and reboot; **or**
+- **App:** **Uninstall** on the **Device** page (stops active Analog, removes `/vendor/mod_n3_menu.so` & `/vendor/odji_*`, `/data/dji/analog/`, `/data/dji/on_boot.sh`, and `/cache/upgrade_test/persist.sh`), then disconnect and reboot; **or**
 - **CLI:** `openn3display analog-uninstall-all` followed by a goggles reboot (optionally delete `%USERPROFILE%\.openn3display` on PC).
 
 ---

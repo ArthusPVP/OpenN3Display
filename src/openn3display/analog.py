@@ -19,9 +19,11 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
+from . import bundle as _bundle
+from .bundle import ANALOG_FILES, DEVICE_ANALOG_HOME, SUMS_NAME, Installed
 from .compat import check_device_compatibility
 from .config import StreamConfig
-from .device import DeviceController
+from .device import PERSIST_UNKNOWN, DeviceController
 from .paths import bundled_analog_dir
 
 FPV_BANDS: dict[str, list[int]] = {
@@ -32,24 +34,6 @@ FPV_BANDS: dict[str, list[int]] = {
     "A": [5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725],
 }
 
-ANALOG_FILES = (
-    "die_probe",
-    "s2_usb3_ctl",
-    "s2_ap_hook.bin",
-    "s2_cp_hook_n3.bin",
-    "n3_cp_offsets.conf",
-    "s2_sdr_daemon",
-    "n3_analog_disp",
-    "s2_rf_switch.sh",
-    "n3_analog_launcher.sh",
-    "n3_menu_supervisor.sh",
-    "mod_n3_menu.so",
-    "n3_lk_load",
-    "analog.stamp",
-)
-# Pushed next to the bundle so n3_lk_load can check the radio hooks before it loads them.
-SUMS_NAME = "SHA256SUMS.txt"
-
 # Bundle stamp (audit P2-3): identifies the set of binaries the native menu
 # copies to /vendor. build_userspace.ps1 writes it next to the binaries; the
 # launcher compares the /vendor copy with the /data one before every session.
@@ -57,7 +41,6 @@ STAMP_NAME = "analog.stamp"
 VENDOR_STAMP_NAME = "odji_analog.stamp"
 STAMP_FORMAT = 1
 
-DEVICE_ANALOG_HOME = "/data/dji/analog"
 DEVICE_LAUNCHER = f"{DEVICE_ANALOG_HOME}/n3_analog_launcher.sh"
 START_LOG = "/data/local/tmp/odji/analog_start.log"
 DEVICE_MENU_SUPERVISOR = f"{DEVICE_ANALOG_HOME}/n3_menu_supervisor.sh"
@@ -122,6 +105,22 @@ MENU_IDLE_CHECK = (
     "a=$(( $(date +%s) - $(stat -c %Y analog.status 2>/dev/null || echo 0) )); "
     '[ "$a" -lt 10 ] && busy=1; fi; '
     '[ "$busy" = 0 ] && echo IDLE'
+)
+
+# Does a session run right now? Menu sessions after a power-on are invisible to su
+# and have other names, so their markers count too. analog.status is left out: it
+# still looks fresh for 10 s after a stop.
+ANALOG_LIVE_CHECK = (
+    "{ pgrep -x n3_analog_disp || pgrep -f '/odji_[n]3_analog_disp' || [ -e /data/local/tmp/odji/analog-on ] || "
+    "{ read -r s < /data/local/tmp/odji/menu_session && "
+    '[ "${s%%:*}" = "$(cat /proc/sys/kernel/random/boot_id)" ]; }; } >/dev/null 2>&1'
+)
+
+# The goggles record to the SD card only. Without one the folder is missing, or is a plain
+# folder on the parent file system (the same test as sd_card_present() in n3_avc.h).
+SD_CARD_CHECK = (
+    "{ sd=$(stat -c %d /mnt/media_rw/sdcard0 2>/dev/null) && [ -n \"$sd\" ] && "
+    '[ "$sd" != "$(stat -c %d /mnt/media_rw 2>/dev/null)" ]; }'
 )
 
 # Device-owned /vendor rw window (runs as su). It takes a mkdir lock tagged with
@@ -301,15 +300,39 @@ class AnalogController:
         if not adb_ok:
             return False, adb_msg
 
-        d = bundled_analog_dir()
-        self.on_log("Staging N3 5.8 GHz Analog bundle to /data/dji/analog (zero /vendor writes)...")
-        self.dev.shell(f"mkdir -p {DEVICE_ANALOG_HOME} /data/local/tmp/odji")
-        for name in (*ANALOG_FILES, SUMS_NAME):
-            r = self.dev.adb("push", str(d / name), f"{DEVICE_ANALOG_HOME}/{name}", timeout=25.0)
-            if r.returncode != 0:
-                return False, f"adb push {name} failed: {(r.stderr or r.stdout).strip()}"
+        ok, msg = self.undo_unfinished_install()
+        if not ok:
+            return False, msg
+        self.on_log("Copying the Analog files next to the installed ones (zero /vendor writes)...")
+        for step in (_bundle.stage_bundle, _bundle.verify_stage):
+            ok, msg = step(self.dev)
+            if not ok:
+                return False, msg
+        ok, msg = self.swap_bundle(enable_boot_sync=enable_boot_sync)
+        if not ok:
+            return False, msg
+        _bundle.finish_swap(self.dev)
+        self.on_log("Analog bundle installed cleanly to /data/dji/analog/ (zero /vendor writes).")
+        return True, "Analog bundle installed to /data/dji/analog/ (zero /vendor writes)."
+
+    def swap_bundle(self, *, enable_boot_sync: bool = True) -> tuple[bool, str]:
+        """Switch to the staged files. undo_bundle() goes back until finish_swap()."""
+        ok, msg = _bundle.swap_bundle(self.dev)
+        if not ok:
+            return False, msg
+        self._sync_runtime_copies()
+        if enable_boot_sync:
+            r = self.dev.shell(
+                f"cat > {_bundle.BOOT_HOOK} << 'EOF'\n{_bundle.BOOT_HOOK_TEXT}EOF\nchmod 755 {_bundle.BOOT_HOOK}"
+            )
+            if r.returncode:
+                _ok, why = self.undo_bundle()
+                return False, f"Could not write the boot hook: {(r.stderr or r.stdout).strip()} {why}".strip()
+        return True, msg
+
+    def _sync_runtime_copies(self) -> None:
         self.dev.shell(
-            f"chmod 755 {DEVICE_ANALOG_HOME}/*; "
+            f"[ -f {DEVICE_ANALOG_HOME}/s2_sdr_daemon ] || exit 0; "
             f"cp {DEVICE_ANALOG_HOME}/die_probe /data/local/tmp/die_probe; "
             f"cp {DEVICE_ANALOG_HOME}/s2_usb3_ctl /data/local/tmp/s2_usb3_ctl; "
             f"for f in s2_ap_hook.bin s2_sdr_daemon n3_analog_disp s2_rf_switch.sh; do "
@@ -318,40 +341,42 @@ class AnalogController:
             # A new bundle gets a new try with n3_lk_load (s2_rf_switch.sh).
             "rm -f /data/local/tmp/odji/native_loader.failed"
         )
-        if enable_boot_sync:
-            # Lightweight /data/dji/on_boot.sh sync so Persistent Root restores runtime copies,
-            # clears stale pre-reboot PID/IPC files, and starts the Settings > Analog supervisor.
-            # glasses_bound_at and hook_live carry the boot ID, so a stale one is ignored and a valid
-            # one (the settle time of a UI that is already up) must survive.
-            # NOTE: Must use `[ -f ... ]` (not `-x`) because u:r:start_dji_system:s0 may be denied
-            # SELinux execute-check on system_data_file while `/system/bin/sh <script>` only needs read!
-            self.dev.shell(
-                "cat > /data/dji/on_boot.sh << 'EOF'\n"
-                "#!/system/bin/sh\n"
-                "BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)\n"
-                "case \"$BOOT_ID\" in ''|*[!0-9a-f-]*) exit 0 ;; esac\n"
-                "mkdir -p /data/local/tmp/odji || exit 1\n"
-                "mkdir \"/data/local/tmp/odji/boot_${BOOT_ID}.done\" 2>/dev/null || exit 0\n"
-                "rm -f /data/local/tmp/odji/menu_supervisor.pid /data/local/tmp/odji/menu_helper.pid "
-                "/data/local/tmp/odji/glasses_stop /data/local/tmp/odji/glasses_start "
-                "/data/local/tmp/odji/menu_trigger /data/local/tmp/odji/menu_guard "
-                "/data/local/tmp/odji/analog-on /data/local/tmp/odji/analog-ack "
-                "/data/local/tmp/odji/avc.status /data/local/tmp/odji/avc.request /data/local/tmp/odji/dvr.request\n"
-                "rm -f /data/local/tmp/odji/sdr_daemon.pid /data/local/tmp/odji/disp.pid "
-                "/data/local/tmp/odji/sdr_daemon.ready "
-                "/data/local/tmp/odji/guard_reset /data/local/tmp/odji/guard_handoff\n"
-                "rm -rf /data/local/tmp/odji/vendor_txn /data/local/tmp/odji/rf-switch.lock "
-                "/data/local/tmp/odji/start.lock\n"
-                "for f in die_probe s2_usb3_ctl; do [ -f /data/dji/analog/$f ] && cp /data/dji/analog/$f /data/local/tmp/$f && chmod 755 /data/local/tmp/$f; done\n"
-                "for f in s2_ap_hook.bin s2_sdr_daemon n3_analog_disp s2_rf_switch.sh; do [ -f /data/dji/analog/$f ] && cp /data/dji/analog/$f /data/local/tmp/odji/$f && chmod 755 /data/local/tmp/odji/$f; done\n"
-                "if [ -f /vendor/mod_n3_menu.so ] && [ -f /data/dji/analog/n3_menu_supervisor.sh ]; then\n"
-                "    nohup /system/bin/sh /data/dji/analog/n3_menu_supervisor.sh </dev/null >/dev/null 2>&1 &\n"
-                "fi\n"
-                "EOF\n"
-                "chmod 755 /data/dji/on_boot.sh"
-            )
-        self.on_log("Analog bundle installed cleanly to /data/dji/analog/ (zero /vendor writes).")
-        return True, "Analog bundle installed to /data/dji/analog/ (zero /vendor writes)."
+
+    def undo_bundle(self) -> tuple[bool, str]:
+        """Put the previous /data files and boot hook back."""
+        ok, msg = _bundle.undo_swap(self.dev)
+        if ok:
+            self._sync_runtime_copies()
+        return ok, msg
+
+    def inspect(self) -> Installed:
+        """Compare the installed files with this app's. Raises if the goggles can't be read."""
+        r = self.dev.shell(_bundle.probe_script(tuple(MENU_FILES.values()), VENDOR_STAMP_NAME), timeout=20.0)
+        if r.returncode or "PROBED=1" not in (r.stdout or ""):
+            raise RuntimeError(f"Could not read the installed files: {(r.stderr or r.stdout or '').strip()}")
+        return _bundle.classify(r.stdout, MENU_FILES, VENDOR_STAMP_NAME)
+
+    def undo_unfinished_install(self) -> tuple[bool, str]:
+        """Undo an install that was cut off, or tidy up one that only missed its last step."""
+        r = self.dev.shell(f"[ -e {_bundle.PREV_DIR} ] && echo CUT=1; true")
+        if r.returncode:
+            return False, f"Could not look for an unfinished install: {(r.stderr or r.stdout or '').strip()}"
+        cut, phase = "CUT=1" in (r.stdout or ""), self._pending_menu_transaction()
+        if phase is not None:
+            # /vendor first: both halves have to end up with the same version.
+            ok, msg = self.menu_preflight(check_backup=False)
+            if ok:
+                ok, msg = self._recover_menu_transaction()
+            if not ok:
+                return False, msg
+        if not cut:
+            return True, ""
+        found = self.inspect()
+        if phase != "rollback" and found.data == "same" and found.menu in ("same", "none"):
+            _bundle.finish_swap(self.dev)
+            return True, "Finished an earlier install."
+        self.on_log("An earlier install was cut off; putting the previous files back first...")
+        return self.undo_bundle()
 
     def _stop_glasses_clean(self) -> None:
         """Stop dji_glasses cleanly: setprop 0 FIRST, then graceful SIGTERM, escalate to SIGKILL only if needed."""
@@ -510,14 +535,15 @@ class AnalogController:
             return False, str(exc)
         return ok, msg or "No interrupted menu transaction found."
 
-    def _change_menu(self, remove: bool) -> tuple[bool, str]:
+    def menu_preflight(self, remove: bool = False, *, check_backup: bool = True) -> tuple[bool, str]:
+        """Everything that must be true before a menu install or removal. Changes nothing."""
         compat = check_device_compatibility(self.dev, allow_unknown_firmware=False)
         if not compat.ok:
             return False, compat.reason
         from .mod_manager import verify_vendor_backups
 
         # Removal stays available without backups; it is the recovery path.
-        backups_ok, backup_detail = (True, "") if remove else verify_vendor_backups(self.cfg.backup_dir)
+        backups_ok, backup_detail = (True, "") if remove or not check_backup else verify_vendor_backups(self.cfg.backup_dir)
         if not backups_ok:
             return False, f"Verified vendor backups are required before a /vendor write: {backup_detail}"
         st = self.dev.query_status()
@@ -525,9 +551,19 @@ class AnalogController:
             return False, "Menu changes require a verified charge of at least 40%."
         if not self._vendor_is_ro():
             return False, "/vendor is not mounted read-only."
-        idle = self.dev.shell(MENU_IDLE_CHECK)
-        if idle.returncode or idle.stdout.strip() != "IDLE":
+        if not self.is_idle():
             return False, "Stop Analog and recording before changing the menu."
+        return True, ""
+
+    def is_idle(self) -> bool:
+        """True when no Analog session or recording runs, wherever it was started."""
+        idle = self.dev.shell(MENU_IDLE_CHECK)
+        return not idle.returncode and idle.stdout.strip() == "IDLE"
+
+    def _change_menu(self, remove: bool) -> tuple[bool, str]:
+        ok, msg = self.menu_preflight(remove)
+        if not ok:
+            return False, msg
         try:
             recovered, recover_msg = self._recover_menu_transaction()
         except Exception as exc:
@@ -655,6 +691,24 @@ class AnalogController:
             raise RuntimeError(f"More than one menu UI instance detected (sockets, guards, inits = {counts}).")
 
     def install_native_menu(self) -> tuple[bool, str]:
+        """Install or update the Analog files and the goggles menu together, or change neither."""
+        ok, msg = self.validate_menu_binaries()
+        if not ok:
+            return False, msg
+        ok, msg = verify_analog_bundle()
+        if ok:
+            ok, msg = self._ensure_adb()
+        if ok:
+            ok, msg = self.menu_preflight()
+        if ok:
+            ok, msg = self.undo_unfinished_install()
+        if ok:
+            ok, msg = _bundle.stage_bundle(self.dev)
+        if ok:
+            ok, msg = _bundle.verify_stage(self.dev)
+        return self.switch_version() if ok else (False, msg)
+
+    def validate_menu_binaries(self) -> tuple[bool, str]:
         from .elf_validate import validate_executable, validate_library
 
         try:
@@ -663,8 +717,36 @@ class AnalogController:
                 validator(bundled_analog_dir() / asset)
         except Exception as exc:
             return False, f"ELF64 validation failed before /vendor write: {exc}"
-        ok, msg = self.install_bundle(enable_boot_sync=True)
-        return self._change_menu(False) if ok else (False, msg)
+        return True, ""
+
+    def switch_version(self) -> tuple[bool, str]:
+        """Swap the staged files in and install the menu. Undo both if either fails."""
+        ok, msg = self.swap_bundle()
+        if not ok:
+            return False, msg
+        try:
+            # The goggles leave this behind when they switch the Analog page off after quick restarts.
+            self.dev.shell("rm -f /data/local/tmp/odji/no_menu", timeout=8.0)
+            ok, msg = self._change_menu(False)
+        except Exception as exc:
+            ok, msg = False, str(exc) or type(exc).__name__
+        if ok:
+            _bundle.finish_swap(self.dev)
+            return True, msg
+        later = "The next install sorts this out first."
+        try:
+            phase = self._pending_menu_transaction()
+            if phase == "rollback":
+                # The new menu is still in /vendor, unproven. Keep its files in /data until both go back.
+                return False, f"{msg} {later}"
+            if phase == "finish" or self.inspect().menu == "same":
+                # A menu that is verified and active stays, even if its cleanup must be finished later.
+                _bundle.finish_swap(self.dev)
+                return False, msg
+            undone, why = self.undo_bundle()
+        except Exception as exc:
+            undone, why = False, str(exc)
+        return False, msg if undone else f"{msg} {later} {why}".strip()
 
     def remove_native_menu(self) -> tuple[bool, str]:
         ok, msg = self._ensure_adb()
@@ -679,7 +761,7 @@ class AnalogController:
         if not stop_ok:
             return False, f"Failed stopping Analog / restoring stock UI before uninstall: {stop_msg}"
         r = self.dev.shell(
-            f"rm -rf {DEVICE_ANALOG_HOME} /data/dji/on_boot.sh "
+            f"rm -rf {DEVICE_ANALOG_HOME} {_bundle.PREV_DIR} {_bundle.STAGE_DIR} /data/dji/on_boot.sh "
             "/data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl "
             "/data/local/tmp/odji/s2_* /data/local/tmp/odji/n3_analog_disp "
             "/data/local/tmp/odji/analog.* /data/local/tmp/odji/sdr-shm.bin"
@@ -714,7 +796,8 @@ class AnalogController:
             + ' /vendor/.odji_stage_* /vendor/.odji_prev_* /vendor/.odji_absent_*; do [ ! -e "$f" ] || echo ODJI_V=1; done; '
             "[ -e /vendor/mod_pc_display_exp.so ] && echo EXP=1 || echo EXP=0; "
             "([ -d /data/dji/analog ] || [ -f /data/dji/on_boot.sh ] || [ -f /data/dji/.n3_menu_commit.sh ] "
-            "|| [ -f /data/dji/.n3_menu_stage ] || [ -f /data/dji/glasses_menu.log ]) && echo BUNDLE=1 || echo BUNDLE=0; "
+            "|| [ -f /data/dji/.n3_menu_stage ] || [ -f /data/dji/glasses_menu.log ] "
+            f"|| [ -e {_bundle.PREV_DIR} ] || [ -e {_bundle.STAGE_DIR} ]) && echo BUNDLE=1 || echo BUNDLE=0; "
             "([ -d /data/local/tmp/odji ] || [ -e /data/local/tmp/die_probe ] || [ -e /data/local/tmp/s2_usb3_ctl ] "
             "|| [ -e /data/local/tmp/run_pcd_exp.sh ] "
             "|| ls /data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_* /data/local/tmp/pc-display* >/dev/null 2>&1) "
@@ -733,7 +816,12 @@ class AnalogController:
         has_exp = "EXP=1" in out
         has_bundle = "BUNDLE=1" in out
         has_scratch = "SCRATCH=1" in out
-        has_persist, _ = self.dev.check_persistent_root()
+        has_persist, persist_detail = self.dev.check_persistent_root()
+        if persist_detail.startswith(PERSIST_UNKNOWN):
+            return False, (
+                "Nothing was removed, because the app couldn't ask the goggles about Persistent Root. "
+                f"Check the USB driver on the Device page, then try again. ({persist_detail})"
+            )
 
         removed: list[str] = []
         errors: list[str] = []
@@ -810,7 +898,7 @@ class AnalogController:
                 "pkill -f '[n]3_video0_rx' 2>/dev/null || true; "
                 f"rm -rf {DEVICE_ANALOG_HOME} /data/dji/on_boot.sh /data/dji/glasses_menu.log "
                 "/data/dji/.n3_menu_stage /data/dji/.n3_menu_commit.sh "
-                f"{MENU_VERIFIED_MARK} {VENDOR_GUARD_SCRIPT} "
+                f"{MENU_VERIFIED_MARK} {VENDOR_GUARD_SCRIPT} {_bundle.PREV_DIR} {_bundle.STAGE_DIR} "
                 "/data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl "
                 "/data/local/tmp/run_pcd_exp.sh /data/local/tmp/pc-display* /data/local/tmp/ui.out "
                 "/data/local/tmp/v0.log /data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_* || exit 1; "
@@ -834,10 +922,10 @@ class AnalogController:
             errors.append(f"Restore stock UI: {restore_msg}")
 
         if errors:
-            summary = "Partial uninstall — some items failed:\n• " + "\n• ".join(errors)
+            summary = "Partial uninstall — some items failed."
             if removed:
                 summary += "\n\nRemoved:\n• " + "\n• ".join(removed)
-            return False, summary
+            return False, summary + "\n\nNot finished:\n• " + "\n• ".join(errors)  # the app shows the last line
 
         if not removed:
             return (
@@ -859,6 +947,26 @@ class AnalogController:
             return False
         r = self.dev.shell(f"[ -x {DEVICE_LAUNCHER} ] && echo YES || echo NO", timeout=5.0)
         return "YES" in r.stdout
+
+    def refresh_bundle(self) -> tuple[bool, str]:
+        """Make sure the files for a start from the PC are there and up to date.
+
+        With the goggles' menu installed only a full update may change them, because
+        the menu's own copies in /vendor have to match.
+        """
+        try:
+            found = self.inspect()
+        except RuntimeError as exc:
+            return False, str(exc)
+        if found.menu == "none":
+            if found.state in ("same", "newer"):
+                return True, ""
+            if found.state != "none":
+                self.on_log("Updating the Analog files on the goggles first...")
+            return self.install_bundle()
+        if found.data in ("none", "damaged"):
+            return False, "Analog on the goggles is damaged. Choose Repair first (or run: openn3display analog-update)."
+        return True, ""
 
     def query_analog_status(self, *, persist_armed: bool | None = None) -> dict[str, object]:
         """Fast single-ADB query of Analog bundle, native menu, persist, Sparrow2 hook, and live renderer state."""
@@ -885,7 +993,7 @@ class AnalogController:
             f"[ -f {DEVICE_MENU_SO} ] && echo MENU=1 || echo MENU=0; "
             "(grep -q n3_menu_supervisor /data/dji/on_boot.sh 2>/dev/null && [ ! -f /data/local/tmp/odji/no_menu ]) "
             "&& echo BOOTMENU=1 || echo BOOTMENU=0; "
-            "pgrep -x n3_analog_disp >/dev/null 2>&1 && echo DISP=1 || echo DISP=0; "
+            f"{ANALOG_LIVE_CHECK} && echo DISP=1 || echo DISP=0; "
             f"({DEVICE_ANALOG_HOME}/s2_usb3_ctl ping >/dev/null 2>&1 || /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1) "
             "&& echo HOOK=1 || echo HOOK=0; "
             "cat /data/local/tmp/odji/avc.status /data/local/tmp/odji/analog.status 2>/dev/null",
@@ -905,20 +1013,46 @@ class AnalogController:
         res["sparrow2_hook"] = "HOOK=1" in out or (
             res["analog_running"] and "die=Sparrow2-Analog-RX" in out
         )
+        res.update(self._parse_live(out, bool(res["analog_running"])))
+        return res
+
+    def read_live(self) -> dict[str, object] | None:
+        """What Analog and the DJI screen are doing, in one short command. None without ADB."""
+        try:
+            r = self.dev.shell(
+                f"{ANALOG_LIVE_CHECK} && echo DISP=1; "
+                # Not init's service state: it says "stopped" while the UI with the Analog menu runs.
+                "[ \"$(grep -c 0x1c00 /proc/net/unix)\" != 0 ] && echo UI=1; "
+                "cat /data/local/tmp/odji/avc.status /data/local/tmp/odji/analog.status 2>/dev/null; true",
+                timeout=5.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if r.returncode:
+            return None
+        lines = (r.stdout or "").splitlines()
+        running = "DISP=1" in lines
+        return {"analog_running": running, "dji_screen": "UI=1" in lines, **self._parse_live(r.stdout or "", running)}
+
+    @staticmethod
+    def _parse_live(out: str, running: bool) -> dict[str, object]:
+        """Channel, signal and recording from the status files. They outlive a session."""
+        res: dict[str, object] = {}
         m_f = re.search(r"freq[=:]\s*(\d{4})", out)
         if m_f:
             res["freq_mhz"] = int(m_f.group(1))
-        elif res["analog_running"]:
-            band = re.search(r"tuned_band=([0-4])\b", out)
-            channel = re.search(r"tuned_ch=([1-8])\b", out)
-            if band and channel:
+        band = re.search(r"tuned_band=([0-4])\b", out)
+        channel = re.search(r"tuned_ch=([1-8])\b", out)
+        if running and band and channel:
+            res["channel"] = f"{'ABEFR'[int(band[1])]}{channel[1]}"
+            if not m_f:
                 res["freq_mhz"] = channel_freq_mhz("ABEFR"[int(band[1])], int(channel[1]))
         m_r = re.search(r"(?:rssi|signal_db)[=:]\s*(-?\d+)", out)
         if m_r:
             res["rssi_db"] = int(m_r.group(1))
         m_rec = re.search(r"^recording=([01])\b", out, re.M)
         if m_rec:
-            res["recording"] = bool(res["analog_running"]) and m_rec.group(1) == "1"
+            res["recording"] = running and m_rec.group(1) == "1"
         m_df = re.search(r"^dvr_frames=(\d+)\b", out, re.M)
         if m_df:
             res["dvr_frames"] = int(m_df.group(1))
@@ -936,10 +1070,9 @@ class AnalogController:
         compat = check_device_compatibility(self.dev)
         if not compat.ok:
             return False, compat.reason
-        if not self.is_installed():
-            ok, msg = self.install_bundle()
-            if not ok:
-                return False, msg
+        ok, msg = self.refresh_bundle()
+        if not ok:
+            return False, msg
         self.on_log(f"Starting native 5.8 GHz Analog on {band}{ch} ({freq} MHz). Allow up to 60s for Sparrow2.")
         # A USB reset may lose even the launch acknowledgement. Never dispatch
         # twice, and never accept a previous session's log in that case.
@@ -1018,10 +1151,9 @@ class AnalogController:
         compat = check_device_compatibility(self.dev)
         if not compat.ok:
             return False, compat.reason
-        if not self.is_installed():
-            ok, msg = self.install_bundle()
-            if not ok:
-                return False, msg
+        ok, msg = self.refresh_bundle()
+        if not ok:
+            return False, msg
         self.on_log(f"Running {duration_sec}s 1080p60 synthetic color-bars test on goggles...")
         r = self.dev.shell(f"/system/bin/sh {DEVICE_LAUNCHER} synth {int(duration_sec)}", timeout=float(duration_sec) + 15.0)
         out = (r.stdout + "\n" + r.stderr).strip()
@@ -1033,10 +1165,9 @@ class AnalogController:
         adb_ok, adb_msg = self._ensure_adb()
         if not adb_ok:
             return False, [], adb_msg
-        if not self.is_installed():
-            ok, msg = self.install_bundle()
-            if not ok:
-                return False, [], msg
+        ok, msg = self.refresh_bundle()
+        if not ok:
+            return False, [], msg
         self.on_log("Scanning 5.8 GHz Raceband R1-R8 on Sparrow2 (ANT2 + ANT3)...")
         r = self.dev.shell(f"/system/bin/sh {DEVICE_LAUNCHER} scan", timeout=60.0)
         rows: list[dict[str, object]] = []
@@ -1068,8 +1199,13 @@ class AnalogController:
             return False, "ADB not connected"
         r = self.dev.shell(
             "cd /data/local/tmp/odji || exit 1; "
-            "pgrep -x s2_sdr_daemon >/dev/null 2>&1 || { echo NO_DAEMON; exit 0; }; "
-            f"if grep -q dvr.request {DEVICE_LAUNCHER}; then "
+            f"pgrep -x s2_sdr_daemon >/dev/null 2>&1 || {ANALOG_LIVE_CHECK} || {{ echo NO_DAEMON; exit 0; }}; "
+            + (
+                "" if act == "stop"
+                else "grep -q '^recording=1' avc.status analog.status 2>/dev/null || "
+                f"{SD_CARD_CHECK} || {{ echo NO_SD_CARD; exit 0; }}; "
+            )
+            + f"if grep -q dvr.request {DEVICE_LAUNCHER}; then "
             f"echo '{act} {preset}' > dvr.request.tmp && mv dvr.request.tmp dvr.request || exit 1; "
             "i=0; while [ -e dvr.request ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; "
             "[ ! -e dvr.request ] || { rm -f dvr.request; exit 1; }; "
@@ -1092,6 +1228,8 @@ class AnalogController:
         out = r.stdout or ""
         if "NO_DAEMON" in out:
             return False, "Analog mode is not running. Start Analog first before recording."
+        if "NO_SD_CARD" in out:
+            return False, "No SD card in the goggles. Put one in to record."
         rec = re.search(r"^recording=([01])\b", out, re.M)
         fpath = re.search(r"^dvr_file=(/\S+)", out, re.M)
         frames = re.search(r"^dvr_frames=(\d+)\b", out, re.M)

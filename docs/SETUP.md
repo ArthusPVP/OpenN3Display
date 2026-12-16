@@ -16,8 +16,8 @@ Download or build `OpenN3Display-Portable-Windows-x64.zip` and unzip it anywhere
 ### Only Remaining Prerequisites on a Fresh Windows PC
 1. **DJI Goggles N3 (`e3t_zv300`) on firmware `01.00.0900`** *(do NOT update to `01.00.1000+`, which patches the session-ADB trigger)*.
 2. **USB Driver (`MI_04` WinUSB):**
-   - If you already installed **Persistent Root** (1-click in the **Device** tab), **no Zadig or extra driver is needed on any new PC** — Windows loads inbox ADB + RNDIS automatically.
-   - On a fresh PC with 100% stock goggles, click **`USB Driver (MI_04)`** in the **Device** tab to verify `MI_04` or launch the bundled **Zadig 2.9** (select **only `Interface 4` / `MI_04`** → **`WinUSB`**; never touch `MI_00` RNDIS or `MI_08` ADB).
+   - If you already installed **Persistent Root** (part of installing Analog, or `openn3display install-persist`), **no Zadig or extra driver is needed on any new PC** — Windows loads inbox ADB + RNDIS automatically.
+   - On a fresh PC with 100% stock goggles, the app shows **Install driver**, which opens the bundled **Zadig 2.9** (select **only `Interface 4` / `MI_04`** → **`WinUSB`**; never touch `MI_00` RNDIS or `MI_08` ADB).
 3. **NVIDIA GPU (recommended for `25–30 ms` `dxgi-nvenc`, works on both Optimus laptops and desktops);** Intel QSV (`qsv-zc`) and AMD AMF (`amf-d3d11`) are auto-detected automatically.
 
 ---
@@ -25,16 +25,14 @@ Download or build `OpenN3Display-Portable-Windows-x64.zip` and unzip it anywhere
 ## 2. First-Time Connection Steps
 
 1. Boot your Goggles N3 first (ensure **Settings → About → OTG Wired Connection** is **OFF**), then plug in the USB cable and launch `OpenN3Display.exe`.
-2. Follow the live **First-Time Setup Checklist** right on the **Stream** tab (an animated blue top bar + spinner shows while background checks or commands run):
-   - **Step 1 — Connect Goggles & USB Driver (`MI_04`):** On a fresh PC with stock goggles, click **`Install Driver`** to launch the bundled Zadig 2.9 and bind `WinUSB` to `Interface 4` (`MI_04`) only.
-   - **Step 2 — Unlock ADB Session:** Click **`Enable ADB`** (session-only) — or just click **`▶ Start Streaming`** with *Auto-enable ADB* checked.
-   - **Step 3 — Network Link:** Click **`Setup RNDIS`** (one-time; auto-detects the DJI RNDIS adapter and assigns `192.168.60.1/24` for fastest **25–30 ms**), or switch **Connection** to **`USB Plug-and-Play (No IP Setup)`** for zero network setup.
-   - **Step 4 (Optional) — Persistent Root:** Click **`Install`** to install self-rearming `/cache/upgrade_test/persist.sh` (zero `/vendor` writes, 1-click uninstall in **Device** tab) so ADB stays active after every reboot and no Zadig is ever needed on other PCs.
-3. Once all 3 required steps are green, the checklist auto-collapses to **`✓ All set`** and you're ready to fly:
-   - Defaults are ready: **`RNDIS USB (Fastest, 25-30 ms)`**, **`12M`**, **`Monitor 0`**, **`Encoder: auto`** (auto-selects `dxgi-nvenc`), and **native on-goggles Battery % & SoC Temp OSD** enabled (invisible on your PC monitor, works in exclusive fullscreen).
-   - Click **`▶ Start Streaming`** (or press **`Ctrl+Alt+S`** from inside any fullscreen FPV sim).
-4. Click **`■ Stop & Restore`** (or press **`Ctrl+Alt+S`**) when finished. OpenN3Display stops the stream cleanly, verifies `n3_video0_rx` exited, and restores stock goggle UI (`dji.glasses_service=1`, `init.svc.dji_glasses=running`).
-   *(Full diagnostics, device logs, and Persistent Root uninstall are available anytime in the **Device** and **Logs** tabs.)*
+2. **Connect.** The app finds the goggles on USB by itself. If this PC has no driver for them, click **Install driver** and follow the steps on screen. Then click **Connect**, which turns ADB on until the next restart. The app now reads the firmware, the battery and the installed version.
+3. **Analog.** The **Analog** page lists what will happen. Click **Install**. The app backs up the goggles' vendor files, copies and checks the new files, adds **Settings > Analog**, and installs Persistent Root last. Restart the goggles when asked; the app checks that everything came back. The battery must be at 40 % or more.
+   - **Use with this PC only** skips the menu and Persistent Root. Analog then starts only from the app.
+   - If the goggles have an older version, the button is **Update now**. Damaged or unfinished installs show **Repair**. Neither needs an uninstall first.
+4. **Stream.** Open the **Stream** page and click **Start streaming** (or press **`Ctrl+Alt+S`**, also inside a fullscreen sim). The app checks USB, ADB, firmware, Analog, the encoder and the network before it switches the DJI screen off.
+   - **Fast** (25 to 30 ms) needs a fixed network address on this PC. The app sets it when you click **Set up**, and Windows asks for permission.
+   - **Plug and play** needs no setup and is about 10 ms slower.
+5. Click **Stop streaming** (or press **`Ctrl+Alt+S`**) to bring the DJI screen back. The **Device** page shows the state of each part, and **Logs** saves a report for troubleshooting.
 
 ---
 
@@ -83,7 +81,9 @@ openn3display backup-vendor --backup-dir C:\n3-backup
 openn3display verify-backups --backup-dir C:\n3-backup
 
 # Install / manage 5.8 GHz Analog FPV (/data/dji/analog/) & optional native Settings > Analog menu (/vendor)
-openn3display analog-install
+openn3display analog-status        # compare the goggles with this version, changes nothing
+openn3display analog-update        # install, update or repair everything (--reinstall copies it all again)
+openn3display analog-install       # only the files for use with this PC
 openn3display analog-install-menu
 openn3display analog-start --band A --ch 1
 openn3display analog-tune --band R --ch 5

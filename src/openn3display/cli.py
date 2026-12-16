@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import sys
 
 from . import __version__
@@ -11,8 +12,38 @@ from .analog import AnalogController
 from .config import PRESETS, VALID_ENCODER_MODES, VALID_TRANSPORT_MODES, StreamConfig, load_settings
 from .device import DeviceController
 from .gpu_probe import detect_best_encoder
+from .install import Installer, steps
 from .mod_manager import ModManager, verify_vendor_backups
+from .stream_checks import CHECKS
 from .streamer import StreamWorker
+
+
+def _analog_version(cfg: StreamConfig, *, update: bool, reinstall: bool) -> int:
+    titles: dict[str, str] = {}
+
+    def on_step(key: str, state: str, text: str) -> None:
+        print(f"{titles.get(key, key)}..." if state == "run" else f"  {state}: {text}")
+
+    inst = Installer(cfg, on_log=print, on_step=on_step)
+    ok, msg = inst.dev.enable_adb_session() if cfg.auto_enable_adb else (True, "")
+    if not ok:
+        print(f"FAILED: {msg}")
+        return 1
+    try:
+        g = inst.read()
+    except RuntimeError as exc:
+        print(f"FAILED: {exc}")
+        return 1
+    print(f"On the goggles    : {g.version or 'not installed'}{' (this PC only)' if g.pc_only else ''}")
+    print(f"This app          : {__version__}")
+    print(f"Persistent Root   : {g.persist}")
+    print(f"Next step         : {g.action}")
+    if not update:
+        return 0
+    titles.update({s.key: s.title for s in steps(g, reinstall=reinstall)})
+    out = inst.run(reinstall=reinstall)
+    print(("OK: " if out.ok else "FAILED: ") + out.message)
+    return 0 if out.ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,6 +85,9 @@ def main(argv: list[str] | None = None) -> int:
     p_bv = sub.add_parser("backup-vendor", help="Read-only backup of /dev/block/by-name/vendor and vendor_2 with SHA-256 manifest")
     p_bv.add_argument("--backup-dir", default=r"C:\n3-backup")
 
+    sub.add_parser("analog-status", help="Compare the Analog version on the goggles with this one")
+    p_au = sub.add_parser("analog-update", help="Install, update or repair Analog, Settings > Analog and Persistent Root")
+    p_au.add_argument("--reinstall", action="store_true", help="Copy every file again, even if it is up to date")
     sub.add_parser("analog-install", help="Install zero-/vendor-write 5.8 GHz Sparrow2 Analog bundle to /data/dji/analog")
     sub.add_parser("analog-uninstall", help="Remove /data/dji/analog and restore stock Digital O4")
     sub.add_parser("analog-install-menu", help="Install native DJI Settings > Analog menu (/vendor/mod_n3_menu.so + supervisor)")
@@ -74,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     p_advr.add_argument("--out-dir", default=None)
     p_advr.add_argument("--clip", help="Remote path reported by analog-dvr list")
     p_advr.add_argument("--format", choices=["auto", "avi", "mp4", "mp4-osd"], default="auto",
-                        help="auto prefers SD MP4 then AVI. Explicit MP4 allows internal storage if SD is absent")
+                        help="auto records MP4, then AVI if MP4 fails. Every format needs an SD card in the goggles")
 
     args = ap.parse_args(argv)
     cfg = load_settings()
@@ -135,6 +169,9 @@ def main(argv: list[str] | None = None) -> int:
         ok, msg = ModManager(cfg, on_log=print).backup_vendor_partitions(args.backup_dir)
         print(("OK: " if ok else "FAILED: ") + msg)
         return 0 if ok else 1
+
+    if args.cmd in ("analog-status", "analog-update"):
+        return _analog_version(cfg, update=args.cmd == "analog-update", reinstall=getattr(args, "reinstall", False))
 
     if args.cmd == "analog-install":
         ok, msg = AnalogController(cfg, on_log=print).install_bundle()
@@ -245,11 +282,15 @@ def main(argv: list[str] | None = None) -> int:
         dev = DeviceController(cfg, on_log=print)
         started_device = False
         if cfg.auto_start_device and not args.dry_run_enc:
-            ok, msg = dev.start_receiver()
+            titles = dict(CHECKS)
+            ok, msg = dev.start_receiver(
+                on_check=lambda key, state, _text: print(f"{titles[key]}...") if state == "run" else None
+            )
             if not ok:
                 print(f"ERROR: {msg}", file=sys.stderr)
                 return 1
             started_device = True
+            cfg = replace(cfg, encoder_mode=dev.encoder or cfg.encoder_mode)  # type: ignore[arg-type]
 
         worker: StreamWorker | None = None
         try:

@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Callable
+from typing import Callable, Literal
 
 from .compat import check_device_compatibility
 from .config import StreamConfig
@@ -115,6 +115,13 @@ log "persist_ran_boot_${BOOT}_$(date +%s) ctx=${CTX}"
 ) >/dev/null 2>&1 </dev/null &
 """
 
+# What install_persistent_root put on the goggles. su may not read /cache/upgrade_test,
+# and asking the USB helper restarts ADB, so the script's hash is kept here as well.
+PERSIST_RECORD = "/data/dji/.n3_persist.sha256"
+PERSIST_HASH = hashlib.sha256(PERSIST_SCRIPT.encode("utf-8")).hexdigest()
+
+PersistState = Literal["on", "older", "restart", "off"]
+
 
 @dataclass(frozen=True)
 class GogglesTelemetry:
@@ -144,6 +151,78 @@ class DeviceStatus:
         return self.glasses_service_prop == "1" and self.init_svc_state == "running" and self.mailbox_0x1c00
 
 
+def is_admin() -> bool:
+    import ctypes
+
+    return bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+
+def run_as_admin(tool: str, args: list[str], timeout: float = 60.0) -> tuple[bool, str]:
+    """Run one Windows system tool after Windows has asked the user for permission."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Info(ctypes.Structure):  # SHELLEXECUTEINFOW
+        _fields_ = [
+            ("cbSize", wintypes.DWORD), ("fMask", wintypes.ULONG), ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR), ("lpFile", wintypes.LPCWSTR), ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR), ("nShow", ctypes.c_int), ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", ctypes.c_void_p), ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD), ("hIcon", wintypes.HANDLE), ("hProcess", wintypes.HANDLE),
+        ]
+
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    info = Info(cbSize=ctypes.sizeof(Info), fMask=0x40, lpVerb="runas", lpFile=str(system / tool),
+                lpParameters=subprocess.list2cmdline(args), lpDirectory=str(system), nShow=0)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    if not shell32.ShellExecuteExW(ctypes.byref(info)):
+        if ctypes.get_last_error() == 1223:  # ERROR_CANCELLED
+            return False, "Windows permission wasn't given."
+        return False, f"Windows couldn't start {tool} (error {ctypes.get_last_error()})."
+    try:
+        if kernel32.WaitForSingleObject(info.hProcess, int(timeout * 1000)):
+            return False, f"{tool} did not finish in {timeout:.0f} s."
+        code = wintypes.DWORD()
+        kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
+        return (True, "") if code.value == 0 else (False, f"{tool} failed (code {code.value}).")
+    finally:
+        kernel32.CloseHandle(info.hProcess)
+
+
+# Ask the menu supervisor for the DJI screen, so that it returns with Settings > Analog;
+# `setprop dji.glasses_service 1` starts it without. Fails when there is no menu, no
+# supervisor of this boot, no answer (it may first have to let a UI settle for 15 s), or
+# the screen goes away again within 3 s. The caller then starts the plain screen.
+# n3_video0_rx.c holds the same text for when the PC is gone.
+MENU_UI_SH = r'''sock() { grep -c 0x1c00 /proc/net/unix; }
+menu_ui() {
+cd /data/local/tmp/odji 2>/dev/null && [ -f /vendor/mod_n3_menu.so ] && [ ! -e no_menu ] || return 1
+[ "$(getprop init.svc.dji_glasses)" != running ] || return 1
+b=$(cat /proc/sys/kernel/random/boot_id); hb=
+[ ! -e menu_helper.lock ] || read hb _ < menu_helper.lock
+{ [ -s menu_helper.pid ] && [ "$hb" = "$b" ]; } || { [ -s menu_supervisor.pid ] && [ -e "boot_$b.done" ]; } || return 1
+i=0
+while [ "$(sock)" != 0 ]; do
+[ $i -lt 25 ] || { [ "$(sock)" = 1 ]; return; }
+sleep 0.2; i=$((i+1))
+done
+[ -e glasses_start ] || [ -e glasses_launch.lock ] || echo 1 > glasses_start
+i=0
+while [ $i -lt 110 ]; do
+sleep 0.2; i=$((i+1))
+[ ! -e glasses_start ] && [ "$(sock)" = 1 ] || continue
+sleep 3; break
+done
+rm -f glasses_start
+[ "$(sock)" = 1 ]
+}
+'''
+
+PERSIST_UNKNOWN = "Status check failed"  # check_persistent_root() got no answer: neither yes nor no
 _DJI_SERVICES_LOCK = threading.RLock()
 _LAST_ADB_RESTART_AT = 0.0
 
@@ -155,6 +234,7 @@ class DeviceController:
         self.cfg = cfg
         self.adb_exe = find_adb(cfg.adb_path)
         self.on_log = on_log
+        self.encoder = ""  # the working encoder found by the checks before a stream
 
     def _log(self, msg: str) -> None:
         if self.on_log:
@@ -360,6 +440,8 @@ class DeviceController:
         self._log("Stopping stock goggle UI (setprop dji.glasses_service 0)...")
         r = self.shell(
             "setprop dji.glasses_service 0; "
+            # A request left by the last stream would open the DJI screen on top of this one.
+            "rm -f /data/local/tmp/odji/glasses_start; "
             "([ -f /data/local/tmp/odji/menu_helper.pid ] || [ -f /data/local/tmp/odji/menu_supervisor.pid ]) && "
             "echo 1 > /data/local/tmp/odji/glasses_stop; true"
         )
@@ -385,7 +467,8 @@ class DeviceController:
 
         if not stopped:
             self.shell(f"rm -f {DEVICE_LOCK} {DEVICE_ARM}")
-            self.shell("setprop dji.glasses_service 1")
+            if not self._menu_ui_is_up():  # it refused to stop, so it is still there
+                self.shell("setprop dji.glasses_service 1")
             return False, f"Timed out after {timeout_sec:.0f}s waiting for init.svc.dji_glasses==stopped"
 
         time.sleep(1.0)
@@ -497,13 +580,25 @@ class DeviceController:
         except Exception:
             pass
 
-    def start_receiver(self, cancel_event: threading.Event | None = None) -> tuple[bool, str]:
+    def start_receiver(
+        self,
+        cancel_event: threading.Event | None = None,
+        on_check: Callable[[str, str, str], None] | None = None,
+    ) -> tuple[bool, str]:
         """Prepare device, launch receiver (`video0` or `omx`), and wait for port 5572 LISTEN.
+
+        Every check that can fail runs first, while the DJI screen is still on
+        (stream_checks.py). ``on_check`` hears about each one.
 
         Any exception (adb timeout, Ctrl+C, a lost USB link) after the stock UI may
         have been stopped brings the stock UI back before it propagates, so the
         goggles are never left without a UI by a failed start.
         """
+        from .stream_checks import run_checks
+
+        ok, msg = run_checks(self, cancel_event, on_check)
+        if not ok:
+            return False, msg
         try:
             return self._start_receiver_impl(cancel_event)
         except BaseException:
@@ -633,14 +728,48 @@ class DeviceController:
             time.sleep(0.15)
         return False
 
+    def _menu_ui_is_up(self) -> bool:
+        """Is the UI running that the menu supervisor started itself, which init knows nothing about?
+
+        Asked twice, because a UI that is just being stopped looks the same for a moment.
+        """
+        ask = (
+            "[ \"$(getprop init.svc.dji_glasses)\" = stopped ] && "
+            "[ \"$(grep -c 0x1c00 /proc/net/unix)\" = 1 ] && echo MENU_UI"
+        )
+        for wait in (0.0, 1.5):
+            time.sleep(wait)
+            if (self.shell(ask).stdout or "").strip() != "MENU_UI":
+                return False
+        return True
+
+    def _start_menu_ui(self) -> bool:
+        """Bring the DJI screen back with Settings > Analog. False if that menu isn't there or didn't answer."""
+        try:
+            r = self.shell(f"{MENU_UI_SH}menu_ui && echo MENU_BACK; true", timeout=60.0)
+        except subprocess.TimeoutExpired:
+            return False
+        return "MENU_BACK" in (r.stdout or "")
+
     def restore_stock_ui(self, timeout_sec: float = 30.0, stability_sec: float = 4.0) -> tuple[bool, str]:
-        """Restore stock goggle UI and verify `dji.glasses_service==1`, `running`, and `0x1c00`."""
+        """Bring the DJI screen back: with Settings > Analog if installed, else the plain one, and verify it."""
         self._log("Restoring stock goggle UI...")
         v0_stopped = self._stop_video0_receiver()
         if not v0_stopped:
             self._log("WARNING: n3_video0_rx did not terminate cleanly after SIGTERM/SIGKILL.")
         if self.cfg.transport_mode == "usb-adb":
             self.remove_usb_forward(self.cfg.port)
+        if self._menu_ui_is_up():
+            # Starting the stock UI as well would leave two fighting over the display.
+            self._log("The goggles' UI is already running, with the Analog menu.")
+            if not v0_stopped:
+                return False, "The goggles' UI is running, but n3_video0_rx did not terminate cleanly"
+            return True, "The goggles' UI is already running"
+        if self._start_menu_ui():
+            if not v0_stopped:
+                return False, "The goggles' UI is running, but n3_video0_rx did not terminate cleanly"
+            self._log("The DJI screen is back, with Settings > Analog.")
+            return True, "The DJI screen is back, with Settings > Analog"
         r_set = self.shell("setprop dji.glasses_service 1")
         if r_set.returncode != 0:
             return False, f"setprop dji.glasses_service 1 failed (rc={r_set.returncode}): {(r_set.stderr or r_set.stdout).strip()}"
@@ -736,16 +865,18 @@ class DeviceController:
         return ""
 
     def assign_windows_rndis_ip(self, adapter_name: str = "", ip: str = "192.168.60.1") -> tuple[bool, str]:
-        """Assign static RNDIS host IP on Windows (auto-detects DJI RNDIS adapter if omitted)."""
+        """Give this PC a fixed address on the goggles' USB network. Asks for permission if it has to."""
         target = adapter_name.strip() or self.detect_windows_rndis_adapter()
         if not target:
             return False, "No DJI/RNDIS network adapter found. Connect goggles over USB first."
-        r = self._run(
-            ["netsh", "interface", "ip", "set", "address", f"name={target}", "static", ip, "255.255.255.0"],
-            timeout=10.0,
-        )
+        args = ["interface", "ip", "set", "address", f"name={target}", "static", ip, "255.255.255.0"]
+        r = self._run(["netsh", *args], timeout=10.0)
         if r.returncode != 0:
-            return False, (r.stderr or r.stdout or f"Run as Administrator to assign static IP on '{target}'").strip()
+            if sys.platform != "win32" or is_admin():
+                return False, (r.stderr or r.stdout or f"netsh failed on '{target}'").strip()
+            ok, msg = run_as_admin("netsh.exe", args)
+            if not ok:
+                return False, msg
         return True, f"Assigned {ip}/24 to '{target}'"
 
     def check_mi04_driver(self) -> tuple[str, str]:
@@ -846,13 +977,37 @@ class DeviceController:
         )
         rc, err = self.run_in_dji_services(cmd)
         if rc != 0:
-            return False, f"Status check failed (rc={rc}): {err}"
+            return False, f"{PERSIST_UNKNOWN} (rc={rc}): {err}"
         raw = self.shell(f"cat {probe_out} 2>/dev/null").stdout.strip()
         if raw.startswith("ARMED"):
             tail = self.shell(f"tail -n 3 {DEVICE_SCRATCH}/persist.log 2>/dev/null").stdout.strip()
             summary = " | ".join(ln.strip() for ln in tail.splitlines() if ln.strip())
             return True, f"ARMED (zero /vendor writes){(': ' + summary) if summary else ''}"
         return False, "NOT INSTALLED"
+
+    def persistent_root_state(self) -> PersistState:
+        """Read Persistent Root's state over ADB only.
+
+        "on": this app's script ran at this boot. "older": another version ran.
+        "restart": installed, but it has not run since the goggles were switched on.
+        "off": no sign of it, or it did not run when the goggles were switched on.
+        """
+        r = self.shell(
+            "b=$(cat /proc/sys/kernel/random/boot_id); "
+            f"cd {DEVICE_SCRATCH} 2>/dev/null && "
+            '[ -e "persist_boot_$b.done" ] && [ -e persist.log ] && echo RAN=1; '
+            f"read -r h at < {PERSIST_RECORD}; echo SUM=$h; "
+            '[ -z "$at" ] || [ "$at" != "$b" ] || echo NEW=1',
+            timeout=8.0,
+        )
+        out = (r.stdout or "").split()
+        if r.returncode or not any(x.startswith("SUM=") for x in out):
+            raise RuntimeError(f"Could not read Persistent Root's state: {(r.stderr or '').strip()}")
+        current = f"SUM={PERSIST_HASH}" in out
+        if "RAN=1" in out:
+            return "on" if current else "older"
+        # Installed since the last start: it has had no chance to run yet.
+        return "restart" if current and "NEW=1" in out else "off"
 
     def backup_persistent_root_state(self, backup_root: Path | None = None) -> Path:
         """Snapshot any existing `/cache/upgrade_test/` trigger files locally before modification."""
@@ -974,6 +1129,7 @@ class DeviceController:
         armed, detail = self.check_persistent_root()
         if not armed:
             return False, f"Post-install verification failed: {detail}"
+        self.shell(f"echo {PERSIST_HASH} $(cat /proc/sys/kernel/random/boot_id) > {PERSIST_RECORD}")
         self._log(f"Persistent root installed and verified: {detail}")
         b_note = f" Pre-install backup saved to {backup_dir}." if backup_dir else ""
         return (
@@ -999,11 +1155,13 @@ class DeviceController:
             return False, f"Failed removing persistence files (rc={rc}): {err}"
         self.shell(
             f"rm -f {DEVICE_SCRATCH}/persist.sh.stage {DEVICE_SCRATCH}/blk.stage "
-            f"{DEVICE_SCRATCH}/tag.stage {DEVICE_SCRATCH}/pchk {DEVICE_SCRATCH}/persist.log 2>/dev/null || true"
+            f"{DEVICE_SCRATCH}/tag.stage {DEVICE_SCRATCH}/pchk {DEVICE_SCRATCH}/persist.log {PERSIST_RECORD} 2>/dev/null || true"
         )
 
         armed, detail = self.check_persistent_root()
         if armed:
             return False, f"Persistence still appears armed after removal: {detail}"
+        if detail.startswith(PERSIST_UNKNOWN):
+            return False, f"Could not confirm that Persistent Root is gone: {detail}"
         self._log("Persistent root uninstalled; goggles will boot 100% stock.")
         return True, "Persistent root removed (goggles will boot 100% stock on next reboot)"

@@ -278,64 +278,42 @@ def test_close_is_refused_while_a_vendor_transaction_runs() -> None:
 
 # ------------------------------------------------------------------ adb restart gating
 
-def _status_app(state: AppState) -> object:
-    fake = object.__new__(app_mod.OpenN3DisplayApp)
-    fake._fsm = StateMachine()
-    if state != AppState.IDLE:
-        fake._fsm.force(state)
-    fake._tasks = DeviceTaskRunner(fake._fsm)
-    fake.cfg = StreamConfig()
-    fake._collect_cfg_from_ui = lambda: fake.cfg  # type: ignore[method-assign]
-    fake._status_epoch = 0
-    fake._status_refresh_pending = False
-    fake._closing_flag = False
-    fake._last_persist_ok = True
-    fake._last_persist_str = "ARMED (cached)"
-    fake._log = lambda _m: None
-    fake._begin_busy = lambda _l: 1  # type: ignore[method-assign]
-    fake._end_busy = lambda _t: None  # type: ignore[method-assign]
-    fake._format_status = lambda *a, **k: ""  # type: ignore[method-assign]
-    fake._safe_after = lambda _ms, _fn: None  # type: ignore[method-assign]
-    return fake
+@pytest.mark.parametrize("state", [AppState.STREAMING, AppState.DEVICE_OP, AppState.IDLE])
+def test_status_refresh_never_restarts_adb_under_a_stream_or_task(state: AppState) -> None:
+    """Going through the USB helper restarts adb, which breaks a stream. Reading must never do that."""
+    from fake_app import headless_app
 
-
-@pytest.mark.parametrize(("state", "probes"), [(AppState.STREAMING, 0), (AppState.DEVICE_OP, 0), (AppState.IDLE, 1)])
-def test_status_refresh_never_restarts_adb_under_a_stream_or_task(state: AppState, probes: int) -> None:
-    fake = _status_app(state)
+    fake = headless_app(state)
     dev = MagicMock()
-    dev.query_status.return_value = MagicMock(adb_ok=True)
-    dev.check_mi04_driver.return_value = ("ok", "ok")
-    dev.check_persistent_root.return_value = (True, "ARMED")
-    analog = MagicMock()
-    analog.query_analog_status.return_value = {"adb_ok": True}
-    done = threading.Event()
+    dev.wait_for_adb_ready.return_value = True
+    installer = MagicMock(dev=dev)
+    installer.read.side_effect = RuntimeError("not readable")
+    installer.analog.dev = dev
+    asked = threading.Event()
+    fake._forget_goggles = asked.set  # type: ignore[method-assign]
     with patch.object(app_mod, "DeviceController", return_value=dev), \
-         patch.object(app_mod, "AnalogController", return_value=analog):
-        fake._safe_after = lambda _ms, fn: done.set() if getattr(fn, "__name__", "") == "_done" else None  # type: ignore[method-assign]
+         patch.object(app_mod, "Installer", return_value=installer), \
+         patch.object(app_mod, "goggles_on_usb", return_value="ready"):
         fake._refresh_all_status_async()
-        assert done.wait(5.0)
-    assert dev.check_persistent_root.call_count == probes
+        assert asked.wait(5.0 if state == AppState.IDLE else 0.3) == (state == AppState.IDLE)
+    dev.check_persistent_root.assert_not_called()
+    dev.run_in_dji_services.assert_not_called()
+    dev.enable_adb_session.assert_not_called()
 
 
 # ------------------------------------------------------------------- stream start race
 
 def test_stop_during_start_never_leaves_a_stream_running() -> None:
-    fake = object.__new__(app_mod.OpenN3DisplayApp)
-    fake._fsm = StateMachine()
-    fake._tasks = DeviceTaskRunner(fake._fsm)
-    fake.cfg = StreamConfig()
-    fake._collect_cfg_from_ui = lambda: fake.cfg  # type: ignore[method-assign]
-    fake._log = lambda _m: None
-    fake._begin_busy = lambda _l: 1  # type: ignore[method-assign]
-    fake._end_busy = lambda _t: None  # type: ignore[method-assign]
+    from fake_app import headless_app
+
+    fake = headless_app()
     fake._push_stats = lambda _s: None  # type: ignore[method-assign]
-    fake._stream_worker = None
     finished = threading.Event()
-    fake._safe_after = lambda _ms, fn: fn()  # type: ignore[method-assign]
     fake._on_stream_finished = lambda _e: finished.set()  # type: ignore[method-assign]
 
     dev = MagicMock()
     dev.start_receiver.return_value = (True, "Receiver ready")
+    dev.encoder = "dxgi-nvenc"
     dev.restore_stock_ui.return_value = (True, "restored")
     worker = MagicMock()
 
@@ -356,7 +334,8 @@ def test_stop_during_start_never_leaves_a_stream_running() -> None:
 
 # ----------------------------------------------------------- stock UI after failed start
 
-def test_start_receiver_restores_stock_ui_when_it_raises() -> None:
+def test_start_receiver_restores_stock_ui_when_it_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("openn3display.stream_checks.run_checks", lambda *_a: (True, ""))
     dev = DeviceController(StreamConfig())
     dev._start_receiver_impl = MagicMock(side_effect=subprocess.TimeoutExpired("adb", 10))  # type: ignore[method-assign]
     dev.restore_stock_ui = MagicMock(return_value=(True, "restored"))  # type: ignore[method-assign]

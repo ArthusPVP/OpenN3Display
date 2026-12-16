@@ -69,6 +69,7 @@ try {
         --add-data "device\prebuilt\SHA256SUMS.txt;device\prebuilt" `
         --add-data "device\prebuilt\analog;device\prebuilt\analog" `
         --add-data "device\scripts\run_pcd_exp.sh;device\scripts" `
+        --add-data "src\openn3display\ui\assets;openn3display\ui\assets" `
         @ExtraData `
         --collect-all "libusb_package" `
         --collect-all "usb" `

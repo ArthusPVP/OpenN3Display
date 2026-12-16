@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from openn3display.bundle import BOOT_HOOK_TEXT
+
 REPO = Path(__file__).resolve().parents[1]
 ROOT = REPO / "device" / "analog-sdr"
 
@@ -472,8 +474,7 @@ def test_supervisor_stamps_a_ui_it_has_not_seen_this_boot() -> None:
 
 
 def test_on_boot_clears_locks_and_pid_files() -> None:
-    src = (REPO / "src" / "openn3display" / "analog.py").read_text(encoding="utf-8")
-    boot = src[src.index("cat > /data/dji/on_boot.sh"):src.index("chmod 755 /data/dji/on_boot.sh")]
+    boot = BOOT_HOOK_TEXT
     for path in ("rf-switch.lock", "start.lock", "vendor_txn", "sdr_daemon.pid", "disp.pid",
                  "sdr_daemon.ready"):
         assert f"/data/local/tmp/odji/{path}" in boot, path
@@ -613,8 +614,8 @@ def test_guarded_reset_handoff() -> None:
     alive = _c_func(dvr, "static int guard_alive(void)")
     # The renderer survives the expected guard loss and stays up through the reset.
     assert alive.index("GUARD_HANDOFF") < alive.index("UI guard lost")
-    src = (REPO / "src" / "openn3display" / "analog.py").read_text(encoding="utf-8")
-    assert "/data/local/tmp/odji/guard_reset " in src and "/data/local/tmp/odji/guard_handoff" in src
+    assert "/data/local/tmp/odji/guard_reset " in BOOT_HOOK_TEXT
+    assert "/data/local/tmp/odji/guard_handoff" in BOOT_HOOK_TEXT
 
 
 IDLE_SLOTS = (

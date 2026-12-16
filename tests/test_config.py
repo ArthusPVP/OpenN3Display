@@ -189,6 +189,7 @@ def test_start_receiver_usb_adb_forwards_without_rndis_ping(monkeypatch):
 
     monkeypatch.setattr(dev, "adb", fake_adb)
     monkeypatch.setattr(dev, "shell", fake_shell)
+    monkeypatch.setattr("openn3display.stream_checks.run_checks", lambda *_a: (True, ""))
     ok, msg = dev.start_receiver()
     assert ok is True
     assert "USB bulk" in msg

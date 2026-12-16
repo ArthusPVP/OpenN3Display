@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from fake_goggles import FakeGoggles
 from openn3display import __version__
 from openn3display import app as app_mod
 from openn3display.analog import AnalogController
@@ -29,38 +30,20 @@ def test_version_matches_release() -> None:
     assert __version__ == "0.3.4"
 
 
-def test_accent_amber_defined_and_analog_status_ui_no_nameerror() -> None:
-    assert isinstance(app_mod.ACCENT_AMBER, str) and app_mod.ACCENT_AMBER.startswith("#")
+def test_goggles_panel_names_what_analog_is_doing() -> None:
+    """The old window crashed on an undefined colour here; every state must have one."""
+    from openn3display.flow import Model, side
+    from openn3display.ui.theme import TONES
+    from test_flow import goggles
 
-    fake = object.__new__(app_mod.OpenN3DisplayApp)
-    fake._last_analog_status = {}
-    fake.val_analog_state = MagicMock()
-    fake.val_analog_rf = MagicMock()
-    fake.val_analog_menu = MagicMock()
-    fake.val_analog_chan = MagicMock()
-    fake.var_analog_band = MagicMock(get=lambda: "R")
-    fake.var_analog_ch = MagicMock(get=lambda: "5")
-    fake.lbl_analog_chk_summary = MagicMock()
-    fake._sync_install_button_states = MagicMock()
-    fake._analog_chk_rows = {
-        k: (MagicMock(), MagicMock(), MagicMock())
-        for k in ("adb", "bundle", "menu", "persist")
-    }
-
-    # Exercise all 3 branches that previously referenced undefined ACCENT_AMBER
-    fake._apply_analog_status_ui({"adb_ok": False})
-    fake._apply_analog_status_ui(
-        {"adb_ok": True, "bundle_installed": True, "menu_installed": True, "menu_persistent": False}
-    )
-    fake._apply_analog_status_ui(
-        {"adb_ok": True, "bundle_installed": True, "menu_installed": True, "menu_persistent": True}
-    )
-
-    fake._apply_analog_status_ui({
-        "adb_ok": True, "analog_running": True, "recording": True,
-        "dvr_file": "/data/local/tmp/odji/dvr/N3_0003.MP4", "dvr_frames": 522,
-    })
-    assert fake.val_analog_state.configure.call_args.kwargs["text"] == "REC MP4 · 522f"
+    for live, state in (
+        ({"analog_running": False}, "Connected"),
+        ({"analog_running": True, "channel": "R5"}, "Live on R5"),
+        ({"analog_running": True, "channel": "R5", "recording": True}, "Recording R5"),
+        ({"analog_running": True}, "Analog is on"),
+    ):
+        shown = side(Model(goggles=goggles(), live=app_mod.live_from(live)))
+        assert shown.state == state and shown.tone in TONES
 
 
 def test_task_runner_rolls_back_on_thread_start_failure() -> None:
@@ -176,17 +159,20 @@ def test_n3_lk_probe_rejects_huge_sparse_dump() -> None:
         mod.parse_lk_dw_text(huge_text)
 
 
-def test_analog_install_native_menu_fails_closed_on_helper_copy_error() -> None:
-    ctl = AnalogController(StreamConfig())
-    ctl.install_bundle = MagicMock(return_value=(True, "ok"))  # type: ignore[method-assign]
+def test_analog_install_native_menu_fails_closed_on_helper_copy_error(
+    ctl: AnalogController, goggles: FakeGoggles
+) -> None:
     ctl._stop_glasses_clean = MagicMock()  # type: ignore[method-assign]
     ctl._vendor_is_ro = MagicMock(return_value=True)  # type: ignore[method-assign]
     ctl.dev.query_status = MagicMock(return_value=MagicMock(battery_percent=80))  # type: ignore[method-assign]
     ctl.dev.find_mapped_pids = MagicMock(return_value=(True, [], ""))  # type: ignore[method-assign]
-    ctl.dev.adb = MagicMock(return_value=MagicMock(returncode=0, stdout="", stderr=""))  # type: ignore[method-assign]
-    def shell(cmd: str, *_a, **_k):
-        out = "IDLE\n" if "echo IDLE" in cmd else "DEV=e3t_zv300\nFW1=01.00.0900\n"
-        return MagicMock(returncode=0, stdout=out, stderr="")
+
+    def shell(cmd: str, timeout: float = 20.0):
+        if "echo IDLE" in cmd:
+            return MagicMock(returncode=0, stdout="IDLE\n", stderr="")
+        if "getprop" in cmd:
+            return MagicMock(returncode=0, stdout="DEV=e3t_zv300\nFW1=01.00.0900\n", stderr="")
+        return goggles.shell(cmd, timeout)
 
     ctl.dev.shell = MagicMock(side_effect=shell)  # type: ignore[method-assign]
     ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "restored"))  # type: ignore[method-assign]
@@ -203,6 +189,8 @@ def test_analog_install_native_menu_fails_closed_on_helper_copy_error() -> None:
     ctl.dev.restore_stock_ui.assert_called_once()
     assert ctl.dev.run_in_dji_services.call_count == 1
     assert ".n3_menu_commit.sh" in ctl.dev.run_in_dji_services.call_args.args[0]
+    # The /data half of the install is undone with it.
+    assert not goggles.path("/data/dji/analog").exists()
 
 
 def test_compatibility_manifest_and_early_abort() -> None:
@@ -248,7 +236,7 @@ def test_persistent_root_backup_snapshots_existing_files(tmp_path: Path) -> None
 def analog_start(monkeypatch):
     ctl = AnalogController(StreamConfig())
     monkeypatch.setattr(ctl, "_ensure_adb", lambda: (True, ""))
-    monkeypatch.setattr(ctl, "is_installed", lambda: True)
+    monkeypatch.setattr(ctl, "refresh_bundle", lambda: (True, ""))
     monkeypatch.setattr("openn3display.analog.check_device_compatibility", lambda _: MagicMock(ok=True))
     clock = MagicMock()
     clock.monotonic.return_value = 0
@@ -513,16 +501,9 @@ def test_run_in_dji_services_waits_for_adb_ready_when_connected(monkeypatch, tmp
 
 
 def test_serialized_device_op_refreshes_only_after_fsm_idle() -> None:
-    fake = object.__new__(app_mod.OpenN3DisplayApp)
-    fake._fsm = StateMachine()
-    fake._tasks = DeviceTaskRunner(fake._fsm)
-    fake._busy_seq = 0
-    fake._busy_tasks = {}
-    fake._closing_flag = False
-    fake._log = lambda _m: None
-    fake._begin_busy = lambda _lbl: 1  # type: ignore[method-assign]
-    fake._end_busy = lambda _tok: None  # type: ignore[method-assign]
-    fake._sync_install_button_states = MagicMock()  # type: ignore[method-assign]
+    from fake_app import headless_app
+
+    fake = headless_app()
     observed_idle: list[bool] = []
     done_ev = threading.Event()
 
@@ -531,12 +512,11 @@ def test_serialized_device_op_refreshes_only_after_fsm_idle() -> None:
         done_ev.set()
 
     fake._refresh_all_status_async = MagicMock(side_effect=record_refresh)  # type: ignore[method-assign]
-    fake._safe_after = lambda _ms, fn: fn()  # type: ignore[method-assign]
-
-    fake._run_serialized_device_op("TEST", lambda: None, "testing", refresh_after=True)
+    finished = MagicMock()
+    fake._run_serialized_device_op("TEST", lambda: None, on_done=finished, refresh_after=True)
     assert done_ev.wait(timeout=3.0)
     assert observed_idle == [True]
-    fake._sync_install_button_states.assert_called_once()
+    finished.assert_called_once()
 
 
 def test_launcher_waits_for_daemon_recovery_and_reverts_on_startup_abort() -> None:
@@ -564,7 +544,8 @@ def test_daemon_and_ap_hook_site5_recovery_hardening() -> None:
 
 def test_analog_install_native_menu_requires_verified_vendor_backups() -> None:
     ctl = AnalogController(StreamConfig())
-    ctl.install_bundle = MagicMock(return_value=(True, "ok"))  # type: ignore[method-assign]
+    ctl._has_adb = MagicMock(return_value=True)  # type: ignore[method-assign]
+    ctl.dev.adb = MagicMock()  # type: ignore[method-assign]
     ctl.dev.shell = MagicMock(
         return_value=MagicMock(returncode=0, stdout="DEV=e3t_zv300\nFW1=01.00.0900\n", stderr="")
     )  # type: ignore[method-assign]
@@ -575,6 +556,7 @@ def test_analog_install_native_menu_requires_verified_vendor_backups() -> None:
     assert not ok
     assert "Verified vendor backups are required" in msg
     ctl.dev.run_in_dji_services.assert_not_called()
+    ctl.dev.adb.assert_not_called()  # nothing was copied either
 
 
 def _menu_ui_controller(counts: list[str]) -> AnalogController:

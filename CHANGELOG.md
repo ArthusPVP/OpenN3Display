@@ -2,6 +2,17 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [Unreleased]
+
+- Fixed the app not opening at a Windows display scaling from 125 % to 149 %. Its icons were cut from one pixel outside their picture sheet, which stopped the window from being created. Tested on a PC by opening the window at nine scalings from 100 % to 300 %.
+- Fixed the Ctrl+Alt+S shortcut, which almost never worked: the window's own message loop took the key press first. With real key presses on a PC the old way caught 0 of 10 and the new one 10 of 10. The log now says when another program uses the shortcut.
+- Fixed **Uninstall everything** refusing with "Safety abort" when the Analog files were already gone or never installed. It mistook its own command for a running session. Offline tests only.
+- The sender now ends with the app, also when the app crashes or is ended in Task Manager. Before, it kept the PC picture on the goggles and could fight the next stream. Tested on a PC with a stand-in for the sender.
+- A complete `/vendor` backup is never replaced by a new one, and a backup that fails halfway leaves the earlier files alone. Offline tests only.
+- `analog-install` and Persistent Root now refuse goggles whose firmware is unknown or not supported, `analog-scan` refuses a firmware known to be unsupported, and `analog-install` refuses while Analog is running. Offline tests only.
+- Starting a stream no longer fails silently when the settings file can't be written.
+- Packaging: the portable build now includes the licences, versions and source commit of FFmpeg and the adb notice, and stops if one is missing. `build_exe.ps1 -RebuildSender` no longer ends up in the wrong folder.
+
 ## [0.4.0] — New Analog Menu and HUD, Channel Search, MP4 Recording, Guided Setup (2026-12-16)
 
 - **New license:** our own code is now under the PolyForm Strict License 1.0.0 instead of MIT. You may use it for noncommercial purposes; sharing, changing or commercial use needs permission. The analog radio and decoder code stays GPL-3.0-or-later, and files from OpenDJI and djAI stay MIT. Versions published before this change keep their license. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

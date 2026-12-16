@@ -86,6 +86,10 @@ the packaging machine.
 | `host/tools/zadig-2.9.exe` | GPL-3.0 | Section 2 |
 | `device/analog-sdr/n3_ui_font.h` (Roboto Medium 2.137 drawn as pixels, built into `n3_analog_disp`) | Apache-2.0, Copyright 2011 Google Inc. | `device/analog-sdr/LICENSE-Roboto.txt` and the header |
 
+In the portable ZIP, `licenses/` holds the FFmpeg licence, its build notes with the
+source commit, the adb notice and both version outputs
+(`tools/copy_tool_licenses.ps1`; the build stops when one is missing).
+
 ## 2. Binary-to-source correspondence
 
 | Shipped binary / artifact | Licence | Source / upstream |

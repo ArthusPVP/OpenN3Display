@@ -299,6 +299,11 @@ class AnalogController:
         adb_ok, adb_msg = self._ensure_adb()
         if not adb_ok:
             return False, adb_msg
+        compat = check_device_compatibility(self.dev, allow_unknown_firmware=False)
+        if not compat.ok:
+            return False, compat.reason
+        if not self.is_idle():
+            return False, "Stop Analog and recording before changing its files."
 
         ok, msg = self.undo_unfinished_install()
         if not ok:
@@ -787,12 +792,17 @@ class AnalogController:
                 return False, f"Could not enable session ADB: {adb_msg}"
 
         self.on_log("Scanning goggles for all installed OpenN3Display components...")
-        probe = self.dev.shell(
+        # pgrep -f also sees the shell that runs this command, so the file names below, such as
+        # /vendor/odji_s2_sdr_daemon, must not be in the same command.
+        running = self.dev.shell(
             "(pgrep -f '[n]3_analog_disp|[s]2_sdr_daemon|[s]2_rf_switch' >/dev/null 2>&1 "
             "|| /data/dji/analog/s2_usb3_ctl ping >/dev/null 2>&1 "
             "|| /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1) && echo RUN=1 || echo RUN=0; "
             "pgrep -f '[n]3_video0_rx' >/dev/null 2>&1 && echo V0=1 || echo V0=0; "
-            "pgrep -f '[n]3_menu_supervisor.sh' >/dev/null 2>&1 && echo SUP=1 || echo SUP=0; "
+            "pgrep -f '[n]3_menu_supervisor.sh' >/dev/null 2>&1 && echo SUP=1 || echo SUP=0",
+            timeout=12.0,
+        )
+        probe = running if running.returncode else self.dev.shell(
             "[ -e /vendor/mod_n3_menu.so ] && echo MENU=1 || echo MENU=0; "
             "for f in "
             + " ".join(f"/vendor/{n}" for n in MENU_FILES.values() if n != "mod_n3_menu.so")
@@ -811,7 +821,7 @@ class AnalogController:
             err_scan = (probe.stderr or probe.stdout or f"exit code {probe.returncode}").strip()
             return False, f"Failed scanning goggles for installed components: {err_scan}"
 
-        out = probe.stdout or ""
+        out = (running.stdout or "") + (probe.stdout or "")
         has_run = "RUN=1" in out
         has_v0 = "V0=1" in out
         has_sup = "SUP=1" in out
@@ -1173,6 +1183,9 @@ class AnalogController:
         adb_ok, adb_msg = self._ensure_adb()
         if not adb_ok:
             return False, [], adb_msg
+        compat = check_device_compatibility(self.dev)
+        if not compat.ok:
+            return False, [], compat.reason
         ok, msg = self.refresh_bundle()
         if not ok:
             return False, [], msg

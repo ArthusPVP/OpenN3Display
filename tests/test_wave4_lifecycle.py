@@ -671,7 +671,7 @@ def test_uninstall_everything_sees_a_leftover_vendor_stamp() -> None:
     ctl.dev.shell.return_value = MagicMock(returncode=0, stdout="ODJI_V=1\n", stderr="")
     ctl.remove_native_menu = MagicMock(return_value=(True, "removed"))  # type: ignore[method-assign]
     ok, _msg = ctl.uninstall_everything()
-    probe = ctl.dev.shell.call_args_list[0].args[0]
+    probe = ctl.dev.shell.call_args_list[1].args[0]
     assert f"/vendor/{VENDOR_STAMP_NAME}" in probe
     for name in MENU_BINARIES.values():
         if name != "mod_n3_menu.so":

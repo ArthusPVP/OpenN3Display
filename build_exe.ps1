@@ -127,6 +127,8 @@ try {
             Copy-Item $ZadigSrc (Join-Path $BinDir "zadig-2.9.exe") -Force
         }
 
+        & (Join-Path $Root "tools\copy_tool_licenses.ps1") -Ffmpeg $ffPath -Adb $adbPath -Out (Join-Path $DistDir "licenses")
+
         $AdbDir = Split-Path -Parent $adbPath
         Write-Host "Bundling ADB + DLLs from $AdbDir..."
         foreach ($f in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "libwinpthread-1.dll")) {

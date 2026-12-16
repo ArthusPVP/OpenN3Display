@@ -67,7 +67,7 @@
   - `dji_glasses` (`u:r:dji_services:s0`) & cold-boot `persist.sh` (`u:r:start_dji_system:s0`) execute `/vendor/odji_*` flat binaries, never `/data/dji/analog/*` (`CUR_CTX` in `n3_analog_launcher.sh` and `s2_rf_switch.sh` handles dispatch).
   - `/proc` uses `hidepid=2,gid=3009`: `su` cannot `pidof dji_glasses` — use `getprop init.svc.dji_glasses`, `getprop dji.glasses_service`, `grep -c 0x1c00 /proc/net/unix`, and PID files (`disp.pid`, `sdr_daemon.pid`).
 - **Critical hardware & algorithm rules (verified regressions):**
-  - Keep `g_dcfit = 0` (`FM_FLAG_DC_FIT` mutilates broad V-sync pulses on Sparrow2's 10 MHz filter skirt).
+  - Keep `g_dcfit = 0`: the circle fit in the shipped `s2_ap_hook.bin` mutilates broad V-sync pulses on Sparrow2's 10 MHz filter skirt. The chord fit in the source (`sdr/s2_dcf.h`) fixes this, but is not shipped until its remaining checks are done ([docs/AGENT_KT.md](docs/AGENT_KT.md) §2.3).
   - Keep `n3_tune_and_clock()` (`nf±1` → `nf`) hopping in `s2_sdr_daemon_n3.c` so `0x73029db0` slot-hold is re-applied strictly after a real `ms>0` channel switch (prevents L1C `0xc001` queue consumer stall / startup `site=5`).
   - Never change `bw` while streaming: it is chosen at start (`pick_startup_bw`), and 20 MHz needs the `bw5_experimental` flag, an unguarded session and hooks that report `ODJI_CAP_BW5`.
   - Keep `N3_FAST_GAIN_BENCH` **disabled** and `[1,1]/2 shadd16` **enabled** (`#ifndef CP_NO_IF_LPF`).

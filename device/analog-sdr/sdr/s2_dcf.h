@@ -25,11 +25,10 @@
  * No radius to track and no state besides the DC and the envelope. */
 #define DCF_TAKE   512u  /* segment length the caller aims for */
 #define DCF_SHORT  5u    /* chord lengths */
-#ifndef DCF_LONG
-#define DCF_LONG   8u    /* 21 halves the work: about twice the spikes, a little over the weak-signal test limit */
-#endif
+#define DCF_LONG   8u
+#define DCF_LEAN   21u   /* instead of DCF_LONG: half the probes and the work, about twice the spikes */
 #define DCF_PROBES 80u   /* 2 per 13 samples: covers 520. The end of a longer segment is not fitted */
-#define DCF_BLK    16u   /* chords summed in 32 bits before they go into the 64-bit totals */
+#define DCF_BLK    16u   /* chords collected before they are summed (stack: 8 bytes each) */
 #define DCF_MINC   8u    /* chords needed for a fit */
 
 /* Packed int16 I | Q << 16, two lanes at once */
@@ -114,36 +113,36 @@ static uint64_t dcf_ratio(uint64_t mm, uint32_t p)
     return (uint64_t)((uint32_t)dcf_asr((int64_t)mm, s) / p) * (1u << s);
 }
 
-/* Sums over chords: h = dz / 2, m = (|d1|^2 - |d2|^2) / 4, so h . (DC error) = m */
+/* Sums over chords: h = dz / 2, m = (|d1|^2 - |d2|^2) / 4, so h . (DC error) = m. Samples are clipped to 13
+ * bits, so h h' of all DCF_PROBES chords holds in 32 bits (80 * 2^24). */
 typedef struct {
-    int64_t  xx, xy, yy;         /* h h' */
     int64_t  bx, by, mm;         /* h m, m m */
+    int32_t  xx, xy, yy;         /* h h' */
     uint32_t p, n;               /* |d1|^2 + |d2|^2, >> 6; chords */
 } dcf_sum_t;
 
-/* Adds n <= DCF_BLK chords v[] = { h, m }. Samples are clipped to 13 bits and m is scaled to 13 bits here, so
- * the 32-bit sums hold: 16 * 2^12 * 2^12 each. */
+/* Adds n chords v[] = { h, m }. m has up to 24 bits: the M7 adds a 32 x 32 product to 64 bits in one cycle. */
 static __attribute__((noinline, optimize("O2"))) void dcf_add(dcf_sum_t *t, const uint32_t (*v)[2], uint32_t n)
 {
-    const uint32_t (*end)[2] = v + n;
-    uint32_t top = 0u, sh;
-    for (const uint32_t (*q)[2] = v; q < end; q++) top |= (*q)[1] ^ (uint32_t)((int32_t)(*q)[1] >> 31);
-    sh = top >> 12 ? 20u - (uint32_t)__builtin_clz(top) : 0u;
-    int32_t xx = 0, xy = 0, yy = 0, bx = 0, by = 0, mm = 0;
-    for (; v < end; v++) {
-        const uint32_t h = (*v)[0], m = (uint32_t)((int32_t)(*v)[1] >> sh);
+    const uint32_t (*const end)[2] = v + n;
+    int32_t xx = t->xx, xy = t->xy, yy = t->yy;
+    int64_t bx = t->bx, by = t->by, mm = t->mm;
+    t->n += n;
+    do {
+        const uint32_t h = (*v)[0];
+        const int32_t  m = (int32_t)(*v)[1];
+        v++;
         xx = dcf_ii(xx, h, h); xy = dcf_qi(xy, h, h); yy = dcf_qq(yy, h, h);
-        bx = dcf_ii(bx, h, m); by = dcf_qi(by, h, m); mm = dcf_ii(mm, m, m);
-    }
-    const int32_t k = (int32_t)(1u << sh);
-    t->xx += xx; t->xy += xy; t->yy += yy;
-    t->bx += (int64_t)bx * k; t->by += (int64_t)by * k;
-    t->mm += (int64_t)((uint64_t)((int64_t)mm * k) * (uint32_t)k);
-    t->n  += n;
+        bx += (int64_t)(int16_t)(h & 0xffffu) * m;
+        by += (int64_t)((int32_t)h >> 16) * m;
+        mm += (int64_t)m * m;
+    } while (v < end);
+    t->xx = xx; t->xy = xy; t->yy = yy;
+    t->bx = bx; t->by = by; t->mm = mm;
 }
 
 /* One pass over the probe chain around the packed DC c. Chords with |d1|^2 + |d2|^2 below `dim` go to s[1].
- * gate: 3 = leave out chords whose ends differ by more than 1/3 in |d|^2, 0 = take all. */
+ * gate: leave out chords whose ends differ by more than 1/3 in |d|^2, i.e. one is more than twice the other. */
 static __attribute__((noinline, optimize("O2"))) void dcf_pass(const uint32_t *z, const uint32_t *end, uint32_t c,
                                                                uint32_t gate, uint32_t dim, dcf_sum_t *s)
 {
@@ -157,16 +156,15 @@ static __attribute__((noinline, optimize("O2"))) void dcf_pass(const uint32_t *z
         const uint32_t *stop = (uint32_t)(end - z) > DCF_BLK ? z + DCF_BLK : end;
         uint32_t (*f)[2] = v, (*b)[2] = v + DCF_BLK;
         while (z < stop) {
-            const uint32_t d2 = dcf_clip(dcf_sub(*z++, c)), p2 = dcf_sq(d2);
-            const uint32_t p = p1 + p2, h = dcf_hsub(d1, d2);
-            const int32_t  dp = (int32_t)(p1 - p2);
+            const uint32_t d2 = dcf_clip(dcf_sub(*z++, c)), p2 = dcf_sq(d2), o1 = p1, h = dcf_hsub(d1, d2);
             d1 = d2; p1 = p2;
-            if ((uint32_t)(dp < 0 ? -dp : dp) * gate > p) continue;
+            if (gate && (o1 > 2u * p2 || p2 > 2u * o1)) continue;
+            const uint32_t p = o1 + p2, m = (uint32_t)((int32_t)(o1 - p2) >> 2);
             if (p >= dim) {
-                (*f)[0] = h; (*f)[1] = (uint32_t)(dp >> 2); f++;
+                (*f)[0] = h; (*f)[1] = m; f++;
                 sp += p >> 6;
             } else {
-                b--; (*b)[0] = h; (*b)[1] = (uint32_t)(dp >> 2);
+                b--; (*b)[0] = h; (*b)[1] = m;
                 sd += p >> 6;
             }
         }
@@ -190,7 +188,7 @@ static __attribute__((noinline)) uint32_t dcf_solve(const dcf_sum_t *s, int32_t 
         int32_t w = 1;                                   /* 1 / |d|^2 weight for the shrunk circle, up to 64 */
         if (!p) p = q;
         while (w < 64 && q * (uint32_t)w * 3u < p * 2u) w <<= 1;
-        xx += s[1].xx * w; xy += s[1].xy * w; yy += s[1].yy * w;
+        xx += (int64_t)s[1].xx * w; xy += (int64_t)s[1].xy * w; yy += (int64_t)s[1].yy * w;
         bx += s[1].bx * w; by += s[1].by * w; mm += s[1].mm * w;
     }
     if (p == 0u) return 0u;
@@ -226,17 +224,19 @@ static uint32_t dcf_pack(int32_t x, int32_t y)           /* 1/16 LSB -> rounded,
     return ((uint32_t)x & 0xffffu) | ((uint32_t)y << 16);
 }
 
-/* Fits the DC of the n_samps samples about to be demodulated (ws words apart) and updates the running DC and
- * the envelope mean_abs. Returns the DC as packed int16 I | Q << 16. */
-static __attribute__((noinline)) uint32_t dcf_update(const uint32_t *src, uint32_t ws, uint32_t n_samps,
-                                                     int32_t *io_dc_i_q10, int32_t *io_dc_q_q10,
-                                                     uint32_t *io_mean_abs)
+/* Probes of n_samps samples, two per `pair` samples: 0, 5, 13, 18, 26, ... */
+static inline uint32_t dcf_count(uint32_t n_samps, uint32_t pair)
 {
-    uint32_t z[DCF_PROBES], n = 0u;
-    for (uint32_t k = 0u; k < n_samps && n < DCF_PROBES; k += (n & 1u) ? DCF_SHORT : DCF_LONG) {
-        z[n] = src[k * ws];                              /* each probe is read from the ring once */
-        n++;
-    }
+    const uint32_t q = n_samps / pair, r = n_samps - q * pair;
+    const uint32_t n = 2u * q + (r > 0u) + (r > DCF_SHORT);
+    return n < DCF_PROBES ? n : DCF_PROBES;
+}
+
+/* Fits the DC to the n probes z[] and updates the running DC and the envelope mean_abs. Returns the DC as
+ * packed int16 I | Q << 16. */
+static __attribute__((noinline)) uint32_t dcf_fit(const uint32_t *z, uint32_t n, int32_t *io_dc_i_q10,
+                                                  int32_t *io_dc_q_q10, uint32_t *io_mean_abs)
+{
     int32_t x = *io_dc_i_q10 >> 6, y = *io_dc_q_q10 >> 6;                   /* 1/16 LSB */
     uint32_t dc = dcf_pack(x, y);
     if (n <= DCF_MINC) return dc;
@@ -269,6 +269,56 @@ static __attribute__((noinline)) uint32_t dcf_update(const uint32_t *src, uint32
     const uint32_t ma = es / ne;
     *io_mean_abs = *io_mean_abs ? ((*io_mean_abs * 7u + ma) >> 3) : ma;
     return dc;
+}
+
+/* Fits the DC of the n_samps samples about to be demodulated (ws words apart). One antenna.
+ * lng: DCF_LONG, or DCF_LEAN to catch up. */
+static __attribute__((noinline, optimize("O2"))) uint32_t dcf_update(const uint32_t *src, uint32_t ws, uint32_t n_samps,
+                                                                     uint32_t lng, int32_t *io_dc_i_q10, int32_t *io_dc_q_q10,
+                                                                     uint32_t *io_mean_abs)
+{
+    uint32_t z[DCF_PROBES];
+    const uint32_t n = dcf_count(n_samps, DCF_SHORT + lng);
+    uint32_t step = DCF_SHORT * ws;
+    for (uint32_t k = 0u; k < n; k++) {                  /* each probe is read from the ring once */
+        z[k] = *src;
+        src += step;
+        step = (DCF_SHORT + lng) * ws - step;
+    }
+    return dcf_fit(z, n, io_dc_i_q10, io_dc_q_q10, io_mean_abs);
+}
+
+/* Both antennas, the second one b_off words behind the first: out[], io_dc_q10[] = { I, Q, I, Q } and
+ * io_mean_abs[] are what one dcf_update() each gives. The ring is uncached, and waiting for it takes longer than
+ * the fit. With 8 bytes per sample (ws = 2) one 64-bit read brings both antennas. */
+static __attribute__((noinline, optimize("O2"))) void dcf_update2(const uint32_t *src, uint32_t ws, uint32_t b_off,
+                                                                  uint32_t n_samps, uint32_t lng, int32_t *io_dc_q10,
+                                                                  uint32_t *io_mean_abs, uint32_t *out)
+{
+    uint32_t z[2][DCF_PROBES];
+    const uint32_t n = dcf_count(n_samps, DCF_SHORT + lng), pair = (DCF_SHORT + lng) * ws;
+    uint32_t step = DCF_SHORT * ws;
+    if (b_off == 1u) {
+        for (uint32_t k = 0u; k < n; k++) {
+            uint32_t a, b;
+#if defined(__ARM_FEATURE_DSP)
+            __asm__("ldrd %0, %1, [%2]" : "=r"(a), "=r"(b) : "r"(src), "m"(*(const uint32_t (*)[2])src));
+#else
+            a = src[0]; b = src[1];
+#endif
+            z[0][k] = a; z[1][k] = b;
+            src += step;
+            step = pair - step;
+        }
+    } else {
+        for (uint32_t k = 0u; k < n; k++) {
+            z[0][k] = src[0]; z[1][k] = src[b_off];
+            src += step;
+            step = pair - step;
+        }
+    }
+    out[0] = dcf_fit(z[0], n, &io_dc_q10[0], &io_dc_q10[1], &io_mean_abs[0]);
+    out[1] = dcf_fit(z[1], n, &io_dc_q10[2], &io_dc_q10[3], &io_mean_abs[1]);
 }
 
 #endif /* S2_DCF_H */

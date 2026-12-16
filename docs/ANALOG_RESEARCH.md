@@ -1096,7 +1096,7 @@ Same session as §25.4.
 
 ## 27. Dashed lines across the picture (2026-12-15)
 
-Short dashed or wavy bands, about three TV lines high and up to as wide as the picture, one or two at a time. **Cause: the DC offset of the radio signal jumps twice per millisecond, and our DC tracker cannot follow (§27.6).** The DC control words do not stop the jumps. A new tracker in the AP hook source fixes it on the captures (§27.8). It is off by default and not tried on the goggles yet.
+Short dashed or wavy bands, about three TV lines high and up to as wide as the picture, one or two at a time. **Cause: the DC offset of the radio signal jumps twice per millisecond, and our DC tracker cannot follow (§27.6).** The DC control words do not stop the jumps. A new tracker in the AP hook source fixes it on the captures (§27.8) and on the goggles (§27.9, §33.3, §33.4). It is off by default, and the shipped hook does not have it.
 
 ### 27.1 What is known
 
@@ -1205,6 +1205,8 @@ Integer C on all 98 captures, 512-sample segments, ANT2:
 
 **Cost, from the compiled code only.** About 50 instructions per sample pair, so roughly 9 per sample and antenna; the CP's whole budget is 40.6 cycles per sample. The AP does this work while the CP demodulates. Not known: the AP's spare time and how long its 79 ring reads per segment wait. Two antennas cost twice as much. `DCF_LONG=21` halves the work for about twice the spikes. Hook size 21,827 of 24,576 bytes; the streaming task uses about 40 bytes more stack than before.
 
+Measured since, and the fit made faster: §33.4. `DCF_LONG=21` is no longer a build option. The same spacing is now `DCF_LEAN`, used only while the reader is behind.
+
 ### 27.9 On the goggles (2026-12-15, 23:19-23:46)
 
 Loaded for one session from a temporary copy of the bundle: AP hook `3d022bb8...` in RAM, everything else as installed (CP hook `ced16e7e...`). A1, about -31 dBm, one antenna (ANT3), 10 MHz, 60 fps. The tracker was switched live with `set-dcfit`, order 0 1 1 0 1 0 0 1. Each run is 16 MiB of the demodulated stream (about 1.1 s) and about 58 fields.
@@ -1230,7 +1232,7 @@ Loaded for one session from a temporary copy of the bundle: AP hook `3d022bb8...
 
 Fixed in the source, see §27.10.
 
-**Not tested:** weak signal, both antennas combined (DUAL: twice the fit work), PAL, 20 MHz, the matching new CP hook, and a long run.
+**Not tested:** weak signal, both antennas combined (DUAL: twice the fit work), PAL, 20 MHz, the matching new CP hook, and a long run. DUAL and 10-minute runs followed on 2026-12-16, see §33.4.
 
 ### 27.10 Brightness step: fixed in the decoder (PC only so far)
 
@@ -1252,7 +1254,7 @@ The eight captures of §27.9 through the decoder, bright patch, rows 56-59 again
 
 ### 27.11 Next
 
-1. On the goggles, in one session: the new decoder with the tracker on and off, then a weak signal and DUAL.
+1. On the goggles, in one session: the new decoder with the tracker on and off, then a weak signal and DUAL. Done on 2026-12-16 except the weak signal (§33.3, §33.4).
 2. Then decide on the default and on shipping the hook. Until then `g_dcfit` stays 0: the shipped hook still has the old fit.
 
 Scripts and captures: `build/bench/dcq/` (`dctrack.py`, `step.py`, `fixsim*.py`, `proto*.py`, `ctest.py`, `stepseg.py`, `replay_dcf.c`, `iq/`, and `live/` for the goggles test: `home.sh`, `run4.sh`, `fm.py`, `dec.c`, `dec_log.c`, `lev.c`), not in git.
@@ -1303,7 +1305,7 @@ It writes 8 words, all in radio RAM. It refuses, and writes nothing, when an ent
 
   Single antennas had bad spells at different times, and DUAL rode through them. At -30 dB there was no visible difference.
 
-**Combined with the DC tracker of §27 (2026-12-16):** the source now has both changes, and a hook with both builds to 22,423 of 24,576 bytes. That hook has not run on the goggles: the results above are without the new tracker, with the `fa44fe9` daemon and CP hook. The bundle still ships the old `s2_ap_hook.bin`, without either change.
+**Combined with the DC tracker of §27 (2026-12-16):** the source now has both changes, and a hook with both builds to 22,423 of 24,576 bytes. That hook has not run on the goggles: the results above are without the new tracker, with the `fa44fe9` daemon and CP hook. It ran later the same day, see §33.3 and §33.4. The bundle still ships the old `s2_ap_hook.bin`, without either change.
 
 **Not checked:** a long DUAL run, movement or flight, the undo through `CMD_RESTORE_DIGITAL` on hardware, and an O4 link to an aircraft afterwards. `readmem 61180420 4` shows what the hook did. Low byte: 0 not needed, 1 same mode already, 2 moved, 3 unknown entry, 4 result does not match, 5 filter cannot move, 6 write failed. The next two bytes are the modes found for ANT2 and ANT3.
 
@@ -1628,6 +1630,86 @@ So the brightness step of §27.9 is gone, and the same recordings still show it 
 | Lines in sync | 98, 98, 94 % | 72, 78, 70 % |
 | `m7lag_us` | 0.5-1.25 ms | 3.5-3.75 ms |
 
-**The tracker and DUAL together are too much for the radio's processor.** Each works alone. Before the hook is shipped with the tracker on, the daemon has to leave the tracker off while DUAL is active.
+**With this hook, the tracker and DUAL together are too much for the radio's processor.** Each works alone. This was solved the same day with a faster fit (§33.4), so the daemon does not have to turn the tracker off in DUAL.
 
-Still open before shipping: a weak signal, PAL, a long run, and an O4 link to an aircraft afterwards.
+What is still open before shipping is listed at the end of §33.4. The long run that was missing here is there too.
+
+### 33.4 Tracker and two antennas together (2026-12-16)
+
+Same signal as in §33.3: VTX on B1 (5733 MHz), about -31 dB. The hooks were loaded into RAM only, from a temporary copy, with the shipped CP hook. Nothing was installed. "Old" is the chord fit as it ran in §33.3, not the circle fit of §27.8.
+
+**Cause.** The AP has 40.6 cycles per sample (624 MHz / 15.36 MSPS).
+
+| Cycles per sample | One antenna | Two antennas |
+|---|---|---|
+| AP, old fit | 20.0 | 40-48 |
+| CP, demodulation | 36-39 | 36-39 |
+
+So the AP fell behind, not the CP. Of the 20.0 cycles, 12.5 are waiting for the uncached ring, about 80 cycles per probe. The working arrays are not the cost: the stack of the streaming task is in DTCM.
+
+**Changes** (`s2_dcf.h`, `s2_ap_hook.c`):
+
+1. `dcf_update2()` fits both antennas and fetches both samples with one 64-bit read (`ldrd`) when the ring has 8 bytes per sample. The duplicated 16-byte format still needs two reads; that case was not measured on the goggles.
+2. The sums use the M7's 32x32+64 multiply-add, so the rescaling every 16 chords is gone. The number of probes is computed instead of counted in a loop.
+3. When more than 19,200 samples (1.25 ms, `DCF_LEAN_LAG`) are unread, the fit uses `DCF_LEAN` (21) instead of `DCF_LONG` (8). That is half the probes, until the reader has caught up.
+
+Diagnostics: `readmem 611ff06c 8` shows the ring overruns and the jobs fitted with half the probes. `readmem 611ff074 8` shows the fit cycles of the last job and the most in this stream; it existed before.
+
+**Quality, on the PC.** The 98 captures of §27.6, 512-sample segments:
+
+| | Shipped mean tracker | Old fit | New fit | New fit, half the probes |
+|---|---|---|---|---|
+| Spikes | 4.33 % | 0.21 % | 0.21 % | 0.45 % |
+| DC error, median / 95 %, of the radius | 7.1 / 17.1 % | 1.0 / 2.6 % | 1.0 / 2.5 % | 1.5 / 3.8 % |
+| V-sync samples off level | 30.96 % | 0.00 % | 0.00 % | 0.19 % |
+
+The V-sync row is this scorer's own measure, so its 30.96 % is not comparable with the 49 % in §27.8. In the host test (`sdr/test_s2_dcf.c`), both antennas in one call give exactly the same result as one call each.
+
+**DUAL on the goggles, changes 1 and 2 only.** The same test with the old and the new fit, tracker on, about 20 s per run:
+
+| | Old fit | New fit |
+|---|---|---|
+| Lost blocks (`holes`) per run | about 560-660 | 0 |
+| Lines in sync | 66-69 % | 99-100 % |
+| `m7lag_us` | 3.75-4.5 ms | 1.75 ms |
+| AP fit, cycles per sample | 40-48 | 26-37 |
+
+The fit cycles are wall time and include interruptions. The old fit was run again for this table, so its numbers differ from those in §33.3.
+
+**Demodulated signal in DUAL, changes 1 and 2 only.** 16 MiB per run, tracker in the order 0 1 1 0 1 0:
+
+| | Tracker off | Tracker on |
+|---|---|---|
+| Spikes | 0.32 % | 0.04 % |
+| Bands of dense spikes per field | 2.31 | 0.01 |
+| Broad V-sync pulses per field, off level | 6.0, 0.00 % | 6.0, 0.00 % |
+
+**10 minutes in DUAL, changes 1 and 2 only:**
+
+| | Tracker off | Tracker on |
+|---|---|---|
+| Lost blocks | 0 | 2, in one event 464 s into the run |
+| Lag, mean / highest | 0.82 / 1.25 ms | 1.96 / 3.0 ms |
+| Lines in sync | 93-100 % | 99-100 % |
+
+With the tracker on, all 282 reports showed 60 fps.
+
+**The one event.** The radio's DMA stall log (`readmem 61180000 420`) has a single entry, 2.9 s after the radio was loaded. So the signal did not pause at 464 s, at least not for the 2 ms the log needs to notice it. The reader must have fallen behind: on the N3 the ring overruns at 573,440 unread bytes, which is 4.67 ms. This is inferred; the overrun itself was not logged. It is the reason for change 3 and for the overrun counter.
+
+**All three changes on the goggles.** Hook `06074141...` (22,487 of 24,576 bytes), DUAL, tracker on, 25 minutes:
+
+| | |
+|---|---|
+| Lost blocks, ring overruns | 0, 0 |
+| fps | 60 in all 704 reports |
+| Lag, mean / highest | 1.91 / 2.75 ms |
+| Lines in sync | 98-100 %, at -30 to -45 dB |
+| Jobs fitted with half the probes | about 350 of 1,875 per second, 19 % |
+
+So half the probes are in regular use, not only after a disturbance. The demodulated signal shows little of it (16 MiB per run, order 1 0 0 1 1 0): spikes 0.38 % with the tracker off and 0.02 % on, bands of dense spikes per field 1.77 and 0.10, broad V-sync samples off level 0.01 % and 0.04 %.
+
+One run without a lost block does not prove that it can't happen: the version before had one event in 10 minutes.
+
+**Switching to DUAL** lost 42 blocks in one start, all of them ring overruns, and 39 in another. In two other starts it lost none. The tracker was off at that moment. The cause was not looked up.
+
+**Still open before shipping:** a weak signal, PAL, a start after a power-on with this hook, and an O4 link to an aircraft afterwards. The switch stays off by default and the shipped hook is unchanged.

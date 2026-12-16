@@ -51,6 +51,7 @@ static void make(int kind, double noise, double step, uint32_t ws)
 }
 
 /* DC error at the p-quantile over all samples behind the first two segments; rel: in units of the local radius */
+static uint32_t lng = DCF_LONG;
 static double run(uint32_t ws, uint32_t seg, double p, int rel, uint32_t *ma)
 {
     int32_t i10 = 20 << 10, q10 = -(15 << 10);
@@ -58,7 +59,7 @@ static double run(uint32_t ws, uint32_t seg, double p, int rel, uint32_t *ma)
     *ma = 0u;
     for (uint32_t k = 0; k < N; k += seg) {
         uint32_t len = N - k < seg ? N - k : seg;
-        uint32_t d = dcf_update(src + k * ws, ws, len, &i10, &q10, ma);
+        uint32_t d = dcf_update(src + k * ws, ws, len, lng, &i10, &q10, ma);
         if (k < 1024u) continue;
         for (uint32_t j = k; j < k + len; j++)
             errv[n++] = hypot((int16_t)(d & 0xffffu) - dcx[j], (int16_t)(d >> 16) - dcy[j]) / (rel ? amp[j] : R);
@@ -81,7 +82,7 @@ int main(void)
     make(PICTURE, 0.005, 0.0, 2u);
     for (uint32_t k = 2048u; k < 2048u + 4u * SEG; k += SEG) {
         int32_t i10 = (int32_t)((dcx[k] + 0.6 * R) * 1024.0), q10 = (int32_t)(dcy[k] * 1024.0);
-        uint32_t d = dcf_update(src + k * 2u, 2u, SEG, &i10, &q10, &ma);
+        uint32_t d = dcf_update(src + k * 2u, 2u, SEG, lng, &i10, &q10, &ma);
         e = hypot((int16_t)(d & 0xffffu) - dcx[k], (int16_t)(d >> 16) - dcy[k]) / R;
         CHECK(e < 0.02, "single call after a step: error %.3f R", e);
     }
@@ -106,10 +107,41 @@ int main(void)
     make(NOISE, 0.35, 0.0, 2u);                             /* no carrier */
     e = run(2u, SEG, 0.99, 0, &ma); CHECK(e < 0.35, "noise only: 99%% error %.3f R", e);
 
+    lng = DCF_LEAN;                                         /* half the probes, used while the reader is behind */
+    make(PICTURE, 0.02, 0.5, 2u);
+    e = run(2u, SEG, 0.5, 0, &ma);  CHECK(e < 0.03, "lean, steps: median error %.3f R", e);
+    e = run(2u, SEG, 0.90, 0, &ma); CHECK(e < 0.09, "lean, steps: 90%% error %.3f R", e);
+    make(VSYNC, 0.005, 0.3, 2u);
+    e = run(2u, SEG, 0.5, 1, &ma);  CHECK(e < 0.06, "lean, V-sync: median error %.3f of the local radius", e);
+    make(NOISE, 0.35, 0.0, 2u);
+    e = run(2u, SEG, 0.99, 0, &ma); CHECK(e < 0.5, "lean, noise only: 99%% error %.3f R", e);
+    lng = DCF_LONG;
+
+    /* both antennas in one call: the same as one call each, in both ring formats and for any length */
+    for (uint32_t ws = 2u; ws <= 4u; ws += 2u) {
+        const uint32_t b = ws == 4u ? 3u : 1u;
+        static const uint32_t lens[] = { 512u, 636u, 132u, 8u, 4u, 516u };
+        make(PICTURE, 0.02, 0.5, ws);
+        for (uint32_t k = 0; k < N; k++) src[k * ws + b] = src[((k + 5000u) % N) * ws];   /* ANT3: another DC */
+        int32_t q1[4] = { 0, 0, 0, 0 }, q2[4] = { 0, 0, 0, 0 };
+        uint32_t m1[2] = { 0u, 0u }, m2[2] = { 0u, 0u }, bad = 0u, differ = 0u;
+        for (uint32_t k = 0, i = 0; k + 640u <= N; k += lens[i % 6u], i++) {
+            uint32_t d[2];
+            const uint32_t len = lens[i % 6u], l = i & 8u ? DCF_LEAN : DCF_LONG, *s = src + k * ws;
+            const uint32_t da = dcf_update(s, ws, len, l, &q1[0], &q1[1], &m1[0]);
+            const uint32_t db = dcf_update(s + b, ws, len, l, &q1[2], &q1[3], &m1[1]);
+            dcf_update2(s, ws, b, len, l, q2, m2, d);
+            bad += d[0] != da || d[1] != db || m1[0] != m2[0] || m1[1] != m2[1];
+            for (int j = 0; j < 4; j++) bad += q1[j] != q2[j];
+            differ += da != db;
+        }
+        CHECK(bad == 0u && differ > 100u, "two antennas, stride %u: %u differences, %u distinct", ws, bad, differ);
+    }
+
     for (uint32_t k = 0; k < N * 2; k++)                    /* full-scale garbage: no overflow (UBSan), DC stays int16 */
         src[k] = (k * 2654435761u) & 0x80008000u ? 0x80007fffu : 0x7fff8000u;
     int32_t i10 = 0, q10 = 0;
-    for (uint32_t k = 0; k < N; k += SEG) (void)dcf_update(src + k * 2u, 2u, SEG, &i10, &q10, &ma);
+    for (uint32_t k = 0; k < N; k += SEG) (void)dcf_update(src + k * 2u, 2u, SEG, lng, &i10, &q10, &ma);
     CHECK(abs(i10) <= (32767 << 10) && abs(q10) <= (32767 << 10), "full scale: DC %d %d", i10 >> 10, q10 >> 10);
 
     if (fails) return 1;

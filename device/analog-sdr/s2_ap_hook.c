@@ -1563,6 +1563,7 @@ static __attribute__((noinline)) uint32_t fm_seed_dc_env(
 
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
 #include "s2_dcf.h"
+#define DCF_LEAN_LAG 19200u   /* unread samples, 1.25 ms. With two antennas about 1 job in 5 is above it */
 #endif
 
 /* Detect 16 B/sample half-updated 2-ant DMA beats ([A[k],B[k-1]], [A[k],B[k]])
@@ -2434,6 +2435,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
              * always leaving 4096 samples unread (s2_ring_snap.h; N3's ring is smaller than a seize). */
             const uint32_t skip = ring_snap_skip(avail, 4096u << samp_shift);
             overruns++;
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
+            cpc->ring_base++;
+#endif
 #ifdef N3_FAST_REQUEST
             fast.quiet_samples = 0;
 #endif
@@ -2557,6 +2561,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                  * previous chunk */
                 const uint32_t fit_c0 = DWT_CYCCNT_REG;
                 const uint32_t ws = dup2 ? 4u : 2u, b_off = dup2 ? 3u : 1u;
+                /* behind by more than DCF_LEAN_LAG: half the probes until it has caught up */
+                const uint32_t lng = avail_samps > DCF_LEAN_LAG ? DCF_LEAN : DCF_LONG;
+                if (lng == DCF_LEAN) cpc->ring_len++;
                 if (fm_ma_ab[0] == 0u) fm_ma_ab[0] = live_mean_abs;
                 uint32_t ns = 0u, off = 0u;
                 while (off < take && ns < CP_MAX_SEG) {
@@ -2564,12 +2571,13 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                     /* a short rest joins the last segment: too few samples for a fit of its own */
                     if (len >= DCF_TAKE + DCF_TAKE / 4u && ns < CP_MAX_SEG - 1u) len = DCF_TAKE;
                     const uint32_t *s = chunk_src + off * ws;
-                    const uint32_t da = dcf_update(s, ws, len, &fm_dc_q10[0], &fm_dc_q10[1], &fm_ma_ab[0]);
-                    const uint32_t db = dual_mrc ? dcf_update(s + b_off, ws, len, &fm_dc_q10[2], &fm_dc_q10[3],
-                                                              &fm_ma_ab[1]) : 0u;
                     stg[ns][0] = len;
-                    stg[ns][1] = da;
-                    stg[ns][2] = db;
+                    if (dual_mrc) {
+                        dcf_update2(s, ws, b_off, len, lng, fm_dc_q10, fm_ma_ab, &stg[ns][1]);
+                    } else {
+                        stg[ns][1] = dcf_update(s, ws, len, lng, &fm_dc_q10[0], &fm_dc_q10[1], &fm_ma_ab[0]);
+                        stg[ns][2] = 0u;
+                    }
                     ns++;
                     off += len;
                 }

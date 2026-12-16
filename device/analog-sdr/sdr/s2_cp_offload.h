@@ -78,8 +78,8 @@ typedef struct {
     volatile uint32_t src_addr;        /* +0x60: SHARERAM I/Q source pointer (32-byte aligned)    */
     volatile uint32_t dst_addr;        /* +0x64: LK-SRAM FM output pointer (g_fm_field slot)      */
     volatile uint32_t n_samps;         /* +0x68: input 15.36 MSPS complex samples to consume      */
-    volatile uint32_t ring_base;       /* +0x6c: reserved                                         */
-    volatile uint32_t ring_len;        /* +0x70: reserved                                         */
+    volatile uint32_t ring_base;       /* +0x6c: DIAG: ring overruns since the radio was loaded   */
+    volatile uint32_t ring_len;        /* +0x70: DIAG: jobs fitted with half the probes           */
     volatile uint32_t param0;          /* +0x74: reserved                                         */
     volatile uint32_t param1;          /* +0x78: reserved                                         */
     volatile uint32_t active_hint;     /* +0x7c: 1 = AP actively streaming (CP fast-polls)        */

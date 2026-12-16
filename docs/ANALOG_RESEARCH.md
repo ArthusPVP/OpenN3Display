@@ -1453,7 +1453,7 @@ Built and tested on the PC. The first goggles run is in §31: the log part works
 
 ## 31. Goggles session with everything merged (2026-12-16)
 
-Bundle `1a4fe49`, the VTX set to A1, the shipped radio hooks. §31.1 and §31.2 were measured on the goggles. The fixes in §31.3 were made afterwards and are tested on the PC only.
+Bundle `1a4fe49`, the VTX set to A1, the shipped radio hooks. §31.1 and §31.2 were measured on the goggles. The fixes in §31.3 were made afterwards; §32 has their results on the goggles.
 
 ### 31.1 Results
 
@@ -1488,7 +1488,7 @@ A menu helper started by the app runs as `su` until the next power-on. After tha
 - **Freezes.** All 7 had `cause=picture-file`: 106-139 ms, with a single write of 74-104 ms to `sdr-shm.bin`. Locked memory does not prevent them, because the file is on `/data` and a write can wait for the disk. Not fixed yet. analog-n3 lets the decoder write to memory and has a second thread copy to the file (§23.2). That keeps the decoder going, but the renderer would still get the picture late, because it reads the file. Sharing memory instead (`memfd` or ashmem, handed over on a socket) would avoid the disk; whether SELinux allows that in both contexts has to be tried on the goggles.
 - **VTX frequency.** It moved by about 1 MHz in one evening. On A1 the offset read +0.57 to +0.94 MHz, and after switching the VTX off and on -1.1 MHz with 35-75 % of lines in sync. Recordings from the evening before read +0.5 to +0.6 MHz with the decoders from before and after the merge, so this does not come from the merge.
 
-### 31.3 Fixes (PC only so far)
+### 31.3 Fixes
 
 - **Search.** At +0.6 MHz A1 points at B8 and B8 points back at A1. The search went back and forth and ended where it ran out of moves. It now remembers the channel with the smallest offset and ends there as soon as it is sent back. The old channel is now tried as well, third at the latest, for a VTX switched on after the scan. With no VTX this adds one try (4 s) when the old channel did not stand out.
 - **Stop and Start together.** `stop` took the markers of the new session for a failed clean-up and ran its own recovery beside it. It now reports `ANALOG_RESTARTED` and leaves that session alone. Starts and stops also share `start.lock`: a start waits for a stop and the other way round. The menu helper holds a Start press back while a stop runs, and it does not start the DJI screen during a radio reset.
@@ -1559,7 +1559,10 @@ A transmitter on B8 was only simulated. One that reads more than 0.2 MHz low the
 | Stops with `sys_perf_log` left running | 17 without a crash, 14 of them with a Start 0 to 10 s later |
 | Channel change from the PC (A1, R1, A1) | Pass, in a session started before the restart after an update |
 | Freezes | 0, except while raw recordings (`bbdump`) were written |
+| Recording after an update, before a restart, cable out | Pass, reported by the owner: "Restart the goggles to record" |
+| Recording about 20 s after the restart, cable out | Pass, reported by the owner. The file was not looked at |
+| VTX switched on about 5 s into a search | Pass, reported by the owner: ended on A1 |
 
 17 stops don't prove that the crash is gone: before the change it came in 1 of about 6 that night.
 
-**Still to check:** recording before and after a restart, a VTX switched on during a search, a channel change from the PC in a session started after a power-on, and a VTX on B8.
+**Still to check:** a channel change from the PC in a session started after a power-on, the file of the recording above, and a VTX on B8.

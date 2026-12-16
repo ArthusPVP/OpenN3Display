@@ -25,6 +25,8 @@ offer for it (section 5).
   `n3_lk_probe.py`, `n3_lk_load.c`, `n3_lk_load.h`, `*.sh`,
   `build_userspace.ps1`, `build_hooks.ps1`, `test_n3_media.c`,
   `test_n3_overlay_yuv.c`, `test_n3_lk_load.c`
+- `device/analog-sdr/`: `n3_conf.h`, `n3_menu.h`, `n3_hud.h`, `n3_ui_draw.h`,
+  `test_n3_ui.c`, `make_ui_font.ps1`
 - `device/analog-sdr/n3_mjdec.h`: MIT, adapted from djAI (section 3.1; the
   upstream notice is kept in the file)
 - `device/analog-sdr/n3_scale_yuv.h`, `test_n3_scale_yuv.c`: MIT (clean-room
@@ -55,6 +57,7 @@ section 4.2.
 | `host/dxgi-nvenc-sender/nvEncodeAPI.h` (NVENC API 13.1) | MIT-style, NVIDIA | Reproduced in section 4.1 and kept in the header |
 | `device/pc-display/include/OMX_*.h` | MIT-style, The Khronos Group Inc. (2008) | Kept in each header |
 | `host/tools/zadig-2.9.exe` | GPL-3.0 | Section 2 |
+| `device/analog-sdr/n3_ui_font.h` (Roboto Medium 2.137 drawn as pixels, built into `n3_analog_disp`) | Apache-2.0, Copyright 2011 Google Inc. | `device/analog-sdr/LICENSE-Roboto.txt` and the header |
 
 ## 2. Binary-to-source correspondence
 

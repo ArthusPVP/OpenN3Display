@@ -36,7 +36,7 @@ def ui_test(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return exe
 
 
-@pytest.mark.parametrize("suite", ["conf", "menu", "hud"])
+@pytest.mark.parametrize("suite", ["conf", "menu", "hud", "draw"])
 def test_native(ui_test: Path, tmp_path: Path, suite: str) -> None:
     out = subprocess.run([ui_test, suite], cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stdout + out.stderr
@@ -87,3 +87,16 @@ def test_settings_follow_a_channel_changed_in_flight() -> None:
     assert "st_mtim" in load
     for getter in ("get_band", "get_ch", "start_title"):
         assert "load_choice();" in _function(src, getter), getter
+
+
+# ---------------------------------------------------------------- font licence
+
+def test_font_licence_travels_with_the_font() -> None:
+    repo = ROOT.parents[1]
+    header = _source("n3_ui_font.h")
+    assert "SPDX-License-Identifier: Apache-2.0" in header and "Roboto Medium" in header
+    assert "Version 2.0, January 2004" in _source("LICENSE-Roboto.txt")
+    notices = (repo / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    assert "n3_ui_font.h" in notices and "Roboto" in notices
+    assert '"LICENSE-Roboto.txt"' in (repo / "build_exe.ps1").read_text(encoding="utf-8")
+    assert "device/analog-sdr/LICENSE-Roboto.txt" in (repo / ".github/workflows/ci.yml").read_text(encoding="utf-8")

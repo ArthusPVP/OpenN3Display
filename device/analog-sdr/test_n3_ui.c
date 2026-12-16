@@ -18,6 +18,10 @@ static int test_rename(const char *from, const char *to) { remove(to); return (r
 #include "n3_conf.h"
 #include "n3_menu.h"
 #include "n3_hud.h"
+/* Every text that is drawn, with its box: the tests look for overlaps and shortened text. */
+static void saw_text(int x, int y, int w, int size, const char *s);
+#define UI_ON_TEXT saw_text
+#include "n3_ui_draw.h"
 
 static const char CONF[] = "ui_test.conf";
 static void conf_put(const char *text)
@@ -371,12 +375,289 @@ static void suite_hud(void)
     CHECK(hud_update(&h, 0, -80, 0, 1, 14 * S).warn == WARN_NOTICE);
 }
 
+/* ---- drawing ---- */
+static struct { int x, y, w, size; char s[64]; } texts[64];
+static int n_texts;
+static void saw_text(int x, int y, int w, int size, const char *s)
+{
+    if (n_texts == 64) return;
+    texts[n_texts].x = x; texts[n_texts].y = y; texts[n_texts].w = w; texts[n_texts].size = size;
+    snprintf(texts[n_texts++].s, sizeof texts[0].s, "%s", s);
+}
+static int drew(const char *s)
+{
+    for (int i = 0; i < n_texts; i++) if (!strcmp(texts[i].s, s)) return 1;
+    return 0;
+}
+static int drew_part(const char *s)
+{
+    for (int i = 0; i < n_texts; i++) if (strstr(texts[i].s, s)) return 1;
+    return 0;
+}
+static int touched(const uint32_t *c, int x0, int y0, int x1, int y1)
+{
+    for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) if (c[y * 640 + x]) return 1;
+    return 0;
+}
+
+#define NOTICE40 "MP4 could not start, recording AVI now.."
+static uint32_t canvas[640 * 360], second[640 * 360];
+static n3_menu g_m;
+static hud_view g_hud;
+static ui_view view(menu_page_t page)
+{
+    g_m = ready();
+    if (page == MP_LOADING || page == MP_NOSTICK) {
+        menu_stick(&g_m, 0, 10 * S);
+        menu_key(&g_m, MK_OK, page == MP_LOADING ? 11 * S : 71 * S);
+    } else if (page != MP_CLOSED) {
+        g_m = at_page(page);
+    }
+    g_hud = (hud_view){ 3, WARN_NONE, 0 };
+    return (ui_view){ .menu = &g_m, .hud = &g_hud, .channel = "A1", .mhz = 5865, .db = -44, .rec_s = -1,
+                      .goggles_mv = 7945, .status_line = 1, .clip = "DJI_0005.MP4", .radio = "10 MHz",
+                      .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Quality", "Off", "Dual", "+1" } };
+}
+
+static unsigned draw_checked(const ui_view *v, overlay_rect r[3])
+{
+    /* Into garbage: whatever the last frame left must not show. */
+    for (int i = 0; i < 640 * 360; i++) canvas[i] = 0xFF123456u, second[i] = 0xFFABCDEFu;
+    n_texts = 0;
+    unsigned n = ui_draw(canvas, v, 1, r);
+    const int drawn = n_texts;
+    overlay_rect again[3] = { { 0 } };
+    CHECK(ui_draw(second, v, 1, again) == n && !memcmp(r, again, n * sizeof *r));
+    n_texts = drawn;
+    CHECK(n <= 3);
+    int bad_alpha = 0, outside = 0, differs = 0;
+    for (unsigned y = 0; y < 360; y++)
+        for (unsigned x = 0; x < 640; x++) {
+            int in = 0;
+            for (unsigned i = 0; i < n; i++)
+                in |= y >= r[i].first && y < r[i].end && x >= r[i].left && x < r[i].right;
+            uint32_t p = canvas[y * 640 + x];
+            if (in) {
+                bad_alpha += p && p >> 24 != 0xFF;
+                differs += p != second[y * 640 + x];
+                canvas[y * 640 + x] = p;
+            } else {
+                outside += p != 0xFF123456u;
+                canvas[y * 640 + x] = 0; /* not shown on the goggles */
+            }
+        }
+    CHECK(!bad_alpha && !outside && !differs);
+    for (unsigned i = 0; i < n; i++) {
+        CHECK(r[i].first < r[i].end && r[i].left < r[i].right && r[i].end <= 360 && r[i].right <= 640);
+        if (i) CHECK(r[i].first >= r[i - 1].first);
+        for (unsigned j = 0; j < i; j++) /* areas never overlap: each is blended on its own */
+            CHECK(r[i].first >= r[j].end || r[j].first >= r[i].end || r[i].left >= r[j].right || r[j].left >= r[i].right);
+    }
+    for (int i = 0; i < drawn; i++) {
+        static const int above[3] = { 10, 13, 17 }, below[3] = { 3, 4, 5 };
+        int top = texts[i].y - above[texts[i].size], end = texts[i].y + below[texts[i].size], in = 0;
+        for (unsigned k = 0; k < n; k++)
+            in |= top >= (int)r[k].first && end <= (int)r[k].end && texts[i].x >= (int)r[k].left &&
+                  texts[i].x + texts[i].w <= (int)r[k].right;
+        if (!in) { failures++; printf("text outside: %s\n", texts[i].s); }
+        for (int j = 0; j < i; j++) {
+            int jt = texts[j].y - above[texts[j].size], je = texts[j].y + below[texts[j].size];
+            if (texts[i].x < texts[j].x + texts[j].w && texts[j].x < texts[i].x + texts[i].w && top < je && jt < end) {
+                failures++;
+                printf("texts overlap: '%s' and '%s'\n", texts[i].s, texts[j].s);
+            }
+        }
+    }
+    return n;
+}
+
+static void draw_pages(void)
+{
+    overlay_rect r[3] = { { 0 } };
+    static const int widest[] = { MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_PICTURE, MP_RECORDINGS,
+                                  MP_ADVANCED, MP_ASK_SCAN, MP_ASK_LEAVE };
+    for (unsigned p = 0; p < sizeof widest / sizeof widest[0]; p++) {
+        ui_view v = view((menu_page_t)widest[p]);
+        int rows = menu_row_count(g_m.page);
+        for (int row = 0; row < (rows ? rows : 1); row++) {
+            g_m.row = row;
+            v.rec_s = row & 1 ? 5999 : -1;
+            unsigned n = draw_checked(&v, r);
+            CHECK(n == 2);
+            CHECK(r[0].left == 20 && r[0].right <= 310 && r[0].first >= 34 && r[0].end <= 322);
+            CHECK(r[1].first == 326 && r[1].end == 350);
+            CHECK(!drew_part("...")); /* nothing of ours needs shortening */
+        }
+        CHECK(drew("Back"));
+    }
+
+    ui_view v = view(MP_MAIN);
+    draw_checked(&v, r);
+    CHECK(drew("Analog") && drew("A1  -44 dB") && drew("Record") && drew("Start") && drew("Leave Analog"));
+    v.rec_s = 134;
+    draw_checked(&v, r);
+    CHECK(drew("Stop 02:14") && drew("02:14"));
+    memcpy(second, canvas, sizeof canvas);
+    g_m.row = 1;
+    draw_checked(&v, r);
+    CHECK(memcmp(second, canvas, sizeof canvas)); /* the selected row can be seen */
+
+    v = view(MP_LOADING);
+    draw_checked(&v, r);
+    CHECK(drew("Loading menu") && !drew_part("%"));
+    static uint32_t bar[640 * 360];
+    memcpy(bar, canvas, sizeof canvas);
+    v.anim_ms = 400;
+    draw_checked(&v, r);
+    CHECK(memcmp(bar, canvas, sizeof canvas)); /* the bar moves */
+    for (v.anim_ms = 0; v.anim_ms < 6000; v.anim_ms += 37) ui_draw(canvas, &v, 1, r); /* and stays in the panel */
+    v.anim_ms = 0xFFFFFFFFu;
+    draw_checked(&v, r);
+
+    v = view(MP_NOSTICK);
+    draw_checked(&v, r);
+    CHECK(drew("Record") && drew("The joystick is not available.") && drew("Change channels in the PC app."));
+    CHECK(!drew("Channel"));
+
+    v = view(MP_CHANNEL);
+    for (int c = 0; c < 40; c++) {
+        g_m.band = c / 8; g_m.ch = c % 8;
+        draw_checked(&v, r);
+    }
+    g_m.band = 0; g_m.ch = 4;
+    draw_checked(&v, r);
+    CHECK(drew("R5  5806 MHz") && drew("Now on A1"));
+    /* Band H: shown by name, no cell outlined. */
+    memcpy(second, canvas, sizeof canvas);
+    g_m.cur_band = -1;
+    v.channel = "H3";
+    draw_checked(&v, r);
+    CHECK(drew("Now on H3") && memcmp(second, canvas, sizeof canvas));
+
+    v = view(MP_RECORDINGS);
+    g_m.row = 1;
+    v.clip = "Stop recording first";
+    draw_checked(&v, r);
+    CHECK(drew_part("Stop recording first") && !drew_part("..."));
+}
+
+static void draw_hud(void)
+{
+    overlay_rect r[3] = { { 0 } };
+    ui_view v = view(MP_CLOSED);
+    CHECK(draw_checked(&v, r) == 1 && r[0].first == 326);
+    CHECK(drew("A1") && drew("5865") && drew("Goggles") && drew("7.9 V") && !drew_part(":"));
+    CHECK(!touched(canvas, 0, 0, 640, 326));
+    v.goggles_mv = 7950;
+    draw_checked(&v, r);
+    CHECK(drew("7.9 V")); /* never shown higher than it is */
+    v.goggles_mv = 8058;
+    draw_checked(&v, r);
+    CHECK(drew("8.0 V"));
+    v.goggles_mv = 0;
+    draw_checked(&v, r);
+    CHECK(!drew("Goggles") && !touched(canvas, 320, 0, 640, 360));
+
+    for (int b = 0; b <= 4; b++) { /* every number of bars looks different */
+        static uint32_t seen[5][640 * 360];
+        g_hud.bars = b;
+        draw_checked(&v, r);
+        memcpy(seen[b], canvas, sizeof canvas);
+        for (int o = 0; o < b; o++) CHECK(memcmp(seen[o], seen[b], sizeof canvas));
+    }
+
+    v = view(MP_CLOSED);
+    v.status_line = 0;
+    CHECK(draw_checked(&v, r) == 0);
+    v.rec_s = 0;
+    CHECK(draw_checked(&v, r) == 1 && drew("00:00") && !drew("A1") && !drew("Goggles"));
+    g_hud.warn = WARN_WEAK;
+    CHECK(draw_checked(&v, r) == 2 && drew("Weak signal") && drew("00:00"));
+
+    v = view(MP_CLOSED);
+    g_hud.warn = WARN_NO_SIGNAL;
+    CHECK(draw_checked(&v, r) == 2 && drew("No signal") && r[0].first == 298 && r[0].end == 320);
+    CHECK(r[0].left + r[0].right == 640); /* centred */
+    g_hud.warn = WARN_NOTICE;
+    v.notice = "Saved DJI_0005";
+    CHECK(draw_checked(&v, r) == 2 && drew("Saved DJI_0005") && !drew("No signal"));
+
+    /* with the menu open: to the right of the panel, and short enough */
+    static const menu_page_t pages[] = { MP_MAIN, MP_CHANNEL, MP_LOADING };
+    for (int i = 0; i < 3; i++) {
+        v = view(pages[i]);
+        g_hud.warn = WARN_NOTICE;
+        v.notice = NOTICE40;
+        CHECK(sizeof NOTICE40 == 41);
+        CHECK(draw_checked(&v, r) == 3 && drew(NOTICE40));
+        CHECK(r[1].first == 298 && r[1].left > r[0].right && r[1].right <= 620);
+    }
+    v = view(MP_CHANNEL);
+    g_hud.warn = WARN_NOTICE;
+    v.notice = "A notice so long that it can not fit next to the open menu in any way at all";
+    draw_checked(&v, r);
+    CHECK(drew_part("...") && drew_part("A notice so"));
+}
+
+static void draw_card(void)
+{
+    overlay_rect r[3] = { { 0 } };
+    ui_view v = view(MP_CLOSED);
+    g_hud.card = 1;
+    g_hud.bars = 0;
+    CHECK(draw_checked(&v, r) == 2);
+    CHECK(drew("No signal on A1") && drew("A1, 5865 MHz?") && touched(canvas, 300, 170, 340, 190));
+    CHECK(r[0].left + r[0].right == 640 && r[0].end <= 298);
+    v.channel = "H3";
+    v.mhz = 0;
+    draw_checked(&v, r);
+    CHECK(drew("No signal on H3") && !drew_part("MHz"));
+    /* The menu is more important than the card; the label takes over. */
+    v = view(MP_MAIN);
+    g_hud.card = 1;
+    CHECK(draw_checked(&v, r) == 3 && drew("No signal") && !drew("No signal on A1"));
+}
+
+static void draw_on_picture(void)
+{
+    /* Without clearing, the picture stays in the rounded corners and everywhere else. */
+    ui_view v = view(MP_MAIN);
+    overlay_rect r[3] = { { 0 } };
+    for (int i = 0; i < 640 * 360; i++) canvas[i] = 0xFF123456u;
+    ui_draw(canvas, &v, 0, r);
+    int zero = 0;
+    for (int i = 0; i < 640 * 360; i++) zero += !canvas[i];
+    CHECK(!zero && canvas[r[0].first * 640 + r[0].left] == 0xFF123456u);
+}
+
+static void draw_font(void)
+{
+    CHECK(ui_text_width(UI_TEXT, "") == 0 && ui_text_width(UI_TEXT, "AB") > ui_text_width(UI_TEXT, "A"));
+    CHECK(ui_text_width(UI_LARGE, "A1") > ui_text_width(UI_TEXT, "A1"));
+    CHECK(ui_text_width(UI_TEXT, "‹") > 0);
+    /* characters that are not in the font are skipped, not drawn as something else */
+    CHECK(ui_text_width(UI_TEXT, "Aé\x01") == ui_text_width(UI_TEXT, "A"));
+    memset(canvas, 0, sizeof canvas);
+    ui_text(canvas, 630, 5, UI_LARGE, "WWW", UI_FG, UI_PANEL); /* over two edges: no crash */
+    ui_text(canvas, -8, 362, UI_LARGE, "WWW", UI_FG, UI_PANEL);
+    CHECK(canvas[0] == 0);
+}
+static void suite_draw(void)
+{
+    draw_font();
+    draw_pages();
+    draw_hud();
+    draw_card();
+    draw_on_picture();
+}
+
 int main(int argc, char **argv)
 {
     const char *suite = argc > 1 ? argv[1] : "";
     if (!strcmp(suite, "conf")) suite_conf();
     if (!strcmp(suite, "menu")) suite_menu();
     if (!strcmp(suite, "hud")) suite_hud();
+    if (!strcmp(suite, "draw")) suite_draw();
     printf("%s: %d checks, %d failed\n", suite, checks, failures);
     return !checks || failures;
 }

@@ -167,7 +167,7 @@ try {
         # the binaries. Do not include local outputs or bench builds.
         $AnalogSource = Join-Path $DistDir "source\device\analog-sdr"
         New-Item -ItemType Directory -Force -Path $AnalogSource | Out-Null
-        foreach ($pattern in @("*.c", "*.h", "*.ld", "*.sh", "build_userspace.ps1")) {
+        foreach ($pattern in @("*.c", "*.h", "*.ld", "*.sh", "build_userspace.ps1", "LICENSE-Roboto.txt")) {
             Copy-Item (Join-Path $Root "device\analog-sdr\$pattern") $AnalogSource
         }
         $OmxHeaders = Join-Path $DistDir "source\device\pc-display\include"

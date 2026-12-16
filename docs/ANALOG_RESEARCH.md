@@ -1497,3 +1497,47 @@ A menu helper started by the app runs as `su` until the next power-on. After tha
 - **Channel change from the PC** works with a session started after a power-on, by its marker.
 
 **On the goggles, check:** the search with the VTX on A1, and switched on during the search; Start Analog pressed right after a Stop on the PC; a recording before and after the restart that follows an update; a channel change from the PC after a power-on.
+
+## 32. Second goggles session (2026-12-16)
+
+Bundle `ce738b7` (the fixes of §31.3), VTX on A1. §32.1 was measured on the goggles; the changes in §32.2 and §32.3 were made afterwards and are tested on the PC only.
+
+### 32.1 Results
+
+| Check | Result |
+|---|---|
+| Update of installed files | Pass, 39 s |
+| Start pressed while a PC Stop is finishing | Pass in both runs. In one the stop reported `ANALOG_RESTARTED` and left the new session alone. The radio was never reset twice at once |
+| Third run of that test | The goggles crashed 2 s after the Stop, before Start was pressed, and restarted on their own. See §32.2 |
+| Search, VTX about 0.6 MHz low | 2 of 2 on A1 |
+| Search, VTX about 0.5 MHz high | Fail. 4 of 6 on A1, 2 on B8. See §32.3 |
+| 3 min with `sys_perf_log` running (`N3_KEEP_PERF=1`) | 59.9 fps, `work_us` about 8.9 ms, `dec_us` at most 6.9 ms, 0 freezes |
+| Sharing memory between programs, as `su` | `memfd`: denied. Ashmem: works, but `su` can't lock it or bind a socket in `/data/local/tmp/odji` to hand it over. Not tried as `start_dji_system` |
+
+Not run: recording before and after the restart, a VTX switched on during a search, a channel change from the PC in a session started after a power-on.
+
+### 32.2 Crashes after a stop: `sys_perf_log`
+
+The goggles keep their last four kernel panics in `/blackbox/system/kpanic_console*`. In all four our launcher had just started `sys_perf_log` again:
+
+| Panic | After the start | Where |
+|---|---|---|
+| this session | 0.41 s | `init`, illegal instruction (`Attempted to kill init`) |
+| `.1` | 0.09 s | `ddr_trace_0`, bad kernel address |
+| `.2` | 0.27 s | `init`, illegal instruction |
+| `.3` | 0.09 s | `ddr_trace_0`, bad kernel address |
+
+- `sys_perf_log` sets up DJI's DDR trace. Each time, `ddr_trace stop` came 0.02-0.07 s after the start, and `ddr_trace_0` was writing out the trace when the kernel crashed. Why that goes wrong is not known; it is DJI's kernel code.
+- It is rare: the kernel logs of that night hold 5 such restarts without a crash. At power-on the same service starts without trouble.
+- **Change:** the launcher no longer stops `sys_perf_log`, so it never has to start it again. `work_us` was 8.9 ms with it running (§32.1), the same as with it paused in §29.4, so it costs next to nothing (limit 10.5 ms).
+- The order of UI and radio resets (AGENT_KT §2, rule 6) stays as it is.
+
+### 32.3 Search: readings that mean nothing
+
+Settled readings are clear: F7 +5.5 MHz with 100 % of lines in sync, A1 +0.5 MHz with 99 %, B8 -1.1 to -2.0 MHz with 40-89 %. Each of them points at A1.
+
+Right after a scan they are not. In the failed searches A1 read +4.2 and +3.0 MHz, and B8 +7.6 and -1.0 MHz. In one trace it took 10 s until A1 was back at 98 % of lines in sync. The search averaged four readings from that time. It also counted a reading again whenever the status file had not changed since the last look.
+
+**Change.** A reading that is the same as the one before is skipped. The last four have to agree within 800 kHz; the search waits up to 9 s for that. If the picture is at least 15 % worse than on a channel at most 2 MHz away, that channel wins whatever the offset says.
+
+**On the goggles, check:** ten searches with the VTX on A1 after it has warmed up, from A1 and from another channel; stops with `sys_perf_log=running` all the way; and what is listed as not run above.

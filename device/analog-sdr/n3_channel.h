@@ -6,7 +6,8 @@
  * near the drone's read alike, show its picture, and interference reads like a drone. So after a
  * scan the channels that stood out are tuned in turn until one shows a picture. The picture's black
  * level tells how far the drone is from there, and the search moves to the channel it is on.
- * A drone between two channels can make each point at the other: then the closer one wins. */
+ * A drone between two channels can make each point at the other: then the closer one wins.
+ * Right after a change the readings jump by several MHz, so only readings that agree count. */
 #ifndef N3_CHANNEL_H
 #define N3_CHANNEL_H
 #include "n3_hud.h"
@@ -36,7 +37,7 @@ typedef enum {
 } chan_event;
 
 #define CHAN_TRIES 6
-#define CHAN_READS 4              /* reads with a picture, 250 ms apart, that are averaged */
+#define CHAN_READS 4              /* the last readings with a picture, which have to agree */
 typedef struct {
     char name[4];                 /* the channel shown */
     unsigned mhz;
@@ -52,18 +53,22 @@ typedef struct {
     unsigned from;                /* the channel the last move came from; 0: none */
     uint64_t try_since;
     int arrived, away;            /* the receiver was on it; reads since then on another one */
-    int n_reads, sync, khz;       /* sums over the reads with a picture */
+    int n_reads, sync[CHAN_READS], khz[CHAN_READS]; /* the last readings with a picture, a ring */
     scan_hit seen;                /* the channel with a picture closest to the drone so far */
     int seen_khz, best;           /* how far the drone was from it, and its share of good lines */
 } chan_state;
 #define CHAN_OWN_US 10000000ULL
 #define CHAN_SCAN_US 60000000ULL
 #define CHAN_TRY_US 4000000ULL    /* for a channel without a picture */
+#define CHAN_JUMPY_US 9000000ULL  /* for one with readings that don't agree yet */
+#define CHAN_AGREE_KHZ 800        /* steady readings on B8, with half its lines lost, spread by up to 700 */
 #define CHAN_SETTLE_US 1000000ULL
 #define CHAN_SYNC_MIN 15          /* less is no picture */
 #define CHAN_MOVES 3
 #define CHAN_OWN_TRY 2            /* the old channel's place among the tries */
 #define CHAN_CLOSER_KHZ 100       /* stay unless another channel fits better by this much */
+#define CHAN_WORSE_SYNC 15        /* a picture this much worse than the one next to it is not the right one */
+#define CHAN_NEXT_MHZ 2
 
 /* Also ends a search. */
 static void chan_own(chan_state *c, const char *name, unsigned mhz, uint64_t now)
@@ -137,7 +142,7 @@ static chan_event chan_try(chan_state *c, scan_hit h, uint64_t now)
 {
     c->tried = h;
     c->try_since = now;
-    c->arrived = c->away = c->n_reads = c->sync = c->khz = 0;
+    c->arrived = c->away = c->n_reads = 0;
     return CHAN_TRY;
 }
 
@@ -145,6 +150,31 @@ static chan_event chan_back(chan_state *c, uint64_t now)
 {
     chan_own(c, c->name, c->mhz, now);
     return CHAN_BACK;
+}
+
+/* The file is read more often than it is written, so the same values again are no new reading. */
+static void chan_reading(chan_state *c, int sync, int khz)
+{
+    const int last = (c->n_reads + CHAN_READS - 1) % CHAN_READS;
+    if (c->n_reads && c->sync[last] == sync && c->khz[last] == khz) return;
+    c->sync[c->n_reads % CHAN_READS] = sync;
+    c->khz[c->n_reads++ % CHAN_READS] = khz;
+}
+
+/* How far apart the last readings are; *khz and *sync: their middle and average. */
+static int chan_spread(const chan_state *c, int *khz, int *sync)
+{
+    const int n = c->n_reads < CHAN_READS ? c->n_reads : CHAN_READS;
+    int lo = c->khz[0], hi = lo, sum = 0, good = 0;
+    for (int i = 0; i < n; i++) {
+        if (c->khz[i] < lo) lo = c->khz[i];
+        if (c->khz[i] > hi) hi = c->khz[i];
+        sum += c->khz[i];
+        good += c->sync[i];
+    }
+    *khz = n > 2 ? (sum - lo - hi) / (n - 2) : sum / n;
+    *sync = good / n;
+    return hi - lo;
 }
 
 static chan_event chan_found(chan_state *c)
@@ -166,22 +196,23 @@ static chan_event chan_look(chan_state *c, const ui_readings *r, uint64_t now)
         } else {
             c->arrived = 1;
             c->away = 0;
-            if (now - c->try_since >= CHAN_SETTLE_US && r->has_offset && r->sync >= CHAN_SYNC_MIN) {
-                c->n_reads++;
-                c->sync += r->sync;
-                c->khz += r->offset_khz;
-            }
+            if (now - c->try_since >= CHAN_SETTLE_US && r->has_offset && r->sync >= CHAN_SYNC_MIN)
+                chan_reading(c, r->sync, r->offset_khz);
         }
     }
-    const int timeout = now - c->try_since >= CHAN_TRY_US;
-    if (c->n_reads < CHAN_READS && !timeout) return CHAN_SAME;
-    if (c->n_reads >= CHAN_READS / 2) {
-        const int khz = c->khz / c->n_reads;
+    const int some = c->n_reads >= CHAN_READS / 2;
+    const int timeout = now - c->try_since >= (some ? CHAN_JUMPY_US : CHAN_TRY_US);
+    int khz = 0, sync = 0;
+    if (!timeout && (c->n_reads < CHAN_READS || chan_spread(c, &khz, &sync) > CHAN_AGREE_KHZ)) return CHAN_SAME;
+    if (some) {
+        chan_spread(c, &khz, &sync);
+        if (c->best >= sync + CHAN_WORSE_SYNC && abs((int)c->seen.mhz - (int)c->tried.mhz) <= CHAN_NEXT_MHZ)
+            return chan_found(c);
         const scan_hit to = chan_nearest(c, (int)c->tried.mhz * 1000 + khz);
         if (to.mhz == c->tried.mhz || !c->best || abs(khz) < c->seen_khz) {
             c->seen = c->tried;
             c->seen_khz = abs(khz);
-            c->best = c->sync / c->n_reads;
+            c->best = sync;
         }
         if (to.mhz == c->seen.mhz || to.mhz == c->from || c->moves == CHAN_MOVES) return chan_found(c);
         c->moves++;

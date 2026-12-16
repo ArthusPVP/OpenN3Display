@@ -210,8 +210,11 @@ restore_cpu_dvfs() {
     fi
 }
 
-# Pause background telemetry and media services that steal CPU cores while Analog
-# is active. Bind markers to boot_id so a crash+reboot never alters stock state.
+# Pause the media server, which steals CPU cores while Analog is active. Bind markers
+# to boot_id so a crash+reboot never alters stock state.
+# sys_perf_log keeps running. Starting it again restarts DJI's DDR trace, and all four
+# kernel panics on record came 0.09-0.41 s after that (docs/ANALOG_RESEARCH.md 32.2).
+# PERF_MARK is only left by older versions, which did stop it.
 PERF_MARK="$RUN_DIR/sys_perf_log.saved"
 MEDIA_MARK="$RUN_DIR/media_server.saved"
 bg_services_restore() {
@@ -260,24 +263,6 @@ bg_services_pause() {
     [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 0
     boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
     [ -n "$boot" ] || return 0
-    if [ "${N3_KEEP_PERF:-0}" != 1 ] && [ ! -f "$PERF_MARK" ] && [ "$(getprop init.svc.sys_perf_log)" = running ]; then
-        if echo "$boot:$$" > "$PERF_MARK" 2>/dev/null && setprop ctl.stop sys_perf_log 2>/dev/null; then
-            tries=0
-            stopped_p=0
-            while [ "$tries" -lt 10 ]; do
-                if [ "$(getprop init.svc.sys_perf_log)" = stopped ]; then
-                    echo "Analog RX: paused sys_perf_log"
-                    stopped_p=1
-                    break
-                fi
-                sleep 0.1
-                tries=$((tries + 1))
-            done
-            [ "$stopped_p" -eq 1 ] || rm -f "$PERF_MARK"
-        else
-            rm -f "$PERF_MARK"
-        fi
-    fi
     if [ "${N3_KEEP_MEDIA:-0}" != 1 ] && [ ! -f "$MEDIA_MARK" ] && [ "$(getprop init.svc.dji_media_server)" = running ] && [ "$(getprop dji.media_server)" = 1 ]; then
         if echo "$boot:$$" > "$MEDIA_MARK" 2>/dev/null && setprop dji.media_server 0 2>/dev/null; then
             tries=0
@@ -396,10 +381,6 @@ services_repause() {
         else
             echo "WARN: dji_media_server woke up ($1) and did not stop again" >&2
         fi
-    fi
-    if mark_is_ours "$PERF_MARK" && [ "$(getprop init.svc.sys_perf_log)" = running ]; then
-        setprop ctl.stop sys_perf_log 2>/dev/null
-        wait_svc_stopped sys_perf_log 10 && echo "Analog RX: sys_perf_log woke up ($1); paused again"
     fi
     return 0
 }

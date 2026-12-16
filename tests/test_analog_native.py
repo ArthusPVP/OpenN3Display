@@ -119,21 +119,23 @@ setprop() {
     esac
 }
 """ + functions + r"""
-N3_KEEP_PERF=1 N3_KEEP_MEDIA=1 bg_services_pause
+N3_KEEP_MEDIA=1 bg_services_pause
 bg_services_restore
 [ -z "$changes" ]
+# sys_perf_log is never touched: all four kernel panics on record came less than
+# half a second after it was started again (goggles, 2026-12-16).
 bg_services_pause
-[ "$changes" = "P-M-" ]
-[ -s "$PERF_MARK" ] && [ -s "$MEDIA_MARK" ]
+[ "$changes" = "M-" ]
+[ ! -e "$PERF_MARK" ] && [ -s "$MEDIA_MARK" ]
 bg_services_restore
 bg_services_restore
-[ "$changes" = "P-M-M+P+" ]
-[ ! -f "$PERF_MARK" ] && [ ! -f "$MEDIA_MARK" ]
+[ "$changes" = "M-M+" ]
+[ ! -f "$MEDIA_MARK" ]
 bg_services_pause
 bootid=second
 bg_services_restore
-[ "$changes" = "P-M-M+P+P-M-" ]
-[ ! -f "$PERF_MARK" ] && [ ! -f "$MEDIA_MARK" ]
+[ "$changes" = "M-M+M-" ]
+[ ! -f "$MEDIA_MARK" ]
 """
     result = subprocess.run([shell, "-s"], input=script.encode(), cwd=tmp_path, timeout=15)
     if os.name == "nt" and result.returncode == 0xC0000142:

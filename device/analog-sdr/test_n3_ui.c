@@ -560,6 +560,8 @@ typedef struct {
     int no_frames;                /* no picture comes after the scan */
     const reading *measured;      /* what real goggles read on these channels, up to mhz 0; none elsewhere */
     uint64_t on_at;               /* the transmitter is switched on then */
+    unsigned wild_us;             /* that long after the first picture the readings mean nothing */
+    unsigned stall_us;            /* the status file stays as it is that long, so it is read again */
 } air;
 /* What the receiver makes of it when the transmitter is off MHz above the tuned channel. Its filter
  * passes about 5 MHz to each side and the sync pulses lie 5 MHz below the transmitter's channel, so
@@ -605,12 +607,24 @@ static searched search(const char *from, unsigned from_mhz, const char *report, 
         }
         if ((now - t0) / 250000 != (now - 16667 - t0) / 250000) {
             r.seq++;
+            /* The daemon writes less often than the file is read (goggles, 2026-12-16). */
+            const int again = a->stall_us && tuned_mhz && now - tuned_at > a->lock_us &&
+                              (now - tuned_at - a->lock_us) % (a->stall_us + 300000) < a->stall_us && r.has_offset;
             memcpy(r.name, tuned, sizeof r.name);
             if (tuned_at && r.scans == 7) { r.scans = 8; r.n_hits = scan_hits(report, r.hits); }
-            r.sync = r.has_offset = 0;
-            if (tuned_mhz && a->measured) {
+            if (!again) r.sync = r.has_offset = 0;
+            if (again) {
+            } else if (tuned_mhz && a->wild_us && now - tuned_at >= a->lock_us && now - tuned_at < a->lock_us + a->wild_us) {
+                /* seen on A1 and B8 in the seconds after a scan */
+                static const int wild[][2] = { { 37, 4153 }, { 91, 3031 }, { 43, 7557 }, { 56, -2009 }, { 79, -968 } };
+                r.sync = wild[r.seq % 5][0]; r.has_offset = 1; r.offset_khz = wild[r.seq % 5][1];
+            } else if (tuned_mhz && a->measured) {
                 for (const reading *m = a->measured; m->mhz && now - tuned_at >= a->lock_us; m++)
-                    if (m->mhz == tuned_mhz) { r.sync = m->sync; r.has_offset = 1; r.offset_khz = m->khz; }
+                    if (m->mhz == tuned_mhz) {
+                        r.sync = m->sync - (int)(r.seq % 3);
+                        r.has_offset = 1;
+                        r.offset_khz = m->khz + (int)(r.seq % 5) * 20 - 40;
+                    }
             } else if (tuned_mhz && a->mhz && now >= a->on_at + t0 && now - tuned_at >= a->lock_us)
                 receive(a, (int)a->mhz - (int)tuned_mhz, r.seq, &r);
         }
@@ -690,6 +704,22 @@ static void suite_search(void)
         s = search("R1", 5658, reports[i], i == 2 ? "F7" : i ? "B8" : "A1", &vtx_high);
         CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1"));
     }
+    /* The second session that night: right after a scan the readings jumped about, and the search
+     * averaged them. It ended on B8 twice, with 79 % of lines in sync there and 99 % on A1. */
+    static const reading real[] = { { 5865, 530, 99 }, { 5866, -1500, 75 }, { 5860, 5500, 100 }, { 0, 0, 0 } };
+    for (unsigned wild = 0; wild <= 4000000; wild += 500000)
+        for (unsigned stall = 0; stall <= 1500000; stall += 500000)
+            for (int i = 0; i < 6; i++) {
+                const air jumpy = { .mhz = 5865, .lock_us = 600000, .measured = real, .wild_us = wild, .stall_us = stall };
+                s = search(i < 3 ? "A1" : "R1", i < 3 ? 5865 : 5658, reports[i % 3], i % 3 == 2 ? "F7" : i % 3 ? "B8" : "A1", &jumpy);
+                CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1") && s.took < 30 * S);
+            }
+    /* B8 reads as if the drone were there, but its picture is much worse than the one 1 MHz below */
+    static const reading worse[] = { { 5865, 640, 99 }, { 5866, -300, 79 }, { 5860, 5640, 100 }, { 0, 0, 0 } };
+    const air edge = { .mhz = 5865, .lock_us = 600000, .measured = worse };
+    s = search("R1", 5658, tonight, "A1", &edge);
+    CHECK(s.end == CHAN_FOUND && !strcmp(s.name, "A1"));
+
     /* switched off and on again it was 0.1 MHz low: sync pulses cut off on A1 as well */
     static const reading low[] = { { 5865, -1100, 60 }, { 5866, -2600, 20 }, { 5860, 4930, 97 }, { 0, 0, 0 } };
     const air vtx_low = { .mhz = 5865, .lock_us = 600000, .measured = low };

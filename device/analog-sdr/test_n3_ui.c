@@ -18,6 +18,7 @@ static int test_rename(const char *from, const char *to) { remove(to); return (r
 #include "n3_conf.h"
 #include "n3_menu.h"
 #include "n3_hud.h"
+#include "n3_channel.h"
 /* Every text that is drawn, with its box: the tests look for overlaps and shortened text. */
 static void saw_text(int x, int y, int w, int size, const char *s);
 #define UI_ON_TEXT saw_text
@@ -319,6 +320,12 @@ static int bars(uint32_t lock, int db)
 }
 static void suite_hud(void)
 {
+    /* A drone that is on can need 8 s to lock (logs of 2026-12-14, -35 to -30 dB): ask later then. */
+    hud_state slow = { 0 };
+    hud_tuned(&slow, 10 * S);
+    CHECK(!hud_update(&slow, 0, -31, 0, 0, 13 * S).card && !hud_update(&slow, 0, -31, 0, 0, 22 * S - 1).card);
+    CHECK(hud_update(&slow, 0, -31, 0, 0, 22 * S).card && hud_update(&slow, 0, -77, 0, 0, 13 * S).card);
+
     static const int db[][2] = { { -44, 4 }, { -45, 4 }, { -46, 3 }, { -50, 3 }, { -55, 3 }, { -60, 2 }, { -62, 2 },
                                  { -65, 1 }, { -68, 1 }, { -69, 0 }, { -70, 0 } };
     for (unsigned i = 0; i < sizeof db / sizeof db[0]; i++) CHECK(bars(100, db[i][0]) == db[i][1]);
@@ -431,6 +438,87 @@ static void suite_readings(void)
     CHECK(scan_found("A 1 5865 0x1234 3.10 -80 0\nA 2 5845 0x1230 45.10 -40 1"));
     CHECK(!scan_found("A 1 5865 0x1234 3.10 -80 0\nR 1 5658 0x1230 3.11 -81 0\n"));
     CHECK(!scan_found(""));
+}
+
+/* ---- which channel is on ---- */
+static ui_readings on(const char *name, unsigned seq)
+{
+    ui_readings r = { .seq = seq, .have = 1, .scans = 7 };
+    snprintf(r.name, sizeof r.name, "%s", name);
+    return r;
+}
+static chan_event poll_at(chan_state *c, const char *name, unsigned *seq, int live, uint64_t now)
+{
+    ui_readings r = on(name, ++*seq);
+    return chan_poll(c, &r, live, now);
+}
+static void suite_channel(void)
+{
+    unsigned seq = 0;
+    chan_state c = { 0 };
+    chan_own(&c, "A1", 5865, 100 * S);
+    CHECK(!strcmp(c.name, "A1") && c.mhz == 5865);
+    /* our own change is on its way: the old channel in the file means nothing yet */
+    CHECK(poll_at(&c, "R5", &seq, 1, 101 * S) == CHAN_SAME && poll_at(&c, "R5", &seq, 1, 102 * S) == CHAN_SAME);
+    CHECK(poll_at(&c, "A1", &seq, 1, 103 * S) == CHAN_SAME);
+    /* arrived: from here on another channel comes from the PC app, after two reads */
+    CHECK(poll_at(&c, "R2", &seq, 1, 104 * S) == CHAN_SAME);
+    ui_readings same = on("R2", seq);
+    CHECK(chan_poll(&c, &same, 1, 104 * S) == CHAN_SAME); /* the same read again is not a second one */
+    CHECK(poll_at(&c, "R2", &seq, 1, 105 * S) == CHAN_OTHER);
+    /* a single odd read changes nothing */
+    chan_own(&c, "R2", 5695, 106 * S);
+    poll_at(&c, "R2", &seq, 1, 107 * S);
+    CHECK(poll_at(&c, "A2", &seq, 1, 108 * S) == CHAN_SAME && poll_at(&c, "R2", &seq, 1, 109 * S) == CHAN_SAME);
+    CHECK(poll_at(&c, "A2", &seq, 1, 110 * S) == CHAN_SAME);
+    /* the receiver refused our change: its channel counts after 10 s */
+    chan_own(&c, "E4", 5645, 200 * S);
+    CHECK(poll_at(&c, "R2", &seq, 1, 209 * S) == CHAN_SAME && poll_at(&c, "R2", &seq, 1, 210 * S) == CHAN_SAME);
+    CHECK(poll_at(&c, "R2", &seq, 1, 211 * S) == CHAN_OTHER);
+    /* no picture, or no status file: nothing is taken over */
+    chan_own(&c, "A1", 5865, 300 * S);
+    for (int i = 0; i < 5; i++) CHECK(poll_at(&c, "R5", &seq, 0, (320 + (uint64_t)i) * S) == CHAN_SAME);
+    ui_readings none = { .seq = ++seq };
+    CHECK(chan_poll(&c, &none, 1, 330 * S) == CHAN_SAME);
+
+    /* a scan with a result: the receiver's pick is taken over */
+    chan_own(&c, "A1", 5865, 400 * S);
+    ui_readings r = on("A1", ++seq);
+    chan_poll(&c, &r, 1, 401 * S);
+    chan_scan(&c, &r, 402 * S);
+    r = on("A1", ++seq);
+    CHECK(chan_poll(&c, &r, 0, 405 * S) == CHAN_SAME); /* still searching */
+    r = on("F4", ++seq); r.scans = 8; r.scan_hit = 1;
+    CHECK(chan_poll(&c, &r, 0, 410 * S) == CHAN_SAME); /* no picture yet */
+    r.seq = ++seq;
+    CHECK(chan_poll(&c, &r, 1, 411 * S) == CHAN_SAME);
+    r.seq = ++seq;
+    CHECK(chan_poll(&c, &r, 1, 412 * S) == CHAN_OTHER);
+
+    /* a scan without one: back to the old channel, also one outside the grid */
+    chan_own(&c, "H3", 5732, 500 * S);
+    r = on("H3", ++seq); r.scans = 8;
+    chan_poll(&c, &r, 1, 501 * S);
+    chan_scan(&c, &r, 502 * S);
+    r = on("B7", ++seq); r.scans = 9; r.scan_hit = 0;
+    CHECK(chan_poll(&c, &r, 0, 509 * S) == CHAN_SAME);
+    CHECK(chan_poll(&c, &r, 1, 510 * S) == CHAN_BACK);
+    CHECK(!strcmp(c.name, "H3") && c.mhz == 5732);
+    r.seq = ++seq; CHECK(chan_poll(&c, &r, 1, 511 * S) == CHAN_SAME); /* once, and B7 is not taken over */
+    r.seq = ++seq; CHECK(chan_poll(&c, &r, 1, 512 * S) == CHAN_SAME);
+    r = on("H3", ++seq); r.scans = 9;
+    CHECK(chan_poll(&c, &r, 1, 513 * S) == CHAN_SAME);
+
+    /* a scan that never reports: give up after a minute */
+    chan_scan(&c, &r, 600 * S);
+    r.seq = ++seq;
+    CHECK(chan_poll(&c, &r, 1, 659 * S) == CHAN_SAME && chan_poll(&c, &r, 1, 660 * S) == CHAN_SCAN_FAILED);
+    CHECK(chan_poll(&c, &r, 1, 661 * S) == CHAN_SAME);
+    /* a channel picked by hand ends the wait for a scan */
+    chan_scan(&c, &r, 700 * S);
+    chan_own(&c, "A1", 5865, 701 * S);
+    r = on("A1", ++seq); r.scans = 10;
+    CHECK(chan_poll(&c, &r, 1, 702 * S) == CHAN_SAME && !strcmp(c.name, "A1"));
 }
 
 /* ---- drawing ---- */
@@ -700,8 +788,36 @@ static void draw_font(void)
     ui_text(canvas, -8, 362, UI_LARGE, "WWW", UI_FG, UI_PANEL);
     CHECK(canvas[0] == 0);
 }
+static const char *line_of(ui_view v)
+{
+    static char out[96];
+    ui_line(&v, out, sizeof out);
+    return out;
+}
+static void draw_line(void)
+{
+    n3_menu m = { 0 };
+    hud_view h = { 4, WARN_NONE, 0 };
+    ui_view v = { .menu = &m, .hud = &h, .channel = "A1", .mhz = 5865, .db = -44, .rec_s = -1, .status_line = 1 };
+    CHECK(!strcmp(line_of(v), "A1 5865 | -44 dB"));
+    v.rec_s = 134;
+    CHECK(!strcmp(line_of(v), "A1 5865 | -44 dB | REC 02:14"));
+    h.warn = WARN_WEAK;
+    CHECK(!strcmp(line_of(v), "A1 5865 | -44 dB | REC 02:14 | Weak signal"));
+    v.status_line = 0;
+    CHECK(!strcmp(line_of(v), "REC 02:14 | Weak signal"));
+    v.rec_s = -1;
+    h.warn = WARN_NO_SIGNAL;
+    CHECK(!strcmp(line_of(v), "No signal"));
+    h.warn = WARN_NOTICE;
+    v.notice = "Saved DJI_0005.MP4";
+    CHECK(!strcmp(line_of(v), "Saved DJI_0005.MP4"));
+    h.warn = WARN_NONE;
+    CHECK(!strcmp(line_of(v), ""));
+}
 static void suite_draw(void)
 {
+    draw_line();
     draw_font();
     draw_pages();
     draw_hud();
@@ -717,6 +833,7 @@ int main(int argc, char **argv)
     if (!strcmp(suite, "hud")) suite_hud();
     if (!strcmp(suite, "draw")) suite_draw();
     if (!strcmp(suite, "readings")) suite_readings();
+    if (!strcmp(suite, "channel")) suite_channel();
     printf("%s: %d checks, %d failed\n", suite, checks, failures);
     return !checks || failures;
 }

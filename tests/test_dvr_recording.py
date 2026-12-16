@@ -80,7 +80,7 @@ def test_nothing_records_without_an_sd_card() -> None:
     assert "SD_ROOT" in present and "st_dev !=" in present  # a bare folder is not a card
     control = _function(dvr, "record_control")
     refuse = control.index("if (!sd_card_present()) {")
-    assert "NO SD CARD" in control[refuse:] and refuse < control.index("AVC_REQUEST, O_CREAT")
+    assert '"NO SD CARD - NOT RECORDING", 1, "No SD card, not recording"' in control[refuse:] and refuse < control.index("AVC_REQUEST, O_CREAT")
     assert refuse < control.index('"record-start')
     # A card pulled out while recording must not continue as AVI somewhere else.
     poll = _function(dvr, "dvr_poll")

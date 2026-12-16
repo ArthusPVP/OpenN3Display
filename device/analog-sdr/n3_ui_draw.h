@@ -384,6 +384,28 @@ static void ui_corners(ui_areas *a, const ui_view *v)
     }
 }
 
+/* The HUD as one line of text, for the Quality decoder's direct path, which has no canvas. */
+static void ui_line(const ui_view *v, char *out, size_t cap)
+{
+    char part[4][64] = { "", "", "", "" };
+    if (v->status_line) {
+        if (v->mhz) snprintf(part[0], sizeof part[0], "%s %u", v->channel, v->mhz);
+        else snprintf(part[0], sizeof part[0], "%s", v->channel);
+        snprintf(part[1], sizeof part[1], "%d dB", v->db);
+    }
+    if (v->rec_s >= 0) {
+        char t[16];
+        ui_time(t, v->rec_s);
+        snprintf(part[2], sizeof part[2], "REC %s", t);
+    }
+    const hud_warn warn = v->hud->warn;
+    snprintf(part[3], sizeof part[3], "%s", warn == WARN_NOTICE && v->notice ? v->notice
+             : warn == WARN_NO_SIGNAL ? "No signal" : warn == WARN_WEAK ? "Weak signal" : "");
+    out[0] = 0;
+    for (size_t i = 0, n = 0; i < 4 && n < cap; i++)
+        if (part[i][0]) n += (size_t)snprintf(out + n, cap - n, "%s%s", n ? " | " : "", part[i]);
+}
+
 /* Draws everything and returns the areas in use, topmost first. clear: the canvas is an
  * overlay, so what is not drawn inside an area becomes transparent. Without it the canvas
  * already holds the picture, which stays. */

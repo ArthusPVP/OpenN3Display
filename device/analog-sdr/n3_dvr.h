@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* MIT. Quick menu, playback and non-blocking recorder control. */
+/* MIT. Playback and non-blocking recorder control. */
 #include "n3_avc.h"
 #include "n3_play.h"
 #include <ctype.h>
@@ -24,13 +24,15 @@ static struct {
 static unsigned selected, clip_count;
 
 /* ---- On-screen notices (audit P0-10): a recording never stops, rolls over or
- * fails without the pilot seeing it. Shown in the bottom banner for 4 s. */
-static char dvr_notice[64];
+ * fails without the pilot seeing it. Shown above the HUD for 4 s; bad: in red. */
+static char dvr_notice[80];
+static int dvr_notice_bad;
 static uint64_t dvr_notice_until;
-static void dvr_notify(const char *msg) {
-    snprintf(dvr_notice, sizeof dvr_notice, "%s", msg);
+static void dvr_notify(const char *log, int bad, const char *shown) {
+    snprintf(dvr_notice, sizeof dvr_notice, "%s", shown);
+    dvr_notice_bad = bad;
     dvr_notice_until = now_us() + 4000000ULL;
-    fprintf(stderr, "DVR notice: %s\n", msg);
+    fprintf(stderr, "DVR notice: %s\n", log);
 }
 static const char *dvr_notice_text(void) {
     return dvr_notice[0] && now_us() < dvr_notice_until ? dvr_notice : NULL;
@@ -100,14 +102,6 @@ static void browse(void) {
     }
     qsort(clips, clip_count, sizeof clips[0], clip_order);
 }
-static void replay_label_update(void) {
-    if (clip_count)
-        snprintf(replay_label, sizeof replay_label, "PLAY %u/%u  %s  OK:PLAY", selected + 1, clip_count,
-                 strrchr(clips[selected].path, '/') + 1);
-    else
-        strcpy(replay_label, "DVR CLIPS   NONE");
-}
-
 /* ---- DVR service thread (audit P1-8) ----
  * Directory scans on the SD card, opening a clip (up to ~1 MiB of moov) and
  * posix_spawn of the MP4 worker can each block for tens or hundreds of ms.
@@ -121,6 +115,7 @@ static struct {
     pthread_cond_t wake;
     int running, request;
     _Atomic int busy, done;
+    int kind; /* of the request in work; display thread only */
     unsigned open_index;
     int open_ok;
     char aspect[2], osd[2];
@@ -144,8 +139,8 @@ static void svc_spawn(void) {
     pid_t pid = 0;
     svc.spawn_pid = posix_spawn(&pid, "/proc/self/exe", NULL, NULL, args, environ) ? 0 : pid;
 }
-static void *svc_main(void *arg) {
-    (void)arg;
+/* A thread started by the real-time display thread inherits its class and its core. */
+static void background_thread(void) {
     struct sched_param normal = {0};
     (void)sched_setscheduler(0, SCHED_OTHER, &normal);
     (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
@@ -154,6 +149,10 @@ static void *svc_main(void *arg) {
     for (int i = 1; i <= 3; ++i)
         CPU_SET(i, &cores);
     (void)sched_setaffinity(0, sizeof cores, &cores);
+}
+static void *svc_main(void *arg) {
+    (void)arg;
+    background_thread();
     pthread_mutex_lock(&svc.lock);
     for (;;) {
         while (!svc.request)
@@ -183,6 +182,7 @@ static int svc_post(int kind) {
             pthread_detach(t);
     }
     atomic_store(&svc.busy, 1);
+    svc.kind = kind;
     if (svc.running < 0) {
         if (kind == SVC_BROWSE)
             browse();
@@ -201,6 +201,14 @@ static int svc_post(int kind) {
 }
 static int svc_busy(void) {
     return atomic_load(&svc.busy);
+}
+/* The menu's "Play clips" row. */
+static const char *clip_text(void) {
+    if (worker || avi_active || (svc_busy() && svc.kind == SVC_SPAWN))
+        return "Stop recording first";
+    if (svc_busy())
+        return svc.kind == SVC_OPEN ? "Opening..." : "Looking...";
+    return clip_count ? strrchr(clips[selected].path, '/') + 1 : "None";
 }
 
 /* The display thread is FIFO 20 on core 3 for live video. A 1080p MP4 is decoded in
@@ -225,14 +233,12 @@ static void start_replay(input_ctl_t *ic) {
     if (!clip_count || worker || avi_active || svc_busy())
         return;
     svc.open_index = selected;
-    if (svc_post(SVC_OPEN))
-        strcpy(replay_label, "DVR CLIPS   OPENING...");
+    svc_post(SVC_OPEN);
 }
 static void dvr_browse(void) {
     if (worker || avi_active || svc_busy())
         return;
-    if (svc_post(SVC_BROWSE))
-        strcpy(replay_label, "DVR CLIPS   SCANNING...");
+    svc_post(SVC_BROWSE);
 }
 static void record_control(input_ctl_t *ic, int want, int mode) {
     if (!want) {
@@ -245,12 +251,11 @@ static void record_control(input_ctl_t *ic, int want, int mode) {
     if (worker || avi_active || playing || svc_busy())
         return;
     if (!sd_card_present()) {
-        dvr_notify("NO SD CARD - NOT RECORDING");
+        dvr_notify("NO SD CARD - NOT RECORDING", 1, "No SD card, not recording");
         return;
     }
     user_stop = 0;
     clip_count = 0;
-    strcpy(replay_label, "DVR CLIPS   [OK TO BROWSE]");
     unlink(AVC_STATUS);
     if (mode != 1) {
         int fd = open(AVC_REQUEST, O_CREAT | O_WRONLY | O_NOFOLLOW | O_TRUNC, 0600);
@@ -306,19 +311,16 @@ static void dvr_collect(input_ctl_t *ic) {
     if (!kind)
         return;
     atomic_store(&svc.busy, 0);
-    if (kind == SVC_BROWSE) {
-        replay_label_update();
-    } else if (kind == SVC_OPEN) {
+    if (kind == SVC_OPEN) {
         if (svc.open_ok) {
             fprintf(stderr, "Replay %s frames=%u\n", clips[selected].path, player.frames);
             playing = 1;
             (void)display_thread_sched(0);
             next_frame = now_us();
-            ic->menu_open = 0;
+            ic->menu.page = MP_CLOSED;
         } else {
             end_replay();
-            strcpy(replay_label, "DVR CLIPS   OPEN FAILED");
-            dvr_notify("CLIP COULD NOT BE OPENED");
+            dvr_notify("CLIP COULD NOT BE OPENED", 1, "Clip can't be opened");
         }
     } else if (kind == SVC_SPAWN) {
         if (svc.spawn_pid > 0 && !user_stop) {
@@ -332,7 +334,7 @@ static void dvr_collect(input_ctl_t *ic) {
                 worker = svc.spawn_pid; /* stopped while spawning: let it exit and reap it */
             unlink(AVC_REQUEST);
             if (!user_stop) {
-                dvr_notify("MP4 START FAILED - RECORDING AVI");
+                dvr_notify("MP4 START FAILED - RECORDING AVI", 1, "MP4 failed, recording AVI");
                 send_analog_cmd(ic->cmd_path, "record-start\n");
             }
         }
@@ -342,7 +344,8 @@ static void dvr_poll(input_ctl_t *ic) {
     dvr_collect(ic);
     /* AVI (daemon) recordings: a stop the pilot did not ask for is shown. */
     if (avi_was && !avi_active && !user_stop)
-        dvr_notify(avi_error ? "REC ERROR - AVI STOPPED" : "REC STOPPED");
+        dvr_notify(avi_error ? "REC ERROR - AVI STOPPED" : "REC STOPPED", 1,
+                   avi_error ? "Recording failed" : "Recording stopped");
     avi_was = avi_active;
     if (worker) {
         int status;
@@ -352,7 +355,8 @@ static void dvr_poll(input_ctl_t *ic) {
             avc_status_read(state, sizeof state, &segment, file, sizeof file);
             worker = 0;
             unlink(AVC_REQUEST);
-            char msg[64];
+            char msg[64], shown[80];
+            const char *cause = !strncmp(state, "error:", 6) ? state + 6 : NULL;
             if (!WIFEXITED(status) || WEXITSTATUS(status)) {
                 unlink(AVC_STATUS);
                 int again = fallback && !g_stop && !user_stop && sd_card_present();
@@ -361,17 +365,22 @@ static void dvr_poll(input_ctl_t *ic) {
                 snprintf(msg, sizeof msg, "REC %s%s", why, again ? " - AVI NOW" : "");
                 for (char *c = msg; *c; c++)
                     *c = (char)toupper((unsigned char)*c);
-                dvr_notify(msg);
+                snprintf(shown, sizeof shown, "%s%s%s",
+                         term_sent ? "Recording stalled" : cause ? "Recording failed: " : "Recording stopped",
+                         !term_sent && cause ? cause : "", again ? ", now AVI" : "");
+                dvr_notify(msg, 1, shown);
                 if (again)
                     record_control(ic, 1, 1);
-            } else if (!strncmp(state, "error:", 6)) {
-                snprintf(msg, sizeof msg, "REC STOPPED: %s", state + 6);
+            } else if (cause) {
+                snprintf(msg, sizeof msg, "REC STOPPED: %s", cause);
                 for (char *c = msg; *c; c++)
                     *c = (char)toupper((unsigned char)*c);
-                dvr_notify(msg);
+                snprintf(shown, sizeof shown, "Recording stopped: %s", cause);
+                dvr_notify(msg, 1, shown);
             } else {
                 snprintf(msg, sizeof msg, "REC SAVED %s", file);
-                dvr_notify(msg);
+                snprintf(shown, sizeof shown, "Saved %s", file);
+                dvr_notify(msg, 0, shown);
             }
         } else if (now_us() >= watchdog_at) {
             uint64_t now = now_us();
@@ -385,13 +394,14 @@ static void dvr_poll(input_ctl_t *ic) {
                 kill(worker, SIGTERM);
                 term_sent = 1;
                 term_at = now;
-                dvr_notify("REC STALLED - RESTARTING");
+                dvr_notify("REC STALLED - RESTARTING", 1, "Recording stalled, restarting");
             } else if (have && avc_status_read(state, sizeof state, &segment, file, sizeof file) &&
                        segment != seen_segment) {
                 seen_segment = segment;
-                char msg[64];
+                char msg[64], shown[80];
                 snprintf(msg, sizeof msg, "REC NEW FILE %s", file);
-                dvr_notify(msg);
+                snprintf(shown, sizeof shown, "New file %s", file);
+                dvr_notify(msg, 0, shown);
             }
         }
     }

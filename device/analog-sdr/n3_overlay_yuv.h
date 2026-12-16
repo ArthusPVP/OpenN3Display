@@ -28,7 +28,7 @@
 #ifndef CANVAS_H
 #define CANVAS_H 360u
 #endif
-#define OVERLAY_MAX_RECTS 3u
+#define OVERLAY_MAX_RECTS 4u /* menu or card, warning, bottom row, receiver strip */
 #define OVERLAY_PAIRS (3u * CANVAS_W / 2u) /* UV pairs per display row */
 
 typedef struct {
@@ -79,6 +79,17 @@ static inline overlay_rect overlay_clamp(overlay_rect r)
     if (r.first > r.end) r.first = r.end;
     if (r.left > r.right) r.left = r.right;
     return r;
+}
+
+/* Display rows above the topmost area, at most max: what may be scaled before the
+ * overlay of a frame is known. Even, as the scaler works in row pairs. */
+static int overlay_first_row(const overlay_rect *r, unsigned n, int max)
+{
+    for (unsigned i = 0; i < n; i++) {
+        int y = (int)(r[i].first * 3) & ~1;
+        if (y < max) max = y;
+    }
+    return max;
 }
 
 static void overlay_yuv_prepare(const yuv_overlay *ov)

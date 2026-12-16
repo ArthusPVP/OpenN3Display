@@ -27,6 +27,7 @@ static const int k_hud_bars_db[4] = { -68, -62, -55, -45 };
 #define HUD_GOOD_US 2000000ULL
 #define HUD_NO_SIGNAL_US 1000000ULL
 #define HUD_CARD_US 3000000ULL
+#define HUD_CARD_STRONG_US 12000000ULL /* something transmits: the receiver may need 8 s to lock */
 #define HUD_FROZEN_US 2000000ULL
 
 /* Call at the start and after every change of channel. */
@@ -59,7 +60,8 @@ static hud_view hud_update(hud_state *h, uint32_t lock, int db, uint64_t frame_a
 
     hud_view v = { 0, WARN_NONE, 0 };
     for (int i = 0; locked && i < 4; i++) v.bars += db >= k_hud_bars_db[i];
-    v.card = frozen || (!h->locked_once && now - h->tuned_at >= HUD_CARD_US);
+    v.card = frozen || (!h->locked_once &&
+                        now - h->tuned_at >= (db >= k_hud_bars_db[0] ? HUD_CARD_STRONG_US : HUD_CARD_US));
     if (notice) v.warn = WARN_NOTICE;
     else if (v.card) v.warn = WARN_NONE; /* the card says it */
     else if (hud_for(h->unlocked_since, now, HUD_NO_SIGNAL_US)) v.warn = WARN_NO_SIGNAL;

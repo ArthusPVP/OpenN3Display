@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: MIT */
-/* MIT. Symbol interposition for e3t_zv300 01.00.09.00 only. */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* Symbol interposition for e3t_zv300 01.00.09.00 only. */
 #include <stdint.h>
 #include <string.h>
 typedef struct {

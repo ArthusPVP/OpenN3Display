@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Mocked unit tests for DeviceController, ModManager, and StreamWorker safety invariants."""
 
 from __future__ import annotations

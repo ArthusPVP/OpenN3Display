@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Batch 1 start-up regressions: cold-boot menu attach and Sparrow2 bring-up waits.
 
 The settle before stopping dji_glasses counts from the UI's own start (its input device nodes),

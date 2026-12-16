@@ -2,8 +2,9 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
-## Unreleased
+## [0.4.0] — New Analog Menu and HUD, Channel Search, MP4 Recording, Guided Setup (2026-12-16)
 
+- **New license:** our own code is now under the PolyForm Strict License 1.0.0 instead of MIT. You may use it for noncommercial purposes; sharing, changing or commercial use needs permission. The analog radio and decoder code stays GPL-3.0-or-later, and files from OpenDJI and djAI stay MIT. Versions published before this change keep their license. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - New Analog menus and HUD on the goggles. One goggles test: 59.9 fps with the menu open, at most 9.0 ms of work per frame ([§29.4](docs/ANALOG_RESEARCH.md#294-first-goggles-test-2026-12-15)):
   - The in-flight menu is a panel on the left side, so the middle of the picture stays free. OK opens it, the joystick moves, and Back only goes back. A joystick push in flight opens a channel grid instead of tuning at once. A double tap on Back no longer leaves Analog; holding Back for 1.2 s still does.
   - Until the joystick is ready the menu shows `Loading menu`. If it doesn't come within 60 s, OK can still start and stop a recording.
@@ -73,6 +74,7 @@ All notable changes to **OpenN3Display** are documented in this file.
 - After a `site=5` error the daemon reads the L1C message counters. A frozen or unreadable queue goes straight to a radio reset; a healthy one gets one in-place re-arm first. The RF gain is applied again after a recovery. Offline tests only: the error has not come back on hardware since the startup fix.
 - Fixed `Failed creating /data/local/tmp/odji: ... Permission denied` when starting a stream or installing. On some goggles that folder has a security label that blocks even root. The app now changes the label through DJI's own service and tries again. Tested on the N3 with a test folder that was given the blocking label; no goggles that came with the problem have tried it yet.
 - Fixed crashes on Windows in Chinese, such as `unsupported operand type(s) for +: 'NoneType' and 'str'`. The app now reads the goggles' text as UTF-8 on every PC. Tested with a simulated Chinese code page only.
+- Docs: new README with pictures, a shorter feature list and a support link. Corrected what streaming leaves on the goggles, what writes to `/vendor`, the licence lists and several notes that were out of date.
 - Docs: corrected the N3 radio image sizes and added the [DSP and analog-n3 findings](docs/ANALOG_RESEARCH.md#23-sibling-findings-dsp-toolkit-and-analog-n3-2026-12-15).
 
 ## [0.3.6] — Phase 4: ARM64 NEON MJPEG-in-AVI Analog DVR, Quick-Menu Controls & Live Monochrome Verification

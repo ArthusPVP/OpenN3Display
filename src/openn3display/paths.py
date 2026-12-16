@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Resource and external binary path discovery (source tree + PyInstaller .exe)."""
 
 from __future__ import annotations

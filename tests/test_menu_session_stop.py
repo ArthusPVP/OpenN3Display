@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """PC Stop during a session started from Settings > Analog (found live on 2026-12-15).
 
 After a power-on that session runs as start_dji_system. su can neither see nor stop its

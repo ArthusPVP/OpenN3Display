@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Wave 2 regressions (2026-12-14 audit): site=5 triggers and slot-hold order (P0-4, P0-5),
 N3 ring overrun snap (P0-6), recovery ladder (P0-7), launcher locks and the dji_glasses
 settle (P0-8), stale-frame handling (P0-9), guard symbol resolution and lease liveness
@@ -342,7 +342,7 @@ def test_overlay_compose_is_cached_and_prepared_before_dispatch() -> None:
     finish = disp[disp.index("static void render_yuv_finish("):]
     assert finish.index("overlay_yuv_prepare(&overlay->strip)") < finish.index("pthread_cond_signal") < finish.index("cubic_render_rows")
     header = _read("n3_overlay_yuv.h")
-    assert header.startswith("/* SPDX-License-Identifier: MIT */")
+    assert header.startswith("/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */")
     assert "47 * red + 157 * green + 16 * blue" in header
     ref = _read("test_n3_overlay_yuv.c")
     assert "static void ref_compose_yuv_row(" in ref and "assert(overlay_cache.converted == 0);" in ref

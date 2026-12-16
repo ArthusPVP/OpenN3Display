@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """MP4 recording quality and smoothness (docs/ANALOG_RESEARCH.md §25).
 
 Clips recorded on the goggles on 2026-12-14 held 54-55 of 59.94 pictures/s at 2.7 Mbit/s.

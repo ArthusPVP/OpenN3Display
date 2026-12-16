@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """30.72 MSPS preparation (non-shipped hook builds): the CP 2:1 kernel, the AP
 rate handling, and the daemon's startup-only bandwidth rule.
 

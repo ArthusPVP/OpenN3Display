@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Unit tests for Annex-B AU framing, NAL analysis, and FFmpeg command generation."""
 
 from __future__ import annotations

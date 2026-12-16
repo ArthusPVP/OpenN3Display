@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Unit tests for the N3 5.8 GHz Sparrow2 Analog FPV module."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Names and positions of the pictures in assets/sheet-<percent>.png.
 
 tools/render_ui_assets.py draws the sheets from the same table.

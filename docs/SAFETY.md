@@ -1,8 +1,8 @@
 # Safety, Backups & Recovery
 
-> **Good news:** OpenN3Display's default **`VIDEO0 Zero-Copy` backend (`n3_video0_rx`)** runs 100% from `/data/local/tmp/odji/` and makes **ZERO writes to `/vendor` or any persistent partition**. A reboot leaves zero trace on your goggles.
+> **Good news:** OpenN3Display's default **`VIDEO0 Zero-Copy` backend (`n3_video0_rx`)** runs 100% from `/data/local/tmp/odji/` and makes **ZERO writes to `/vendor`, `/system` or `/cache`**. Nothing of it starts at boot. The receiver and its log stay in that folder until you uninstall.
 
-The rules below apply if you choose to use the optional legacy **`OMX` backend** (`/vendor/mod_pc_display_exp.so`). DJI Goggles N3 `/vendor` is boot-critical (its `fstab` mounts `/data`, `/blackbox`, and `/cache`). Follow every rule strictly.
+The rules below apply to everything that does write to `/vendor`: the optional **Settings > Analog** menu (part of **Install** in the app) and the legacy **`OMX` backend** (`/vendor/mod_pc_display_exp.so`, command line only). DJI Goggles N3 `/vendor` is boot-critical (its `fstab` mounts `/data`, `/blackbox`, and `/cache`). Follow every rule strictly.
 
 ---
 
@@ -10,7 +10,7 @@ The rules below apply if you choose to use the optional legacy **`OMX` backend**
 
 1. **Never modify `/system`, `/boot`, `/recovery`, bootloader, partition tables, or `fstab`.**
 2. **Never overwrite stock `/vendor` files** — `/vendor/mod_pc_display.so` and `/vendor/mod_display_hook.so` must remain byte-identical.
-3. **Never load experimental mods at boot.** `/vendor/mod_pc_display_exp.so` is a flat file that sits dormant until explicitly launched on demand via `run_pcd_exp.sh`.
+3. **Never load the OMX mod at boot.** `/vendor/mod_pc_display_exp.so` is a flat file that sits dormant until explicitly launched on demand via `run_pcd_exp.sh`.
 4. **Never leave `/vendor` mounted `rw`**, and never disconnect USB or power during a `/vendor` write.
 5. **Verify backups and battery (`>= 40%` or charging)** before any `/vendor` write.
 6. **Never run `setenforce 0`** or relabel `/vendor` or `/data` directories.
@@ -65,14 +65,11 @@ PC-tethered 5.8 GHz Analog mode runs 100% from `/data/dji/analog/` with **zero `
 - **Removal:** `openn3display analog-remove-menu` removes only the menu. **Uninstall** in the app (`openn3display analog-uninstall-all`) does everything: stop active Analog, remove `/vendor/mod_n3_menu.so`, `/vendor/odji_*`, `/data/dji/analog/`, `/data/dji/on_boot.sh`, and `/cache/upgrade_test/persist.sh`, verify `/vendor` `ro`, and restore 100% stock DJI UI.
 
 ### Completely Remove `/vendor/mod_pc_display_exp.so` (Legacy OMX Users Only)
-The current GUI never writes to `/vendor`. If you previously installed the optional OMX mod via CLI, remove it via `ModManager` or manually:
+The app never installs this file. If you installed it from the command line, **Uninstall** in the app removes it together with everything else, and so does:
 ```powershell
-adb shell "mount -o remount,rw /vendor"
-# Remove only mod_pc_display_exp.so inside dji_services (via OpenDJI RCE helper)
-# Then immediately remount ro:
-adb shell "mount -o remount,ro /vendor && mount | grep ' /vendor ' && ls -la /vendor/mod_*.so"
+openn3display analog-uninstall-all
 ```
-Also clean optional scratch files if desired:
+Then check that `/vendor` is read-only and that only the stock mods are left:
 ```powershell
-adb shell "rm -rf /data/local/tmp/odji/run_pcd_exp.sh /data/local/tmp/odji/pc-display.lock /data/local/tmp/odji/pc-display-arm"
+adb shell "mount | grep ' /vendor '; ls -la /vendor/mod_*.so"
 ```

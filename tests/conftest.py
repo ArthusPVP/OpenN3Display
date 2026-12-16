@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Keep every test away from real goggles.
 
 A test that forgets a stand-in must fail here. It must never reach adb or the USB

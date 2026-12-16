@@ -1,7 +1,7 @@
 # OpenN3Display — Claude Code Project Guide
 
 > **Target hardware:** DJI Goggles N3 (`ro.product.device = e3t_zv300`, external fw `01.00.0900` / `01.00.09.00`, Sparrow2 `za530_lite`) on **Windows x64 (PowerShell 5.1)**.
-> **Repo state:** Hobbyist open-source 25–30 ms Windows-to-goggles `VIDEO0` PC streamer + **receive-only** 5.8 GHz analog FM/CVBS receiver (`44–60 FPS`, dual-antenna, optional hardware `vc8000e` MP4 / MJPEG-AVI DVR, optional native `Settings > Analog` menu & guarded 5D joystick UI).
+> **Repo state:** Hobbyist source-available 25–30 ms Windows-to-goggles `VIDEO0` PC streamer + **receive-only** 5.8 GHz analog FM/CVBS receiver (`44–60 FPS`, dual-antenna, optional hardware `vc8000e` MP4 / MJPEG-AVI DVR, optional native `Settings > Analog` menu & guarded 5D joystick UI).
 
 ---
 
@@ -19,8 +19,10 @@
      - `order of operations between radio reset and live UI guard` (not *"kernel panic trigger"*)
      - `lease & process synchronization` (not *"lock override"*)
 3. **Strict license separation ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [CONTRIBUTING.md](CONTRIBUTING.md)):**
-   - **MIT:** `src/openn3display/`, `host/dxgi-nvenc-sender/`, `device/video0-rx/`, `device/pc-display/`, `device/analog-sdr/n3_analog_disp.c`, `n3_shm.h`, `n3_scale_yuv.h`, `mod_n3_menu.c`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_conf.h`, `n3_guard.h`, `n3_avc.h`, `n3_dvr.h`, `n3_mjdec.h`, `n3_mp4.h`, `n3_play.h`, `n3_lk_probe.py`, `n3_lk_load.{h,c}`, `device/analog-sdr/*.sh`.
+   - **PolyForm Strict 1.0.0** (`LICENSE`, SPDX `LicenseRef-PolyForm-Strict-1.0.0`): `src/openn3display/` except `elf_validate.py`, `host/dxgi-nvenc-sender/`, `device/video0-rx/`, the renderer, menu, HUD and DVR files in `device/analog-sdr/` (`n3_*.h`, `n3_analog_disp.c`, `mod_n3_menu.c`), `tests/`, `tools/`, `build_exe.ps1`.
+   - **MIT** (`LICENSE-MIT`): code from OpenDJI and djAI (`device/pc-display/`, `device/api.h`, `device/scripts/`, `elf_validate.py`, `n3_mjdec.h`), and whatever builds, installs or starts the GPL programs (`device/analog-sdr/*.sh`, `build_userspace.ps1`, `build_hooks.ps1`, `n3_lk_load.{h,c}`, `n3_lk_probe.py`). GPL-3.0 counts those scripts as source, so never move them to PolyForm.
    - **GPL-3.0-or-later:** `device/analog-sdr/s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, `device/analog-sdr/sdr/*`.
+   - Never include a PolyForm file from a GPL file or the other way round. The full list by path is in `THIRD_PARTY_NOTICES.md` §1.
    - **Never copy AGPL-3.0 code** (`tinkerglass`, `OpenG3`, `E420Z`, `toolya`); attribute independent concepts cleanly in [docs/REFERENCES.md](docs/REFERENCES.md).
 
 ---

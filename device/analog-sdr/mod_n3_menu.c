@@ -1,6 +1,6 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
 /*
- * mod_n3_menu.c — Clean-room MIT Embedded Wizard Settings > Analog menu mod
+ * mod_n3_menu.c — Clean-room Embedded Wizard Settings > Analog menu mod
  * for DJI Goggles N3 (e3t_zv300, fw 01.00.0900).
  *
  * Loaded via LD_PRELOAD=/vendor/mod_n3_menu.so into /system/bin/dji_glasses -g -f.
@@ -27,7 +27,7 @@
  *     consecutive quick restart stands the hooks down so the stock UI always
  *     recovers. A start 30 s or more after the previous one resets the count.
  *
- * MIT License — OpenN3Display Contributors.
+ * License: PolyForm Strict 1.0.0, see LICENSE.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

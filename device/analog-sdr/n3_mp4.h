@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: MIT */
-/* MIT. N3 AVC access units -> single track ISO BMFF, no B frames.
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* N3 AVC access units -> single track ISO BMFF, no B frames.
  *
  * Crash-safe layout (audit P0-10). A battery pull is how most FPV sessions
  * end, so the file is valid at every moment, not only after mp4_finish():

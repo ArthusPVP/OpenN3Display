@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Find the goggles on USB without ADB, admin rights or a special driver.
 
 Windows lists every USB device it has ever seen in the registry; cfgmgr32 says

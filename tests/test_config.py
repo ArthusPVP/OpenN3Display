@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Unit tests for configuration models, presets, backup verification, and bundled assets."""
 
 from __future__ import annotations

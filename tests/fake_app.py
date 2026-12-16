@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """The window's logic without a window: workers run, Tk calls run at once."""
 
 from __future__ import annotations

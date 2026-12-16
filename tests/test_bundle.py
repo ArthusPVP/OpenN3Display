@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Safe install and update of the Analog files: staging, swap, undo and comparison."""
 
 from __future__ import annotations

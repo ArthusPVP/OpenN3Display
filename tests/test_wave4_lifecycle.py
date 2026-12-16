@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Wave 4 lifecycle regressions (audit P1-1 and P2-3).
 
 P1-1: waits on an observable condition in s2_rf_switch.sh and n3_analog_launcher.sh poll

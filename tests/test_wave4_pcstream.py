@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """PC streaming polish (2026-12-14 audit P1-10): latest-frame mailbox, frame-rate
 cap, on-demand IDR back-channel, receiver/sender reconnect, reproducible sender."""
 

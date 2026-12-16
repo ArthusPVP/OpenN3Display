@@ -1,6 +1,6 @@
 # Contributing to OpenN3Display
 
-Contributions are welcome! Because this project interacts with consumer hardware (DJI Goggles N3), please follow our safety and licensing guidelines strictly.
+Bug reports, test results and ideas are always welcome. Most of the code is under a licence that does not allow changes without permission, so **please open an issue and ask before you change code**. Because this project interacts with consumer hardware (DJI Goggles N3), please follow our safety and licensing guidelines strictly.
 
 ## Safety Rules for Device Changes
 1. **Never modify stock partitions or stock files** (`/system`, `/boot`, `/recovery`, `/vendor/mod_pc_display.so`, `/vendor/mod_display_hook.so`, `fstab`).
@@ -10,7 +10,10 @@ Contributions are welcome! Because this project interacts with consumer hardware
 5. **Measure before optimizing**: latency claims must be backed by glass-to-glass camera measurements (120/240 fps phone footage of a millisecond clock).
 
 ## Licensing & Clean-Room Policy
-- OpenN3Display's original codebase is **MIT licensed**, while prebuilt/source Analog SDR components (`device/analog-sdr/s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, `sdr/*`) are tracked under `GPL-3.0-or-later` — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- OpenN3Display's own code is **source-available** under the PolyForm Strict License 1.0.0 ([LICENSE](LICENSE)). With permission you can send a pull request; how your part is licensed is agreed in the issue first.
+- Files taken from OpenDJI and djAI, and the scripts that build and start the GPL programs, are MIT ([LICENSE-MIT](LICENSE-MIT)).
+- New files need the matching `SPDX-License-Identifier` line. Never include a PolyForm file from a GPL file or the other way round.
+- The Analog SDR components (`device/analog-sdr/s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, `sdr/*`) are under `GPL-3.0-or-later` — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - Do **not** copy AGPL-3.0 code from external projects (`E420Z` reference mod, `tinkerglass`, `OpenG3`, `toolya`). Citing public documentation or independent hardware findings is encouraged with attribution in [docs/REFERENCES.md](docs/REFERENCES.md).
 
 ## Knowledge Transfer & Architecture Docs

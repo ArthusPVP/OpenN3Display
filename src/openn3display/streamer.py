@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Low-latency GPU capture, H.264 Annex-B AU framing, and TCP streamer."""
 
 from __future__ import annotations

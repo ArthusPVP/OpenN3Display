@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Regression tests for code-review defects fixed across Python host and Analog tooling."""
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from openn3display.streamer import AUD, split_aus
 
 
 def test_version_matches_release() -> None:
-    assert __version__ == "0.3.4"
+    assert __version__ == "0.4.0"
 
 
 def test_goggles_panel_names_what_analog_is_doing() -> None:

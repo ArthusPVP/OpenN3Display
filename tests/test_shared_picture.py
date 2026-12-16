@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """The decoded picture is shared through memory, and Start Analog answers the press."""
 
 from __future__ import annotations

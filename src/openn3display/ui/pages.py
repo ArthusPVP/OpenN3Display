@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """The four pages and the goggles panel. They show a flow.Model and report clicks."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """The short reading the window repeats, and the Windows network setup."""
 
 from __future__ import annotations

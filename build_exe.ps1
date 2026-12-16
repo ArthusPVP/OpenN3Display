@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 param(
     [switch]$OneDir,
     [switch]$Portable,
@@ -159,16 +159,19 @@ try {
 
         # Copy README, LICENSE, and THIRD_PARTY_NOTICES into portable folder
         Copy-Item (Join-Path $Root "README.md") (Join-Path $DistDir "README.md") -Force
+        New-Item -ItemType Directory -Force -Path (Join-Path $DistDir "docs") | Out-Null
+        Copy-Item (Join-Path $Root "docs\images") (Join-Path $DistDir "docs\images") -Recurse -Force
         Copy-Item (Join-Path $Root "LICENSE") (Join-Path $DistDir "LICENSE") -Force
+        Copy-Item (Join-Path $Root "LICENSE-MIT") (Join-Path $DistDir "LICENSE-MIT") -Force
         $NoticesSrc = Join-Path $Root "THIRD_PARTY_NOTICES.md"
         if (Test-Path $NoticesSrc) {
             Copy-Item $NoticesSrc (Join-Path $DistDir "THIRD_PARTY_NOTICES.md") -Force
         }
-        # Keep the SDR sources, GPL text and userspace build recipe with
+        # Keep the SDR sources, GPL text and both build recipes with
         # the binaries. Do not include local outputs or bench builds.
         $AnalogSource = Join-Path $DistDir "source\device\analog-sdr"
         New-Item -ItemType Directory -Force -Path $AnalogSource | Out-Null
-        foreach ($pattern in @("*.c", "*.h", "*.ld", "*.sh", "build_userspace.ps1", "LICENSE-Roboto.txt")) {
+        foreach ($pattern in @("*.c", "*.h", "*.ld", "*.sh", "build_userspace.ps1", "build_hooks.ps1", "LICENSE-Roboto.txt")) {
             Copy-Item (Join-Path $Root "device\analog-sdr\$pattern") $AnalogSource
         }
         $OmxHeaders = Join-Path $DistDir "source\device\pc-display\include"

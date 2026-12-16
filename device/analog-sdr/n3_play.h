@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: MIT */
-/* MIT. Read only the two layouts produced by this project. */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* Read only the two layouts produced by this project. */
 #include "n3_mjdec.h"
 #include "n3_mp4.h"
 #define REPLAY_AVI_MAX 54000u /* 15 min on the 60 fps AVI grid */

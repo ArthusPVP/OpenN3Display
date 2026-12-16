@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Native LK loader (n3_lk_load): the default on N3, fallback to the shell path, bundle plumbing.
 
 The loader's own logic is covered by test_n3_lk_load.c (suite "lk_load" in test_analog_native.py)."""

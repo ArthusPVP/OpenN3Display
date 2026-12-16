@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
 /* Read or change one key of a small key=value file; every other line is kept. */
 #ifndef N3_CONF_H
 #define N3_CONF_H

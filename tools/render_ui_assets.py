@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Draw src/openn3display/ui/assets/sheet-*.png. Needs a Python with Tk 9 (it can read SVG).
 
 Run after changing a picture or sprites.py:  python tools/render_ui_assets.py

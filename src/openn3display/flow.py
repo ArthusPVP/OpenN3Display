@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Which screen to show, and its wording, for a given state. No Tk and no device access."""
 
 from __future__ import annotations
@@ -13,9 +13,9 @@ from .usb_state import UsbState
 
 # Shown above "Update now". Review this with every release.
 WHATS_NEW = (
+    "New menu on the goggles that finds your channel",
     "Record to MP4 and play clips on the goggles",
-    "Analog starts faster and more reliably",
-    "Smoother full-screen picture",
+    "Faster start and far fewer dashed lines",
 )
 SUPPORTED_FIRMWARE = "01.00.0900"
 KEPT = "The DJI screen stayed on. Nothing was changed on the goggles."

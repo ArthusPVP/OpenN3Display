@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: MIT */
-/* MIT. The two queues of the MP4 worker (n3_avc.h). Each has one producer and one consumer thread.
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* The two queues of the MP4 worker (n3_avc.h). Each has one producer and one consumer thread.
  *
  * Pictures:  shared memory -> avc_raws -> scaling and encoder
  * H.264:     encoder -> avc_ring -> file

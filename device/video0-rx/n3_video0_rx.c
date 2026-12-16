@@ -1,6 +1,6 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
 /*
- * n3_video0_rx.c — Clean-room MIT standalone low-latency H.264 receiver for
+ * n3_video0_rx.c — Clean-room standalone low-latency H.264 receiver for
  * DJI Goggles N3 (e3t_zv300, fw 01.00.0900).
  *
  * Bypasses OpenMAX IL `extra_blending` by driving DJI's DUSS HAL directly:
@@ -11,7 +11,7 @@
  *
  * Runs purely from /data/local/tmp/odji/ with ZERO /vendor or /system writes.
  *
- * License: MIT
+ * License: PolyForm Strict 1.0.0, see LICENSE.
  */
 
 #define _GNU_SOURCE

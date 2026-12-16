@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
 /* ARGB canvas overlay (quick menu, OSD pill, top info bar) composed onto
  * the scaled NV12 output rows of the HYBRID / YUV path.
  *

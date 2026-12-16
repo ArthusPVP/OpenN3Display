@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
 /*
  * v0_link.h — Pure, host-testable link logic shared by the N3 VIDEO0 receiver
  * (device/video0-rx/n3_video0_rx.c) and the Windows DXGI/NVENC sender
@@ -17,7 +17,7 @@
  *   and the receiver falls back to the sender's periodic IDR. An old receiver never
  *   says hello: a new sender then keeps the periodic (legacy --gop) IDR cadence.
  *
- * License: MIT
+ * License: PolyForm Strict 1.0.0, see LICENSE.
  */
 #ifndef V0_LINK_H
 #define V0_LINK_H

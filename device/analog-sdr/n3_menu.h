@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
 /* The in-flight menu: pages, keys and state. No drawing, files, commands or clock. */
 #ifndef N3_MENU_H
 #define N3_MENU_H

@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: MIT */
-/* MIT. Isolated worker mode of n3_analog_disp. Every buffer has one owner.
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* Isolated worker mode of n3_analog_disp. Every buffer has one owner.
  * Only this process waits on OMX and the filesystem. Three threads: avc_capture_main copies
  * pictures out of the shared memory, avc_run scales and encodes them, avc_writer_main owns the file. */
 #include "n3_mp4.h"

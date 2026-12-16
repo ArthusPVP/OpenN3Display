@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """The app's folder on the goggles, on goggles whose security policy blocks it.
 
 There /data/local/tmp has the label shell_data_file. The N3 policy gives root over

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Safe pre-flight, backup verification, atomic install, and removal for `/vendor/mod_pc_display_exp.so`."""
 
 from __future__ import annotations

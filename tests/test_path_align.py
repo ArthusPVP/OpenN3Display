@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """DUAL antenna: both antennas in the radio's 8-byte format (sdr/n3_path_align.h)."""
 from __future__ import annotations
 

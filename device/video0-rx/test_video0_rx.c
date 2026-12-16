@@ -1,10 +1,10 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
 /*
  * test_video0_rx.c — Host unit test for v0_link.h (latest-frame mailbox, IDR
  * gate, back-channel codec, reconnect session policy, sender pacer and IDR
  * policy). Builds with any host C compiler; no Android headers.
  *
- * License: MIT
+ * License: PolyForm Strict 1.0.0, see LICENSE.
  */
 #include <stdio.h>
 #include <stdlib.h>

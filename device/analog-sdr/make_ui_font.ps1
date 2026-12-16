@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 # Turns Roboto Medium (Apache-2.0) into n3_ui_font.h. Only needed to change the font:
 # the header is in the repository, so building the goggles programs needs no font file.
 param(

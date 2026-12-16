@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: MIT */
-/* n3_scale_yuv.h - Clean-room MIT 640xH NV21/YUV420 -> 1920x1080 NV12 scaler.
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* n3_scale_yuv.h - Clean-room 640xH NV21/YUV420 -> 1920x1080 NV12 scaler.
  *
  * Clean-room implementation from the OpenN3Display scaling specification
  * (see device/analog-sdr/test_n3_scale_yuv.c):

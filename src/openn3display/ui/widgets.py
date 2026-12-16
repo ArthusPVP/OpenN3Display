@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Rounded cards, buttons and lists made from plain Tk widgets."""
 
 from __future__ import annotations

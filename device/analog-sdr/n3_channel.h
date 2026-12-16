@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
 /* Which channel is on: our own changes, the PC app's, and what a search ends on.
  * No files or commands.
  *

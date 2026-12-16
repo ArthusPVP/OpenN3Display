@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Analog menu, HUD and Settings > Analog page on the goggles."""
 
 from __future__ import annotations

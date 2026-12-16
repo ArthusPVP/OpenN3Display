@@ -6,11 +6,12 @@ labels: bug
 ---
 
 ### Environment
-- **OpenN3Display version / build:** (e.g., `v0.1.0 Portable ZIP` or `from source`)
+- **OpenN3Display version / build:** (e.g., `v0.4.0 Portable ZIP` or `from source`)
 - **DJI Goggles N3 firmware:** (e.g., `01.00.0900`)
 - **Windows version:** (e.g., `Windows 11 24H2`)
 - **GPU(s):** (e.g., `Intel Iris Xe + NVIDIA RTX 5050 Laptop (Optimus)` or `Desktop RTX 4070`)
-- **Connection mode:** (`RNDIS USB` or `USB Plug-and-Play`)
+- **What you used:** (`PC streaming` or `Analog`)
+- **Connection (PC streaming):** (`Fast` or `Plug and play`)
 - **Encoder mode:** (`auto` / `dxgi-nvenc` / `d3d11-nvenc` / `qsv-zc` / `amf-d3d11`)
 
 ### What happened?
@@ -21,7 +22,7 @@ Describe what you clicked and what went wrong.
 2. ...
 
 ### Logs
-Paste output from the **Logs** tab (and **Device → Device Logs** if relevant):
+Open the **Logs** page, save a report and attach the ZIP. Or paste the last lines here:
 ```text
 
 ```

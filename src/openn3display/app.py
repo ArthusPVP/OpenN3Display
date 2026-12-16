@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """The desktop app: one window for setting up Analog, streaming and device care.
 
 flow.py decides what each page says, ui/ draws it, and this file runs the work:

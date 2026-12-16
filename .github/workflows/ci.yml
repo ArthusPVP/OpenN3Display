@@ -185,6 +185,7 @@ jobs:
           path: |
             dist/OpenN3Display.exe
             LICENSE
+            LICENSE-MIT
             THIRD_PARTY_NOTICES.md
             device/analog-sdr/sdr/LICENSE
             device/analog-sdr/LICENSE-Roboto.txt

@@ -1,9 +1,9 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
 /*
  * n3_analog_disp.c ? zero-/vendor-write VIDEO0 NV12 renderer + 5D controls.
  * Scale native ARGB SHM3 directly into 1080p ION, including OSD and menu.
  *
- * MIT License â€” OpenN3Display Contributors.
+ * License: PolyForm Strict 1.0.0, see LICENSE.
  */
 #define _GNU_SOURCE
 #include <arm_neon.h>

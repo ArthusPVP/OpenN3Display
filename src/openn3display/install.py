@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Guided install, update and repair of Analog on the goggles (no UI code)."""
 
 from __future__ import annotations

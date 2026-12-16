@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Recording needs an SD card in the goggles, in every format (user decision, 2026-12-15)."""
 
 from __future__ import annotations

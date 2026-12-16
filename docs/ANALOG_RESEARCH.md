@@ -2,6 +2,8 @@
 
 This document consolidates all verified hardware, firmware, RF/SDR, and display-pipeline research across **AnalG3N** (`v9.1`, `d5e3ef1`), **OpenDJI** (`f528130`), **free-visor** (`451448c`), **OpenGoggles** (`42fcb01`), **OpenG3** (`d2660cd`), and **tinkerglass** (`0134fcd`) to serve as the technical foundation for adding **receive-only 5.8 GHz analog FPV reception** to DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`).
 
+> **How to read this:** it is a lab log in order of time. §1 to §4 describe the state before the work started, and later sections replace earlier ones. The current state (2026-12-16) is receive-only analog at 59.9–60.0 fps on the N3, with both radio hooks, MP4 recording, the in-flight menu and the DC tracker shipped. Newest results: §29 to §33.
+
 ---
 
 ## 1. Executive Summary
@@ -814,7 +816,7 @@ USB was unplugged at 23:28:54. The guarded UI ran from 23:30:11 to about 23:34:3
 - **Start check.** At `bw=5` a cold arm times 3 ms of DMA before anything is streamed. 15.36 MSPS runs as today. 30.72 MSPS needs one antenna and a CP hook with the 2:1 kernel. Anything else is refused with status `0xe0000006`, and the daemon resets the radio and stays at 10 MHz.
 - **CP kernel (mode 6).** Averages I and Q of each sample pair, then runs the normal `[1,1]/2` filter and discriminator. The CVBS and USB side stays at 15.36 MSPS. A test interprets the assembly text and shows the output equals mode 0 on the averaged stream, bit for bit, and that the loop has fewer instructions than the DUAL 16 B/sample loop, which has the same byte rate. Real cycle cost is unmeasured.
 - **Tight spot.** At 245,760 B/ms the ring holds 2.3 ms, which leaves ~1.03 ms of jitter before the reader skips ahead. If the bench shows overruns here, the approach is limited by memory, not by the kernel.
-- **Bandwidth is startup-only.** Live `set-bw` switching was removed, because it stalled L1C about once in 3–5 switches (§20.3). The flag `/data/local/tmp/odji/bw5_experimental` selects 20 MHz at the next start. The launcher never attaches the UI guard while the flag exists, and the daemon refuses 20 MHz with hooks that lack the capability bit in their PING reply. The shipped hooks lack it.
+- **Bandwidth is startup-only.** Live `set-bw` switching was removed, because it stalled L1C about once in 3–5 switches (§20.3). The flag `/data/local/tmp/odji/bw5_experimental` selects 20 MHz at the next start. The launcher never attaches the UI guard while the flag exists, and the daemon refuses 20 MHz with hooks that lack the capability bit in their PING reply. The shipped hooks lack it. (Since 2026-12-16 the shipped AP hook has the new meter and the moved ring, but the CP hook still has no 2:1 kernel, so 20 MHz stays off; see §33.7.)
 - **Sizes** (`build_hooks.ps1`, output in `build/hooks/` only): AP 21,831 of 24,576 B, CP 6,892 of 6,912 B. The unused CP cycle benchmark moved behind `CP_WITH_BENCH` to make room.
 - **Not attempted.** Writing both bandwidth bytes (`0x00050502`) crashed the radio in analog-n3. We write only the byte we always did.
 

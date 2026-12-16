@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Native 5.8 GHz Sparrow2 Analog FPV controller for DJI Goggles N3 (01.00.0900).
 
 100% zero-/vendor-write architecture:

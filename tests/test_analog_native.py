@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Exercise the N3 launcher's service lifecycle and the native DSP offline."""
 import os
 from pathlib import Path

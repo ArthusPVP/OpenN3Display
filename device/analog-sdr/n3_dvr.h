@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: MIT */
-/* MIT. Playback and non-blocking recorder control. */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* Playback and non-blocking recorder control. */
 #include "n3_avc.h"
 #include "n3_play.h"
 #include <ctype.h>

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Wave 3: crash-safe MP4 / AVI DVR (audit P0-10, P1-8).
 
 The C suite (device/analog-sdr/test_n3_media.c) writes real clips: one cut by

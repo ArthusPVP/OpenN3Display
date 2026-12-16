@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Weak-signal lock and the real-time limits of the decoder threads (docs/ANALOG_RESEARCH.md §24)."""
 
 from __future__ import annotations

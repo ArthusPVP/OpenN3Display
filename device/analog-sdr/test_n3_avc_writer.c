@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
 /* Host tests of the MP4 worker's picture queue, encoded-data ring and file thread (n3_avc_queue.h, n3_avc.h).
  * No device libraries: the encoder's buffers are made here, and slow or full storage is simulated. */
 #include <pthread.h>

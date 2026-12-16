@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """What the window does with clicks and answers, with stand-ins for the goggles."""
 
 from __future__ import annotations

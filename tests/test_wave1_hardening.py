@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
 """Wave 1 regressions: /vendor transaction recovery, adb-restart gating, stream start race,
 stock-UI restore on a failed start, and critical-task shutdown (2026-12-14 audit P0-1..P0-3)."""
 

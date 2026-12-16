@@ -1076,7 +1076,7 @@ Same session as §25.4.
 
 ## 27. New menu and HUD (2026-12-15)
 
-Design: [menu and HUD](superpowers/specs/2026-12-15-analog-goggles-ui-design.md). §27.1 to §27.3 come from DJI's files, saved logs and PC tests; §27.4 is the first goggles test; §27.5 is the first fixes and their goggles test; §27.6 is the second fix of the channel search, tested on the PC only.
+Design: [menu and HUD](superpowers/specs/2026-12-15-analog-goggles-ui-design.md). §27.1 to §27.3 come from DJI's files, saved logs and PC tests; §27.4 is the first goggles test; §27.5 is the first fixes and their goggles test; §27.6 is the second fix of the channel search and its goggles test.
 
 ### 27.1 Row types for Settings pages
 
@@ -1156,7 +1156,7 @@ The owner reported pixelated text and a search that did not tune to the right ch
 - The scan read A1 at 339 in the second search, just below the limit of 346, and B8 at 1726, so A1 was never tried. A1 is the first channel of a scan; why it read low was not examined.
 - Not done: a search with the VTX off, and a recording (it was refused without a card).
 
-### 27.6 The search measures the offset (2026-12-15, tested on the PC only)
+### 27.6 The search measures the offset (2026-12-15)
 
 **Why lines in sync say nothing about the channel.** The receiver's filter passes about 5 MHz to each side. On its own channel this VTX has the sync tip at -5.0 MHz and the black level at -2.7 MHz (28 I/Q recordings, spread 0.16 MHz), so the sync pulses sit at the edge of the filter. One MHz up (B8) they are cut off and the picture suffers. Five MHz down (F7) everything is in the middle and the picture is perfect.
 
@@ -1173,4 +1173,17 @@ A saved 2 s recording from A1, played through the decoder:
 - Single readings were within 0.2 MHz of the average.
 - The 1.2 comes from one VTX. Another make can be off by a constant. In the simulated search every grid channel was found with an error of up to 0.4 MHz; above 0.5 MHz, pairs 1 MHz apart (A1 and B8, R3 and B1, A4 and R5) would be mixed up.
 
-**To check on the goggles:** searches with the VTX on A1, one with it off, and a recording with the HUD.
+**Goggles test** (bundle `0118500`, the same VTX on A1 at about -30 dB):
+
+| Search | VTX | Channels tuned, with the last reading there | Result |
+|---|---|---|---|
+| 1 | on | B8 (-2.6 MHz), A1 | A1 |
+| 2 | on | B8 (no usable picture), F7 (+5.1 MHz), A1 | A1 |
+| 3, from R1 | on | B8 (-2.7 MHz), A1 | A1 |
+| 4 | off | none: nothing stood out | `No channel found`, back to A1 |
+
+- The receiver's own pick was B8 in all three searches with the VTX on.
+- On A1 the last reading was +0.16 to +0.28 MHz. On B8 it was 1 to 1.2 MHz lower than in the replay, so the cut-off sync pulses pull it further down than the model above. A1 was still the nearest channel, and a wrong move is measured again from the new channel.
+- `work_us` was at most 9.1 ms.
+
+**Not checked:** other transmitters, a drone on a channel other than A1, a weak signal, a search with the VTX off in which interference stands out, and a recording with the HUD (no SD card).

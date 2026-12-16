@@ -2094,6 +2094,10 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     uint32_t fm_ma_ab[2];
     fm_ma_ab[0] = 0u; fm_ma_ab[1] = 0u;
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
+    uint32_t fm_idle[2];                                  /* s2_dcf.h: segments without a fit */
+    fm_idle[0] = 0u; fm_idle[1] = 0u;
+#endif
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
     int dc_fit = (flags & 16384u) ? 1 : 0;   /* chord-fit DC for the CP offload (daemon set-dcfit) */
     cp_ctrl_t *const cpc = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
     uint32_t cp_inflight = 0u;   /* seq of the CP job in flight (dc_fit pipeline), 0 = none */
@@ -2573,9 +2577,10 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                     const uint32_t *s = chunk_src + off * ws;
                     stg[ns][0] = len;
                     if (dual_mrc) {
-                        dcf_update2(s, ws, b_off, len, lng, fm_dc_q10, fm_ma_ab, &stg[ns][1]);
+                        dcf_update2(s, ws, b_off, len, lng, fm_dc_q10, fm_ma_ab, fm_idle, &stg[ns][1]);
                     } else {
-                        stg[ns][1] = dcf_update(s, ws, len, lng, &fm_dc_q10[0], &fm_dc_q10[1], &fm_ma_ab[0]);
+                        stg[ns][1] = dcf_update(s, ws, len, lng, &fm_dc_q10[0], &fm_dc_q10[1], &fm_ma_ab[0],
+                                                &fm_idle[0]);
                         stg[ns][2] = 0u;
                     }
                     ns++;

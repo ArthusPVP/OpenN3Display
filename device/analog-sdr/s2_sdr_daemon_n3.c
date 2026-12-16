@@ -2851,7 +2851,7 @@ static volatile u32 g_gapfill = 1u;
  *     (CVBS_E_NOVSYNC lockup).
  *   - The chord fit now in s2_dcf.h keeps V-sync intact and runs on the goggles with one
  *     antenna and with both (strong signal; docs/ANALOG_RESEARCH.md 27.9, 33.4). It needs a hook
- *     from build_hooks.ps1. Not tested yet: weak signal. */
+ *     from build_hooks.ps1. Not tested yet: PAL. */
 #define FM_FLAG_DC_FIT 16384u
 static volatile u32 g_dcfit = 0u;
 /* 24 KiB USB TX requests in the hook (ported from djAI): 12x fewer USB transfers. */

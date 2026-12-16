@@ -20,9 +20,12 @@
  *     bright picture.
  *   - Chords whose ends differ in radius around the old DC are left out: the filter dips at fast video edges.
  *     Many of those mean the DC has jumped; then an ungated fit finds it first and the gate runs around that.
- *   - The old DC joins the fit as a prior, weighted by the noise the fit measures. Without a usable carrier or
- *     with one standing still the DC just stays.
- * No radius to track and no state besides the DC and the envelope. */
+ *   - The old DC joins the fit as a prior, weighted by the noise the fit measures. With a carrier standing
+ *     still the DC just stays.
+ *   - A DC far outside of what is received sees a short arc, which looks the same as a carrier standing still.
+ *     Video never stands still for longer than a line, so after DCF_IDLE segments the DC starts over from
+ *     the mean.
+ * No radius to track and no state besides the DC, the envelope and that count. */
 #define DCF_TAKE   512u  /* segment length the caller aims for */
 #define DCF_SHORT  5u    /* chord lengths */
 #define DCF_LONG   8u
@@ -30,6 +33,7 @@
 #define DCF_PROBES 80u   /* 2 per 13 samples: covers 520. The end of a longer segment is not fitted */
 #define DCF_BLK    16u   /* chords collected before they are summed (stack: 8 bytes each) */
 #define DCF_MINC   8u    /* chords needed for a fit */
+#define DCF_IDLE   32u   /* segments without a fit, ~1 ms or 17 lines, before the DC starts over from the mean */
 
 /* Packed int16 I | Q << 16, two lanes at once */
 #if defined(__ARM_FEATURE_DSP)
@@ -235,7 +239,7 @@ static inline uint32_t dcf_count(uint32_t n_samps, uint32_t pair)
 /* Fits the DC to the n probes z[] and updates the running DC and the envelope mean_abs. Returns the DC as
  * packed int16 I | Q << 16. */
 static __attribute__((noinline)) uint32_t dcf_fit(const uint32_t *z, uint32_t n, int32_t *io_dc_i_q10,
-                                                  int32_t *io_dc_q_q10, uint32_t *io_mean_abs)
+                                                  int32_t *io_dc_q_q10, uint32_t *io_mean_abs, uint32_t *io_idle)
 {
     int32_t x = *io_dc_i_q10 >> 6, y = *io_dc_q_q10 >> 6;                   /* 1/16 LSB */
     uint32_t dc = dcf_pack(x, y);
@@ -257,7 +261,16 @@ static __attribute__((noinline)) uint32_t dcf_fit(const uint32_t *z, uint32_t n,
         dc = dcf_pack(x, y);
         *io_dc_i_q10 = x * 64;
         *io_dc_q_q10 = y * 64;
+        *io_idle = 0u;
     } else {
+        if (++*io_idle >= DCF_IDLE) {
+            int32_t si = 0, sq = 0;
+            for (uint32_t i = 0u; i < n; i++) { si += (int16_t)(z[i] & 0xffffu); sq += (int32_t)z[i] >> 16; }
+            *io_dc_i_q10 = si / (int32_t)n * 1024;
+            *io_dc_q_q10 = sq / (int32_t)n * 1024;
+            *io_mean_abs = 0u;                           /* seeded below */
+            *io_idle = 0u;
+        }
         dc = dcf_pack(*io_dc_i_q10 >> 6, *io_dc_q_q10 >> 6);
     }
     uint32_t es = 0u, ne = 0u;
@@ -275,7 +288,7 @@ static __attribute__((noinline)) uint32_t dcf_fit(const uint32_t *z, uint32_t n,
  * lng: DCF_LONG, or DCF_LEAN to catch up. */
 static __attribute__((noinline, optimize("O2"))) uint32_t dcf_update(const uint32_t *src, uint32_t ws, uint32_t n_samps,
                                                                      uint32_t lng, int32_t *io_dc_i_q10, int32_t *io_dc_q_q10,
-                                                                     uint32_t *io_mean_abs)
+                                                                     uint32_t *io_mean_abs, uint32_t *io_idle)
 {
     uint32_t z[DCF_PROBES];
     const uint32_t n = dcf_count(n_samps, DCF_SHORT + lng);
@@ -285,15 +298,16 @@ static __attribute__((noinline, optimize("O2"))) uint32_t dcf_update(const uint3
         src += step;
         step = (DCF_SHORT + lng) * ws - step;
     }
-    return dcf_fit(z, n, io_dc_i_q10, io_dc_q_q10, io_mean_abs);
+    return dcf_fit(z, n, io_dc_i_q10, io_dc_q_q10, io_mean_abs, io_idle);
 }
 
 /* Both antennas, the second one b_off words behind the first: out[], io_dc_q10[] = { I, Q, I, Q } and
- * io_mean_abs[] are what one dcf_update() each gives. The ring is uncached, and waiting for it takes longer than
+ * io_mean_abs[] and io_idle[] are what one dcf_update() each gives. The ring is uncached, and waiting for it takes longer than
  * the fit. With 8 bytes per sample (ws = 2) one 64-bit read brings both antennas. */
 static __attribute__((noinline, optimize("O2"))) void dcf_update2(const uint32_t *src, uint32_t ws, uint32_t b_off,
                                                                   uint32_t n_samps, uint32_t lng, int32_t *io_dc_q10,
-                                                                  uint32_t *io_mean_abs, uint32_t *out)
+                                                                  uint32_t *io_mean_abs, uint32_t *io_idle,
+                                                                  uint32_t *out)
 {
     uint32_t z[2][DCF_PROBES];
     const uint32_t n = dcf_count(n_samps, DCF_SHORT + lng), pair = (DCF_SHORT + lng) * ws;
@@ -317,8 +331,8 @@ static __attribute__((noinline, optimize("O2"))) void dcf_update2(const uint32_t
             step = pair - step;
         }
     }
-    out[0] = dcf_fit(z[0], n, &io_dc_q10[0], &io_dc_q10[1], &io_mean_abs[0]);
-    out[1] = dcf_fit(z[1], n, &io_dc_q10[2], &io_dc_q10[3], &io_mean_abs[1]);
+    out[0] = dcf_fit(z[0], n, &io_dc_q10[0], &io_dc_q10[1], &io_mean_abs[0], &io_idle[0]);
+    out[1] = dcf_fit(z[1], n, &io_dc_q10[2], &io_dc_q10[3], &io_mean_abs[1], &io_idle[1]);
 }
 
 #endif /* S2_DCF_H */

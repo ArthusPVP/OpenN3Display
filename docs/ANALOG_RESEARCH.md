@@ -1096,7 +1096,7 @@ Same session as §25.4.
 
 ## 27. Dashed lines across the picture (2026-12-15)
 
-Short dashed or wavy bands, about three TV lines high and up to as wide as the picture, one or two at a time. **Cause: the DC offset of the radio signal jumps twice per millisecond, and our DC tracker cannot follow (§27.6).** The DC control words do not stop the jumps. A new tracker in the AP hook source fixes it on the captures (§27.8) and on the goggles (§27.9, §33.3, §33.4). It is off by default, and the shipped hook does not have it.
+Short dashed or wavy bands, about three TV lines high and up to as wide as the picture, one or two at a time. **Cause: the DC offset of the radio signal jumps twice per millisecond, and our DC tracker cannot follow (§27.6).** The DC control words do not stop the jumps. A new tracker in the AP hook source fixes it on the captures (§27.8) and on the goggles (§27.9, §33.3 to §33.5). It is off by default, and the shipped hook does not have it.
 
 ### 27.1 What is known
 
@@ -1232,7 +1232,7 @@ Loaded for one session from a temporary copy of the bundle: AP hook `3d022bb8...
 
 Fixed in the source, see §27.10.
 
-**Not tested:** weak signal, both antennas combined (DUAL: twice the fit work), PAL, 20 MHz, the matching new CP hook, and a long run. DUAL and 10-minute runs followed on 2026-12-16, see §33.4.
+**Not tested:** weak signal, both antennas combined (DUAL: twice the fit work), PAL, 20 MHz, the matching new CP hook, and a long run. DUAL, longer runs and a weak signal followed on 2026-12-16, see §33.4 and §33.5.
 
 ### 27.10 Brightness step: fixed in the decoder (PC only so far)
 
@@ -1254,7 +1254,7 @@ The eight captures of §27.9 through the decoder, bright patch, rows 56-59 again
 
 ### 27.11 Next
 
-1. On the goggles, in one session: the new decoder with the tracker on and off, then a weak signal and DUAL. Done on 2026-12-16 except the weak signal (§33.3, §33.4).
+1. On the goggles, in one session: the new decoder with the tracker on and off, then a weak signal and DUAL. Done on 2026-12-16 (§33.3 to §33.5).
 2. Then decide on the default and on shipping the hook. Until then `g_dcfit` stays 0: the shipped hook still has the old fit.
 
 Scripts and captures: `build/bench/dcq/` (`dctrack.py`, `step.py`, `fixsim*.py`, `proto*.py`, `ctest.py`, `stepseg.py`, `replay_dcf.c`, `iq/`, and `live/` for the goggles test: `home.sh`, `run4.sh`, `fm.py`, `dec.c`, `dec_log.c`, `lev.c`), not in git.
@@ -1712,4 +1712,30 @@ One run without a lost block does not prove that it can't happen: the version be
 
 **Switching to DUAL** lost 42 blocks in one start, all of them ring overruns, and 39 in another. In two other starts it lost none. The tracker was off at that moment. The cause was not looked up.
 
-**Still open before shipping:** a weak signal, PAL, a start after a power-on with this hook, and an O4 link to an aircraft afterwards. The switch stays off by default and the shipped hook is unchanged.
+**Still open before shipping:** PAL, a start after a power-on with this hook, and an O4 link to an aircraft afterwards. The weak signal followed, see §33.5. The switch stays off by default and the shipped hook is unchanged.
+
+### 33.5 Tracker with a weak signal (2026-12-16)
+
+25 mW transmitter on B1, moved away from the goggles step by step. Hook `06074141...` in RAM only, tracker switched off and on in turn, 8 MiB of demodulated signal per reading. No block was lost in any of them.
+
+| Place | Antennas | Signal | Bands of dense spikes per field, tracker off / on | Spikes, off / on |
+|---|---|---|---|---|
+| Same room | DUAL | -31 to -43 dB | 8.8 / 0.14 | 0.80 / 0.06 % |
+| Next room | DUAL | -36 to -43 dB | 2.2 / 0.26 | 0.32 / 0.11 % |
+| Next room | ANT3 | -55 dB | 2.4 / 0.03 | 1.07 / 0.55 % |
+| Farther | DUAL | -62 to -63 dB | 10.5 / 2.8 (3 and 4 recordings) | 3.1 / 2.2 % |
+
+At -65 dB there is one recording, with the tracker on: 111 bands and 6.9 % spikes. There is none with it off to compare, so the edge of the range is open.
+
+**Fault found: the tracker could get stuck away from the signal.** With the transmitter out of range the goggles showed -57 to -67 dB on average with the tracker on and -78 dB with it off, in all five alternations. The recordings held noise only, and parts of them were silent. A DC far outside of what is received sees a short arc. That looks the same as a carrier that stands still, for which the fit holds the DC. On the PC, a DC more than about 5 to 10 times the size of the noise away stayed there for good, and a weak carrier that came back did not free it. What moved the DC away in the first place is not known.
+
+**Repair:** video never stands still for longer than a line. After `DCF_IDLE` = 32 segments without a fit (about 1 ms, 17 lines) the DC starts over from the mean. `test_s2_dcf.c` covers it for noise and for weak carriers; all nine cases failed before. The output for the 98 captures is the same to the byte.
+
+With the repaired hook, `08c93542...` (22,603 bytes), in DUAL on the goggles:
+
+- No transmitter, off and on in turn, 136 readings each: mean -72.3 dB off and -71.2 dB on, above -60 dB in 8 and 12 readings, highest -54 and -52 dB. So short peaks occur without the tracker as well. Their source was not looked up.
+- Transmitter switched on five times with the tracker on: the picture was back within about 2 s each time.
+
+The weak-signal readings and the 25-minute run were made before the repair.
+
+**Open, not from the tracker: the decoder can lock in the wrong place.** After one of the recordings, which interrupt the stream for about 0.1 s, `hsync_on_time` stayed at 2 % for about 15 s with a clean signal, until the next recording. The strip counters showed `err=128,0,0,512`: 4 of 5 strips weak, and no new acquisition. An earlier log, with the shipped hook and the tracker off, has the same pattern. `cvbs_step()` counts weak strips in `d->weak`, but nothing acts on that count, and a single stray edge is enough to renew `last_h`, the only thing that ends a lock. Not repaired yet.

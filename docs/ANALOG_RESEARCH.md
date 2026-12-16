@@ -1423,9 +1423,9 @@ A saved 2 s recording from A1, played through the decoder:
 
 ## 30. Log writes and freezes (2026-12-15)
 
-Built and tested on the PC only. Nothing in this section has run on the goggles.
+Built and tested on the PC. The first goggles run is in §31: the log part works, the picture file does cause freezes.
 
-**Why.** The daemon's log is a file on `/data`. analog-n3 measured log writes there of up to 147 ms (`032e1bb`), made by the thread that decodes the video. Ours did the same: the decode thread wrote `[perf]` about every 2 s, and the USB thread wrote its own lines. analog-n3 also saw 2 freezes of 290-520 ms in 30 min from a different cause, the picture file on the same disk. We have never measured whether we get those.
+**Why.** The daemon's log is a file on `/data`. analog-n3 measured log writes there of up to 147 ms (`032e1bb`), made by the thread that decodes the video. Ours did the same: the decode thread wrote `[perf]` about every 2 s, and the USB thread wrote its own lines. analog-n3 also saw 2 freezes of 290-520 ms in 30 min from a different cause, the picture file on the same disk. We get those too (§31.2).
 
 **Change.**
 
@@ -1450,3 +1450,50 @@ Built and tested on the PC only. Nothing in this section has run on the goggles.
 1. `[mem] lock rc=0`, and `VmLck` well below 22 MB. It should not grow much while an AVI clip is recorded.
 2. `log_drops=0`, 60 fps, `dec_us` about 6400-6900 (§19, §21.6, §25.4) and `ren_us` about 400-1100 (§19). Those runs used older builds.
 3. `freezes=` over 30 min. `cause=picture-file` is the case for moving the picture file off the disk; no freezes means that work is not needed.
+
+## 31. Goggles session with everything merged (2026-12-16)
+
+Bundle `1a4fe49`, the VTX set to A1, the shipped radio hooks. §31.1 and §31.2 were measured on the goggles. The fixes in §31.3 were made afterwards and are tested on the PC only.
+
+### 31.1 Results
+
+| Check | Result |
+|---|---|
+| Update through the app window | Pass. Files and `/vendor` copies match, settings kept, `/vendor` read-only again |
+| Picture and menu | Pass. ~12 s to the picture, 60 fps, `dec_us` 6.3-6.9 ms, `work_us` at most 9,994 |
+| `log_drops` | 0 |
+| Memory lock | `rc=0`, `VmLck` 13,220 kB in a session started after a power-on. `rc=-12` in one started by the PC |
+| Freezes | Fail. 7 in ~24 min, see §31.2 |
+| Channel search, VTX on | Fail. Ended on B8 instead of A1 |
+| Channel search, VTX switched on during it | Fail. `No channel found`, although the VTX was on by then |
+| MP4 and AVI recording after the update | Fail, `error:storage`, until the goggles were restarted |
+| MP4 recording after a restart | Pass. 80.5 s, 4790 pictures, 59.5 fps, sharp HUD. 31 pictures lost, most in the first 5 s |
+| Hops on a white wall and on a torch | 10 of 10 back in 0.3-1.1 s; no false picture on 5 empty channels. The camera dimmed itself to 46 % and 32 % white, so this does not show that the change of §24.4 helps |
+| Channel change from the PC in a session started after a power-on | Fail, `Analog mode is not running` |
+| Start Analog pressed while a PC Stop was finishing | Fail. The radio was reset twice at once; the start gave up and the DJI screen came back |
+
+Not run: the brightness step with the new hook, two antennas, pulled cables, Repair, uninstall, a first install, and 30 minutes in one go.
+
+### 31.2 What the two SELinux contexts can do
+
+A menu helper started by the app runs as `su` until the next power-on. After that it runs as `start_dji_system`.
+
+| | `su` | `start_dji_system` |
+|---|---|---|
+| Open folders on the SD card (`/mnt/media_rw/*`) | no | yes |
+| Lock more than 64 kB of memory | no | yes |
+| Be seen and signalled by `su` | yes | no |
+
+- While the USB cable is in, the SD card is shown to the PC as a drive, so the goggles can't record either way.
+- **Freezes.** All 7 had `cause=picture-file`: 106-139 ms, with a single write of 74-104 ms to `sdr-shm.bin`. Locked memory does not prevent them, because the file is on `/data` and a write can wait for the disk. Not fixed yet. analog-n3 lets the decoder write to memory and has a second thread copy to the file (§23.2). That keeps the decoder going, but the renderer would still get the picture late, because it reads the file. Sharing memory instead (`memfd` or ashmem, handed over on a socket) would avoid the disk; whether SELinux allows that in both contexts has to be tried on the goggles.
+- **VTX frequency.** It moved by about 1 MHz in one evening. On A1 the offset read +0.57 to +0.94 MHz, and after switching the VTX off and on -1.1 MHz with 35-75 % of lines in sync. Recordings from the evening before read +0.5 to +0.6 MHz with the decoders from before and after the merge, so this does not come from the merge.
+
+### 31.3 Fixes (PC only so far)
+
+- **Search.** At +0.6 MHz A1 points at B8 and B8 points back at A1. The search went back and forth and ended where it ran out of moves. It now remembers the channel with the smallest offset and ends there as soon as it is sent back. The old channel is now tried as well, third at the latest, for a VTX switched on after the scan. With no VTX this adds one try (4 s) when the old channel did not stand out.
+- **Stop and Start together.** `stop` took the markers of the new session for a failed clean-up and ran its own recovery beside it. It now reports `ANALOG_RESTARTED` and leaves that session alone. Starts and stops also share `start.lock`: a start waits for a stop and the other way round. The menu helper holds a Start press back while a stop runs, and it does not start the DJI screen during a radio reset.
+- **Locks across contexts.** `su` may not signal `start_dji_system` processes, so `kill -0` can fail although the owner is alive. The lock checks took every failure for a dead owner. Found by reading the code; not seen in a log.
+- **Recording without access.** The goggles show `Restart the goggles to record` instead of trying AVI, which fails the same way. The app says why the restart after an update matters.
+- **Channel change from the PC** works with a session started after a power-on, by its marker.
+
+**On the goggles, check:** the search with the VTX on A1, and switched on during the search; Start Analog pressed right after a Stop on the PC; a recording before and after the restart that follows an update; a channel change from the PC after a power-on.

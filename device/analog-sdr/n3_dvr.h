@@ -359,7 +359,8 @@ static void dvr_poll(input_ctl_t *ic) {
             const char *cause = !strncmp(state, "error:", 6) ? state + 6 : NULL;
             if (!WIFEXITED(status) || WEXITSTATUS(status)) {
                 unlink(AVC_STATUS);
-                int again = fallback && !g_stop && !user_stop && sd_card_present();
+                int locked = cause && !strcmp(cause, "no access"); /* for AVI as well */
+                int again = !locked && fallback && !g_stop && !user_stop && sd_card_present();
                 /* A killed worker leaves state=recording behind; only an error names a cause. */
                 const char *why = term_sent ? "STALLED" : !strncmp(state, "error:", 6) ? state : "STOPPED";
                 snprintf(msg, sizeof msg, "REC %s%s", why, again ? " - AVI NOW" : "");
@@ -368,7 +369,7 @@ static void dvr_poll(input_ctl_t *ic) {
                 snprintf(shown, sizeof shown, "%s%s%s",
                          term_sent ? "Recording stalled" : cause ? "Recording failed: " : "Recording stopped",
                          !term_sent && cause ? cause : "", again ? ", now AVI" : "");
-                dvr_notify(msg, 1, shown);
+                dvr_notify(msg, 1, locked ? "Restart the goggles to record" : shown);
                 if (again)
                     record_control(ic, 1, 1);
             } else if (cause) {

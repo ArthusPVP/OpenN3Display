@@ -199,6 +199,25 @@ claim_once() {
     (set -C; echo "$2" > "$1") 2>/dev/null
 }
 
+# A launcher `stop` has the radio. It asks this loop to stop and start the UI, so a Start
+# pressed meanwhile waits here, not in the launcher. An old lock is a stop that died.
+stop_running() {
+    [ -e "$RUN_DIR/start.lock/stop" ] || return 1
+    [ $(( $(date +%s) - $(stat -c %Y "$RUN_DIR/start.lock" 2>/dev/null || echo 0) )) -lt 90 ]
+}
+
+# Sparrow2 must not be reset under a live dji_glasses, whoever asked for the UI.
+wait_radio_reset() {
+    i=0
+    while [ "$i" -lt 200 ] && [ -d "$RUN_DIR/rf-switch.lock" ] &&
+          [ "$(cat "$RUN_DIR/rf-switch.lock/boot_id" 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ]; do
+        [ "$i" != 0 ] || log "Radio reset in progress; dji_glasses waits for it"
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 0
+}
+
 launch_glasses_with_menu_once() {
     boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
     now="$(date +%s 2>/dev/null || echo 0)"
@@ -211,6 +230,7 @@ launch_glasses_with_menu_once() {
         rm -f "$LAUNCH_LOCK"
         claim_once "$LAUNCH_LOCK" "$boot $now" || return 0
     fi
+    wait_radio_reset
     launch_glasses_with_menu
     i=0
     while [ "$i" -lt 50 ] && [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != 1 ]; do
@@ -354,7 +374,7 @@ while true; do
             launch_glasses_with_menu_once
         fi
     fi
-    if [ -f "$TRIGGER" ]; then
+    if [ -f "$TRIGGER" ] && ! stop_running; then
         line="$(cat "$TRIGGER" 2>/dev/null)"
         rm -f "$TRIGGER"
         set -- $line
@@ -369,8 +389,15 @@ while true; do
             # The launcher owns both guarded and legacy UI entry.
             if [ "$act" = "start" ]; then
                 /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" start-menu "$band" "$ch" "$freq" >> "$LOG" 2>&1
+                rc=$?
             else
                 /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" synth-menu "${band:-6}" >> "$LOG" 2>&1
+                rc=$?
+            fi
+            if [ "$rc" = 3 ]; then
+                log "Another Analog start or session is running; leaving the radio and the UI to it"
+                rm -f "$MENU_SESSION"
+                continue
             fi
             if [ -f "$RUN_DIR/gfsk.saved" ] || [ -f "$RUN_DIR/media_server.saved" ] ||
                [ -f "$RUN_DIR/sys_perf_log.saved" ] || [ -f "$RUN_DIR/analog-on" ]; then

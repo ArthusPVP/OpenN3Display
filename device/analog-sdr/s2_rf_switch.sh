@@ -193,7 +193,9 @@ lock_is_stale() {
     [ -d "$LOCK_DIR" ] || return 1
     [ -n "$ob" ] && [ "$ob" != "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] && return 0
     if [ -n "$op" ]; then
-        kill -0 "$op" 2>/dev/null && return 1
+        # su may not signal a start_dji_system process, but then it is alive.
+        why="$(kill -0 "$op" 2>&1)" && return 1
+        case "$why" in *denied*|*permitted*) return 1 ;; esac
         return 0
     fi
     age=$(( $(date +%s) - $(stat -c %Y "$LOCK_DIR" 2>/dev/null || date +%s) ))

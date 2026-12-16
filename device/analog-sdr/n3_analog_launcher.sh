@@ -861,7 +861,9 @@ lockdir_stale() {
     op="$(cat "$ld/pid" 2>/dev/null || true)"
     [ -n "$ob" ] && [ "$ob" != "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] && return 0
     if [ -n "$op" ]; then
-        kill -0 "$op" 2>/dev/null && return 1
+        # su may not signal a start_dji_system process, but then it is alive.
+        why="$(kill -0 "$op" 2>&1)" && return 1
+        case "$why" in *denied*|*permitted*) return 1 ;; esac
         return 0
     fi
     age=$(( $(date +%s) - $(stat -c %Y "$ld" 2>/dev/null || date +%s) ))
@@ -886,8 +888,9 @@ wait_rf_switch_lock() {
     return 0
 }
 
-# One Analog start at a time (PC and Settings > Analog can ask together).
-# Held from the "already active" check until the session is launched.
+# One Analog start or stop at a time (PC and Settings > Analog can ask together).
+# A start holds it from the "already active" check until the session is launched, a stop
+# for its whole recovery. Both reset Sparrow2, and a stop then starts the UI.
 START_LOCK="$RUN_DIR/start.lock"
 START_LOCK_HELD=0
 start_lock_take() {
@@ -904,6 +907,18 @@ start_lock_acquire() {
         start_lock_take && return 0
     fi
     return 1
+}
+# $1 = start: wait for a stop to finish, but not for another start.
+# $1 = stop: wait for either.
+start_lock_wait() {
+    w=0
+    while ! start_lock_acquire; do
+        [ "$1" = stop ] || [ -e "$START_LOCK/stop" ] || return 1
+        [ "$w" -lt 375 ] || return 1
+        sleep 0.2
+        w=$((w + 1))
+    done
+    [ "$1" != stop ] || : > "$START_LOCK/stop"
 }
 start_lock_release() {
     [ "$START_LOCK_HELD" = 1 ] || return 0
@@ -1035,6 +1050,12 @@ MENU_SESSION="$RUN_DIR/menu_session"
 ui_sockets() {
     grep -c 0x1c00 /proc/net/unix 2>/dev/null
 }
+# Returns 2 when Settings > Analog has started a new session since: its markers and its radio
+# are not a failed clean-up. On 2026-12-16 a stop took them for one and reset the radio
+# while that session was resetting it too.
+menu_session_live() {
+    mark_is_ours "$MENU_SESSION" && [ -e "$DISP_PID" ]
+}
 end_menu_session() {
     echo "Analog: asking the menu session to end"
     t=0
@@ -1052,11 +1073,14 @@ end_menu_session() {
     fi
     t=0
     while [ "$(ui_sockets)" != 1 ] && [ "$t" -lt 75 ]; do
+        mark_is_ours "$MENU_SESSION" && return 2
         sleep 0.2
         t=$((t + 1))
     done
     [ "$(ui_sockets)" = 1 ] && ! hook_live &&
-        [ ! -e "$GFSK_MARK" ] && [ ! -e "$PERF_MARK" ] && [ ! -e "$MEDIA_MARK" ]
+        [ ! -e "$GFSK_MARK" ] && [ ! -e "$PERF_MARK" ] && [ ! -e "$MEDIA_MARK" ] && return 0
+    mark_is_ours "$MENU_SESSION" && return 2
+    return 1
 }
 
 do_stop() {
@@ -1068,14 +1092,15 @@ cmd="$1"
 shift 2>/dev/null || true
 case "$cmd" in
     start|start-menu|synth|synth-menu|scan)
-        if ! start_lock_acquire; then
+        # Exit 3: the radio and the UI belong to someone else; the supervisor leaves both alone.
+        if ! start_lock_wait start; then
             echo "ERROR: another Analog start is in progress"
-            exit 1
+            exit 3
         fi
         trap 'start_lock_release' EXIT
         if disp_running || daemon_running || pgrep -x n3_avc >/dev/null 2>&1; then
             echo "ERROR: Analog session already active"
-            exit 1
+            exit 3
         fi
         if [ -e "$GFSK_MARK" ] || [ -e "$PERF_MARK" ] || [ -e "$MEDIA_MARK" ] || [ -e "$LEASE" ] || [ -e "$ACK" ]; then
             do_recover || exit 1
@@ -1110,7 +1135,7 @@ case "$cmd" in
             do_stop
         else
             # Supervised background session with all stdio detached so `adb shell` returns immediately!
-            nohup /system/bin/sh -c '"$1" --shm "$2" --band "$3" --ch "$4" >"$5" 2>&1 & echo "$!" > "$7"; wait "$!"; /system/bin/sh "$6" stop >/dev/null 2>&1' _ \
+            nohup /system/bin/sh -c '"$1" --shm "$2" --band "$3" --ch "$4" >"$5" 2>&1 & echo "$!" > "$7"; wait "$!"; /system/bin/sh "$6" stop --after-exit >/dev/null 2>&1' _ \
                 "$DISP_BIN" "$RUN_DIR/sdr-shm.bin" "$BAND" "$CH" "$RUN_DIR/analog_disp.log" "$ANALOG_HOME/n3_analog_launcher.sh" "$DISP_PID" \
                 </dev/null >/dev/null 2>&1 &
             attach_guard_async
@@ -1181,9 +1206,21 @@ case "$cmd" in
         echo "ANALOG_MENU_SESSION_ENDED"
         ;;
     stop)
-        if mark_is_ours "$MENU_SESSION" && end_menu_session; then
+        ended=1
+        if mark_is_ours "$MENU_SESSION"; then
+            end_menu_session
+            ended=$?
+        fi
+        if [ "$ended" = 0 ]; then
             echo "ANALOG_STOPPED"
+        elif [ "$ended" = 2 ]; then
+            echo "ANALOG_RESTARTED"
+        elif [ "${1:-}" = --after-exit ] && [ -d "$START_LOCK" ] && [ ! -e "$START_LOCK/stop" ]; then
+            # Clean-up after our own renderer, and a new start is already doing it.
+            echo "ANALOG_RESTARTED"
         else
+            trap 'start_lock_release' EXIT
+            start_lock_wait stop || echo "WARN: another start or stop is still running; recovering anyway" >&2
             do_stop
         fi
         ;;
@@ -1218,7 +1255,8 @@ case "$cmd" in
         BAND="${1:-R}"
         CH="${2:-5}"
         FREQ="${3:-5806}"
-        if ! daemon_running; then
+        # After a power-on su cannot see the receiver of a session started on the goggles.
+        if ! daemon_running && ! menu_session_live; then
             echo "ERROR: Analog mode is not running. Click Start 5.8 GHz Analog first."
             exit 1
         fi

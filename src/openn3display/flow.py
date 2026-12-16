@@ -338,12 +338,12 @@ def _restart_view(m: Model) -> View:
     text = "The app carries on by itself."
     if m.restart_slow:
         text = (
-            "Still nothing. Check that the goggles are on and plugged in. If they are, skip this check, "
+            "Still nothing. Check that the goggles are on and plugged in. If they are, choose Restart later, "
             "connect again and choose Repair."
         )
     return View(
         "Restart your goggles",
-        "This checks that Persistent Root works and Analog starts by itself.",
+        "Recording to the SD card only works after this restart. It also checks that Analog starts by itself.",
         step=3,
         numbers=("Switch the goggles off, then on again.", "Leave the USB cable plugged in."),
         rows=(
@@ -355,7 +355,7 @@ def _restart_view(m: Model) -> View:
                 text,
             ),
         ),
-        buttons=(("Skip this check", "home", "ghost"),),
+        buttons=(("Restart later", "home", "ghost"),),
     )
 
 

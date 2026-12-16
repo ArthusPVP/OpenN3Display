@@ -463,7 +463,7 @@ def test_launcher_checks_stamp_once_per_session_start_and_reports_it() -> None:
     dispatch = launcher[launcher.index('\ncmd="$1"'):]
     first = dispatch[:dispatch.index("\nesac\n")]
     assert first.count("check_vendor_stamp || true") == 1
-    assert first.index("start_lock_acquire") < first.index("check_vendor_stamp")
+    assert first.index("start_lock_wait start") < first.index("check_vendor_stamp")
     assert launcher.count("check_vendor_stamp") == 2  # definition + the one call
     status = dispatch[dispatch.index("    status)"):]
     assert 'echo "vendor_stamp=$(vendor_stamp_state)"' in status[:status.index(";;")]

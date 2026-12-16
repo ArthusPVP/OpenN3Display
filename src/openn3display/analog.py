@@ -1122,6 +1122,8 @@ class AnalogController:
             return False, adb_msg
         self.on_log("Stopping Analog mode & restoring stock Digital O4 UI...")
         r = self.dev.shell(f"/system/bin/sh {DEVICE_LAUNCHER} stop 2>&1", timeout=150.0)
+        if not r.returncode and "ANALOG_RESTARTED" in (r.stdout or ""):
+            return False, "Analog was started again on the goggles, so it is still running."
         state = self.dev.shell(
             "cd /data/local/tmp/odji || exit 1; "
             "for f in analog-on analog-ack gfsk.saved media_server.saved sys_perf_log.saved avc.request; "

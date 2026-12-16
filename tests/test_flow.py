@@ -247,3 +247,10 @@ def test_the_app_describes_the_menu_that_is_on_the_goggles() -> None:
     assert "Turn on Analog Mode" not in flow_text
     # A joystick push opens the channel grid; the channel changes only with OK.
     assert "Push the joystick to pick a channel, then press OK." in pages
+
+
+def test_the_restart_after_an_update_says_why_it_matters() -> None:
+    # It was called a check, so it got skipped, and recording failed (goggles, 2026-12-16).
+    view = flow.analog_view(model(OLD, setup="restart"))
+    assert view is not None and "Recording" in view.sub
+    assert [b[0] for b in view.buttons] == ["Restart later"]

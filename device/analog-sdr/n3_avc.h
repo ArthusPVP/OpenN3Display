@@ -575,10 +575,13 @@ static int avc_run(int synth, int wide, int osd) {
     for (int i = 0; i < 6; i++)
         if (OMX_FillThisBuffer(h, enc.out[i]))
             return 1;
+    errno = 0;
     FILE *f = avc_start_file(internal, &wr.original, 0);
     if (!f) {
-        fprintf(stderr, "AVC storage unavailable\n");
-        avc_status(0, "error:storage");
+        /* SELinux keeps a session that the PC started (su) off the SD card. */
+        const char *why = errno == EACCES || errno == EPERM ? "error:no access" : "error:storage";
+        fprintf(stderr, "AVC storage unavailable: %s\n", strerror(errno));
+        avc_status(0, why);
         return 1;
     }
     enc.movie.frame_ticks = rate.ticks;

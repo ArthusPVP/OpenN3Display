@@ -397,7 +397,7 @@ acquire_lock || exit 7
 def test_start_lock_wraps_session_start() -> None:
     launcher = _read("n3_analog_launcher.sh")
     head = launcher[launcher.index("    start|start-menu|synth|synth-menu|scan)\n"):]
-    assert head.index("start_lock_acquire") < head.index("Analog session already active")
+    assert head.index("start_lock_wait start") < head.index("Analog session already active")
     assert "trap 'start_lock_release' EXIT" in head
     # Every long-running start branch drops the lock once the session is launched.
     assert launcher.count("attach_guard_async\n") == launcher.count("attach_guard_async\n            start_lock_release") + \

@@ -5,7 +5,8 @@
  * The receiver's scan only measures strength, and its filter passes 5 MHz to each side: channels
  * near the drone's read alike, show its picture, and interference reads like a drone. So after a
  * scan the channels that stood out are tuned in turn until one shows a picture. The picture's black
- * level tells how far the drone is from there, and the search moves to the channel it is on. */
+ * level tells how far the drone is from there, and the search moves to the channel it is on.
+ * A drone between two channels can make each point at the other: then the closer one wins. */
 #ifndef N3_CHANNEL_H
 #define N3_CHANNEL_H
 #include "n3_hud.h"
@@ -46,13 +47,14 @@ typedef struct {
     uint64_t scan_since;          /* our own scan; 0: none */
     unsigned scans;               /* scan reports dealt with */
     /* the channels to try after a scan */
-    scan_hit tries[CHAN_TRIES], tried;
+    scan_hit tries[CHAN_TRIES + 1], tried;
     int n_tries, at, moves;       /* moves since tries[at] */
+    unsigned from;                /* the channel the last move came from; 0: none */
     uint64_t try_since;
     int arrived, away;            /* the receiver was on it; reads since then on another one */
     int n_reads, sync, khz;       /* sums over the reads with a picture */
-    scan_hit seen;                /* the best picture so far, for when the right channel shows none */
-    int best;
+    scan_hit seen;                /* the channel with a picture closest to the drone so far */
+    int seen_khz, best;           /* how far the drone was from it, and its share of good lines */
 } chan_state;
 #define CHAN_OWN_US 10000000ULL
 #define CHAN_SCAN_US 60000000ULL
@@ -60,6 +62,7 @@ typedef struct {
 #define CHAN_SETTLE_US 1000000ULL
 #define CHAN_SYNC_MIN 15          /* less is no picture */
 #define CHAN_MOVES 3
+#define CHAN_OWN_TRY 2            /* the old channel's place among the tries */
 #define CHAN_CLOSER_KHZ 100       /* stay unless another channel fits better by this much */
 
 /* Also ends a search. */
@@ -85,7 +88,8 @@ static int chan_busy(const chan_state *c)
     return c->scan_since || c->n_tries;
 }
 
-/* Fills c->tries, the strongest first. Of two names for one frequency the one in use stays. */
+/* Fills c->tries, the strongest first. Of two names for one frequency the one in use stays.
+ * The old channel is tried as well: its drone may have been switched on after the scan. */
 static void chan_plan(chan_state *c, const ui_readings *r)
 {
     int used[SCAN_HITS] = { 0 };
@@ -103,6 +107,13 @@ static void chan_plan(chan_state *c, const ui_readings *r)
         }
         c->tries[c->n_tries++] = h;
     }
+    if (!c->n_tries || !c->mhz) return;
+    for (int i = 0; i < c->n_tries; i++)
+        if (c->tries[i].mhz == c->mhz) return;
+    int i = c->n_tries++;
+    for (; i > CHAN_OWN_TRY; i--) c->tries[i] = c->tries[i - 1];
+    c->tries[i] = (scan_hit){ .mhz = c->mhz };
+    memcpy(c->tries[i].name, c->name, sizeof c->name);
 }
 
 /* The channel of the menu's grid nearest to khz, or the one tried when that fits as well. */
@@ -136,6 +147,13 @@ static chan_event chan_back(chan_state *c, uint64_t now)
     return CHAN_BACK;
 }
 
+static chan_event chan_found(chan_state *c)
+{
+    c->tried = c->seen;
+    c->n_tries = 0;
+    return CHAN_FOUND;
+}
+
 static chan_event chan_look(chan_state *c, const ui_readings *r, uint64_t now)
 {
     if (r->have && r->seq != c->seq) {
@@ -158,26 +176,22 @@ static chan_event chan_look(chan_state *c, const ui_readings *r, uint64_t now)
     const int timeout = now - c->try_since >= CHAN_TRY_US;
     if (c->n_reads < CHAN_READS && !timeout) return CHAN_SAME;
     if (c->n_reads >= CHAN_READS / 2) {
-        const int sync = c->sync / c->n_reads;
-        const scan_hit to = chan_nearest(c, (int)c->tried.mhz * 1000 + c->khz / c->n_reads);
-        if (to.mhz == c->tried.mhz || c->moves == CHAN_MOVES) {
-            c->best = sync;
-            c->n_tries = 0;
-            return CHAN_FOUND;
-        }
-        if (sync > c->best) {
-            c->best = sync;
+        const int khz = c->khz / c->n_reads;
+        const scan_hit to = chan_nearest(c, (int)c->tried.mhz * 1000 + khz);
+        if (to.mhz == c->tried.mhz || !c->best || abs(khz) < c->seen_khz) {
             c->seen = c->tried;
+            c->seen_khz = abs(khz);
+            c->best = c->sync / c->n_reads;
         }
+        if (to.mhz == c->seen.mhz || to.mhz == c->from || c->moves == CHAN_MOVES) return chan_found(c);
         c->moves++;
+        c->from = c->tried.mhz;
         return chan_try(c, to, now);
     }
     c->moves = 0;
+    c->from = 0;
     if (++c->at < c->n_tries) return chan_try(c, c->tries[c->at], now);
-    if (!c->best) return chan_back(c, now);
-    c->tried = c->seen;
-    c->n_tries = 0;
-    return CHAN_FOUND;
+    return c->best ? chan_found(c) : chan_back(c, now);
 }
 
 /* live: the receiver is sending pictures of one channel, not scanning. */
@@ -193,6 +207,7 @@ static chan_event chan_poll(chan_state *c, const ui_readings *r, int live, uint6
         c->scan_since = 0;
         chan_plan(c, r);
         c->at = c->moves = 0;
+        c->from = 0;
         return c->n_tries ? chan_try(c, c->tries[0], now) : chan_back(c, now);
     }
     if (c->n_tries) return chan_look(c, r, now);

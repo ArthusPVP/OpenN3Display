@@ -251,6 +251,19 @@ def test_osd_notice_for_stop_rollover_and_error() -> None:
     assert "avi_error = !!(shm->hud_meta & (1u << 28));" in disp
 
 
+def test_a_refused_sd_card_asks_for_a_restart() -> None:
+    """After an update the PC has started the menu helper, as su. SELinux keeps su off the SD card, so
+    MP4 and AVI both failed with "storage" until the goggles were restarted (2026-12-16)."""
+    run = _function(_source("n3_avc.h"), "avc_run")
+    opened = run.index("avc_start_file(internal")
+    assert run.rindex("errno = 0;", 0, opened) < opened
+    assert 'errno == EACCES || errno == EPERM ? "error:no access" : "error:storage"' in run[opened:]
+    assert run.index("errno == EACCES", opened) < run.index("AVC storage unavailable", opened)
+    poll = _function(_source("n3_dvr.h"), "dvr_poll")
+    assert 'int locked = cause && !strcmp(cause, "no access");' in poll
+    assert "!locked && fallback &&" in poll and '"Restart the goggles to record"' in poll
+
+
 def test_killed_worker_notice_does_not_echo_recording_state() -> None:
     """kill -9 on the worker showed "REC RECORDING - AVI NOW" (bench, 2026-12-14)."""
     poll = _function(_source("n3_dvr.h"), "dvr_poll")

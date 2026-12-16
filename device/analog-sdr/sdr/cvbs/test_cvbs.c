@@ -35,6 +35,7 @@ static void picture(const gen_t *g, int fr, int x, int f, float *y, float *u, fl
 {
     int rows2 = 2 * g->S->active_rows;
     *u = *v = 0.0f;
+    if (g->picture >= 100) { *y = (float)(g->picture - 100) / 100.0f; return; }    /* even, 0 .. 100 % white */
     if (g->picture == 1) { *y = (x / 40 == f % 14 + 1) ? 0.9f : 0.1f; return; }   /* bar sweeping right, 40 px/field */
     if (g->picture == 5) { *y = (x < 320) ? 0.25f : 0.55f; return; }
     if (g->picture == 6) { *y = (x < 320) ? 0.00f : 0.96f; return; }

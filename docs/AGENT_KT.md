@@ -55,7 +55,8 @@ Never guess addresses, structs, or bottlenecks. Every breakthrough in OpenN3Disp
 
 ### 2.2 N3 Root, SELinux & Lifecycle Discovery
 - **SELinux Domains on N3 (`01.00.0900`):**
-  - `adb shell` runs in `u:r:su:s0`: **can** mount `/vendor` `rw/ro` and write `/data/local/tmp/odji/` (`shell_data_file`), **cannot** write `vendor_file`, **cannot** create files in `/tmp` (`tmpfs`), and **cannot** read `cache_file` (`/cache`).
+  - `adb shell` runs in `u:r:su:s0`: **can** mount `/vendor` `rw/ro` and write `/data/local/tmp/odji/` (as long as its label is `system_data_file`), **cannot** write `vendor_file`, **cannot** create files in `/tmp` (`tmpfs`), and **cannot** read `cache_file` (`/cache`).
+  - **`shell_data_file` blocks `su` completely.** It is Android's usual label for `/data/local/tmp`, and some goggles have it. The policy gives `su` no rule for it, so even `mkdir` gets `Permission denied` as root, and `su` can't change the label either. `dji_services` can. Use `DeviceController.ensure_scratch()` before writing there, not a plain `mkdir`. Why some goggles have it is not known.
   - `dji_glasses` and `dji_blackbox` run in `u:r:dji_services:s0`: **can** exec-map `vendor_file` (flat files in `/vendor/`), **can** write `/vendor/` once `su` remounts it `rw`, **can** read/write `/cache/upgrade_test/`, and **cannot** `LD_PRELOAD` or execute anything under `/data/`.
   - Cold-boot scripts (`start_upgrade_test.sh` → `upgrade_test load_cmd`) run `/cache/upgrade_test/persist.sh` in `u:r:start_dji_system:s0`.
 - **Consequences:**

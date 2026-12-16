@@ -21,6 +21,12 @@ from .elf_validate import ElfValidationError, validate_executable
 from .paths import bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root, find_zadig
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
+# Run by ensure_scratch(). -h: change a link itself, never what it points to. The three
+# names inside are ours and may not be there yet. dji_mb_ctrl takes short commands only.
+_UNLOCK_SCRATCH = (
+    "cd /data/local/tmp && L=u:object_r:system_data_file:s0 && chcon -h $L . && "
+    "{ chcon -hR $L odji die_probe s2_usb3_ctl 2>/dev/null; true; }"
+)
 DEVICE_LAUNCHER = f"{DEVICE_SCRATCH}/run_pcd_exp.sh"
 DEVICE_VIDEO0_RX = f"{DEVICE_SCRATCH}/n3_video0_rx"
 DEVICE_VIDEO0_LOG = f"{DEVICE_SCRATCH}/v0.log"
@@ -240,12 +246,14 @@ class DeviceController:
         if self.on_log:
             self.on_log(msg)
 
-    def _run(self, cmd: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess:
+    def _run(self, cmd: list[str], timeout: float = 20.0, **text: str) -> subprocess.CompletedProcess:
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=flags)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=flags, **text)
 
     def adb(self, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess:
-        return self._run([self.adb_exe, *args], timeout=timeout)
+        # The goggles send UTF-8 on every PC. Read in the encoding of a Chinese Windows, a dash in
+        # a log raises and stdout is None. PowerShell and netsh do use the PC's encoding: not in _run.
+        return self._run([self.adb_exe, *args], timeout=timeout, encoding="utf-8", errors="replace")
 
     def shell(self, command: str, timeout: float = 20.0) -> subprocess.CompletedProcess:
         return self.adb("shell", command, timeout=timeout)
@@ -398,6 +406,39 @@ class DeviceController:
                 self.wait_for_adb_ready(timeout=4.0)
             return rc, err
 
+    def ensure_scratch(self) -> tuple[bool, str]:
+        """Create the app's folder on the goggles, and unlock it if the security policy blocks it.
+
+        On some goggles /data/local/tmp has Android's usual label, shell_data_file. The N3's
+        policy gives root over ADB (u:r:su:s0) no rights on that label, so even mkdir fails.
+        dji_services may change it to system_data_file, the label of the rest of /data. No DJI
+        program loses access by that.
+        """
+        create = f"mkdir -p {DEVICE_SCRATCH} && [ -w {DEVICE_SCRATCH} ] && [ -x {DEVICE_SCRATCH} ]"
+        r = self.shell(create)
+        if r.returncode == 0:
+            return True, ""
+        why = (r.stderr or r.stdout or "Permission denied").strip()
+        failed = f"Failed creating {DEVICE_SCRATCH}: {why}"
+        if "Permission denied" not in why or "uid=0" not in (self.shell("id").stdout or ""):
+            return False, failed
+        compat = check_device_compatibility(self)
+        if not compat.ok:
+            return False, compat.reason
+
+        self._log(f"The goggles block {DEVICE_SCRATCH}; unlocking it...")
+        try:
+            rc, err = self.run_in_dji_services(_UNLOCK_SCRATCH)
+        except Exception as exc:
+            rc, err = 1, str(exc) or type(exc).__name__
+        if rc != 0:
+            return False, f"The goggles block {DEVICE_SCRATCH}, and unlocking it failed: {err or f'rc={rc}'}"
+        r = self.shell(create)
+        if r.returncode != 0:
+            why = (r.stderr or r.stdout or "Permission denied").strip()
+            return False, f"The goggles still block {DEVICE_SCRATCH} after unlocking it: {why}"
+        return True, ""
+
     def sync_launcher_script(self) -> tuple[bool, str]:
         """Push LF-normalized `run_pcd_exp.sh` to `/data/local/tmp/odji/` and verify SHA-256."""
         src = bundled_launcher_sh()
@@ -406,9 +447,9 @@ class DeviceController:
         data = src.read_bytes().replace(b"\r\n", b"\n")
         want = hashlib.sha256(data).hexdigest()
 
-        r_dir = self.shell(f"mkdir -p {DEVICE_SCRATCH}")
-        if r_dir.returncode != 0:
-            return False, f"Failed creating {DEVICE_SCRATCH}: {r_dir.stderr or r_dir.stdout}"
+        ok, msg = self.ensure_scratch()
+        if not ok:
+            return False, msg
 
         r_cur = self.shell(f"sha256sum {DEVICE_LAUNCHER} 2>/dev/null | cut -d' ' -f1")
         if r_cur.returncode == 0 and r_cur.stdout.strip() == want:
@@ -548,9 +589,9 @@ class DeviceController:
                 f"file={want[:12]} manifest={expected_hash[:12]}"
             )
 
-        r_dir = self.shell(f"mkdir -p {DEVICE_SCRATCH}")
-        if r_dir.returncode != 0:
-            return False, f"Failed creating {DEVICE_SCRATCH}: {r_dir.stderr or r_dir.stdout}"
+        ok, msg = self.ensure_scratch()
+        if not ok:
+            return False, msg
 
         r_cur = self.shell(f"sha256sum {DEVICE_VIDEO0_RX} 2>/dev/null | cut -d' ' -f1")
         if r_cur.returncode == 0 and r_cur.stdout.strip() == want:
@@ -1079,9 +1120,9 @@ class DeviceController:
             self._log(f"Warning: pre-install /cache/upgrade_test backup skipped ({exc})")
             backup_dir = None
 
-        r_dir = self.shell(f"mkdir -p {DEVICE_SCRATCH}")
-        if r_dir.returncode != 0:
-            return False, f"Failed creating {DEVICE_SCRATCH}: {r_dir.stderr or r_dir.stdout}"
+        ok, msg = self.ensure_scratch()
+        if not ok:
+            return False, msg
 
         cmd_bytes = PERSIST_ARMED_CMD.encode("ascii")
         tag_bytes = f"upgrade_tag:client_saved_cmd_size\nvalue:0x{len(cmd_bytes):x}\n".encode("ascii")

@@ -20,6 +20,7 @@ from openn3display.install import Outcome
 from openn3display.state import AppState
 from openn3display.streamer import StreamStats
 from openn3display.ui import sprites
+from openn3display.ui.widgets import Text
 from test_flow import NEW, OLD, goggles
 
 
@@ -342,6 +343,20 @@ def window() -> Iterator[Any]:
         win._destroyed = True
         win.destroy()
     assert errors == []
+
+
+def test_text_wraps_when_tk_returns_its_own_number_object() -> None:
+    """Python 3.10 and 3.11 return a Tcl_Obj for wraplength. int() refuses it, str() does not."""
+    class TclObj:
+        def __str__(self) -> str:
+            return "300"
+
+    label = MagicMock()
+    label.__getitem__.return_value = TclObj()
+    Text._wrap(label, MagicMock(width=301))
+    label.configure.assert_not_called()
+    Text._wrap(label, MagicMock(width=200))
+    label.configure.assert_called_once_with(wraplength=200)
 
 
 def test_every_state_can_be_drawn(window: Any) -> None:

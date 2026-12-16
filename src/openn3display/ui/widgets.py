@@ -42,7 +42,8 @@ class Text(tk.Label):
             self.bind("<Configure>", self._wrap)
 
     def _wrap(self, event: tk.Event) -> None:
-        if abs(int(self["wraplength"]) - event.width) > 1:
+        # str() first: Python 3.10 and 3.11 return a Tcl_Obj here, which int() refuses.
+        if abs(int(str(self["wraplength"])) - event.width) > 1:
             self.configure(wraplength=event.width)
 
 

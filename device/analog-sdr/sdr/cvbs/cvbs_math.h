@@ -64,7 +64,9 @@ static inline double m_atan2(double y, double x)
 
 static inline void m_zero(void *p, uint64_t n)
 {
-    uint64_t *w = (uint64_t *)p;
+    /* p may be only 4-byte aligned (arrays of float). */
+    typedef uint64_t __attribute__((aligned(1))) word;
+    word *w = (word *)p;
     for (uint64_t i = 0; i < n / 8; i++) w[i] = 0;
     for (uint64_t i = n & ~7ULL; i < n; i++) ((uint8_t *)p)[i] = 0;
 }

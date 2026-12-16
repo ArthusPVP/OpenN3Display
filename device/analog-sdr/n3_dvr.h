@@ -123,7 +123,7 @@ static struct {
     _Atomic int busy, done;
     unsigned open_index;
     int open_ok;
-    char aspect[2], osd[2], internal[2];
+    char aspect[2], osd[2];
     pid_t spawn_pid;
 } svc = {.lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER};
 
@@ -139,7 +139,7 @@ static int svc_open(void) {
     return replay_open(&player, f); /* on failure the display thread closes player */
 }
 static void svc_spawn(void) {
-    char *args[] = {"n3_avc", "--avc", svc.aspect, svc.osd, svc.internal, NULL};
+    char *args[] = {"n3_avc", "--avc", svc.aspect, svc.osd, NULL};
     extern char **environ;
     pid_t pid = 0;
     svc.spawn_pid = posix_spawn(&pid, "/proc/self/exe", NULL, NULL, args, environ) ? 0 : pid;
@@ -244,17 +244,20 @@ static void record_control(input_ctl_t *ic, int want, int mode) {
     }
     if (worker || avi_active || playing || svc_busy())
         return;
+    if (!sd_card_present()) {
+        dvr_notify("NO SD CARD - NOT RECORDING");
+        return;
+    }
     user_stop = 0;
     clip_count = 0;
     strcpy(replay_label, "DVR CLIPS   [OK TO BROWSE]");
     unlink(AVC_STATUS);
-    if (mode != 1 && (mode >= 3 || access(SD_ROOT, F_OK) == 0)) {
+    if (mode != 1) {
         int fd = open(AVC_REQUEST, O_CREAT | O_WRONLY | O_NOFOLLOW | O_TRUNC, 0600);
         if (fd >= 0) {
             close(fd);
             strcpy(svc.aspect, ic->aspect_16_9 ? "1" : "0");
             strcpy(svc.osd, mode == 2 || mode == 4 ? "1" : "0");
-            strcpy(svc.internal, mode >= 3 ? "1" : "0");
             if (svc_post(SVC_SPAWN)) {
                 started = now_us();
                 fallback = 1;
@@ -352,7 +355,7 @@ static void dvr_poll(input_ctl_t *ic) {
             char msg[64];
             if (!WIFEXITED(status) || WEXITSTATUS(status)) {
                 unlink(AVC_STATUS);
-                int again = fallback && !g_stop && !user_stop;
+                int again = fallback && !g_stop && !user_stop && sd_card_present();
                 /* A killed worker leaves state=recording behind; only an error names a cause. */
                 const char *why = term_sent ? "STALLED" : !strncmp(state, "error:", 6) ? state : "STOPPED";
                 snprintf(msg, sizeof msg, "REC %s%s", why, again ? " - AVI NOW" : "");

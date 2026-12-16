@@ -38,6 +38,7 @@ static int fast_fault, fast_active;
 #include "sdr_gain.h"
 #include "video_lock.h"
 #include "n3_agc_step.h"
+#include "n3_rt_budget.h"
 #include "sdr_shm3.h"
 #include "analg3n_version.h"
 
@@ -88,6 +89,7 @@ static int fast_fault, fast_active;
 #define SEEK_SET          0
 #define SEEK_END          2
 #define CLOCK_MONOTONIC   1
+#define CLOCK_THREAD_CPUTIME_ID 3
 
 /* usbfs ioctls (verified ARM64 LP64 sizes: usbdevfs_urb = 56 B = 0x38) */
 #define USBDEVFS_BULK             0xc0185502UL
@@ -287,6 +289,29 @@ static void set_rt_fifo(int prio)
      * tasks; the demod threads raise themselves, the DVR encoder stays background. */
     sc6(SYS_sched_setscheduler, 0, 1u /* SCHED_FIFO */ | 0x40000000u /* SCHED_RESET_ON_FORK */,
         (u64)&p, 0, 0, 0);
+}
+
+static u64 thread_cpu_us(void)
+{
+    struct { s64 sec, nsec; } ts = { 0, 0 };
+    sc6(SYS_clock_gettime, CLOCK_THREAD_CPUTIME_ID, (u64)&ts, 0, 0, 0, 0);
+    return (u64)ts.sec * 1000000ULL + (u64)ts.nsec / 1000ULL;
+}
+
+/* Once per loop of a FIFO decoder thread: normal scheduling (at its nice value) while it is over its
+ * real-time budget. See sdr/n3_rt_budget.h. */
+static volatile u32 g_rt_drops = 0u;
+static void rt_check(n3_rt_budget *b, int prio)
+{
+    const u64 t = now_us();
+    if (!n3_rt_budget_due(b, t)) return;
+    const int r = n3_rt_budget_tick(b, t, thread_cpu_us());
+    if (r > 0) set_rt_fifo(prio);
+    if (r < 0) {
+        int p = 0;
+        sc6(SYS_sched_setscheduler, 0, 0u /* SCHED_OTHER */ | 0x40000000u, (u64)&p, 0, 0, 0);
+        __atomic_add_fetch(&g_rt_drops, 1u, __ATOMIC_RELAXED);
+    }
 }
 
 static void set_cpu_affinity(u64 cpu_mask)
@@ -1222,7 +1247,6 @@ static volatile int     g_dvr_error = 0;
 static int              g_dvr_thread_ok = 0;
 static char             g_dvr_clip_path[128] = {0};
 static char             g_dvr_clip_dir[96] = {0};
-static u64              g_dvr_min_free_mib = 256ULL;
 
 /* ---- Live analog video publish (SHM v3) ----
  * The demod's native frame (640x480 NTSC / 640x576 PAL deinterlaced, or one field tagged
@@ -2548,9 +2572,6 @@ static __attribute__((naked, noinline)) s64 spawn_worker_thread(void (*fn)(void)
  * Futex completion barrier eliminates spin-wait livelock completely if a helper is preempted. */
 static u8                       g_par_stack[2][65536u] __attribute__((aligned(16)));
 static volatile u32             g_par_kick[2] = { 0u, 0u };
-/* O08: helpers only spin-wait during a decode (back-to-back parfors). Cleared for the
- * render/blit parfor so they sleep before sdr-view's equal-priority upscale threads wake. */
-static volatile u32             g_par_hot     = 0u;
 static volatile u32             g_par_done[2] = { 0u, 0u };
 static volatile u32             g_par_active  = 1u;
 static volatile u32             g_par_waiter  = 0u;
@@ -3039,21 +3060,17 @@ static void par_helper_loop(int id)
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0);
     set_cpu_affinity(7u); /* Cores 0-2: 3 cores for 3 CVBS threads; Core 3 reserved for n3_analog_disp */
     set_rt_fifo(30);
+    n3_rt_budget rb;
+    n3_rt_budget_start(&rb, now_us(), thread_cpu_us());
     u32 seen = 0u;
     for (;;) {
+        rt_check(&rb, 30);
         u32 g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
         if (g == seen) {
-            /* stay hot ~100 us: the next parfor of the strip follows within that, so no futex sleep/wake per dispatch */
-            u64 f, t0, t;
-            __asm__ volatile("mrs %0, cntfrq_el0\n\tmrs %1, cntvct_el0" : "=r"(f), "=r"(t0));
-            do {
-                __asm__ volatile("yield\n\tmrs %0, cntvct_el0" : "=r"(t) :: "memory");
-                g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
-            } while (g == seen && __atomic_load_n(&g_par_hot, __ATOMIC_RELAXED) && t - t0 < f / 10000u);
-            if (g == seen) {
-                futex_wait(&g_par_kick[id], seen);
-                continue;
-            }
+            /* Sleep at once, never spin for the next parfor. Normal tasks cannot preempt a FIFO spin, and
+             * analog-n3 (9fa657a) lost DJI's dji_sys and the picture after ~15 min with one. */
+            futex_wait(&g_par_kick[id], seen);
+            continue;
         }
         seen = g;
         int total = g_par_rows;
@@ -3284,8 +3301,11 @@ static void demod_worker_main(void)
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0); /* high demod priority below USB3 reaper (-16) */
     set_cpu_affinity(7u); /* Cores 0-2: 3 cores for 3 CVBS threads; Core 3 reserved for n3_analog_disp */
     set_rt_fifo(30);
+    n3_rt_budget rb;
+    n3_rt_budget_start(&rb, now_us(), thread_cpu_us());
 
     for (;;) {
+        rt_check(&rb, 30);
         if (__atomic_load_n(&g_bb_pause_req, __ATOMIC_ACQUIRE) ||
             !__atomic_load_n(&g_bb_active, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&g_bb_paused, 1u, __ATOMIC_RELEASE);
@@ -3365,9 +3385,7 @@ static void demod_worker_main(void)
         } else {
             cvbs_view_t v;
             bb_view(&v);
-            __atomic_store_n(&g_par_hot, 1u, __ATOMIC_RELAXED);
             cvbs_step(g_cv, &v, &o);
-            __atomic_store_n(&g_par_hot, 0u, __ATOMIC_RELAXED);
         }
         const u64 t1 = now_us();
         p_dec_us += t1 - t0;
@@ -3476,6 +3494,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " pf="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_cp_ready, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
+                pp = buf_str(pp, " rtdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_rt_drops, __ATOMIC_RELAXED));
                 *pp++ = '\n';
                 sys_write(1, pb, (size_t)(pp - pb));
                 p_fields = p_steps = p_late = p_conc = 0u;
@@ -3547,13 +3566,6 @@ static int dvr_write_cb(void *ctx, const void *buf, dvr_u32 len)
     return dvr_write_all((int)(s64)ctx, buf, len);
 }
 
-static int dir_exists(const char *path)
-{
-    s64 fd = sys_open(path, O_RDONLY, 0);
-    if (fd >= 0) { sys_close((int)fd); return 1; }
-    return 0;
-}
-
 static u64 dvr_free_mib(const char *path)
 {
     u64 sf[16];
@@ -3565,64 +3577,45 @@ static u64 dvr_free_mib(const char *path)
     return (bsize * bavail) >> 20;
 }
 
+/* A card is its own file system below /mnt/media_rw (a tmpfs). Without one nothing is recorded. */
+static int dvr_sd_mounted(void)
+{
+    u64 card[16] = {0}, parent[16] = {0};
+    return sc6(SYS_statfs, (u64)"/mnt/media_rw/sdcard0", (u64)card, 0, 0, 0, 0) == 0 &&
+           sc6(SYS_statfs, (u64)"/mnt/media_rw", (u64)parent, 0, 0, 0, 0) == 0 && card[0] != parent[0];
+}
+
+#define DVR_MIN_FREE_MIB 256ULL
 static int dvr_open_clip(char path_out[128])
 {
-    const char *roots[4];
-    const char *parents[4];
-    u64 min_mib[4];
-    int n_roots = 0;
-    if (dir_exists("/mnt/media_rw/sdcard0/DCIM")) {
-        sys_mkdir("/mnt/media_rw/sdcard0/DCIM/OpenN3Display", 0775);
-        roots[n_roots] = "/mnt/media_rw/sdcard0/DCIM/OpenN3Display";
-        parents[n_roots] = "/mnt/media_rw/sdcard0/DCIM";
-        min_mib[n_roots++] = 256ULL;
-    }
-    if (dir_exists("/sdcard/DCIM")) {
-        sys_mkdir("/sdcard/DCIM/OpenN3Display", 0775);
-        roots[n_roots] = "/sdcard/DCIM/OpenN3Display";
-        parents[n_roots] = "/sdcard/DCIM";
-        min_mib[n_roots++] = 256ULL;
-    }
-    if (dir_exists("/mnt/media_rw/emulated/DCIM")) {
-        sys_mkdir("/mnt/media_rw/emulated/DCIM/OpenN3Display", 0775);
-        roots[n_roots] = "/mnt/media_rw/emulated/DCIM/OpenN3Display";
-        parents[n_roots] = "/mnt/media_rw/emulated/DCIM";
-        min_mib[n_roots++] = 256ULL;
-    }
-    sys_mkdir(ODJI_DIR "/dvr", 0775);
-    roots[n_roots] = ODJI_DIR "/dvr";
-    parents[n_roots] = ODJI_DIR "/dvr";
-    min_mib[n_roots++] = 256ULL;
-
-    for (int ri = 0; ri < n_roots; ri++) {
-        u64 avail = dvr_free_mib(roots[ri]);
-        if (avail == 0ULL) avail = dvr_free_mib(parents[ri]);
-        if (avail < min_mib[ri] + 2ULL) continue;
-        for (u32 num = 1u; num <= 9999u; num++) {
-            char *p = path_out;
-            p = buf_str(p, roots[ri]);
-            p = buf_str(p, "/N3_");
-            *p++ = (char)('0' + ((num / 1000u) % 10u));
-            *p++ = (char)('0' + ((num / 100u)  % 10u));
-            *p++ = (char)('0' + ((num / 10u)   % 10u));
-            *p++ = (char)('0' + (num % 10u));
-            p = buf_str(p, ".avi");
-            s64 fd = sys_open(path_out, O_WRONLY | O_CREAT | O_EXCL, 0664);
-            if (fd >= 0) {
-                dvr_u8 hdr[DVR_AVI_HDR_SIZE];
-                dvr_build_avi_header(hdr, CANVAS_W, CANVAS_H, 60u, 0u, 0u, 0u);
-                if (dvr_write_all((int)fd, hdr, sizeof(hdr))) {
-                    sys_close((int)fd);
-                    sys_unlink(path_out); /* header only: nothing recorded yet */
-                    break;
-                }
-                buf_str(g_dvr_clip_dir, roots[ri]);
-                g_dvr_min_free_mib = min_mib[ri];
-                return (int)fd;
+    static const char root[] = "/mnt/media_rw/sdcard0/DCIM/OpenN3Display";
+    if (!dvr_sd_mounted()) return -1;
+    sys_mkdir("/mnt/media_rw/sdcard0/DCIM", 0775);
+    sys_mkdir(root, 0775);
+    if (dvr_free_mib(root) < DVR_MIN_FREE_MIB + 2ULL) return -1;
+    for (u32 num = 1u; num <= 9999u; num++) {
+        char *p = path_out;
+        p = buf_str(p, root);
+        p = buf_str(p, "/N3_");
+        *p++ = (char)('0' + ((num / 1000u) % 10u));
+        *p++ = (char)('0' + ((num / 100u)  % 10u));
+        *p++ = (char)('0' + ((num / 10u)   % 10u));
+        *p++ = (char)('0' + (num % 10u));
+        p = buf_str(p, ".avi");
+        s64 fd = sys_open(path_out, O_WRONLY | O_CREAT | O_EXCL, 0664);
+        if (fd >= 0) {
+            dvr_u8 hdr[DVR_AVI_HDR_SIZE];
+            dvr_build_avi_header(hdr, CANVAS_W, CANVAS_H, 60u, 0u, 0u, 0u);
+            if (dvr_write_all((int)fd, hdr, sizeof(hdr))) {
+                sys_close((int)fd);
+                sys_unlink(path_out); /* header only: nothing recorded yet */
+                return -1;
             }
-            /* If root itself is missing/unwritable (ENOENT=-2, EROFS=-30, EACCES=-13), try fallback */
-            if (fd == -2 || fd == -13 || fd == -30) break;
+            buf_str(g_dvr_clip_dir, root);
+            return (int)fd;
         }
+        /* missing or unwritable folder (ENOENT, EACCES, EROFS): no other name will work */
+        if (fd == -2 || fd == -13 || fd == -30) break;
     }
     return -1;
 }
@@ -3806,7 +3799,7 @@ static void dvr_worker_main(void)
         }
 
         /* Allow for a maximum JPEG, the complete idx1, and block rounding. */
-        if (dvr_free_mib(g_dvr_clip_dir) < g_dvr_min_free_mib + 2ULL) {
+        if (dvr_free_mib(g_dvr_clip_dir) < DVR_MIN_FREE_MIB + 2ULL) {
             __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
             err_str("[dvr] storage reserve reached; finalizing clip\n");
             continue;

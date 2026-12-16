@@ -520,7 +520,7 @@ def test_hybrid_default_with_one_time_migration_and_full_height_quality_mp4() ->
     assert "conf_v=%d" in _c_func(disp, "static void save_analog_conf(")
     avc = _read("n3_avc.h")
     wide = avc[avc.index("} else if (wide) {"):]
-    assert "render_nv12(s->pixels[slot], sl.h, sl.stride" in wide[:400]
+    assert "render_nv12(r->pixels, sl.h, sl.stride" in wide[:400]
 
 
 def test_hook_build_script_never_touches_prebuilt_by_default() -> None:

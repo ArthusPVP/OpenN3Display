@@ -30,9 +30,9 @@ def _source(name: str) -> str:
 
 
 def _function(src: str, name: str) -> str:
-    match = re.search(rf"^static [^\n]*\b{name}\(", src, re.M)
+    match = re.search(rf"^static [^\n;]*\b{name}\([^;{{]*\{{", src, re.M)  # not a prototype
     assert match, name
-    start = src.index("{", match.end())
+    start = match.end() - 1
     depth = 0
     for i in range(start, len(src)):
         depth += {"{": 1, "}": -1}.get(src[i], 0)
@@ -180,18 +180,19 @@ def test_partial_clips_are_never_unlinked_on_error() -> None:
     close = _function(avc, "avc_close")
     keep = close.index("avc_keep(enc.movie.count)")
     assert close.index("unlink(enc.path)") > keep
-    run = _function(avc, "avc_run")
     # Write/encoder errors leave through avc_close, never a bare unlink.
-    assert "unlink(" not in run
-    assert "avc_close(f, &original)" in run
+    run, writer = _function(avc, "avc_run"), _function(avc, "avc_writer_main")
+    assert "unlink(" not in run and "unlink(" not in writer
+    assert "wr.kept = wr.file ? avc_close(wr.file, &wr.original) : 0;" in writer
 
 
 def test_rollover_gap_tolerance_and_timing_in_worker() -> None:
     run = _function(_source("n3_avc.h"), "avc_run")
-    assert "avc_roll_due(" in run and "avc_start_file(internal, &original, 1)" in run
-    assert "avc_segment++" in run and '"rollover"' in run
+    writer = _function(_source("n3_avc.h"), "avc_writer_main")
+    assert "avc_roll_due(" in writer and "avc_start_file(wr.internal, &wr.original, 1)" in writer
+    assert "avc_segment++" in writer and '"rollover"' in writer
     assert "avc_stalled(" in run and "2000000" not in run  # no 2 s capture-gap abort
-    assert "mp4_checkpoint(&enc.movie)" in run and "AVC_CHECKPOINT_US" in run
+    assert "mp4_checkpoint(&enc.movie)" in writer and "AVC_CHECKPOINT_US" in writer
     assert "xFramerate = rate.q16" in run
     assert "avc_capture_us(ts, last_us)" in run
     assert "sl.ts_us" in _function(_source("n3_avc.h"), "avc_render")
@@ -229,8 +230,9 @@ def test_recorder_watchdog_runs_continuously() -> None:
     due = _function(dvr, "avc_watchdog_due")
     assert "AVC_STATUS_STALE_S" in due and "AVC_FIRST_STATUS_US" in due
     # The worker keeps the heartbeat fresh even when no frames arrive.
-    run = _function(_source("n3_avc.h"), "avc_run")
-    assert 'avc_status(1, "recording")' in run and "next_status = now + 1000000" in run
+    writer = _function(_source("n3_avc.h"), "avc_writer_main")
+    assert 'avc_status(1, "recording")' in writer and "next_status = now + 1000000" in writer
+    assert "now - wr.beat < 2000000u" in writer  # ...and lets it go stale when the encoder loop hangs
 
 
 def test_osd_notice_for_stop_rollover_and_error() -> None:

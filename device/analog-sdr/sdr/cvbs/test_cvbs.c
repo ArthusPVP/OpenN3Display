@@ -123,14 +123,17 @@ static float level(const gen_t *g, double t)
 typedef struct { int fields, il, par_ok, par_seen, corrections; double conc; } run_t;
 
 /* generate n samples, feed through ring + decoder; cb gets each closed field */
+static unsigned g_seed = 12345;
+static double (*g_cnr_at)(double);
 static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *), void *ctx)
 {
     static int8_t sig[16 << 20];
     const double blank = -29.0, sync = 22.0, gain = sync * g->S->span_ratio;
-    double sig_n = g->cnr_db > 0 ? pow(10.0, -g->cnr_db / 20.0) / sqrt(2.0) : 0.0, phase = 0, pi_ = 1, pq_ = 0;
-    unsigned seed = 12345;
+    double sig_n = g->cnr_db != 0 ? pow(10.0, -g->cnr_db / 20.0) / sqrt(2.0) : 0.0, phase = 0, pi_ = 1, pq_ = 0;
+    unsigned seed = g_seed;
     for (long k = 0; k < n; k++) {
         double code = blank + gain * level(g, 3e-3 + k / g->fs);
+        if (g_cnr_at && k % 1024 == 0) sig_n = pow(10.0, -g_cnr_at(k / g->fs) / 20.0) / sqrt(2.0);
         if (sig_n > 0.0) {
             phase += M_PI * code / 127.0;
             double gn1, gn2;

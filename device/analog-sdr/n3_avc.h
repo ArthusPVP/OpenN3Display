@@ -1,11 +1,15 @@
 /* SPDX-License-Identifier: MIT */
 /* MIT. Isolated worker mode of n3_analog_disp. Every buffer has one owner.
- * Only this process waits on OMX and the filesystem. */
+ * Only this process waits on OMX and the filesystem. Three threads: avc_capture_main copies
+ * pictures out of the shared memory, avc_run scales and encodes them, avc_writer_main owns the file. */
 #include "n3_mp4.h"
 #ifndef SHM3_FMT_FIELD /* host tests: n3_analog_disp.c defines the SHM types itself */
 #define SHM3_FMT_FIELD 1u
 #endif
 #include <OMX_Component.h>
+#if !defined(N3_AVC_TEST) || defined(N3_AVC_WRITER_TEST)
+#include "n3_avc_queue.h"
+#endif
 #ifndef N3_AVC_TEST
 #include <dirent.h>
 #include <spawn.h>
@@ -81,6 +85,9 @@ static int space_for_sample(uint64_t blocks, uint64_t bytes) {
 }
 
 /* ---- Recording policy (audit P0-10 / P1-8), host-tested ---- */
+/* The encoder keeps to its bitrate. 3 Mbit/s (until 2026-12-15) left ~6 kB for a 1080p picture. */
+#define AVC_BITRATE_SD 12000000u
+#define AVC_BITRATE_SAFE 3000000u     /* if the encoder refuses the others */
 #define AVC_CHECKPOINT_US 3000000ULL /* moov rewrite: at most 3 s of a clip lost to a cut */
 #define AVC_STALL_US 5000000ULL      /* frames in the encoder and no output: encoder hung */
 #define AVC_KEY_WAIT_US 10000000ULL  /* new segment with no IDR: give up */
@@ -131,6 +138,128 @@ static int avc_orphan(const uint8_t *head, size_t n, uint64_t size, int bench) {
         return 0;
     return mp4_be(head + 28) == MP4_FRONT - 28; /* selector still spans the front */
 }
+static unsigned avc_segment;
+#if !defined(N3_AVC_TEST) || defined(N3_AVC_WRITER_TEST)
+/* ---- File thread ---- */
+static int avc_space(int fd);
+static void avc_status(int active, const char *state);
+static FILE *avc_start_file(int internal, struct stat *original, int next);
+static int avc_close(FILE *f, const struct stat *original);
+static struct {
+    avc_ring ring;
+    pthread_t thread;
+    _Atomic int closing;              /* set once nothing more is queued */
+    _Atomic int failed, full, want_idr;
+    _Atomic uint64_t beat;            /* the encoder loop is alive */
+    const char *why;                  /* read after failed */
+    FILE *file;
+    struct stat original;
+    int internal, quiet, kept;
+} wr;
+
+/* Bytes of the encoder's extra-data list up to the parameter sets or the end mark, 0 if malformed. */
+static size_t avc_extra_size(const uint8_t *p, size_t cap) {
+    for (size_t at = 0; cap - at >= 20;) {
+        uint32_t size = mp4_le(p + at), type = mp4_le(p + at + 12);
+        if (size < 20 || size > cap - at)
+            return !type ? at + 20 : 0;
+        at += size;
+        if (!type || type == 0x7f000001)
+            return at;
+    }
+    return 0;
+}
+/* 1 queued (the buffer can go back to the encoder), 0 the file thread is behind, -1 malformed. */
+static int avc_queue_output(avc_ring *ring, const buffer *b) {
+    size_t off = b->nOffset, len = b->nFilledLen, cap = b->nAllocLen, extra = 0, more = 0;
+    if (!len || !b->pBuffer || off > cap || len > cap - off || b->nTimeStamp < 0)
+        return -1;
+    if (b->nFlags & OMX_BUFFERFLAG_EXTRADATA) {
+        extra = (off + len + 3) & ~(size_t)3;
+        if (extra > cap || !(more = avc_extra_size(b->pBuffer + extra, cap - extra)))
+            return -1;
+    }
+    if (len + 4 + more > AVC_RING_BYTES)
+        return -1;
+    return avc_ring_push(ring, b->pBuffer + off, (uint32_t)len, b->pBuffer + extra, (uint32_t)more,
+                         b->nTimeStamp, (uint32_t)b->nFlags);
+}
+static void avc_writer_fail(const char *why) {
+    wr.why = why;
+    wr.failed = 1;
+}
+static void *avc_writer_main(void *arg) {
+    (void)arg;
+    uint64_t next_status = 0, next_ckpt = now_us(), key_wait = 0;
+    int idr_asked = 0;
+    for (;;) {
+        const int closing = wr.closing; /* before the look at the ring: nothing is queued after it */
+        avc_chunk c;
+        const int have = avc_ring_peek(&wr.ring, &c);
+        const uint64_t now = now_us();
+        if (have && !wr.failed && !wr.full) {
+            buffer b = {.pBuffer = (uint8_t *)c.p, .nAllocLen = c.total, .nFilledLen = c.len,
+                        .nTimeStamp = c.ts, .nFlags = c.flags};
+            int key = mp4_is_key(b.pBuffer, b.nFilledLen);
+            int roll = avc_roll_due(&enc.movie, key, b.nFilledLen);
+            if (!avc_space(fileno(wr.file))) {
+                wr.full = 1;
+                roll = 0;
+            }
+            if (!idr_asked && (roll || enc.movie.count >= AVC_ROLL_FRAMES - 600))
+                wr.want_idr = idr_asked = 1; /* so the IDR the rollover waits for comes soon */
+            if (roll) {
+                /* Cap reached: close this file and continue in the next one. */
+                avc_close(wr.file, &wr.original);
+                avc_segment++;
+                if (!(wr.file = avc_start_file(wr.internal, &wr.original, 1))) {
+                    avc_writer_fail("error:next file");
+                } else {
+                    idr_asked = 0;
+                    key_wait = key ? 0 : now;
+                    if (!key)
+                        wr.want_idr = 1; /* hard cap mid-GOP: the new file starts at the next IDR */
+                    avc_status(1, "rollover");
+                    next_ckpt = now;
+                    fprintf(stderr, "AVC rollover to %s\n", enc.path);
+                }
+            }
+            if (!wr.failed && !wr.full) {
+                int rc = avc_write(&b);
+                if (rc == MP4_SKIP && !key_wait)
+                    key_wait = now;
+                if (rc < 0)
+                    avc_writer_fail("error:write");
+                else if (rc == MP4_SKIP && now - key_wait > AVC_KEY_WAIT_US)
+                    avc_writer_fail("error:no IDR");
+                else if (rc == 0)
+                    key_wait = 0;
+            }
+        }
+        if (have)
+            avc_ring_pop(&wr.ring);
+        /* First sample at once, then every 3 s: what a power cut can lose. */
+        if (!wr.failed && enc.movie.count > enc.movie.saved && (enc.movie.saved == 0 || now >= next_ckpt)) {
+            if (mp4_checkpoint(&enc.movie))
+                avc_writer_fail("error:write");
+            next_ckpt = now + AVC_CHECKPOINT_US;
+        }
+        /* The renderer's watchdog ends a worker whose status is stale: let it go stale when
+         * either thread hangs, this one in storage or the other in the encoder. */
+        if (!wr.quiet && now >= next_status && now - wr.beat < 2000000u) {
+            avc_status(1, "recording");
+            next_status = now + 1000000;
+        }
+        if (!have) {
+            if (closing)
+                break;
+            usleep(2000);
+        }
+    }
+    wr.kept = wr.file ? avc_close(wr.file, &wr.original) : 0;
+    return NULL;
+}
+#endif
 #ifndef N3_AVC_TEST
 static int avc_wait(unsigned state) {
     for (int i = 0; i < 1200 && !enc.error; i++) {
@@ -144,6 +273,11 @@ static int avc_wait(unsigned state) {
 static int avc_space(int fd) {
     struct statfs s;
     return !fstatfs(fd, &s) && s.f_bsize > 0 && space_for_sample(s.f_bavail, s.f_bsize);
+}
+/* vold removes the folder with the card; a folder on the parent file system is not a card. */
+static int sd_card_present(void) {
+    struct stat root, parent;
+    return !stat(SD_ROOT, &root) && !stat("/mnt/media_rw", &parent) && root.st_dev != parent.st_dev;
 }
 static FILE *avc_open(int bench) {
     const char *folder = bench ? BENCH_FOLDER : SD_FOLDER;
@@ -223,7 +357,6 @@ static FILE *avc_open(int bench) {
 /* Heartbeat for the renderer's watchdog (n3_dvr.h): rewritten at least once a
  * second while the worker runs, capture gap or not. state is one of
  * recording, rollover, saved, stopped, error:<what>. */
-static unsigned avc_segment;
 static void avc_status(int active, const char *state) {
     int fd = open(AVC_STATUS ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0)
@@ -234,48 +367,42 @@ static void avc_status(int active, const char *state) {
         rename(AVC_STATUS ".tmp", AVC_STATUS);
 }
 
-static int avc_render(buffer *b, sdr_shm3_t *s, unsigned seq, int wide, int osd, uint64_t *ts_us) {
+static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int osd, uint64_t *ts_us) {
     static uint32_t canvas[CANVAS_W * CANVAS_H];
-    if (!s) {
+    if (!r) {
         render_synth_frame(canvas, seq);
         render_nv12(canvas, CANVAS_H, CANVAS_W, NULL, NULL, b->pBuffer);
         *ts_us = now_us();
-        return 1;
+        return;
     }
-    unsigned slot = __atomic_load_n(&s->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
-    sdr_shm3_slot_t sl = s->slot[slot];
-    if (s->magic != SDR_SHM3_MAGIC || sl.w != CANVAS_W || sl.stride != CANVAS_W || !sl.h ||
-        sl.h > SHM3_MAX_H || (sl.fmt & SHM3_FMT_UI))
-        return 0;
+    const sdr_shm3_slot_t sl = r->sl;
     /* The daemon's publish time of this frame, not the time this worker got to it. */
     *ts_us = sl.ts_us ? sl.ts_us : now_us();
     char banner[64];
     if (osd)
-        snprintf(banner, sizeof banner, "ANALOG  %uMHZ  RSSI %dDB", s->freq_mhz, s->signal_db);
+        snprintf(banner, sizeof banner, "ANALOG  %uMHZ  RSSI %dDB", r->freq_mhz, r->signal_db);
     if (sl.fmt & SHM3_FMT_YUV) {
         yuv_overlay ov = {.canvas = canvas};
         if (osd) {
-            memcpy(canvas, s->ovl, sizeof s->ovl);
+            memcpy(canvas, r->ovl, sizeof r->ovl);
             memset(canvas + (CANVAS_H - 23) * CANVAS_W, 0, 15 * CANVAS_W * sizeof *canvas);
             draw_osd_banner(canvas, banner);
             ov.rect[ov.count++] =
                 (overlay_rect){CANVAS_H - 23, CANVAS_H - 8, 10, 26 + 6 * strlen(banner)};
             ov.rect[ov.count++] = (overlay_rect){0, SHM3_OVL_H, 0, SHM3_OVL_W};
         }
-        render_yuv_finish(s->pixels[slot], sl.h, sl.stride, sl.fmt, wide, b->pBuffer, &ov, 0, 1);
+        render_yuv_finish(r->pixels, sl.h, sl.stride, sl.fmt, wide, b->pBuffer, &ov, 0, 1);
     } else if (wide) {
         /* QUALITY (ARGB) 16:9: scale the native 480/576 lines straight to 1080 like the live
          * picture does, not through the 640x360 canvas (audit P1-2: 360-line recordings). */
-        render_nv12(s->pixels[slot], sl.h, sl.stride, osd ? s->ovl : NULL, osd ? banner : NULL, b->pBuffer);
+        render_nv12(r->pixels, sl.h, sl.stride, osd ? r->ovl : NULL, osd ? banner : NULL, b->pBuffer);
     } else {
         /* 4:3 pillarbox: same 640x360 canvas as the live 4:3 QUALITY picture. */
-        resample_shm3_to_640x360(s->pixels[slot], sl.w, sl.h, sl.stride, osd ? s->ovl : NULL, wide, 0,
-                                 canvas);
+        resample_shm3_to_640x360(r->pixels, sl.w, sl.h, sl.stride, osd ? r->ovl : NULL, wide, 0, canvas);
         if (osd)
             draw_osd_banner(canvas, banner);
         render_nv12(canvas, CANVAS_H, CANVAS_W, NULL, NULL, b->pBuffer);
     }
-    return __atomic_load_n(&s->slot[slot].gen, __ATOMIC_ACQUIRE) == sl.gen;
 }
 /* The daemon re-creates the SHM file on a restart; follow the new inode so a
  * recording survives a radio recovery instead of reading a dead mapping. */
@@ -296,6 +423,36 @@ static sdr_shm3_t *avc_map(sdr_shm3_t *old, ino_t *ino) {
         munmap(old, sizeof *old);
     *ino = st.st_ino;
     return s;
+}
+/* ---- Picture thread ---- */
+static struct {
+    avc_raws raws;
+    pthread_t thread;
+    sdr_shm3_t *shm;
+    ino_t ino;
+    int osd;
+    _Atomic int stop;
+} cap;
+static void *avc_capture_main(void *arg) {
+    (void)arg;
+    /* ~0.3 ms per picture. Above the scaling (nice 8), so a picture is copied before it is replaced. */
+    (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -5);
+    uint64_t next_map = now_us() + 1000000;
+    while (!cap.stop) {
+        const uint32_t pub = __atomic_load_n(&cap.shm->pub_seq, __ATOMIC_ACQUIRE);
+        if (!avc_raw_take(&cap.raws, cap.shm, cap.osd)) {
+            struct timespec ts = {0, 20000000};
+            syscall(SYS_futex, (uint32_t *)&cap.shm->pub_seq, FUTEX_WAIT, pub, &ts, NULL, 0);
+        }
+        if (now_us() >= next_map) {
+            const ino_t before = cap.ino;
+            cap.shm = avc_map(cap.shm, &cap.ino);
+            if (cap.ino != before)
+                cap.raws.primed = 0;
+            next_map = now_us() + 1000000;
+        }
+    }
+    return NULL;
 }
 /* Finalise or keep the current file. Returns 1 when it holds a playable clip. */
 static int avc_close(FILE *f, const struct stat *original) {
@@ -333,7 +490,7 @@ static void avc_request_idr(void *h) {
     if (OMX_SetConfig(h, OMX_IndexConfigVideoIntraVOPRefresh, &idr))
         fprintf(stderr, "AVC IDR request not supported; rolling over at the next IDR\n");
 }
-static int avc_run(int synth, int wide, int osd, int allow_internal) {
+static int avc_run(int synth, int wide, int osd) {
     prctl(PR_SET_NAME, "n3_avc", 0, 0, 0);
     signal(SIGTERM, on_sig);
     signal(SIGINT, on_sig);
@@ -352,15 +509,15 @@ static int avc_run(int synth, int wide, int osd, int allow_internal) {
     render_background = 1;
     yuv_geom[0].vlinear = yuv_geom[1].vlinear = 1;
     render_helpers_start();
-    sdr_shm3_t *s = NULL;
-    ino_t shm_ino = 0;
     avc_rate rate = {60u << 16, MP4_TIMESCALE / 60u};
     if (!synth) {
-        if (!(s = avc_map(NULL, &shm_ino)))
+        if (!(cap.shm = avc_map(NULL, &cap.ino)))
             return 1;
-        unsigned slot = __atomic_load_n(&s->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
-        rate = avc_frame_rate(s->slot[slot].h, s->slot[slot].fmt);
+        unsigned slot = __atomic_load_n(&cap.shm->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+        rate = avc_frame_rate(cap.shm->slot[slot].h, cap.shm->slot[slot].fmt);
     }
+    int internal = synth; /* only the colour-bar bench writes to /data: no card, no recording */
+    unsigned bitrate = AVC_BITRATE_SD;
     void *hal = dlopen("libduml_hal.so", RTLD_NOW | RTLD_GLOBAL);
     void *core = dlopen("libOmxCore.so", RTLD_NOW);
     if (!hal || !core)
@@ -383,9 +540,14 @@ static int avc_run(int synth, int wide, int osd, int allow_internal) {
             return 1;
         unsigned count = i ? 6 : 4;
         p.nBufferCountActual = count;
-        p.format.video.nBitrate = 3000000;
+        p.format.video.nBitrate = bitrate;
         p.format.video.xFramerate = rate.q16; /* PAL 50, NTSC 59.94 (audit P1-8) */
-        if (OMX_SetParameter(h, OMX_IndexParamPortDefinition, &p) ||
+        int refused = OMX_SetParameter(h, OMX_IndexParamPortDefinition, &p);
+        if (refused && bitrate != AVC_BITRATE_SAFE) {
+            p.format.video.nBitrate = bitrate = AVC_BITRATE_SAFE;
+            refused = OMX_SetParameter(h, OMX_IndexParamPortDefinition, &p);
+        }
+        if (refused ||
             OMX_GetParameter(h, OMX_IndexParamPortDefinition, &p))
             return 1;
         OMX_VIDEO_PORTDEFINITIONTYPE v = p.format.video;
@@ -403,6 +565,8 @@ static int avc_run(int synth, int wide, int osd, int allow_internal) {
             if (!i)
                 enc.ready[j] = 1;
         }
+        fprintf(stderr, "AVC port %u: %u bit/s, %u buffers of %u bytes\n", i, (unsigned)v.nBitrate, count,
+                (unsigned)p.nBufferSize);
     }
     if (OMX_SendCommand(h, OMX_CommandStateSet, OMX_StateIdle, NULL) || avc_wait(OMX_StateIdle) ||
         OMX_SendCommand(h, OMX_CommandStateSet, OMX_StateExecuting, NULL) ||
@@ -411,10 +575,7 @@ static int avc_run(int synth, int wide, int osd, int allow_internal) {
     for (int i = 0; i < 6; i++)
         if (OMX_FillThisBuffer(h, enc.out[i]))
             return 1;
-    /* Only explicit host MP4 requests may record internally without a mounted SD. */
-    int internal = synth || (allow_internal && access(SD_ROOT, F_OK) && errno == ENOENT);
-    struct stat original = {0};
-    FILE *f = avc_start_file(internal, &original, 0);
+    FILE *f = avc_start_file(internal, &wr.original, 0);
     if (!f) {
         fprintf(stderr, "AVC storage unavailable\n");
         avc_status(0, "error:storage");
@@ -423,64 +584,46 @@ static int avc_run(int synth, int wide, int osd, int allow_internal) {
     enc.movie.frame_ticks = rate.ticks;
     if (!synth)
         avc_status(1, "recording");
+    wr.file = f;
+    wr.internal = internal;
+    wr.quiet = synth;
+    wr.beat = now_us();
+    cap.osd = osd;
+    if (pthread_create(&wr.thread, NULL, avc_writer_main, NULL)) {
+        avc_close(f, &wr.original);
+        avc_status(0, "error:thread");
+        return 1;
+    }
     const char *why = "saved";
-    unsigned seq = 0, submitted = 0, outputs = 0, idr_asked = 0;
-    uint64_t start = now_us(), last_out = start, drain = 0, next_status = start, next_ckpt = start,
-             next_map = start + 1000000, key_wait = 0, first_us = 0, last_us = 0;
-    int failed = 0;
+    unsigned seq = 0, submitted = 0, outputs = 0;
+    uint64_t start = now_us(), last_out = start, drain = 0, first_us = 0, last_us = 0;
+    int failed = 0, capturing = !synth && !pthread_create(&cap.thread, NULL, avc_capture_main, NULL);
+    if (!synth && !capturing)
+        failed = 1, why = "error:thread";
     while (!failed && !enc.error) {
         uint64_t now = now_us();
-        if (!drain && (g_stop || (!synth && getppid() == 1) ||
+        wr.beat = now;
+        if (wr.failed)
+            break;
+        if (!drain && (wr.full || g_stop || (!synth && getppid() == 1) ||
                        (synth ? submitted >= 120 : access(AVC_REQUEST, F_OK) != 0)))
-            drain = now, why = "saved";
+            drain = now;
+        if (wr.want_idr) {
+            wr.want_idr = 0;
+            avc_request_idr(h);
+        }
         while (enc.head != enc.tail) {
             buffer *b = enc.queue[enc.head % 8];
+            int rc = avc_queue_output(&wr.ring, b);
+            if (!rc)
+                break; /* storage is far behind: the encoder waits, and pictures are dropped whole */
             enc.head++;
             outputs++;
             last_out = now;
-            if (!avc_space(fileno(f))) {
-                drain = now, why = "error:storage full";
-                break;
-            }
-            int key = b->nFilledLen && b->pBuffer &&
-                      mp4_is_key(b->pBuffer + b->nOffset, b->nFilledLen);
-            int roll = avc_roll_due(&enc.movie, key, b->nFilledLen);
-            if (roll && !idr_asked) {
-                avc_request_idr(h);
-                idr_asked = 1;
-            } else if (!roll && !idr_asked && enc.movie.count >= AVC_ROLL_FRAMES - 600) {
-                avc_request_idr(h); /* so the IDR the rollover waits for comes soon */
-                idr_asked = 1;
-            }
-            if (roll) {
-                /* Cap reached: close this file and continue in the next one. */
-                avc_close(f, &original);
-                avc_segment++;
-                if (!(f = avc_start_file(internal, &original, 1))) {
-                    failed = 1, why = "error:next file";
-                    break;
-                }
-                idr_asked = 0;
-                key_wait = key ? 0 : now;
-                if (!key)
-                    avc_request_idr(h); /* hard cap mid-GOP: the new file starts at the next IDR */
-                avc_status(1, "rollover");
-                next_ckpt = now;
-                fprintf(stderr, "AVC rollover to %s\n", enc.path);
-            }
-            int rc = avc_write(b);
             if (rc < 0) {
                 failed = 1, why = "error:write";
                 break;
             }
-            if (rc == MP4_SKIP && !key_wait)
-                key_wait = now;
-            if (rc == MP4_SKIP && now - key_wait > AVC_KEY_WAIT_US) {
-                failed = 1, why = "error:no IDR";
-                break;
-            }
-            if (rc == 0)
-                key_wait = 0;
             b->nFilledLen = 0;
             b->nFlags = 0;
             b->nOffset = 0;
@@ -491,21 +634,9 @@ static int avc_run(int synth, int wide, int osd, int allow_internal) {
         }
         if (failed)
             break;
-        /* First sample at once, then every 3 s: what a power cut can lose. */
-        if (enc.movie.count > enc.movie.saved && (enc.movie.saved == 0 || now >= next_ckpt)) {
-            if (mp4_checkpoint(&enc.movie)) {
-                failed = 1, why = "error:write";
-                break;
-            }
-            next_ckpt = now + AVC_CHECKPOINT_US;
-        }
-        if (!synth && now >= next_status) {
-            avc_status(1, "recording");
-            next_status = now + 1000000;
-        }
         /* outputs can run ahead by a codec-config buffer: never let pending wrap. */
         if (avc_stalled(submitted > outputs ? submitted - outputs : 0, now, last_out)) {
-            failed = 1, why = "error:encoder stalled";
+            failed = 1, why = enc.head != enc.tail ? "error:storage stalled" : "error:encoder stalled";
             break;
         }
         if (drain) {
@@ -514,27 +645,19 @@ static int avc_run(int synth, int wide, int osd, int allow_internal) {
             usleep(1000);
             continue;
         }
-        if (s && now >= next_map) {
-            s = avc_map(s, &shm_ino);
-            next_map = now + 1000000;
-        }
-        unsigned next = s ? __atomic_load_n(&s->commit_seq, __ATOMIC_ACQUIRE) : seq + 1;
-        if (next == seq || (synth && now - start < submitted * 16667ULL)) {
-            usleep(1000);
-            continue;
-        }
+        const avc_raw *raw = synth ? NULL : avc_raw_head(&cap.raws);
         int i = 0;
         while (i < 4 && !enc.ready[i])
             i++;
-        if (i == 4) {
+        if (i == 4 || (synth ? now - start < submitted * 16667ULL : !raw)) {
             usleep(1000);
             continue;
         }
-        seq = next;
         buffer *b = enc.in[i];
         uint64_t ts = 0;
-        if (!avc_render(b, s, seq, wide, osd, &ts))
-            continue;
+        avc_render(b, raw, ++seq, wide, osd, &ts);
+        if (raw)
+            avc_raw_drop(&cap.raws);
         if (!first_us)
             first_us = last_us = ts - 1000;
         last_us = avc_capture_us(ts, last_us);
@@ -553,17 +676,27 @@ static int avc_run(int synth, int wide, int osd, int allow_internal) {
     }
     if (enc.error && !failed)
         failed = 1, why = "error:encoder";
+    cap.stop = 1;
+    wr.closing = 1;
+    if (capturing)
+        pthread_join(cap.thread, NULL);
+    pthread_join(wr.thread, NULL);
+    if (wr.failed && !failed)
+        failed = 1, why = wr.why;
+    if (wr.full && !failed)
+        why = "error:storage full";
     struct rusage cpu;
     if (!getrusage(RUSAGE_SELF, &cpu))
         fprintf(stderr, "AVC wall_us=%llu cpu_us=%llu\n", (unsigned long long)(now_us() - start),
                 (unsigned long long)((cpu.ru_utime.tv_sec + cpu.ru_stime.tv_sec) * 1000000ULL +
                                      cpu.ru_utime.tv_usec + cpu.ru_stime.tv_usec));
-    int kept = f ? avc_close(f, &original) : 0;
+    const int kept = wr.kept;
     const char *state = !strncmp(why, "error", 5) ? why : kept ? "saved" : "stopped";
     if (!synth)
         avc_status(0, state);
-    fprintf(stderr, "AVC %s submitted=%u frames=%u segments=%u kept=%d state=%s error=%x\n", enc.path,
-            submitted, enc.movie.count, avc_segment + 1, kept, state, enc.error);
+    fprintf(stderr, "AVC %s submitted=%u frames=%u lost=%u bitrate=%u ring_peak=%u segments=%u kept=%d "
+            "state=%s error=%x\n", enc.path, submitted, enc.movie.count, cap.raws.lost, bitrate, wr.ring.peak,
+            avc_segment + 1, kept, state, enc.error);
     if (!OMX_SendCommand(h, OMX_CommandStateSet, OMX_StateIdle, NULL) && !avc_wait(OMX_StateIdle) &&
         !OMX_SendCommand(h, OMX_CommandStateSet, OMX_StateLoaded, NULL)) {
         for (int i = 0; i < 4; i++)

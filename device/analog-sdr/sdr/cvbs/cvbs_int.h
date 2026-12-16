@@ -51,7 +51,7 @@ typedef struct {                     /* per-slice line scratch */
     uint32_t ae_hist[32];      /* per-slice active luma histogram when auto_level is active */
 } cvbs_scr_t;
 
-typedef struct { float rre, rim, gu, gv; int color; } cvbs_rowc_t;
+typedef struct { float rre, rim, gu, gv, blank; int color; } cvbs_rowc_t;
 
 struct cvbs {
     cvbs_cfg_t        cfg;
@@ -81,7 +81,9 @@ struct cvbs {
     uint64_t need;
 
     /* levels (codes, polarity applied) */
-    float   tip, blank, sync_h;
+    float   tip, blank, sync_h;     /* slow averages: slicing, clip limits, telemetry */
+    float   black, black_at[NAL];   /* picture black: follows the level drift along a field, one value per line */
+    float   depth, depth_f;         /* picture contrast: sync depth averaged over fields / used for this field */
     float   ae_black, ae_gain;      /* OpenGoggles 32-bin p2/p98 auto-level black offset & gain */
 
     /* chroma */

@@ -219,7 +219,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "gain", "agc", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "ring_snap", "s2_rate", "overlay_yuv", "video0_rx"])
+@pytest.mark.parametrize("suite", ["cvbs", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "ring_snap", "s2_rate", "overlay_yuv", "video0_rx"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -233,6 +233,8 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [ROOT / "test_n3_lk_load.c"]
     elif suite == "agc":
         sources = [sdr / "test_n3_agc_step.c"]
+    elif suite == "dcf":
+        sources = [sdr / "test_s2_dcf.c"]
     elif suite == "scale_yuv":
         sources = [ROOT / "test_n3_scale_yuv.c"]
     elif suite == "dvr_mjpeg":

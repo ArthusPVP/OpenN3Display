@@ -44,9 +44,10 @@ offer for it (section 5).
 
 These files descend from the AnalG3N `sdr/` tree after its relicensing to
 GPL-3.0-or-later (AnalG3N commit `2365b05`, 2026-12-09), which itself grew from
-the MIT OpenDJI `sdr/` code. `sdr/s2_dcf.h` contains a circle-fit DC tracker
-that AnalG3N ported from djAI `73dd169` (MIT); the djAI notice is reproduced in
-section 4.2. The weak-signal acquisition in `sdr/cvbs/cvbs_sync.c` follows analog-n3
+the MIT OpenDJI `sdr/` code. `sdr/s2_dcf.h` started as the circle-fit DC
+tracker that AnalG3N ported from djAI `73dd169` (MIT). The fit has been rewritten
+here; its chord equation and 64-bit helpers remain from djAI, whose notice is
+reproduced in section 4.2. The weak-signal acquisition in `sdr/cvbs/cvbs_sync.c` follows analog-n3
 `3cb70da` (GPL-3.0-or-later, Tamer Vassib).
 
 ### Third-party files kept in the repository

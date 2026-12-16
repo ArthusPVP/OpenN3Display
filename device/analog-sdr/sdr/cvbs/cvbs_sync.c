@@ -396,6 +396,8 @@ int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v)
     d->tip = tip;
     d->blank = blank;
     d->sync_h = blank - tip;
+    d->black = blank;
+    d->depth = d->depth_f = d->sync_h;
 
     /* newest V-sync in the stretch, then the one a field before it (interlace / field step) */
     int64_t lam_old = el[m - 1], l0;

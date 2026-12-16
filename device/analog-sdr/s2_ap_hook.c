@@ -1963,8 +1963,8 @@ stop:
  *                               with a signal on air), emit FM_FILL_WORD marker bytes for the samples that
  *                               never arrived, at their exact stream position, so the sample timeline stays
  *                               intact; the daemon blanks the run and conceals those rows (ported from djAI).
- *   bit 14 (16384): dc_fit    - G3 CP offload: fit the DC per <= 512-sample segment by circle fit and hand
- *                               the CP one DC per segment (cut at DC steps) instead of its mean tracker.
+ *   bit 14 (16384): dc_fit    - CP offload: fit the DC per ~512-sample segment (s2_dcf.h) and hand the CP one
+ *                               DC per segment instead of its mean tracker.
  * hdr.status packs (mean_abs << 16) | (tx_diag << 6) | (prev overruns & 0x3f); tx_diag =
  * dup2 << 9 | prev tx_full_waits << 6 | start lag behind DMA in 0.25 ms units (6 bits).
  */
@@ -2084,10 +2084,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     uint32_t fm_ma_ab[2];
     fm_ma_ab[0] = 0u; fm_ma_ab[1] = 0u;
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
-    int dc_fit = (flags & 16384u) ? 1 : 0;   /* circle-fit DC for the CP offload (daemon set-dcfit) */
-    dcf_t dcf_a, dcf_b;
-    dcf_reset(&dcf_a);
-    dcf_reset(&dcf_b);
+    int dc_fit = (flags & 16384u) ? 1 : 0;   /* chord-fit DC for the CP offload (daemon set-dcfit) */
     cp_ctrl_t *const cpc = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
     uint32_t cp_inflight = 0u;   /* seq of the CP job in flight (dc_fit pipeline), 0 = none */
     uint32_t cp_pub      = 0u;   /* g_tx_wr to publish once it is done, 0 = nothing */
@@ -2308,7 +2305,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const uint32_t samp_shift     = wide ? 4u : 3u;
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
     const uint32_t cp_op          = decim2_bw ? CP_OP_DEMOD_7M_BW : (x2 ? CP_OP_DEMOD_30M : CP_OP_DEMOD_15M);
-    if (x2) dc_fit = 0;   /* the circle fit's segments are per raw sample */
+    if (x2) dc_fit = 0;   /* the fit's segments are per raw sample */
 #endif
     const uint32_t need_dma_bytes = need_samps << samp_shift;
     g_diag[3] = t_field0;
@@ -2544,22 +2541,20 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                            (dup2 ? CP_FLG_DUP2 : 0u) |
                            (g_cp_need_reseed ? CP_FLG_SEED_DC : 0u);
             if (dc_fit) {
-                /* DC per <= 512-sample segment from the circle fit (lane A cuts a segment at a DC step),
-                 * fitted while the CP still demodulates the previous chunk */
+                /* DC per ~512-sample segment from the chord fit, fitted while the CP still demodulates the
+                 * previous chunk */
                 const uint32_t fit_c0 = DWT_CYCCNT_REG;
                 const uint32_t ws = dup2 ? 4u : 2u, b_off = dup2 ? 3u : 1u;
                 if (fm_ma_ab[0] == 0u) fm_ma_ab[0] = live_mean_abs;
                 uint32_t ns = 0u, off = 0u;
                 while (off < take && ns < CP_MAX_SEG) {
                     uint32_t len = take - off;
-                    if (len > DCF_TAKE && ns < CP_MAX_SEG - 1u) len = DCF_TAKE;
-                    uint32_t cut = 0u;
+                    /* a short rest joins the last segment: too few samples for a fit of its own */
+                    if (len >= DCF_TAKE + DCF_TAKE / 4u && ns < CP_MAX_SEG - 1u) len = DCF_TAKE;
                     const uint32_t *s = chunk_src + off * ws;
-                    const uint32_t da = dcf_update(s, ws, len, &dcf_a, &fm_dc_q10[0], &fm_dc_q10[1],
-                                                   &fm_ma_ab[0], &cut);
-                    if (cut) len = cut;
-                    const uint32_t db = dual_mrc ? dcf_update(s + b_off, ws, len, &dcf_b, &fm_dc_q10[2],
-                                                              &fm_dc_q10[3], &fm_ma_ab[1], NULL) : 0u;
+                    const uint32_t da = dcf_update(s, ws, len, &fm_dc_q10[0], &fm_dc_q10[1], &fm_ma_ab[0]);
+                    const uint32_t db = dual_mrc ? dcf_update(s + b_off, ws, len, &fm_dc_q10[2], &fm_dc_q10[3],
+                                                              &fm_ma_ab[1]) : 0u;
                     stg[ns][0] = len;
                     stg[ns][1] = da;
                     stg[ns][2] = db;

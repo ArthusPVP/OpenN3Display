@@ -1073,3 +1073,39 @@ Same session as §25.4.
 - **Gain table (§23.4).** All 14 steps were tried on five channels. From index 5 up, the level on an empty channel mostly reads -72 to -82 dB after the gain is subtracted, so noise rises with the gain and more gain should not add range. At index 0-4 that noise is below what the reading can resolve. The step from index 4 to 5 is therefore roughly 10 dB larger than the 2 dB `compute_rssi_dbm` assumes, and `signal_db` reads too low below index 5. A weak VTX was not available to confirm the range part.
 - **`bw=5` at 15.36 MSPS** (test hooks, removed afterwards). 2 of 6 starts came up at this rate, the other 4 at 30.72 MSPS. Two clips against two at `bw=4`: noise 4.9-5.2 against 5.2-5.8, and detail from 0.5 to 4.2 MHz within the spread between runs. No visible gain on a strong signal.
 - **Still open:** lock on a weak signal.
+
+## 27. New menu and HUD (2026-12-15)
+
+Design: [menu and HUD](superpowers/specs/2026-12-15-analog-goggles-ui-design.md). Everything here comes from DJI's files, saved logs and PC tests. Nothing of it has run on the goggles yet.
+
+### 27.1 Row types for Settings pages
+
+Read from DJI's own calls in `DuMenuItemsItemCollection_MenuItemDataByEnum` and from `DuThemedControlsMenuItemProvider_NewItem`.
+
+| Type | Row | Function | Used before |
+|---|---|---|---|
+| `0x00` | Label | `MxMenuDefinitionItemCollection_Label4` | no |
+| `0x02` | Switch | `..._Switch4` | no |
+| `0x03` | List | `..._Selector5`, needs a child page with one `0x07` row | yes |
+| `0x04` | Page | `..._SubMenu3` | yes |
+| `0x07` | Options of a list | `..._RadioGroup5` | yes |
+| `0x12` | Button | `..._Action4` | no |
+
+If `Action4` or `Switch4` is missing, the row is a list as before. Without `Label4` the label is left out.
+
+### 27.2 Goggles battery during Analog
+
+- `/blackbox/system/system.log` gets a `cur_vol:` line about every 2 s. In the saved Analog session of 2026-12-14 the voltage fell from 8.06 to 7.74 V while the percentage stayed at 87, so only the voltage is shown.
+- The last 64 KiB of that log hold a voltage line in 85.4 % of reads, 128 KiB in 91.6 %, 256 KiB in 96.8 % and 512 KiB in 99.8 %. The renderer reads 256 KiB every 30 s on a background thread.
+- The first reading is shown only after a second one differs from it, because the age of a single line is unknown. A reading older than 2 minutes is not shown.
+
+### 27.3 What the receiver does that the menu must know
+
+- It throws away commands that arrive during a scan, so the menu refuses to tune until the scan is over. A scan without a hit stays on the strongest noise; the menu then tunes back.
+- `scan-results.txt` is written at the end of a scan. `analog.status` changes about once a second and names R5 until the first `set-mode`.
+- Without a picture lock it sends static as ARGB, also with the Hybrid decoder.
+- A transmitting drone at -35 to -30 dB can need 8 s to lock (logs of 2026-12-14). The "Is your drone on" card therefore waits 12 s at a strong signal and 3 s at a weak one.
+
+### 27.4 Still to check on the goggles
+
+The button, switch and label rows; the loading page turning into the menu; `work_us` with the menu open (limit 10.5 ms); reading the system log in a start from Settings; signal bars and the weak-signal limits on a real signal; readability.

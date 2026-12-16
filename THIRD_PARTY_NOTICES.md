@@ -25,7 +25,7 @@ offer for it (section 5).
   `n3_lk_probe.py`, `n3_lk_load.c`, `n3_lk_load.h`, `*.sh`,
   `build_userspace.ps1`, `build_hooks.ps1`, `test_n3_media.c`,
   `test_n3_overlay_yuv.c`, `test_n3_lk_load.c`
-- `device/analog-sdr/`: `n3_conf.h`, `n3_menu.h`, `n3_hud.h`, `n3_ui_draw.h`,
+- `device/analog-sdr/`: `n3_conf.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`,
   `test_n3_ui.c`, `make_ui_font.ps1`
 - `device/analog-sdr/n3_mjdec.h`: MIT, adapted from djAI (section 3.1; the
   upstream notice is kept in the file)
@@ -68,8 +68,8 @@ section 4.2. The weak-signal acquisition in `sdr/cvbs/cvbs_sync.c` follows analo
 | `bin/n3_dxgi_nvenc.exe` | MIT (includes the NVIDIA header, section 4.1) | `host/dxgi-nvenc-sender/` |
 | `device/prebuilt/n3_video0_rx` | MIT | `device/video0-rx/n3_video0_rx.c` |
 | `device/prebuilt/mod_pc_display_exp.so` | MIT | `device/pc-display/` (OpenDJI MIT + Khronos OMX headers) |
-| `device/prebuilt/analog/n3_analog_disp` | MIT | `n3_analog_disp.c`, `n3_overlay_yuv.h`, `n3_dvr.h`, `n3_avc.h`, `n3_avc_queue.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h`, `n3_scale_yuv.h` |
-| `device/prebuilt/analog/mod_n3_menu.so` | MIT | `mod_n3_menu.c`, `n3_guard.h` |
+| `device/prebuilt/analog/n3_analog_disp` | MIT, with the Apache-2.0 font of section 1 | `n3_analog_disp.c`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_ui_font.h`, `n3_overlay_yuv.h`, `n3_dvr.h`, `n3_avc.h`, `n3_avc_queue.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h`, `n3_scale_yuv.h` |
+| `device/prebuilt/analog/mod_n3_menu.so` | MIT | `mod_n3_menu.c`, `n3_conf.h`, `n3_guard.h` |
 | `device/prebuilt/analog/n3_lk_load` | MIT | `n3_lk_load.c`, `n3_lk_load.h`; `build_userspace.ps1` |
 | `device/prebuilt/analog/die_probe`, `s2_usb3_ctl` | MIT | OpenDJI `sdr/` (https://github.com/open-dji/OpenDJI); no source or build script in this repository |
 | `device/prebuilt/analog/s2_sdr_daemon` | **GPL-3.0-or-later** | `s2_sdr_daemon_n3.c` + `sdr/**`; `build_userspace.ps1` |

@@ -24,6 +24,8 @@
 #include "sdr/s2_rate.h"
 #ifndef TARGET_G3_1400
 #include "sdr/n3_path_align.h"
+#include "sdr/n3_scan_slot.h"
+#include "sdr/n3_gain_map.h"
 #endif
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
 #include "s2_cp_offload.h"
@@ -358,8 +360,8 @@ static uint32_t hook_caps(void)
 {
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
     const cp_ctrl_t *cp = (const cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
-    if (cp->cp_ready == CP_READY_MAGIC && cp->bench[CP_CAPS_WORD] == CP_CAPS_30M) return ODJI_CAP_DCFIT | ODJI_CAP_BW5;
-    return ODJI_CAP_DCFIT;
+    if (cp->cp_ready == CP_READY_MAGIC && cp->bench[CP_CAPS_WORD] == CP_CAPS_30M) return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2 | ODJI_CAP_BW5;
+    return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2;
 #endif
     return 0u;
 }
@@ -652,6 +654,13 @@ static void g3_rfic_save_lut_once(void)
     }
 }
 
+#ifndef TARGET_G3_1400
+static n3_gain_tpl_t g_gain_tpl;   /* templates found by the per-epoch sweep (n3_gain_map.h) */
+static uint32_t g_gain_steps __attribute__((used));   /* gain changes that came with a stream request */
+#define GAIN_TPL_MEM   ((volatile uint32_t *)(uintptr_t)RFIC_TPL_START)
+#define GAIN_TPL_WORDS ((0x71273fe8u - RFIC_TPL_START) >> 2)
+#endif
+
 static __attribute__((noinline, minsize)) uint32_t g3_set_rx_gain(uint32_t arg, uint32_t rfic_mask, uint32_t out_res[4])
 {
     g3_rfic_save_lut_once();
@@ -703,6 +712,10 @@ static __attribute__((noinline, minsize)) uint32_t g3_set_rx_gain(uint32_t arg, 
     }
 #endif
 
+#ifndef TARGET_G3_1400
+    if (restore) n3_gain_tpl_restore(&g_gain_tpl, GAIN_TPL_MEM);   /* before the list below, whose values are older */
+    else         n3_gain_tpl_known(&g_gain_tpl, GAIN_TPL_MEM, r25);
+#endif
     uint32_t r21_lo = r21 & 0xfeu;
     uint32_t r21_hi = r21_lo | 1u;
     for (uint32_t i = 0u; i < g_rfic_full_cnt; i++) {
@@ -741,6 +754,32 @@ static __attribute__((noinline, minsize)) uint32_t g3_set_rx_gain(uint32_t arg, 
     }
     return 0u;
 }
+
+#ifndef TARGET_G3_1400
+/* Gain from a2 of a stream request, at the start of its epoch: a few register writes when it changed, and one
+ * slice of the template sweep in any case. The writes include the r21/r29 pulse of CMD_SET_RX_GAIN, at every
+ * step: without it, or with it only at the start, half of the starts near a VTX stayed noisy at low gain. */
+static __attribute__((noinline)) void n3_gain_inline(uint32_t code)
+{
+    if (code != g_rfic_cur_r25 || !g_rfic_gain_custom) {
+        g3_rfic_save_lut_once();
+        g3_rfic_scan_templates_once();   /* DJI's values are recorded before the first change */
+        g_rfic_cur_r21 = N3_GAIN_R21;
+        g_rfic_cur_r25 = code;
+        g_rfic_gain_custom = 1;
+        if (g_rfic_lut_saved) {
+            for (uint32_t i = 0u; i < G3_RFIC_LUT_LEN; i++) REG32(g_rfic_lut_addr + i * 4u) = code;
+        }
+        g3_rfic_apply_live_spi(N3_GAIN_R21, code, 0u);
+        n3_gain_tpl_known(&g_gain_tpl, GAIN_TPL_MEM, code);
+        g_warm_mean_abs  = 0u;   /* as after CMD_SET_RX_GAIN: the DC and the envelope belong to the old gain */
+        g_cp_need_reseed = 1u;
+        g_gain_steps++;
+    }
+    n3_gain_tpl_sweep(&g_gain_tpl, GAIN_TPL_MEM, GAIN_TPL_WORDS, code);
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+}
+#endif
 
 #ifdef N3_FAST_REQUEST
 /* Read the active lane of completed CP input chunks. The dual path packs
@@ -915,6 +954,7 @@ static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
     uint32_t bw0 = REG32(G3_SCAN_SLOT0_A) & 0xffff0000u;
     uint32_t bw1 = REG32(G3_SCAN_SLOT1_B) & 0xffff0000u;
     uint32_t flg = REG32(G3_SCAN_SLOT1_A) & 0x0000ffffu;
+    const uint32_t wait_ms = 800u;
     REG32(G3_SCAN_SLOT0_A) = bw0 | nf;
     REG32(G3_SCAN_SLOT1_A) = flg | (nf << 16);
     REG32(G3_SCAN_SLOT0_B) = bw0 | nf;
@@ -927,7 +967,11 @@ static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
         REG32(0x73029db0u) = 0x7320d040u;
     }
     path_align_apply(&g_path_align);   /* only after a 16 B/sample DUAL start; read at this switch */
-    uint32_t w0 = (REG32(L1C_SCAN_SLOT0) & 0x0000ffffu) | (nf << 16);
+    /* At 20 MHz only slot 1 has the wide filter: keep slot 0 off nf, so that CUR_NF == nf means slot 1.
+     * At 10 MHz nf0 == nf and the words are the same as ever. */
+    const uint32_t nf0 = n3_slot0_nf(REG32(L1C_SCAN_BW), nf, (REG32(L1C_RF_CUR_NF) >> 16) & 0xffffu);
+    const uint32_t wait_ms = n3_tune_wait_ms(nf0 != nf);
+    uint32_t w0 = (REG32(L1C_SCAN_SLOT0) & 0x0000ffffu) | (nf0 << 16);
     uint32_t w1 = (REG32(L1C_SCAN_SLOT1) & 0xffff0000u) | nf;
     REG32(L1C_SCAN_SLOT0) = w0;
     REG32(L1C_SCAN_SLOT1) = w1;
@@ -935,7 +979,7 @@ static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
     __asm__ volatile("dsb sy\n\t" ::: "memory");
     uint32_t cur = 0u;
     uint32_t ms = 0u;
-    for (; ms < 800u; ms++) {
+    for (; ms < wait_ms; ms++) {
 #ifdef TARGET_G3_1400
         cur = REG32(L1C_RF_CUR_NF) & 0xffffu;
 #else
@@ -955,6 +999,10 @@ static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
         }
     }
 #else
+    if (nf0 != nf) {   /* a released hold must not leave the channel: back to nf in both slots */
+        REG32(L1C_SCAN_SLOT0) = (w0 & 0x0000ffffu) | (nf << 16);
+        __asm__ volatile("dsb sy\n\t" ::: "memory");
+    }
     /* Re-hold only straight after a confirmed slot switch (CUR_NF reached nf and the
      * 35 ms settle ran). After a timed-out tune, or a "tune" to the channel already
      * in use (ms == 0, no switch), L1C2's slot phase is unknown, and a hold written
@@ -2067,6 +2115,11 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     }
 #else
     (void)wait_win;
+    const uint32_t gain = n3_gain_unpack(bw_code);   /* a2 is a gain (n3_gain_map.h) or a bandwidth */
+    if (gain != N3_GAIN_NONE) {
+        n3_gain_inline(gain);
+        bw_code = 0u;
+    }
     /* Only bw 4 (10 MHz) and 5 (20 MHz) are proven on N3; bw=3 and others hard-fault the radio. */
     if (bw_code == 4u || bw_code == 5u) (void)set_bw_code(bw_code);
 #endif
@@ -2108,7 +2161,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     int      dc_seeded   = 0;
     int      warm_ok     = 0;
     int      dup2        = 0;
-    int      x2          = 0;  /* 30.72 MSPS ring (8 B each): the CP averages pairs, every count below stays in
+    int      x2          = 0;  /* 30.72 MSPS ring (8 B each): the CP decimates 2:1, every count below stays in
                                 * 15.36 MSPS output samples, i.e. 16 ring bytes per sample like dup2 */
     uint32_t start_lag_b = 0u; /* DMA bytes still unread when this epoch starts */
     uint32_t overruns    = 0u;

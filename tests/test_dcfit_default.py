@@ -33,7 +33,7 @@ def test_tracker_can_be_turned_off_for_good() -> None:
     d = _daemon()
     assert '#define PATH_NO_DCFIT ODJI_DIR "/no_dcfit"' in d
     entry = d[d.index('starts_with(line, "set-mode analog")'):]
-    fresh = entry.index("if (fresh) {")
+    fresh = entry.index("if (!was_analog) {\n                                pick_startup_bw();")
     assert fresh < entry.index("g_dcfit = path_exists(PATH_NO_DCFIT) ? 0u : 1u;") < entry.index("CMD_SET_BW, g_rf_bw")
 
 

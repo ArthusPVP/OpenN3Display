@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+"""DUAL (ANT2 + ANT3 combined) is the antenna mode Analog starts with, and how it falls back to one antenna.
+
+The daemon's own lines are cut out of s2_sdr_daemon_n3.c and compiled with stand-ins for the radio."""
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1] / "device" / "analog-sdr"
+
+
+def _read(name: str) -> str:
+    return (ROOT / name).read_text(encoding="utf-8").replace("\r\n", "\n")
+
+
+DAEMON, DISP, MENU = _read("s2_sdr_daemon_n3.c"), _read("n3_analog_disp.c"), _read("n3_menu.h")
+
+
+def _between(src: str, start: str, end: str) -> str:
+    """From `start` up to and including the first `end` after it; `start` must be unique."""
+    assert src.count(start) == 1, start
+    at = src.index(start)
+    return src[at:src.index(end, at) + len(end)]
+
+
+def _run(tmp_path: Path, code: str) -> str:
+    gcc = shutil.which("gcc") or shutil.which("cc")
+    if not gcc:
+        pytest.skip("Host C compiler unavailable")
+    src, exe = tmp_path / "t.c", tmp_path / "t.exe"
+    src.write_text(code, encoding="utf-8")
+    subprocess.run([gcc, "-std=gnu11", "-Wall", "-Wno-unused-function", "-Wno-unused-variable",
+                    "-Werror=implicit-function-declaration", "-I", ROOT, src, "-o", exe], check=True, timeout=90)
+    return subprocess.run([exe], check=True, timeout=30, capture_output=True, text=True).stdout
+
+
+def test_menu_starts_on_dual_and_offers_all_four(tmp_path: Path) -> None:
+    tables = _between(DISP, "static const char *k_ant_names", "};") + "\n" + _between(DISP, "static const char *k_ant_cmds", "};")
+    out = _run(tmp_path, '#include <stdio.h>\n#include "n3_menu.h"\n' + tables + r'''
+int main(void)
+{
+    printf("%s=%s", k_ant_names[ANT_DEFAULT], k_ant_cmds[ANT_DEFAULT]);
+    for (int m = ANT_DEFAULT, i = 0; i < ANT_MODES; i++, m = (m + ANT_MODES + 1) % ANT_MODES) printf("%s ", k_ant_names[m]);
+    return 0;
+}''')
+    assert out.splitlines() == ["DUAL=set-antenna dual", "DUAL AUTO ANT2 ANT3 "]
+    init = _between(DISP, "static void input_init(", "\n}\n")
+    assert re.search(r"ic->ant_mode = ANT_DEFAULT;", init)
+    # Chosen for one session: neither saved nor read back.
+    assert "ant" not in re.findall(r"(\w+)=%", _between(DISP, "static void save_analog_conf(const", "\n}\n"))
+    assert 'strcmp(k, "ant")' not in DISP
+    assert "(ic->ant_mode + ANT_MODES + delta) % ANT_MODES" in DISP
+
+
+def test_daemon_knows_every_command_the_menu_sends() -> None:
+    parse = _between(DAEMON, 'starts_with(line, "set-antenna ")', "g_ant_probe_rem = 1u;")
+    for mode, number in (("auto", "0u"), ("ant2", "1u"), ("ant3", "2u"), ("dual", "ANT_DUAL")):
+        assert re.search(rf'starts_with\(av, "{mode}"\)\)\s+cur_ant = {number};', parse), mode
+
+
+STATE = r'''
+#include <stdio.h>
+#include <stdint.h>
+typedef uint32_t u32; typedef uint64_t u64;
+static int g_dual_fallback, g_dual_crashed, g_spec_pending, g_rf_gain_idx = 12;
+static u32 g_rf_bw = 4u, g_ant_probe_idx, g_ant_probe_rem, g_bb_tx_diag, g_stream_err_site, g_auto_ant_idx;
+static u64 clock_us = 10000000ULL;
+static int tunes, dup_after_tune, dup;          /* the radio: the format it delivers for two antennas */
+static u64 now_us(void) { return clock_us; }
+static int spec_consume(int fd, u32 ms) { (void)fd; (void)ms; return 0; }
+static void bb_pause_worker(void) {}
+static void reapply_rf_gain(int fd) { (void)fd; }
+static void out_str(const char *s) { (void)s; }
+static int n3_tune_and_clock(int fd, u32 nf) { (void)fd; (void)nf; tunes++; dup = dup_after_tune; return 0; }
+'''
+
+
+def _daemon_model() -> str:
+    defines = "\n".join(re.findall(r"^#define ANT_\w+.*$", DAEMON, re.M))
+    use = _between(DAEMON, "static u32 ant_in_use(u32 ant)", "\n}\n")
+    start = re.search(r"^    u32 cur_ant  = .*;$", DAEMON, re.M)[0]
+    heal = _between(DAEMON, "u32 cur_dup = (__atomic_load_n(&g_bb_tx_diag", "dup_streak = 0u;\n                    }\n")
+    lost = _between(DAEMON, "if (cur_ant >= 5u && !g_dual_fallback && g_stream_err_site == 13u", "\n                    }\n")
+    return STATE + defines + "\n" + use + f'''
+{start}
+static u32 dup_streak, dup_fix_tries, last_tuned_nf = 0x0a00u;
+static u64 last_dup_fix_us;
+static int pipe_pending_reset, fd = 3;
+static u32 route(void) {{ const u32 a = ant_in_use(cur_ant); return a >= 5u ? 4u : a >= 1u ? a - 1u : 9u; }}  /* 9: AUTO picks */
+static void epoch_ok(void)      /* one block of pictures arrived */
+{{
+    const u32 asel = route();
+    g_bb_tx_diag = (asel == 4u && dup) ? 1u << 9 : 0u;
+    clock_us += 70000ULL;
+    {heal}
+}}
+static void epoch_failed(u32 site)
+{{
+    g_stream_err_site = site;
+    {lost}
+}}
+'''
+
+
+def test_dual_is_the_start_mode_and_one_retune_keeps_it(tmp_path: Path) -> None:
+    out = _run(tmp_path, _daemon_model() + r'''
+int main(void)
+{
+    printf("%u ", route());
+    for (int i = 0; i < 100; i++) epoch_ok();               /* 8 bytes per sample: nothing to repair */
+    printf("%u %d ", route(), tunes);
+    dup = 1; dup_after_tune = 0;                            /* the 16-byte start that the path alignment cures */
+    for (int i = 0; i < 100; i++) epoch_ok();
+    printf("%u %d %d", route(), tunes, g_dual_fallback);
+    return 0;
+}''')
+    assert out == "4 4 0 4 1 0"
+
+
+def test_stuck_dup_and_lost_usb_end_on_auto(tmp_path: Path) -> None:
+    main = r'''
+int main(void)
+{
+    %s
+    printf("%%u probe=%%u tunes=%%d crashed=%%d ", route(), g_ant_probe_rem, tunes, g_dual_crashed);
+    for (int i = 0; i < 100; i++) epoch_ok();
+    cur_ant = 2u; printf("%%u ", route());                   /* ANT3 by hand */
+    cur_ant = 0u; printf("%%u", route());
+    return 0;
+}'''
+    stuck = _run(tmp_path, _daemon_model() + main % "dup = dup_after_tune = 1; for (int i = 0; i < 100; i++) epoch_ok();")
+    assert stuck == "9 probe=1 tunes=1 crashed=0 1 9"
+    lost = _run(tmp_path, _daemon_model() + main % "epoch_failed(13u);")
+    assert lost == "9 probe=1 tunes=0 crashed=1 1 9"
+    other = _run(tmp_path, _daemon_model() + main % "epoch_failed(5u);")
+    assert other.startswith("4 probe=0 tunes=0 crashed=0 ")  # a stream error alone is no reason
+
+
+def test_20mhz_runs_on_one_antenna_and_leaves_dual_for_10mhz(tmp_path: Path) -> None:
+    """The radio hook refuses two antennas at 20 MHz (0xe0000006), which would cost a radio reset on every start."""
+    out = _run(tmp_path, _daemon_model() + r'''
+int main(void)
+{
+    g_rf_bw = 5u;
+    printf("%u ", route());
+    epoch_failed(13u);                                      /* not DUAL's fault: it was not running */
+    printf("%d%d ", g_dual_fallback, g_dual_crashed);
+    cur_ant = 1u; printf("%u ", route());
+    cur_ant = ANT_DEFAULT; g_rf_bw = 4u;
+    printf("%u", route());
+    return 0;
+}''')
+    assert out == "9 00 0 4"
+
+
+def test_auto_is_probed_whenever_one_antenna_is_used() -> None:
+    """A start or a channel change that cannot use DUAL has to look for the better antenna, as AUTO does."""
+    assert DAEMON.count("g_ant_probe_rem = (ant_in_use(cur_ant) == 0u) ? 1u : 0u;") == 3  # start, failed start, search
+    assert "(cur_ant == 0u) ? 1u : 0u" not in DAEMON
+    assert "const u32 sel_ant = ant_in_use(cur_ant);" in DAEMON
+    # The fallback to one antenna survives a new channel only if DUAL took the radio down.
+    assert DAEMON.count("g_dual_fallback = g_dual_crashed;") == 4

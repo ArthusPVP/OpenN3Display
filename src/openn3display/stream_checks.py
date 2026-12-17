@@ -77,17 +77,21 @@ def check_analog(dev: Any, cancel: threading.Event | None = None) -> tuple[bool,
             time.sleep(1.0)
 
 
-def check_encoder(dev: Any) -> tuple[bool, str]:
+def check_encoder(dev: Any, cancel: threading.Event | None = None) -> tuple[bool, str]:
+    """Test the chosen encoder, or look for the first that works. The app tested all of them at its start."""
     mode = dev.cfg.encoder_mode
     if mode == "testsrc2":
         return True, ""
-    found = detect_best_encoder(dev.cfg.ffmpeg_path)
+    only = "" if mode == "auto" else _PROBED_AS.get(mode, mode)
+    found = detect_best_encoder(dev.cfg.ffmpeg_path, only=only, first=True, cancel=cancel)
+    if cancel is not None and cancel.is_set():
+        return False, "Cancelled"
     if mode == "auto":
         if not found.available_modes:
             return False, "No video encoder found. Update your graphics card's driver."
         dev.encoder = found.selected_mode
         return True, ""
-    if _PROBED_AS.get(mode, mode) in found.available_modes:
+    if only in found.available_modes:
         return True, ""
     return False, f"The chosen encoder ({mode}) doesn't work on this PC. Set Encoder to Automatic."
 
@@ -122,7 +126,7 @@ def run_checks(
         ("adb", lambda: check_adb(dev)),
         ("compat", lambda: check_compat(dev)),
         ("analog", lambda: check_analog(dev, cancel)),
-        ("encoder", lambda: check_encoder(dev)),
+        ("encoder", lambda: check_encoder(dev, cancel)),
         ("network", lambda: check_network(dev, cancel)),
     )
     for key, check in todo:

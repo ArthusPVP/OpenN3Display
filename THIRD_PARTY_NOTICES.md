@@ -64,7 +64,7 @@ GPL-3.0 counts such scripts as part of the corresponding source:
 - everything under `device/analog-sdr/sdr/` (`cvbs/*`, `dvr_mjpeg.h`,
   `s2_cp_offload.h`, `s2_dcf.h`, `sdr_gain.h`, `sdr_shm3.h`, `video_lock.h`,
   `sdr_command_reader.h`, `analg3n_version.h`, `n3_fast_gain.h`,
-  `n3_agc_step.h`, `n3_path_align.h`, `n3_freeze.h`, `n3_log_ring.h`, `n3_rt_budget.h`, `s2_rate.h`, and the tests)
+  `n3_agc_step.h`, `n3_path_align.h`, `n3_freeze.h`, `n3_log_ring.h`, `n3_rt_budget.h`, `s2_rate.h`, `n3_gain_map.h`, `n3_scan_slot.h`, and the tests)
 
 These files descend from the AnalG3N `sdr/` tree after its relicensing to
 GPL-3.0-or-later (AnalG3N commit `2365b05`, 2026-12-09), which itself grew from
@@ -85,6 +85,11 @@ the packaging machine.
 | `device/pc-display/include/OMX_*.h` | MIT-style, The Khronos Group Inc. (2008) | Kept in each header |
 | `host/tools/zadig-2.9.exe` | GPL-3.0 | Section 2 |
 | `device/analog-sdr/n3_ui_font.h` (Roboto Medium 2.137 drawn as pixels, built into `n3_analog_disp`) | Apache-2.0, Copyright 2011 Google Inc. | `device/analog-sdr/LICENSE-Roboto.txt` and the header |
+
+In the portable ZIP, `licenses/` holds the FFmpeg licence, its build notes with the
+source commit, the adb notice and both version outputs
+(`tools/copy_tool_licenses.ps1`; the build stops when one is missing. Files kept from an
+earlier package count only when they belong to the same version of the program).
 
 ## 2. Binary-to-source correspondence
 

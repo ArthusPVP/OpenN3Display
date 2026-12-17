@@ -66,6 +66,8 @@ class Theme:
         self._corners: dict[tuple[int, str, str, str], tk.PhotoImage] = {}
         self._pictures: dict[str, tk.PhotoImage] = {}
         self._sheet: tk.PhotoImage | None = None
+        want = round(self.scale * 100)
+        self._percent = max((s for s in sprites.SCALES if s <= want), default=sprites.SCALES[0])
 
     def px(self, value: float) -> int:
         return round(value * self.scale)
@@ -93,13 +95,19 @@ class Theme:
     def picture(self, name: str) -> tk.PhotoImage:
         img = self._pictures.get(name)
         if img is None:
-            want = round(self.scale * 100)
-            percent = max((s for s in sprites.SCALES if s <= want), default=sprites.SCALES[0])
             if self._sheet is None:
-                path = Path(__file__).resolve().parent / "assets" / f"sheet-{percent}.png"
+                path = Path(__file__).resolve().parent / "assets" / f"sheet-{self._percent}.png"
                 self._sheet = tk.PhotoImage(master=self.root, file=str(path))
-            x, y, w, h = (round(v * percent / 100) for v in sprites.box(name))
-            img = tk.PhotoImage(master=self.root, width=w, height=h)
-            img.tk.call(img, "copy", self._sheet, "-from", x, y, x + w, y + h)
+            x, y, w, h = sprites.box(name)
+            # Round the edges, not the sizes: at 125 % a rounded size reaches one pixel into the
+            # next picture, or outside the sheet, which Tk refuses.
+            left, top, right, bottom = (round(v * self._percent / 100) for v in (x, y, x + w, y + h))
+            img = tk.PhotoImage(master=self.root, width=right - left, height=bottom - top)
+            img.tk.call(img, "copy", self._sheet, "-from", left, top, right, bottom)
             self._pictures[name] = img
         return img
+
+    def picture_room(self, name: str) -> tuple[int, int]:
+        """Width and height to keep free for a picture. At 125 % pictures of one kind differ by a pixel."""
+        _x, _y, w, h = sprites.box(name)
+        return round(w * self._percent / 100), round(h * self._percent / 100)

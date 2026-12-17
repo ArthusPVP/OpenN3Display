@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import threading
 import time
 from typing import Any, Callable, Iterator
@@ -317,15 +317,20 @@ def test_a_failed_return_to_the_dji_screen_is_reported() -> None:
 # ------------------------------------------------------------------ the real window
 
 @pytest.fixture
-def window() -> Iterator[Any]:
-    """One real window, with the timers that look for goggles switched off."""
+def window(request: pytest.FixtureRequest) -> Iterator[Any]:
+    """One real window, with the timers that look for goggles switched off.
+
+    An indirect parameter sets the display scaling in percent. Without one it is the scaling of this PC.
+    """
     import tkinter as tk
 
     cls = app_mod.OpenN3DisplayApp
     quiet = {n: patch.object(cls, n, lambda self: None)
              for n in ("_watch", "_probe_gpu_async", "_register_global_hotkey", "_refresh_all_status_async")}
+    percent = getattr(request, "param", None)
+    dpi = patch.object(cls, "winfo_fpixels", lambda self, _d: 96 * percent / 100) if percent else nullcontext()
     with patch.object(app_mod, "load_settings", return_value=StreamConfig()), \
-         patch.object(app_mod, "save_settings"), patch.object(app_mod, "RotatingLogWriter"), \
+         patch.object(app_mod, "save_settings"), patch.object(app_mod, "RotatingLogWriter"), dpi, \
          quiet["_watch"], quiet["_probe_gpu_async"], quiet["_register_global_hotkey"], quiet["_refresh_all_status_async"]:
         for attempt in range(3):  # Tcl sometimes fails to start when many windows come and go
             try:
@@ -447,3 +452,48 @@ def test_picture_sheets_match_their_table() -> None:
     for percent in sprites.SCALES:
         size = struct.unpack(">II", (folder / f"sheet-{percent}.png").read_bytes()[16:24])
         assert size == tuple(round(v * percent / 100) for v in sprites.SHEET)
+
+
+@pytest.mark.parametrize("window", [100, 120, 125, 149, 150, 175, 200, 250, 300], indirect=True)
+def test_window_opens_with_every_picture_at_each_display_scaling(window: Any) -> None:
+    """At 125 % the icon row ends one pixel below the sheet, so no window opened from 125 to 149 %."""
+    window.update()
+    for name in (*sprites.PICTURES, *sprites.ICONS):
+        window.theme.picture(name)
+
+
+@pytest.mark.parametrize("window", [100, 125, 150, 200], indirect=True)
+def test_a_picture_is_as_large_as_its_place_on_the_sheet(window: Any, request: pytest.FixtureRequest) -> None:
+    """At 125 % most pictures were made a pixel larger than the part copied into them: an empty edge."""
+    percent = request.node.callspec.params["window"]
+    for name in (*sprites.PICTURES, *sprites.ICONS):
+        x, y, w, h = sprites.box(name)
+        left, top, right, bottom = (round(v * percent / 100) for v in (x, y, x + w, y + h))
+        img = window.theme.picture(name)
+        assert (img.width(), img.height()) == (right - left, bottom - top), name
+
+
+@pytest.mark.parametrize("window", [125], indirect=True)
+def test_the_turning_mark_keeps_its_size(window: Any) -> None:
+    """Its frames are 27 or 28 pixels wide at 125 %: the text beside it must not shake."""
+    from openn3display.ui.widgets import Mark
+
+    mark = Mark(window, window.theme, "now")
+    sizes, frames = set(), set()
+    for frame in range(sprites.SPIN_FRAMES):
+        mark.configure(image="")
+        mark._frame = frame
+        mark._spin()
+        frames.add(window.theme.picture(f"spin{frame}").width())
+        sizes.add((mark.winfo_reqwidth(), mark.winfo_reqheight()))
+    mark.destroy()
+    assert len(frames) == 2 and len(sizes) == 1
+
+
+@pytest.mark.parametrize("window", [100, 125, 150, 200], indirect=True)
+def test_pictures_have_no_strip_of_their_neighbour(window: Any) -> None:
+    """At 125 % the grey circle had a red edge, from the icon to the right of it."""
+    todo = window.theme.picture("todo")
+    seen = [todo.get(x, y) for x in range(todo.width()) for y in range(todo.height())
+            if not todo.transparency_get(x, y)]
+    assert seen and all(red - green < 60 for red, green, _blue in seen)

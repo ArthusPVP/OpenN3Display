@@ -27,7 +27,7 @@ from openn3display.streamer import AUD, split_aus
 
 
 def test_version_matches_release() -> None:
-    assert __version__ == "0.4.0"
+    assert __version__ == "0.4.1"
 
 
 def test_goggles_panel_names_what_analog_is_doing() -> None:
@@ -349,7 +349,8 @@ def test_uninstall_everything_enables_session_adb_and_cleans_all() -> None:
     ctl.dev.enable_adb_session = MagicMock(return_value=(True, "ADB active"))  # type: ignore[method-assign]
     ctl.dev.shell = MagicMock(  # type: ignore[method-assign]
         side_effect=[
-            _adb_result("RUN=0\nMENU=1\nEXP=0\nBUNDLE=1\nSCRATCH=1\n"),
+            _adb_result("RUN=0\nV0=0\nSUP=0\n"),  # what runs
+            _adb_result("MENU=1\nEXP=0\nBUNDLE=1\nSCRATCH=1\n"),  # what is installed
             _adb_result(""),  # rm -rf /data/dji/analog ...
         ]
     )
@@ -366,7 +367,7 @@ def test_uninstall_everything_enables_session_adb_and_cleans_all() -> None:
     assert "Disconnect USB and reboot your goggles" in msg
     assert "Persistent Root" in msg
     assert "Native Settings > Analog menu" in msg
-    rm_cmd = ctl.dev.shell.call_args_list[1].args[0]
+    rm_cmd = ctl.dev.shell.call_args_list[2].args[0]
     assert "[n]3_menu_supervisor.sh" in rm_cmd
     assert "[n]3_video0_rx" in rm_cmd
 

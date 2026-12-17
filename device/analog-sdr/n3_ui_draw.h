@@ -563,15 +563,30 @@ static void ui_draw(ui_list *l, const ui_view *v)
     ui_corners(l, v);
 }
 
+static void ui_banner_at(ui_list *l, int y, const char *s, uint32_t color)
+{
+    char fit[96];
+    ui_fit(fit, sizeof fit, UI_SMALL, s, UI_RIGHT - UI_PANEL_X - 24);
+    const int w = ui_text_width(UI_SMALL, fit) + 24;
+    ui_area(l, UI_PANEL_X, y, w, UI_HUD_H);
+    ui_round(l, UI_PANEL_X, y, w, UI_HUD_H, UI_PANEL);
+    ui_text(l, UI_PANEL_X + 12, y + 16, UI_SMALL, fit, color);
+}
+
 /* One line at the bottom left, for the start-up and test pictures and for playback. */
 static void ui_banner(ui_list *l, const char *s)
 {
-    char fit[96];
     l->areas = l->count = 0;
-    ui_fit(fit, sizeof fit, UI_SMALL, s, UI_RIGHT - UI_PANEL_X - 24);
-    const int w = ui_text_width(UI_SMALL, fit) + 24;
-    ui_area(l, UI_PANEL_X, UI_HUD_Y, w, UI_HUD_H);
-    ui_round(l, UI_PANEL_X, UI_HUD_Y, w, UI_HUD_H, UI_PANEL);
-    ui_text(l, UI_PANEL_X + 12, UI_HUD_Y + 16, UI_SMALL, fit, UI_FG);
+    ui_banner_at(l, UI_HUD_Y, s, UI_FG);
+}
+
+/* One more line on top of a banner; at most UI_AREAS lines in all. The areas stay topmost first. */
+static void ui_banner_above(ui_list *l, const char *s, uint32_t color)
+{
+    if (!l->areas || l->areas >= UI_AREAS) return;
+    ui_banner_at(l, (int)l->area[0].first - UI_HUD_H - 4, s, color);
+    const overlay_rect top = l->area[l->areas - 1];
+    memmove(l->area + 1, l->area, (l->areas - 1) * sizeof *l->area);
+    l->area[0] = top;
 }
 #endif

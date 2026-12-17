@@ -235,7 +235,7 @@ typedef struct {
 
 static cp_dsp_state_t g_st __attribute__((aligned(32)));
 
-static inline void cp_dcache_invalidate(uintptr_t addr, uint32_t len)
+static __attribute__((noinline)) void cp_dcache_invalidate(uintptr_t addr, uint32_t len)
 {
     uintptr_t p = addr & ~31u;
     uintptr_t end = addr + len;
@@ -247,7 +247,7 @@ static inline void cp_dcache_invalidate(uintptr_t addr, uint32_t len)
     __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
 }
 
-static inline void cp_mpu_r10_set(int enable)
+static __attribute__((noinline)) void cp_mpu_r10_set(int enable)
 {
     if (enable) {
         /* N3 SHARERAM I/Q ring is 0x731d8000..0x733bffff:
@@ -352,13 +352,13 @@ static __attribute__((noinline)) uint32_t cp_update_dc(
  * ============================================================================ */
 
 /* Core 13-instruction CLZ-normalized exact cross-product + click-blank into r2!
- * Inputs: r2=dx, r12=dy, r11=g_lut64, [sp,#0]=prev_ang, [sp,#4]=click_thr
+ * Inputs: r2=dx, r12=dy, r11=g_lut64, [sp,#8]=prev_ang, [sp,#20]=click_thr
  * Clobbers: r2, r12, r14, TMP; Output: r2 = uint8 FM byte! */
 #define CP_STEP64(TMP) \
     "eor.w   r14, r2,  r2,  asr #31\n\t" \
     "eor.w   " TMP ", r12, r12, asr #31\n\t" \
     "orr.w   r14, r14, " TMP "\n\t" \
-    "ldr     " TMP ", [sp, #4]\n\t" \
+    "ldr     " TMP ", [sp, #20]\n\t" \
     "cmp     r14, " TMP "\n\t" \
     "orr.w   r14, r14, #16\n\t" \
     "clz     r14, r14\n\t" \
@@ -369,14 +369,35 @@ static __attribute__((noinline)) uint32_t cp_update_dc(
     "bfi     r2,  r12, #6, #6\n\t" \
     "ldrb.w  r2,  [r11, r2]\n\t" \
     "it      lo\n\t" \
-    "ldrlo   r2,  [sp, #0]\n\t" \
-    "str     r2,  [sp, #0]\n\t"
+    "ldrlo   r2,  [sp, #8]\n\t" \
+    "str     r2,  [sp, #8]\n\t"
+
+/* The same step with nothing on the stack, for mode 6: click_thr lives in r9, the result goes to OUT and the
+ * click hold copies HOLD, the previous output. OUT doubles as the temp, so it must be dead before the step. */
+#define CP_STEP64R(OUT, HOLD) \
+    "eor.w   r14, r2,  r2,  asr #31\n\t" \
+    "eor.w   " OUT ", r12, r12, asr #31\n\t" \
+    "orr.w   r14, r14, " OUT "\n\t" \
+    "cmp     r14, r9\n\t" \
+    "orr.w   r14, r14, #16\n\t" \
+    "clz     r14, r14\n\t" \
+    "rsb.w   r14, r14, #27\n\t" \
+    "asr.w   r2,  r2,  r14\n\t" \
+    "asr.w   r12, r12, r14\n\t" \
+    "and.w   r2,  r2,  #63\n\t" \
+    "bfi     r2,  r12, #6, #6\n\t" \
+    "ldrb.w  " OUT ", [r11, r2]\n\t" \
+    "it      lo\n\t" \
+    "movlo   " OUT ", " HOLD "\n\t"
 
 /* Full 15.36 MSPS exact cross-product FM demodulator (+ Instantaneous 360-deg Coherent Dual MRC!)
  * mode: 0 = 1-ant (8 B/s), 1 = 2-ant 360-MRC (dup=0, 8 B/s), 2 = 2-ant 360-MRC (dup=1, 16 B/s),
  *       3 = 1-ant 7.68M B/W (2-trans), 4 = 2-ant 7.68M B/W dup=0, 5 = 2-ant 7.68M B/W dup=1,
- *       6 = 1-ant 30.72M averaged 2:1 to 15.36M (16 B per output; n_groups4 = outputs / 2).
- *           Equals mode 0 fed with the averaged stream (tests/test_batch2_rate30.py). */
+ *       6 = 1-ant 30.72M, lag-2: the angle from each even sample to the next (16 B per output;
+ *           n_groups4 = outputs / 2, even). In the FM domain that is the sum of the two 30.72M steps,
+ *           so the odd samples drop out and no I/Q average or IF filter runs (djAI, MIT, has the same
+ *           idea on the AP core). Equals mode 0 without the IF filter on every second sample
+ *           (tests/test_batch2_rate30.py). */
 static __attribute__((naked, noinline)) void cp_demod_asm(
     const uint32_t *src, void *dst, uint32_t n_groups4,
     cp_dsp_state_t *st, const int8_t *lut64, uint32_t mode)
@@ -387,61 +408,59 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "sub     sp, sp, #44\n\t"           /* 36 + 44 = 80 B (8-byte aligned) */
         "cmp     r2, #0\n\t"
         "beq.w   99f\n\t"
-        "str     r3, [sp, #20]\n\t"         /* st */
+        "str     r3, [sp, #40]\n\t"         /* st */
         "ldr     r11, [sp, #80]\n\t"        /* g_lut64 (ITCM!) */
         "ldr     r4,  [sp, #84]\n\t"        /* mode */
-        "ldr     r5,  [r3, #0]\n\t"  "str r5, [sp, #12]\n\t" /* prev_za */
-        "ldr     r5,  [r3, #4]\n\t"  "str r5, [sp, #24]\n\t" /* prev_zb */
-        "ldr     r5,  [r3, #8]\n\t"  "str r5, [sp, #0]\n\t"  /* prev_ang */
-        "ldr     r5,  [r3, #12]\n\t" "str r5, [sp, #28]\n\t" /* dc_a */
-        "ldr     r5,  [r3, #16]\n\t" "str r5, [sp, #32]\n\t" /* dc_b */
-        "ldr     r5,  [r3, #20]\n\t" "str r5, [sp, #4]\n\t"  /* click_thr */
-        "ldr     r5,  [r3, #24]\n\t" "str r5, [sp, #36]\n\t" /* raw_prev_a */
-        "ldr     r5,  [r3, #28]\n\t" "str r5, [sp, #40]\n\t" /* raw_prev_b */
+        /* sp + 0..28 mirror the first 8 state words: prev_za, prev_zb, prev_ang, dc_a, dc_b, click_thr,
+         * raw_prev_a, raw_prev_b; then #32 = outw of mode 0/1, #36 = end of dst, #40 = st */
+        "ldmia.w r3, {r5, r6, r7, r8, r9, r10, r12, r14}\n\t"
+        "stmia.w sp, {r5, r6, r7, r8, r9, r10, r12, r14}\n\t"
 
         /* End address depends on 15.36M (4B/group) vs 7.68M B/W (2B/group) */
         "cmp     r4, #3\n\t"
         "ite     lo\n\t"
         "addlo.w r2, r1, r2, lsl #2\n\t"
         "addhs.w r2, r1, r2, lsl #1\n\t"
-        "str     r2, [sp, #16]\n\t"
+        "str     r2, [sp, #36]\n\t"
 
-        "cmp     r4, #0\n\t" "beq.w 20f\n\t" /* 1-ant has HW B=0 & dc_b=0 -> identical to Mode 1! */
-        "cmp     r4, #1\n\t" "beq.w 20f\n\t"
+        "cmp     r4, #1\n\t" "bls.w 20f\n\t" /* 1-ant has HW B=0 & dc_b=0 -> identical to Mode 1! */
         "cmp     r4, #2\n\t" "beq.w 30f\n\t"
         "cmp     r4, #5\n\t" "beq.w 50f\n\t" "bhi.w 60f\n\t"
         "b.w     40f\n\t"
 
-        /* ==== MODE 0/1: 1-ANT & 2-ANT 360-DEG COHERENT MRC (dup=0, 8B/s) @ 15.36 MSPS (outw in r4!) ==== */
+        /* ==== MODE 0/1: 1-ANT & 2-ANT 360-DEG COHERENT MRC (dup=0, 8B/s) @ 15.36 MSPS (outw in r4!) ====
+         * One 32 B line per turn, so one PLD per turn, four turns ahead as in mode 6: the line is in L1 when
+         * the burst gets there. No register, no flag and no result depends on it. */
         "20:\n\t"
+        "pld     [r0, #128]\n\t"
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* a0=r3,b0=r4, a1=r5,b1=r6, a2=r7,b2=r8, a3=r9,b3=r10 */
-        "ldr     r2,  [sp, #28]\n\t"
+        "ldr     r2,  [sp, #12]\n\t"
         "shsub16 r3, r3, r2\n\t" "shsub16 r5, r5, r2\n\t" "shsub16 r7, r7, r2\n\t" "shsub16 r9, r9, r2\n\t"
 #ifndef CP_NO_IF_LPF
         /* In-place backwards [1,1]/2 Complex IF Pre-Filter on A (-3.01 dB pre-detect RF noise!) */
-        "ldr     r14, [sp, #36]\n\t" "str r9, [sp, #36]\n\t"
+        "ldr     r14, [sp, #24]\n\t" "str r9, [sp, #24]\n\t"
         "shadd16 r9, r9, r7\n\t" "shadd16 r7, r7, r5\n\t" "shadd16 r5, r5, r3\n\t" "shadd16 r3, r3, r14\n\t"
 #endif
-        "ldr     r2,  [sp, #32]\n\t"
+        "ldr     r2,  [sp, #16]\n\t"
         "shsub16 r4, r4, r2\n\t" "shsub16 r6, r6, r2\n\t" "shsub16 r8, r8, r2\n\t" "shsub16 r10, r10, r2\n\t"
 #ifndef CP_NO_IF_LPF
         /* In-place backwards [1,1]/2 Complex IF Pre-Filter on B (0 for 1-ant!) */
-        "ldr     r14, [sp, #40]\n\t" "str r10, [sp, #40]\n\t"
+        "ldr     r14, [sp, #28]\n\t" "str r10, [sp, #28]\n\t"
         "shadd16 r10, r10, r8\n\t" "shadd16 r8, r8, r6\n\t" "shadd16 r6, r6, r4\n\t" "shadd16 r4, r4, r14\n\t"
 #endif
         /* s0 */
-        "ldr     r14, [sp, #12]\n\t"
+        "ldr     r14, [sp, #0]\n\t"
         "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
-        "ldr     r14, [sp, #24]\n\t"
+        "ldr     r14, [sp, #4]\n\t"
         "smlad   r2,  r4,  r14, r2\n\t" "smlsdx r12, r14, r4, r12\n\t"
-        "str     r3,  [sp, #12]\n\t"        /* temp save a0 (prev_za already consumed!) */
+        "str     r3,  [sp, #0]\n\t"        /* temp save a0 (prev_za already consumed!) */
         CP_STEP64("r3")
-        "str     r2,  [sp, #8]\n\t"         /* outw = y0 */
-        "ldr     r3,  [sp, #12]\n\t"        /* restore a0 */
+        "str     r2,  [sp, #32]\n\t"         /* outw = y0 */
+        "ldr     r3,  [sp, #0]\n\t"        /* restore a0 */
         /* s1: after cross-product, BOTH r3 & r4 are DEAD! Use r4 = outw, r3 = temp! */
         "smuad   r2,  r5,  r3\n\t"  "smusdx r12, r3, r5\n\t"
         "smlad   r2,  r6,  r4, r2\n\t" "smlsdx r12, r4, r6, r12\n\t"
-        "ldr     r4,  [sp, #8]\n\t"         /* r4 = outw (ZERO stack ops for s1..s3!) */
+        "ldr     r4,  [sp, #32]\n\t"         /* r4 = outw (ZERO stack ops for s1..s3!) */
         CP_STEP64("r3")
         "orr.w   r4,  r4,  r2, lsl #8\n\t"
         /* s2 */
@@ -454,10 +473,10 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "smlad   r2,  r10, r8, r2\n\t" "smlsdx r12, r8, r10, r12\n\t"
         CP_STEP64("r3")
         "orr.w   r4,  r4,  r2, lsl #24\n\t"
-        "str     r9,  [sp, #12]\n\t"
-        "str     r10, [sp, #24]\n\t"
+        "str     r9,  [sp, #0]\n\t"
+        "str     r10, [sp, #4]\n\t"
         "str     r4,  [r1], #4\n\t"
-        "ldr     r2,  [sp, #16]\n\t"
+        "ldr     r2,  [sp, #36]\n\t"
         "cmp     r1,  r2\n\t"
         "bne.w   20b\n\t"
         "b.w     90f\n\t"
@@ -465,19 +484,19 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         /* ==== MODE 2: 2-ANT 360-DEG COHERENT MRC (dup=1, 16B/s!) @ 15.36 MSPS (2 samps/STRH!) ==== */
         "30:\n\t"
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* a0=r3,b0=r6, a1=r7,b1=r10 */
-        "ldr     r2,  [sp, #28]\n\t" "shsub16 r3, r3, r2\n\t" "shsub16 r7, r7, r2\n\t"
+        "ldr     r2,  [sp, #12]\n\t" "shsub16 r3, r3, r2\n\t" "shsub16 r7, r7, r2\n\t"
 #ifndef CP_NO_IF_LPF
-        "ldr     r14, [sp, #36]\n\t" "str r7, [sp, #36]\n\t"
+        "ldr     r14, [sp, #24]\n\t" "str r7, [sp, #24]\n\t"
         "shadd16 r7, r7, r3\n\t" "shadd16 r3, r3, r14\n\t"
 #endif
-        "ldr     r2,  [sp, #32]\n\t" "shsub16 r6, r6, r2\n\t" "shsub16 r10, r10, r2\n\t"
+        "ldr     r2,  [sp, #16]\n\t" "shsub16 r6, r6, r2\n\t" "shsub16 r10, r10, r2\n\t"
 #ifndef CP_NO_IF_LPF
-        "ldr     r14, [sp, #40]\n\t" "str r10, [sp, #40]\n\t"
+        "ldr     r14, [sp, #28]\n\t" "str r10, [sp, #28]\n\t"
         "shadd16 r10, r10, r6\n\t" "shadd16 r6, r6, r14\n\t"
 #endif
-        "ldr     r14, [sp, #12]\n\t"
+        "ldr     r14, [sp, #0]\n\t"
         "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
-        "ldr     r14, [sp, #24]\n\t"
+        "ldr     r14, [sp, #4]\n\t"
         "smlad   r2,  r6,  r14, r2\n\t" "smlsdx r12, r14, r6, r12\n\t"
         CP_STEP64("r4")
         "mov     r5,  r2\n\t"
@@ -486,8 +505,8 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         CP_STEP64("r4")
         "orr.w   r5,  r5,  r2, lsl #8\n\t"
         "strh    r5,  [r1], #2\n\t"
-        "str     r7,  [sp, #12]\n\t" "str r10, [sp, #24]\n\t"
-        "ldr     r2,  [sp, #16]\n\t"
+        "str     r7,  [sp, #0]\n\t" "str r10, [sp, #4]\n\t"
+        "ldr     r2,  [sp, #36]\n\t"
         "cmp     r1,  r2\n\t"
         "bne.w   30b\n\t"
         "b.w     90f\n\t"
@@ -495,14 +514,14 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         /* ==== MODE 3/4: 7.68 MSPS B/W (1-ant or 2-ant 360-MRC dup=0, 8B/s) ==== */
         "40:\n\t"
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t"
-        "ldr     r2,  [sp, #28]\n\t"
+        "ldr     r2,  [sp, #12]\n\t"
         "shsub16 r3, r3, r2\n\t" "shsub16 r5, r5, r2\n\t" "shsub16 r7, r7, r2\n\t" "shsub16 r9, r9, r2\n\t"
-        "ldr     r2,  [sp, #32]\n\t"
+        "ldr     r2,  [sp, #16]\n\t"
         "shsub16 r4, r4, r2\n\t" "shsub16 r6, r6, r2\n\t" "shsub16 r8, r8, r2\n\t" "shsub16 r10, r10, r2\n\t"
-        "ldr     r14, [sp, #12]\n\t"
+        "ldr     r14, [sp, #0]\n\t"
         "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
         "smlad   r2,  r5,  r3, r2\n\t" "smlsdx r12, r3, r5, r12\n\t"
-        "ldr     r14, [sp, #24]\n\t"
+        "ldr     r14, [sp, #4]\n\t"
         "smlad   r2,  r4,  r14, r2\n\t" "smlsdx r12, r14, r4, r12\n\t"
         "smlad   r2,  r6,  r4, r2\n\t" "smlsdx r12, r4, r6, r12\n\t"
         CP_STEP64("r3")
@@ -514,55 +533,67 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         CP_STEP64("r3")
         "orr.w   r4,  r4,  r2, lsl #8\n\t"
         "strh    r4,  [r1], #2\n\t"
-        "str     r9,  [sp, #12]\n\t" "str r10, [sp, #24]\n\t"
-        "ldr     r2,  [sp, #16]\n\t" "cmp r1, r2\n\t" "bne.w 40b\n\t"
+        "str     r9,  [sp, #0]\n\t" "str r10, [sp, #4]\n\t"
+        "ldr     r2,  [sp, #36]\n\t" "cmp r1, r2\n\t" "bne.w 40b\n\t"
         "b.w     90f\n\t"
 
         /* ==== MODE 5: 7.68 MSPS B/W 2-ant 360-MRC dup=1 (16B/s, 1B/STRB!) ==== */
         "50:\n\t"
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t"
-        "ldr     r2,  [sp, #28]\n\t" "shsub16 r3, r3, r2\n\t" "shsub16 r7, r7, r2\n\t"
-        "ldr     r2,  [sp, #32]\n\t" "shsub16 r6, r6, r2\n\t" "shsub16 r10, r10, r2\n\t"
-        "ldr     r14, [sp, #12]\n\t"
+        "ldr     r2,  [sp, #12]\n\t" "shsub16 r3, r3, r2\n\t" "shsub16 r7, r7, r2\n\t"
+        "ldr     r2,  [sp, #16]\n\t" "shsub16 r6, r6, r2\n\t" "shsub16 r10, r10, r2\n\t"
+        "ldr     r14, [sp, #0]\n\t"
         "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
         "smlad   r2,  r7,  r3, r2\n\t" "smlsdx r12, r3, r7, r12\n\t"
-        "ldr     r14, [sp, #24]\n\t"
+        "ldr     r14, [sp, #4]\n\t"
         "smlad   r2,  r6,  r14, r2\n\t" "smlsdx r12, r14, r6, r12\n\t"
         "smlad   r2,  r10, r6, r2\n\t" "smlsdx r12, r6, r10, r12\n\t"
         CP_STEP64("r4")
         "strb    r2,  [r1], #1\n\t"
-        "str     r7,  [sp, #12]\n\t" "str r10, [sp, #24]\n\t"
-        "ldr     r2,  [sp, #16]\n\t" "cmp r1, r2\n\t" "bne.w 50b\n\t"
+        "str     r7,  [sp, #0]\n\t" "str r10, [sp, #4]\n\t"
+        "ldr     r2,  [sp, #36]\n\t" "cmp r1, r2\n\t" "bne.w 50b\n\t"
         "b.w     90f\n\t"
 
-        /* ==== MODE 6: 1-ANT 30.72 -> 15.36 MSPS (2 outputs per 32 B line) ==== */
+        /* ==== MODE 6: 1-ANT LAG-2 30.72 -> 15.36 MSPS (4 outputs per 64 B, no stack stores) ====
+         * The ring is L1-cached here, so a strided LDR costs one cycle once its line is in. The fetch of the
+         * line is the expensive part (~44 cycles, two lines per turn): PLD starts it four turns ahead, as
+         * analog-n3 does for its 16 B/sample loop (GPL-3.0-or-later). A preload past the job's end is
+         * harmless: the next job invalidates its own lines first. */
         "60:\n\t"
-        "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* a0=r3, a1=r5, a2=r7, a3=r9 (words between: 0) */
-        "ldr     r2,  [sp, #28]\n\t"
-        "shadd16 r3, r3, r5\n\t" "shadd16 r7, r7, r9\n\t"  /* 2:1 average */
-        "shsub16 r3, r3, r2\n\t" "shsub16 r7, r7, r2\n\t"
-#ifndef CP_NO_IF_LPF
-        "ldr     r14, [sp, #36]\n\t" "str r7, [sp, #36]\n\t"
-        "shadd16 r7, r7, r3\n\t" "shadd16 r3, r3, r14\n\t"
-#endif
-        "ldr     r14, [sp, #12]\n\t"
-        "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
-        CP_STEP64("r4")
-        "mov     r5,  r2\n\t"
-        "smuad   r2,  r7,  r3\n\t"  "smusdx r12, r3, r7\n\t"
-        CP_STEP64("r4")
-        "orr.w   r5,  r5,  r2, lsl #8\n\t"
-        "strh    r5,  [r1], #2\n\t"
-        "str     r7,  [sp, #12]\n\t"
-        "ldr     r2,  [sp, #16]\n\t" "cmp r1, r2\n\t" "bne.w 60b\n\t"
+        "ldr     r7,  [sp, #0]\n\t"        /* previous sample */
+        "ldr     r8,  [sp, #8]\n\t"         /* previous output (click hold) */
+        "ldr     r9,  [sp, #20]\n\t"         /* click_thr */
+        "ldr     r10, [sp, #12]\n\t"        /* dc_a */
+        "61:\n\t"
+        "pld     [r0, #256]\n\t"
+        "ldr     r3,  [r0, #0]\n\t"
+        "ldr     r4,  [r0, #16]\n\t"
+        "pld     [r0, #288]\n\t"
+        "ldr     r5,  [r0, #32]\n\t"
+        "ldr     r6,  [r0, #48]\n\t"
+        "add.w   r0,  r0,  #64\n\t"
+        "shsub16 r3, r3, r10\n\t" "shsub16 r4, r4, r10\n\t" "shsub16 r5, r5, r10\n\t" "shsub16 r6, r6, r10\n\t"
+        "smuad   r2,  r3,  r7\n\t"  "smusdx r12, r7, r3\n\t"
+        CP_STEP64R("r7", "r8")
+        "smuad   r2,  r4,  r3\n\t"  "smusdx r12, r3, r4\n\t"
+        CP_STEP64R("r3", "r7")
+        "smuad   r2,  r5,  r4\n\t"  "smusdx r12, r4, r5\n\t"
+        CP_STEP64R("r4", "r3")
+        "smuad   r2,  r6,  r5\n\t"  "smusdx r12, r5, r6\n\t"
+        CP_STEP64R("r5", "r4")
+        "orr.w   r7,  r7,  r3, lsl #8\n\t"
+        "orr.w   r7,  r7,  r4, lsl #16\n\t"
+        "orr.w   r7,  r7,  r5, lsl #24\n\t"
+        "str     r7,  [r1], #4\n\t"
+        "mov     r8,  r5\n\t"
+        "mov     r7,  r6\n\t"
+        "ldr     r2,  [sp, #36]\n\t" "cmp r1, r2\n\t" "bne.w 61b\n\t"
+        "str     r7,  [sp, #0]\n\t" "str r8, [sp, #8]\n\t"
 
         "90:\n\t"
-        "ldr     r3, [sp, #20]\n\t"
-        "ldr     r2, [sp, #12]\n\t" "str r2, [r3, #0]\n\t"
-        "ldr     r2, [sp, #24]\n\t" "str r2, [r3, #4]\n\t"
-        "ldr     r2, [sp, #0]\n\t"  "str r2, [r3, #8]\n\t"
-        "ldr     r2, [sp, #36]\n\t" "str r2, [r3, #24]\n\t"
-        "ldr     r2, [sp, #40]\n\t" "str r2, [r3, #28]\n\t"
+        "ldr     r3, [sp, #40]\n\t"
+        "ldmia.w sp, {r5, r6, r7, r8, r9, r10, r12, r14}\n\t"   /* dc and click_thr are unchanged */
+        "stmia.w r3, {r5, r6, r7, r8, r9, r10, r12, r14}\n\t"
         "99:\n\t"
         "add     sp, sp, #44\n\t"
         "pop     {r4-r11, pc}\n\t"
@@ -597,43 +628,39 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
         g_st.ma_a   = ma >> 16;
         g_st.ma_b   = dual_mrc ? (ma & 0xffffu) : 0u;
         g_st.seeded = 0;   /* the mean tracker is stale: set-dcfit 0 must cold-seed it */
-        uint32_t ma_m = (g_st.ma_a >= g_st.ma_b) ? g_st.ma_a : g_st.ma_b;
-        if (ma_m > 2048u) ma_m = 2048u;
-        g_st.click_thr = (do_click && ma_m >= 24u) ? ((ma_m * ma_m) >> 5) : 0u;
-        uint8_t *d = (uint8_t *)dst;
-        uint32_t done = 0u;
-        for (uint32_t i = 0u; i < n_seg && i < CP_MAX_SEG; i++) {
-            uint32_t len = seg->seg[i][0] & ~3u;
-            if (len > n_samps - done) len = n_samps - done;
-            if (len == 0u) continue;
+    } else {
+        g_st.dc_a = cp_update_dc(src, word_stride, n_samps,
+                                 &g_st.dc_ai_q10, &g_st.dc_aq_q10, &g_st.ma_a, cold_seed);
+        if (dual_mrc) {
+            g_st.dc_b = cp_update_dc(src + b_off, word_stride, n_samps,
+                                     &g_st.dc_bi_q10, &g_st.dc_bq_q10, &g_st.ma_b, cold_seed);
+        } else {
+            g_st.dc_b = 0u;
+            g_st.ma_b = 0u;
+        }
+        g_st.seeded = 1;
+    }
+    uint32_t ma_c = (g_st.ma_a >= g_st.ma_b) ? g_st.ma_a : g_st.ma_b;
+    if (ma_c > 2048u) ma_c = 2048u;
+    g_st.click_thr = (do_click && ma_c >= 24u) ? ((ma_c * ma_c) >> 5) : 0u;
+
+    /* One pass with the DC from above, or one per DC segment (an empty one is a no-op). */
+    uint8_t *d = (uint8_t *)dst;
+    uint32_t done = 0u, i = 0u;
+    do {
+        uint32_t len = n_samps - done;
+        if (n_seg) {
+            const uint32_t seg_len = seg->seg[i][0] & ~3u;
+            if (seg_len < len) len = seg_len;
             g_st.dc_a = seg->seg[i][1];
             g_st.dc_b = dual_mrc ? seg->seg[i][2] : 0u;
-            cp_demod_asm(src + done * word_stride, d, len >> grp_shift, &g_st, g_lut64, mode);
-            d    += bw_decim2 ? (len >> 1) : len;
-            done += len;
         }
-        cp_mpu_r10_set(0);
-        return bw_decim2 ? (done >> 1) : done;
-    }
-
-    g_st.dc_a = cp_update_dc(src, word_stride, n_samps,
-                             &g_st.dc_ai_q10, &g_st.dc_aq_q10, &g_st.ma_a, cold_seed);
-    if (dual_mrc) {
-        g_st.dc_b = cp_update_dc(src + b_off, word_stride, n_samps,
-                                 &g_st.dc_bi_q10, &g_st.dc_bq_q10, &g_st.ma_b, cold_seed);
-    } else {
-        g_st.dc_b = 0u;
-        g_st.ma_b = 0u;
-    }
-    if (cold_seed) g_st.seeded = 1;
-
-    uint32_t ma_max = (g_st.ma_a >= g_st.ma_b) ? g_st.ma_a : g_st.ma_b;
-    uint32_t ma_c   = (ma_max > 2048u) ? 2048u : ma_max;
-    g_st.click_thr  = (do_click && ma_c >= 24u) ? ((ma_c * ma_c) >> 5) : 0u;
-
-    cp_demod_asm(src, dst, n_samps >> grp_shift, &g_st, g_lut64, mode);
+        cp_demod_asm(src + done * word_stride, d + (bw_decim2 ? (done >> 1) : done), len >> grp_shift,
+                     &g_st, g_lut64, mode);
+        done += len;
+    } while (++i < n_seg && i < CP_MAX_SEG);
     cp_mpu_r10_set(0);
-    return bw_decim2 ? (n_samps >> 1) : n_samps;
+    return bw_decim2 ? (done >> 1) : done;
 }
 
 #ifdef CP_WITH_BENCH   /* nothing submits CP_OP_BENCH; left out so the 6,912 B ITCM budget fits mode 6 */

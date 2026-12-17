@@ -65,13 +65,4 @@ static inline int rate_ring_lapped(uint32_t end_lag, uint32_t since, uint32_t ri
     return since >= ring_len || end_lag + since + 65536u >= ring_len;
 }
 
-/* 2:1 decimation of two 30.72 MSPS samples (packed int16 I | Q << 16): the exact
- * per-lane floor((a + b) / 2) of the CP kernel's SHADD16. Reference for the tests. */
-static inline uint32_t rate_iq_avg2(uint32_t a, uint32_t b)
-{
-    const int32_t i = ((int32_t)(int16_t)(a & 0xffffu) + (int16_t)(b & 0xffffu)) >> 1;
-    const int32_t q = ((int32_t)(int16_t)(a >> 16) + (int16_t)(b >> 16)) >> 1;
-    return ((uint32_t)i & 0xffffu) | ((uint32_t)q << 16);
-}
-
 #endif /* S2_RATE_H */

@@ -70,7 +70,7 @@ Neither needs a change to the goggles' system partitions while a PC is connected
 
 - **All 40 channels** (bands A, B, E, F and R), from the app or with the joystick in flight.
 - **Find my channel** searches for your drone and switches to it. With one transmitter on A1, 10 of 10 searches ended on the right channel ([test](docs/ANALOG_RESEARCH.md#324-the-new-version-on-the-goggles)).
-- **Two antennas.** The goggles pick the better one, or combine both with **Advanced > Antenna > DUAL**.
+- **Two antennas.** The goggles combine both, and go back to the better one if that doesn't work. Under **Advanced > Antenna** you can choose AUTO, ANT2 or ANT3 instead.
 - **Recording to the SD card** as 1080p MP4 at about 60 fps, with AVI as a fallback. Clips can be replayed on the goggles (slow motion) or copied to the PC.
 - **A clear HUD:** signal bars, channel, recording time and goggles battery, plus a warning when the signal gets weak.
 - **Works without a PC** once installed: open **Settings > Analog** on the goggles.
@@ -80,14 +80,14 @@ Neither needs a change to the goggles' system partitions while a PC is connected
 - **Install, Update or Repair.** The app compares the goggles with its own files and offers only what is needed. Updates keep your channel, settings and recordings.
 - **Undo built in.** The vendor partitions are backed up before they are changed, every file is verified, and a failed switch puts the old version back.
 - **One click to remove everything** and return to stock.
-- **Support report** as a ZIP from the **Logs** page.
+- **Support report** as a ZIP from the **Logs** page, without your Windows user name.
 
 <details>
 <summary><b>Technical details of Analog</b></summary>
 
 <br>
 
-- **Radio:** the Sparrow2 changes are in RAM only and disappear at power-off. 10 MHz bandwidth at 15.36 MSPS; demodulation runs on the radio's own CP core at 624 MHz. 20 MHz is a bench option that the shipped radio hooks don't support.
+- **Radio:** the Sparrow2 changes are in RAM only and disappear at power-off. 10 MHz bandwidth at 15.36 MSPS; demodulation runs on the radio's own CP core at 624 MHz. 20 MHz is an experimental bench option, off by default: it still loses a few blocks per second ([§34.9](docs/ANALOG_RESEARCH.md#349-20-mhz-3072-msps-all-findings-in-one-place)).
 - **Dashed lines:** a DC tracker in the radio hook removes most of them. It is on by default since 16 December 2026. To turn it off, create `/data/local/tmp/odji/no_dcfit` on the goggles. Not tested yet: PAL, a start after a power-on, and an O4 link afterwards ([§33.7](docs/ANALOG_RESEARCH.md#337-the-tracker-ships-and-is-on-by-default-2026-12-16)).
 - **Decoder:** 3-line adaptive comb filter for color, NEON, 640×480 weave by default.
 - **Renderer:** `n3_analog_disp` draws straight to `/dev/dji_display`. The default `HYBRID` mode needs 7.4–7.5 ms per frame in 16:9 and 9.2 ms in 4:3, of 16.7 ms available.

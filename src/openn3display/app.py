@@ -28,6 +28,7 @@ from .device import DeviceController
 from .diagnostics import RotatingLogWriter, export_support_bundle, log_file_path
 from .flow import Live, Model, Strip, device_rows, last_line, side
 from .gpu_probe import detect_best_encoder
+from .hotkey import GlobalHotkey
 from .install import MIN_BATTERY, Goggles, Installer, Outcome, steps
 from .state import AppState, DeviceTaskRunner, StateMachine
 from .streamer import StreamStats, StreamWorker
@@ -100,8 +101,8 @@ class OpenN3DisplayApp(tk.Tk):
         self._stream_worker: StreamWorker | None = None
         self._started_device = False
         self._fsm = StateMachine()
-        self._tasks = DeviceTaskRunner(self._fsm)
-        self._hotkey_registered = False
+        self._tasks = DeviceTaskRunner(self._fsm, on_bg_error=self._log)
+        self._hotkey = GlobalHotkey()
 
         self.m = Model()
         self._page = "Analog"
@@ -217,7 +218,7 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _finish_resize(self) -> None:
         self._resize_restore_id = None
-        if self._closing or not self._resize_hidden:
+        if self._destroyed or not self._resize_hidden:  # it stays open while closing waits for a task
             return
         self._resize_hidden = False
         px = self.theme.px
@@ -276,10 +277,17 @@ class OpenN3DisplayApp(tk.Tk):
     def _drain_queues(self) -> None:
         if self._closing:
             return
-        self._poll_global_hotkey()
-        if time.monotonic() < self._resizing_until:
-            self._safe_after(150, self._drain_queues)
-            return
+        resizing = time.monotonic() < self._resizing_until
+        try:
+            if self._hotkey.pressed():
+                self._on_hotkey()
+            if not resizing:
+                self._show_news()
+        finally:  # one error must not end the log, the statistics and the shortcut
+            self._safe_after(150 if resizing else 100, self._drain_queues)
+
+    def _show_news(self) -> None:
+        """Put new log lines and the latest stream statistics on the pages."""
         lines = []
         while not self._log_queue.empty():
             lines.append(self._log_queue.get_nowait())
@@ -293,32 +301,21 @@ class OpenN3DisplayApp(tk.Tk):
             latest = self._stats_queue.get_nowait()
         if latest is not None:
             self._stream.show_stats(latest)
-        self._safe_after(100, self._drain_queues)
 
     def _register_global_hotkey(self) -> None:
         """Ctrl+Alt+S starts and stops the stream, also inside a full-screen game."""
-        if sys.platform != "win32":
-            return
-        try:
-            self._hotkey_registered = bool(ctypes.windll.user32.RegisterHotKey(None, 0x4E33, 0x4003, 0x53))
-        except Exception:
-            pass
+        self._hotkey.stop()  # a shortcut that is still registered would refuse its own successor
+        self._hotkey = GlobalHotkey()
+        if not self._hotkey.start():
+            self._log("Ctrl+Alt+S doesn't work now: another program, or a second copy of this app, uses it.")
 
-    def _poll_global_hotkey(self) -> None:
-        if not self._hotkey_registered or sys.platform != "win32":
-            return
-        from ctypes import wintypes
-
-        msg = wintypes.MSG()
-        while ctypes.windll.user32.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 0x0001):
-            if msg.wParam != 0x4E33:
-                continue
-            if self._streaming:
-                self._log("Ctrl+Alt+S: stopping the stream.")
-                self._on_stop_stream()
-            else:
-                self._log("Ctrl+Alt+S: starting the stream.")
-                self._on_start_stream()
+    def _on_hotkey(self) -> None:
+        if self._streaming:
+            self._log("Ctrl+Alt+S: stopping the stream.")
+            self._on_stop_stream()
+        else:
+            self._log("Ctrl+Alt+S: starting the stream.")
+            self._on_start_stream()
 
     # ------------------------------------------------------------ Buttons --
 
@@ -415,10 +412,12 @@ class OpenN3DisplayApp(tk.Tk):
             m, tick = self.m, self._ticks
             epoch = self._status_epoch
             if m.setup == "restart":
-                if tick % 2 == 0:
+                if tick % 2 == 0 and m.restart != "no_menu":  # that answer is final
                     self._tasks.submit_background("watch", lambda: self._watch_restart(epoch))
             elif m.connect != "read":
-                known, quiet, net = m.goggles is not None, m.connect == "", m.fast_ready
+                # ADB is on but reading failed: the goggles may still be starting, so look again.
+                retry = m.connect == "failed" and m.adb_came_on and tick % 10 == 0
+                known, quiet, net = m.goggles is not None, m.connect == "" or retry, m.fast_ready
                 self._tasks.submit_background("watch", lambda: self._watch_goggles(epoch, known, quiet, net, tick))
         self._safe_after(WATCH_MS, self._watch)
 
@@ -527,6 +526,7 @@ class OpenN3DisplayApp(tk.Tk):
             else:
                 self._forget_goggles()
                 self.m.connect, self.m.connect_error = ("failed" if error else ""), error
+                self.m.adb_came_on = bool(error)  # there is only an error when ADB answered
                 self._render()
 
         if not self._tasks.submit_background("all_status", work):
@@ -547,6 +547,8 @@ class OpenN3DisplayApp(tk.Tk):
     ) -> bool:
         """Run ``fn`` on a worker thread while nothing else may touch the goggles."""
         self._status_epoch += 1
+        if self.m.connect == "read":
+            self.m.connect = ""  # the answer of a running reading is dropped, so nothing else clears this
         self.m.notices.pop(self._page, None)
 
         def _on_err(exc: Exception) -> None:
@@ -756,7 +758,7 @@ class OpenN3DisplayApp(tk.Tk):
         return self._analog.bands.value or "R", int(self._analog.channels.value or 5)
 
     def _on_pick_channel(self, band: str, ch: int) -> None:
-        if not self._fsm.is_idle:
+        if not self._fsm.is_idle or self.m.working:
             return
         self._analog.choose(band, ch)
         if self.m.live.running:
@@ -827,7 +829,10 @@ class OpenN3DisplayApp(tk.Tk):
                 self._notify("The goggles are busy", "Wait until the current step has finished.")
             return
         cfg = self.cfg
-        save_settings(cfg)
+        try:
+            save_settings(cfg)
+        except OSError as exc:  # every change was saved already, so this copy is only a spare
+            self._log(f"Couldn't save the settings: {exc}")
         self._started_device = False
         self._status_epoch += 1
         self._page = "Stream"  # the shortcut works from any page
@@ -916,9 +921,13 @@ class OpenN3DisplayApp(tk.Tk):
         self._log("Stop requested.")
         self._fsm.transition(AppState.STOPPING, label="STOPPING...")
         self._tasks.cancel_active()
-        if self._stream_worker:
-            self._stream_worker.stop()
+        self._stop_worker()
         self._set(stream="stopping")
+
+    def _stop_worker(self) -> None:
+        worker = self._stream_worker  # one look: the stream's thread clears it when the stream ends
+        if worker:
+            worker.stop()
 
     # ------------------------------------------------------------ Device --
 
@@ -930,8 +939,7 @@ class OpenN3DisplayApp(tk.Tk):
         if self._tasks.has_active_exclusive:
             self._log("Restore: stopping the current task first.")
             self._tasks.cancel_active()
-            if self._stream_worker:
-                self._stream_worker.stop()
+            self._stop_worker()
 
             def _wait() -> None:
                 deadline = time.monotonic() + 45.0
@@ -1076,23 +1084,26 @@ class OpenN3DisplayApp(tk.Tk):
                 "Wait until this step has finished, then close the app.",
             )
             return
-        if self._hotkey_registered and sys.platform == "win32":
-            try:
-                ctypes.windll.user32.UnregisterHotKey(None, 0x4E33)
-            except Exception:
-                pass
-            self._hotkey_registered = False
-        if self._stream_worker:
-            self._stream_worker.stop()
+        if self._closing:
+            return
+        self._hotkey.stop()
+        self._stop_worker()
         if self._tasks.has_active_exclusive:
-            try:
-                self.title(f"{__app_name__}: bringing the DJI screen back")
-                self.update_idletasks()
-            except tk.TclError:
-                pass
+            last = "bringing the DJI screen back" if self._streaming else f"finishing first ({self._fsm.label})"
+            self.title(f"{__app_name__}: {last}")
         # Cancel active work and give it up to 45 s to bring the DJI screen back.
-        if not self._tasks.shutdown(timeout=45.0):
-            print("WARNING: active device task did not finish within 45s shutdown timeout", file=sys.stderr)
+        self._tasks.begin_shutdown()
+        self._close_by = time.monotonic() + 45.0
+        self._wait_closed()
+
+    def _wait_closed(self) -> None:
+        """Close once the last task has ended. Waiting here for its thread could block both:
+        a worker's after() returns only when this thread has handled it."""
+        if self._tasks.has_active_exclusive:
+            if self._tasks.has_active_critical or time.monotonic() < self._close_by:
+                self.after(50, self._wait_closed)  # not _safe_after: that one is off while closing
+                return
+            self._log("The last task didn't end within 45 s. Closing anyway.")
         self._destroyed = True
         self.destroy()
 

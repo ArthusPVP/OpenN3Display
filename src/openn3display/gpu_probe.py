@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 import os
 import subprocess
 import sys
+import threading
+from typing import Callable
 
 from .paths import find_dxgi_nvenc, find_ffmpeg
 
@@ -84,28 +86,40 @@ def detect_best_encoder(
     dxgi_nvenc_path: str = "",
     *,
     include_native: bool = True,
+    only: str = "",
+    first: bool = False,
+    cancel: threading.Event | None = None,
 ) -> EncoderProbeResult:
-    """Probe hardware encoders in lowest-latency priority order and return the best working one."""
+    """Probe hardware encoders in lowest-latency priority order and return the best working one.
+
+    ``only`` tests one mode, ``first`` stops at the first that works, and ``cancel`` is
+    looked at before each test: a driver that hangs costs several seconds per test.
+    """
     ff = find_ffmpeg(ffmpeg_path)
     available: list[str] = []
     details: dict[str, str] = {}
 
+    probes: list[tuple[str, Callable[[], tuple[bool, str]]]] = []
     if include_native:
-        ok, msg = probe_dxgi_nvenc(dxgi_nvenc_path)
-        details["dxgi-nvenc"] = msg
-        if ok:
-            available.append("dxgi-nvenc")
-
+        probes.append(("dxgi-nvenc", lambda: probe_dxgi_nvenc(dxgi_nvenc_path)))
     ffmpeg_probes: list[tuple[str, str, list[str]]] = [
         ("d3d11-nvenc", "h264_nvenc", ["-preset", "p1", "-tune", "ull", "-zerolatency", "1"]),
         ("qsv-zc", "h264_qsv", ["-preset", "veryfast", "-async_depth", "1"]),
         ("amf-d3d11", "h264_amf", ["-usage", "ultralowlatency", "-quality", "speed"]),
     ]
     for mode, codec, args in ffmpeg_probes:
-        ok, msg = probe_ffmpeg_encoder(ff, codec, args)
-        details[mode] = msg
+        probes.append((mode, lambda codec=codec, args=args: probe_ffmpeg_encoder(ff, codec, args)))
+
+    for mode, probe in probes:
+        if only and mode != only:
+            continue
+        if cancel is not None and cancel.is_set():
+            break
+        ok, details[mode] = probe()
         if ok:
             available.append(mode)
+            if first:
+                break
 
     selected = available[0] if available else "d3d11-nvenc"
     return EncoderProbeResult(

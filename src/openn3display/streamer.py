@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Callable
 
+from .child_process import end_with_app
 from .config import StreamConfig
 from .gpu_probe import detect_best_encoder
 from .paths import find_dxgi_nvenc, find_ffmpeg
@@ -382,6 +383,7 @@ class StreamWorker:
                 bufsize=1,
                 creationflags=creationflags,
             )
+            end_with_app(proc)
             self._proc = proc
             if proc.stderr is not None:
                 def _drain(stream=proc.stderr) -> None:
@@ -495,6 +497,7 @@ class StreamWorker:
                 bufsize=0,
                 creationflags=creationflags,
             )
+            end_with_app(proc)
             self._proc = proc
             assert proc.stdout is not None
             if proc.stderr is not None:

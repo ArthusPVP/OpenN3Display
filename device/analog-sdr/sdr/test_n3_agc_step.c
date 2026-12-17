@@ -314,6 +314,48 @@ static void test_locked_is_the_shipped_rule(void)
             }
 }
 
+/* In-band gain: a step reaches the radio one epoch later, because a request is already queued. */
+static void test_inband_step(void)
+{
+    /* An overload in the two levels of the old gain must not earn further steps. */
+    struct n3_agc a = {0};
+    u64 t = 100000000ull;
+    CHECK(n3_agc_step(&a, t += PAL_US, 1500u, 12, 0) == 10);
+    n3_agc_inband(&a);
+    CHECK(n3_agc_step(&a, t += PAL_US, 1500u, 10, 0) == 10);  /* the queued epoch */
+    CHECK(a.stale == 1u);
+
+    /* From every index and level it settles in range without hunting, and never further down than by
+     * command: there the first stale level can earn a second two-notch step. */
+    for (int locked = 0; locked < 2; locked++)
+        for (double pk12 = 20.0; pk12 < 40000.0; pk12 *= 1.3)
+            for (int i0 = 0; i0 <= 13; i0++) {
+                struct run cmd = sim(pk12, i0, locked, PAL_US, 1500, 0);
+                struct n3_agc b = {0};
+                int idx = i0, queued = i0, reversals = 0, dir = 0, steps = 0;
+                unsigned prev = level(pk12, i0);
+                t = 100000000ull;
+                b.last_step_us = t;
+                for (int e = 0; e < 1500; e++) {
+                    const int next = n3_agc_step(&b, t += PAL_US, prev, idx, locked);
+                    prev = level(pk12, queued);       /* this epoch ran at the gain of its request */
+                    queued = next;
+                    if (next == idx) continue;
+                    n3_agc_inband(&b);
+                    const int d = next > idx ? 1 : -1;
+                    if (dir && d != dir) reversals++;
+                    dir = d;
+                    idx = next;
+                    steps++;
+                }
+                if (reversals > 1 || idx < cmd.idx || (idx > cmd.idx && level(pk12, idx) >= 850u)) {
+                    printf("in-band: pk12=%.0f from %d locked=%d: idx %d/%d, %d reversals, %d/%d steps\n",
+                           pk12, i0, locked, idx, cmd.idx, reversals, steps, cmd.steps);
+                    fails++;
+                }
+            }
+}
+
 int main(void)
 {
     test_strong_signal();
@@ -325,6 +367,7 @@ int main(void)
     test_single_notches_all_the_way();
     test_quick_rule_ends_once_clear();
     test_locked_is_the_shipped_rule();
+    test_inband_step();
     printf(fails ? "%d FAILED\n" : "all AGC tests passed\n", fails);
     return fails != 0;
 }

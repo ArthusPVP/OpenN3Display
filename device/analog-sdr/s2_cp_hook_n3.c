@@ -428,8 +428,11 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "cmp     r4, #5\n\t" "beq.w 50f\n\t" "bhi.w 60f\n\t"
         "b.w     40f\n\t"
 
-        /* ==== MODE 0/1: 1-ANT & 2-ANT 360-DEG COHERENT MRC (dup=0, 8B/s) @ 15.36 MSPS (outw in r4!) ==== */
+        /* ==== MODE 0/1: 1-ANT & 2-ANT 360-DEG COHERENT MRC (dup=0, 8B/s) @ 15.36 MSPS (outw in r4!) ====
+         * One 32 B line per turn, so one PLD per turn, four turns ahead as in mode 6: the line is in L1 when
+         * the burst gets there. No register, no flag and no result depends on it. */
         "20:\n\t"
+        "pld     [r0, #128]\n\t"
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* a0=r3,b0=r4, a1=r5,b1=r6, a2=r7,b2=r8, a3=r9,b3=r10 */
         "ldr     r2,  [sp, #12]\n\t"
         "shsub16 r3, r3, r2\n\t" "shsub16 r5, r5, r2\n\t" "shsub16 r7, r7, r2\n\t" "shsub16 r9, r9, r2\n\t"

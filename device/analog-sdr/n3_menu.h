@@ -11,6 +11,8 @@ typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE
                SET_FORMAT, SET_DECODER, SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN, SET_COUNT } menu_setting_t;
 typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
                ACT_CLIPS_LIST, ACT_CLIP_STEP, ACT_CLIP_PLAY } menu_act_t;
+/* Antenna setting, in the order the menu steps through. DUAL combines both antennas. */
+enum { ANT_AUTO, ANT_2, ANT_3, ANT_DUAL, ANT_MODES, ANT_DEFAULT = ANT_DUAL };
 typedef struct { menu_act_t act; menu_setting_t set; int delta, band, ch; } menu_action;
 typedef struct {
     menu_page_t page; int row;        /* row: selected row on the page */

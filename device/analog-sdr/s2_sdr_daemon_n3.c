@@ -2126,6 +2126,16 @@ static int g_dual_fallback = 0;
 /* DUAL dropped the radio off USB: stay on one antenna (across re-entry too) until the user
  * actually changes the antenna setting. */
 static int g_dual_crashed = 0;
+/* Antenna setting: 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1, 5 DUAL = ANT2 + ANT3 combined, the default. DUAL costs the CP
+ * no more than one antenna, and it rides through spells where either antenna alone fails (AR section 28). */
+#define ANT_DUAL    5u
+#define ANT_DEFAULT ANT_DUAL
+/* The setting as it can run now. DUAL becomes AUTO after its fallback, and at 20 MHz: the hook refuses two antennas
+ * there (0xe0000006), which would cost a radio reset on every start. */
+static u32 ant_in_use(u32 ant)
+{
+    return (ant >= ANT_DUAL && (g_dual_fallback || g_rf_bw == 5u)) ? 0u : ant;
+}
 static volatile u32 g_ant_probe_idx = 0u;
 
 /* Fast Raceband R1-R8 scan (~0.35 s) used on initial Analog entry when default channel is empty */
@@ -4250,7 +4260,7 @@ int c_main(int argc, char **argv)
     u32 cur_freq = 5806u;
     u32 cur_band = 4u;
     u32 cur_ch   = 5u;
-    u32 cur_ant  = 0u;
+    u32 cur_ant  = ANT_DEFAULT;
     u32 last_tuned_nf = 0u;
     s32 cur_dbm  = -105;
     u32 frames   = 0u;
@@ -4420,7 +4430,7 @@ int c_main(int argc, char **argv)
                                         }
                                         pipe_pending_reset = 1;
                                         g_ant_probe_idx = 0u;
-                                        g_ant_probe_rem = (cur_ant == 0u) ? 1u : 0u;
+                                        g_ant_probe_rem = (ant_in_use(cur_ant) == 0u) ? 1u : 0u;
                                         g_probe_gap_us = 2500000ULL;
                                         mset(g_psd_peak, 0, sizeof(g_psd_peak));
                                     }
@@ -4516,7 +4526,7 @@ int c_main(int argc, char **argv)
                                     g_dual_fallback = g_dual_crashed;
                                     pipe_pending_reset = 1;
                                     g_ant_probe_idx = 0u;
-                                    g_ant_probe_rem = (cur_ant == 0u) ? 1u : 0u;
+                                    g_ant_probe_rem = (ant_in_use(cur_ant) == 0u) ? 1u : 0u;
                                     g_probe_gap_us = 2500000ULL;
                                 }
                                 cur_mode = 1;
@@ -4530,7 +4540,7 @@ int c_main(int argc, char **argv)
                             else if (starts_with(av, "ant3"))   cur_ant = 2u;
                             else if (starts_with(av, "rx0"))    cur_ant = 3u;
                             else if (starts_with(av, "rx1"))    cur_ant = 4u;
-                            else if (starts_with(av, "dual"))   cur_ant = 5u; /* clean 0x0c ANT2+ANT3 MRC */
+                            else if (starts_with(av, "dual"))   cur_ant = ANT_DUAL; /* clean 0x0c ANT2+ANT3 MRC */
                             else {
                                 s32 v = parse_dec(av);
                                 if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 5u : (u32)v;
@@ -4831,7 +4841,7 @@ int c_main(int argc, char **argv)
                 __atomic_store_n(&g_poll_max_us, poll_us, __ATOMIC_RELAXED);
             int is_probe = 0;
             u32 asel;
-            const u32 sel_ant = (cur_ant >= 5u && g_dual_fallback) ? 0u : cur_ant;
+            const u32 sel_ant = ant_in_use(cur_ant);
             if (sel_ant >= 1u && sel_ant <= 4u) {
                 asel = sel_ant - 1u; /* 1=ANT2(0), 2=ANT3(1), 3=RX0(2), 4=RX1(3) */
             } else if (sel_ant >= 5u) {
@@ -5082,7 +5092,7 @@ int c_main(int argc, char **argv)
                      * chain ran clean. Come back on the best single antenna instead of looping. */
                     /* Latch DUAL off only when the radio actually dropped off USB (site 13 =
                      * POLLHUP), not on every stream error (audit P0-7). */
-                    if (cur_ant >= 5u && !g_dual_fallback && g_stream_err_site == 13u) {
+                    if (cur_ant >= 5u && !g_dual_fallback && g_stream_err_site == 13u && g_rf_bw != 5u) {
                         g_dual_fallback = 1;
                         g_dual_crashed = 1;
                         g_ant_probe_idx = 0u;
@@ -5125,7 +5135,7 @@ int c_main(int argc, char **argv)
                         recov_fast_tries = 2u; /* skip fast re-probes of a radio that won't stream */
                         last_recov_us = 0ULL;
                     } else if (site5 && !site5_reclock) {
-                        if (cur_ant == 0u) {
+                        if (sel_ant == 0u) {
                             g_auto_ant_idx ^= 1u; /* avoid chain-specific Sparrow2 slow-start (ANT2 <-> ANT3) */
                         }
                         out_str("[sdr] DMA arm timeout (site=5 0xe0000005), L1C queue healthy -> re-arming in place...\n");

@@ -2,7 +2,7 @@
 
 This document consolidates all verified hardware, firmware, RF/SDR, and display-pipeline research across **AnalG3N** (`v9.1`, `d5e3ef1`), **OpenDJI** (`f528130`), **free-visor** (`451448c`), **OpenGoggles** (`42fcb01`), **OpenG3** (`d2660cd`), and **tinkerglass** (`0134fcd`) to serve as the technical foundation for adding **receive-only 5.8 GHz analog FPV reception** to DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`).
 
-> **How to read this:** it is a lab log in order of time. §1 to §4 describe the state before the work started, and later sections replace earlier ones. The current state (2026-12-16) is receive-only analog at 59.9–60.0 fps on the N3, with both radio hooks, MP4 recording, the in-flight menu and the DC tracker shipped. Newest results: §29 to §33.
+> **How to read this:** it is a lab log in order of time. §1 to §4 describe the state before the work started, and later sections replace earlier ones. The current state (2026-12-16) is receive-only analog at 59.9–60.0 fps on the N3, with both radio hooks, MP4 recording, the in-flight menu, the DC tracker, the in-band gain and DUAL as the default antenna setting. Newest results: §29 to §34. What has only been tested on a PC so far is listed in §34.8.
 
 ---
 
@@ -816,7 +816,7 @@ USB was unplugged at 23:28:54. The guarded UI ran from 23:30:11 to about 23:34:3
 - **Start check.** At `bw=5` a cold arm times 3 ms of DMA before anything is streamed. 15.36 MSPS runs as today. 30.72 MSPS needs one antenna and a CP hook with the 2:1 kernel. Anything else is refused with status `0xe0000006`, and the daemon resets the radio and stays at 10 MHz.
 - **CP kernel (mode 6).** Averages I and Q of each sample pair, then runs the normal `[1,1]/2` filter and discriminator. The CVBS and USB side stays at 15.36 MSPS. *(Replaced on 2026-12-16 by a loop that takes every second sample, §34.1.)* A test interprets the assembly text and shows the output equals mode 0 on the averaged stream, bit for bit, and that the loop has fewer instructions than the DUAL 16 B/sample loop, which has the same byte rate. Real cycle cost is unmeasured.
 - **Tight spot.** At 245,760 B/ms the ring holds 2.3 ms, which leaves ~1.03 ms of jitter before the reader skips ahead. If the bench shows overruns here, the approach is limited by memory, not by the kernel.
-- **Bandwidth is startup-only.** Live `set-bw` switching was removed, because it stalled L1C about once in 3–5 switches (§20.3). The flag `/data/local/tmp/odji/bw5_experimental` selects 20 MHz at the next start. The launcher never attaches the UI guard while the flag exists, and the daemon refuses 20 MHz with hooks that lack the capability bit in their PING reply. The shipped hooks lack it. (Since 2026-12-16 the shipped AP hook has the new meter and the moved ring, but the CP hook still has no 2:1 kernel, so 20 MHz stays off; see §33.7.)
+- **Bandwidth is startup-only.** Live `set-bw` switching was removed, because it stalled L1C about once in 3–5 switches (§20.3). The flag `/data/local/tmp/odji/bw5_experimental` selects 20 MHz at the next start. The launcher never attaches the UI guard while the flag exists, and the daemon refuses 20 MHz with hooks that lack the capability bit in their PING reply. The shipped hooks lack it. (Since 2026-12-16 the shipped AP hook has the new meter and the moved ring, but the CP hook still had no 2:1 kernel, so 20 MHz stayed off; see §33.7. Since §34.8 the shipped CP hook has it too, and only the flag keeps 20 MHz off.)
 - **Sizes** (`build_hooks.ps1`, output in `build/hooks/` only): AP 21,831 of 24,576 B, CP 6,892 of 6,912 B. The unused CP cycle benchmark moved behind `CP_WITH_BENCH` to make room.
 - **Not attempted.** Writing both bandwidth bytes (`0x00050502`) crashed the radio in analog-n3. We write only the byte we always did.
 
@@ -1775,16 +1775,16 @@ Repair in `cvbs.c`:
 The owner decided to ship it before the checks listed at the end of this section.
 
 - **Hook:** `s2_ap_hook.bin` is now `50cdab00...`, 22,603 of 24,576 bytes, built by `build_hooks.ps1`. Compared with `08c93542...`, which ran on the goggles (§33.5), only the answer to `CMD_PING` differs in the disassembly. It also brings the two-antenna format fix of §28. The CP hook is unchanged (`ced16e7e...`).
-- **Safe with an older hook:** the hook reports `ODJI_CAP_DCFIT`. Without it the daemon never sends the flag, because older hooks have the circle fit that breaks V-sync (§11.5). Before, `hook_caps() == 0` meant "no 20 MHz"; that check now looks at its own bit. The shipped CP hook has no 20 MHz support, so that stays off.
+- **Safe with an older hook:** the hook reports `ODJI_CAP_DCFIT`. Without it the daemon never sends the flag, because older hooks have the circle fit that breaks V-sync (§11.5). Before, `hook_caps() == 0` meant "no 20 MHz"; that check now looks at its own bit. The shipped CP hook has no 20 MHz support, so that stays off. (It has since §34.8; the `bw5_experimental` flag still has to be set.)
 - **Turning it off:** `set-dcfit 0` in `analog.cmd` for the session, or the file `/data/local/tmp/odji/no_dcfit` from the next Analog start on. `[perf]` shows `dcfit=1` while it runs.
 
 **Not tested when it was added:** PAL, a start after a power-on, an O4 link to an aircraft afterwards, and a start with the tracker on from the first block (until now it was switched on while running).
 
 ## 34. In-band gain and a faster 20 MHz loop (2026-12-16)
 
-§34.1 to §34.5 were written with the goggles disconnected. The goggles sessions are in §34.6 and §34.7; both ended early because the transmitter went off. §34.7 has the verdict. The shipped hooks in `device/prebuilt/analog/` are unchanged. The new ones are in `build/hooks/` after `build_hooks.ps1`:
+§34.1 to §34.5 were written with the goggles disconnected. The goggles sessions are in §34.6 and §34.7; both ended early because the transmitter went off. §34.7 has the verdict. Both hooks ship since §34.8, the CP hook with one more instruction. This table is the state before that; a summary of everything known about 20 MHz is in §34.9.
 
-| Hook | Shipped | New | Limit |
+| Hook | Shipped before | New | Limit |
 |---|---|---|---|
 | `s2_ap_hook.bin` | 22,603 B | 23,457 B (`5ccf05ab...`) | 24,576 B, 1,119 B free |
 | `s2_cp_hook_n3.bin` | 6,827 B | 6,900 B (`ab400744...`) | 6,912 B, 12 B free |
@@ -1847,7 +1847,7 @@ The dB per step were not known when this was written; §34.7 has them. The RSSI 
 
 ### 34.4 Faster quick check
 
-Adding `pld` to modes 0 to 2 might lower the normal 10 MHz load from about 90 % to about 70 %. It was left out on purpose: the loops in daily use are unchanged. Worth a look if §34.5 shows that `pld` works.
+Adding `pld` to modes 0 to 2 might lower the normal 10 MHz load from about 90 % to about 70 %. It was left out at first, so that the loops in daily use stayed unchanged. §34.6 showed that `pld` works, and §34.8 adds it to the loop of modes 0 and 1.
 
 ### 34.5 To check on the goggles
 
@@ -1964,3 +1964,87 @@ About half remain at x8, where only about two requests per second are left. So �
 The comparison of the picture at 20 and 10 MHz (step 7) is still open: there was no transmitter left.
 
 **Still to do, with a transmitter in another room (index 5 to 9 on AUTO):** 5 minutes at 10 MHz, old and new gain steps side by side, and 20 against 10 MHz.
+
+### 34.8 Shipped for the next goggles run: `pld` at 10 MHz, weak colour, DUAL by default (2026-12-17, PC only)
+
+Written with the goggles disconnected. **The `pld` at 10 MHz, the new colour rule and DUAL as the default have not run on the goggles.** The rest of the two hooks is what ran in §34.6 and §34.7.
+
+Both hooks and the userspace files in `device/prebuilt/analog/` are now built from this source:
+
+| Hook | Before | Now | Limit |
+|---|---|---|---|
+| `s2_ap_hook.bin` | 22,603 B | 23,457 B (`5ccf05ab...`, the file tested last in §34.7) | 24,576 B, 1,119 B free |
+| `s2_cp_hook_n3.bin` | 6,827 B | 6,904 B (`0ca8f3ae...`) | 6,912 B, 8 B free |
+
+So the in-band gain of §34.3 is now active by default. `/data/local/tmp/odji/no_gain_v2` goes back to the old way. 20 MHz needs the `bw5_experimental` flag as before (§34.9).
+
+**1. `pld` in the 10 MHz loop (modes 0 and 1).** One instruction at the top of the loop, `pld [r0, #128]`. The loop reads one 32-byte line (4 samples) per turn, so it fetches four turns ahead. In the built hook it is at `0x7006e89c`, and the loop jumps back to it from `0x7006ea3c`. Modes 2 to 6 are unchanged; mode 6 had its two already.
+
+| | Cycles per sample | Load (budget 40.6) |
+|---|---|---|
+| Measured without `pld` (§34.1, §34.6) | 36.3-36.75 | 89-90 % |
+| Loop alone, from the timing model | 25.5, the same with `pld` | 63 % |
+| **Estimate with `pld`**, one line at 8.9-17 cycles | 27.7-29.8 | **68-73 %** |
+
+The estimate is the model plus the line cost that mode 6 reached on the goggles (8.9 cycles) up to a careful 17. Nothing of it is measured for this loop. A test runs the assembly in an interpreter and checks that the results with and without `pld` are the same.
+
+At 20 MHz `pld` was not the only gain. Of the 23 cycles saved there (45.2 to 22.2), about 6 come from the shorter loop and about 17 from the memory.
+
+**2. Colour on weak signals** (`sdr/cvbs/cvbs_line.c`, our own code). The old rule compared the size of the colour burst with the noise beside it. Below about 12 dB the noise is as large as the burst, so colour went off although the burst was still there. The new rule also looks at whether the burst phase agrees from line to line, averaged over 256 lines. Noise alone agrees on 25 % of the lines by chance; a real burst agrees on many more.
+
+Share of fields in colour, from synthetic signals:
+
+| Signal to noise | Old, NTSC / PAL | New, NTSC / PAL |
+|---|---|---|
+| 14 dB | 78 % / 26 % | 100 % / 100 % |
+| 12 dB | 19 % / 2 % | 100 % / 100 % |
+| 10 dB | - | 100 % / 100 % |
+| **8 dB** | 0 % / 0 % | **100 % / 100 %** (137 of 137, 112 of 112) |
+| 6 dB | - | 100 % / 98 % |
+| 5 dB | - | 100 % / 22 % |
+
+- **At 8 dB** the colour strength is 0.91 to 0.95 of the true value and the hue is within 2.5 degrees. It varies from line to line by 9-10 degrees (NTSC) and 16-19 degrees (PAL), which is visible as colour noise.
+- **No false colour from noise:** 0 fields on pure noise, which does not lock, and 0 of about 11,400 fields from a black-and-white camera at 4 to 14 dB.
+- **When the signal goes away** (10 dB to 0, -6 or -60 dB) colour ends in the same field. An earlier version kept about 80 of 240 lines coloured for five fields; lines without sync now count as lines without a burst.
+- **Weakest case:** a steady interferer exactly on the colour frequency, as strong as a burst, under a black-and-white picture. None at 10 dB and above. Below that, fields with false colour: 2 of 711 (PAL, 8 dB), 7 of 831 (NTSC, 6 dB), 33 of 692 (PAL, 6 dB), 12 of 493 (NTSC, 4 dB), 0 of 474 (PAL, 4 dB).
+
+`test_cvbs_weak.c` has tests for all of this. The same tests on the old decoder give 31 failures.
+
+**3. DUAL is the default antenna setting.** It combines ANT2 and ANT3 and rode through the bad spells of single antennas in §28. With the DC tracker it ran 25 minutes without a lost block (§33.4). AUTO, ANT2 and ANT3 can still be chosen in the menu, and a choice lasts for the session, as before.
+
+- **Start in the 16-byte format (`dup=1`)**, which happened in 10 of 16 starts: the hook aligns the antennas and the daemon retunes once, which costs about 40 fields. If the format stays, the daemon uses AUTO and tries DUAL again at the next channel change.
+- **Radio drops off USB in DUAL:** the daemon comes back on AUTO and stays there until the antenna setting is changed.
+- **At 20 MHz** the daemon uses AUTO, because the hook refuses two antennas there.
+- **The menu shows the setting.** It still says DUAL while one of these rules has AUTO running. The log names the fallback.
+
+`tests/test_antenna_default.py` runs the daemon's own rules for each of these cases.
+
+**To check on the goggles:**
+
+1. 10 MHz: `readmem 611ff020 4c`. First word divided by the last word; about 28 to 30 is expected, 36 means that `pld` does nothing here.
+2. Several starts without touching the antenna setting: the log shows DUAL, at most one retune, 60 fps, 0 holes.
+3. Colour with the transmitter in another room, and a black-and-white camera or a transmitter switched off while in colour.
+4. 5 minutes in one go, which also closes step 1 of §34.5.
+
+### 34.9 20 MHz (30.72 MSPS): all findings in one place
+
+20 MHz works as a bench option and stays behind `/data/local/tmp/odji/bw5_experimental`. Everything below was measured on the goggles unless it says otherwise.
+
+| Question | Finding | Section |
+|---|---|---|
+| Did it ever run at 30.72 MSPS? | The old rate meter could not tell. It took only readings below 412,976 (twice the 10 MHz value of 206,488), and true 30.72 MSPS reads about 412,977, one above. Such readings were dropped, or averaged in as 15.36. `sdr/s2_rate.h` now sorts them into 1x, 2x or neither and publishes the raw value | §22.3 |
+| Why did some starts run at 15.36? | Two radio slots on the same channel, only one of them at 20 MHz, so it was chance: 4 of 7 starts at 30.72 MSPS. `sdr/n3_scan_slot.h` parks the other slot on a neighbouring channel while tuning. Now 10 of 10 starts and 10 of 10 channel changes, **20 of 20** | §22.4, §34.2, §34.6 |
+| Is the CP fast enough? | Old loop 45.2 cycles per sample, **111 %** of the budget, and about 190 lost blocks per second. New loop (every second sample, `pld`) 22.2 cycles, **55 %** | §22.4, §34.1, §34.6 |
+| Are blocks still lost? | Yes, 8 to 10 per second with normal requests. The in-band gain accounts for about 2 of them. The CP is not the cause | §34.6 |
+| Do longer requests help? | By half: 8.8, 6.9, 5.9 and 4.2 lost blocks per second at 1, 2, 4 and 8 times the length (AUTO; the last is cut to 6.6 times). So there is a second cause inside a request, not found yet | §34.7 |
+| Can the antenna be changed? | Not reliably. In **6 of 12** manual changes the hook could not read the rate (`0xe0000006`, `site=5`), and the daemon reset the radio and went on at 10 MHz. Starts and channel changes did not show this | §34.7 |
+| Is the picture better? | Unknown. In simulation the colour burst is about 31 % stronger, but clicks start about 3 dB earlier. No comparison with a transmitter has been made | §34.1, §34.7 |
+
+**Why it stays behind the flag:**
+
+1. It loses blocks every second; 10 MHz ran 25 minutes without losing one (§33.4).
+2. Changing the antenna resets the radio half of the time.
+3. Nobody has seen a better picture with it yet, and at a weak signal the simulation says it is worse.
+4. It runs on one antenna only, so it gives up DUAL, and the launcher does not attach DJI's UI in this mode.
+
+**Next, in this order:** measure the rate again before giving up after an antenna change; find the second cause of lost blocks; compare the picture with 10 MHz at a strong and a medium signal.

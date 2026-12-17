@@ -306,6 +306,38 @@ def test_mode6_is_the_lightest_kernel_and_preloads_both_lines() -> None:
     assert sum(op.startswith("str") for op, a in loop) == 1
 
 
+def _loop(label: str) -> list[tuple[str, list[str]]]:
+    code, labels = KERNEL
+    start = labels[label][0]
+    return code[start:next(k for k in range(start, len(code)) if code[k][0] == "bne.w") + 1]
+
+
+def test_10mhz_loop_preloads_one_line_per_turn_four_turns_ahead() -> None:
+    """Mode 0 and 1 share this loop: 32 B of the cached ring per turn, so one preload per turn."""
+    loop = _loop("20")
+    preloads = [(k, a[0]) for k, (op, a) in enumerate(loop) if op == "pld"]
+    assert preloads == [(0, "[r0, #128]")]           # before the burst moves r0 on
+    assert loop[1][0] == "ldmia" and loop[1][1][0] == "r0!" and loop[1][1][1].count(",") == 7
+    # The loops nobody measured stay without one, and mode 6 keeps its two.
+    assert not [op for label in ("30", "40", "50") for op, _ in _loop(label) if op == "pld"]
+    assert sum(op == "pld" for op, _ in _loop("61")) == 2
+
+
+def test_preload_changes_no_result() -> None:
+    """A preload is a hint: without it every mode must give the same bytes and the same state."""
+    code, labels = KERNEL
+    keep = [k for k, (op, _) in enumerate(code) if op != "pld"]
+    plain = ([code[k] for k in keep], {name: [sum(k < p for k in keep) for p in pos] for name, pos in labels.items()})
+    raw = fm_signal(512, 1200, 11)
+    two = [w for k, s in enumerate(raw) for w in (s, raw[k - 3])]        # two antennas, 8 B per sample
+    state = list(RESET)
+    state[3], state[4], state[5] = pack(40, -25), pack(38, -20), 2000
+    for mode, groups in ((0, 64), (1, 64), (6, 128)):
+        words = two if mode == 1 else ring(raw)
+        got, want = run_kernel(words, groups, state, mode), run_kernel(words, groups, state, mode, plain)
+        assert got[:2] == want[:2] and len(got[0]) == 256
+
+
 def test_lag2_on_synthetic_fm_video(tmp_path: Path) -> None:
     """sdr/test_n3_lag2.c: the C model is the kernel bit for bit, and on a 30.72 MSPS FM-CVBS
     signal it equals the sum of the two 30.72 MSPS phase steps (the FM-domain [1,1] decimation)."""

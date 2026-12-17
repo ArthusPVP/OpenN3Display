@@ -6,7 +6,11 @@
 | Path | Rate | Evidence |
 | --- | --- | --- |
 | GFLY flight log to PC via ADB | ~13 Hz (median gap ~78 ms) | **PROVEN** with stock firmware 01.00.0900. Timed runs with the preview off measured 12.79–12.90 fresh poses/s. |
-| Upstream head-tracking path | ~200 Hz (~5 ms) | **REPORTED** from the bench. The source capture and timing trace are needed to reproduce the result and establish the fresh sample rate on the PC. |
+| Consecutive pose records inside GFLY | ~200 Hz (~5 ms) | **ESTIMATED** from device timestamps. The observed median step was 19,205 ticks across 1,878 valid records. |
+| Live pre-log source | Unknown | **OPEN**. A passive capture is needed to measure the fresh sample rate on the PC. |
+
+The device timestamps describe the spacing of records inside GFLY. The ADB
+measurement describes when fresh poses became visible to the PC as the file grew.
 
 **PROVEN in disassembly.** [Hardware census, §5](HARDWARE_AND_HEADTRACKING.md#5-9-dof-head-tracking-imu--compass-research-proven)
 identifies a six-byte `imu_ctrl_msgq` message consumed by `dji_sys`. The
@@ -42,8 +46,7 @@ also includes USB and producer buffering.
 
 ## Live capture and app integration (OPEN)
 
-1. Identify and document the passive producer used in the reported 200 Hz
-   trial. Capture a copy of its frames without draining the queue consumed by
+1. Identify a passive producer. Capture a copy of its frames without draining the queue consumed by
    DJI or changing M7 state. Confirm the framing against stationary, yaw-only
    and pitch-only captures. Verify units, mode values and axis signs.
 2. Compare producer time and host receipt time if the producer can supply

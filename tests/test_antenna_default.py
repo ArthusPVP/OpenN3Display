@@ -160,7 +160,7 @@ int main(void)
 
 def test_auto_is_probed_whenever_one_antenna_is_used() -> None:
     """A start or a channel change that cannot use DUAL has to look for the better antenna, as AUTO does."""
-    assert DAEMON.count("g_ant_probe_rem = (ant_in_use(cur_ant) == 0u) ? 1u : 0u;") == 2
+    assert DAEMON.count("g_ant_probe_rem = (ant_in_use(cur_ant) == 0u) ? 1u : 0u;") == 3  # start, failed start, search
     assert "(cur_ant == 0u) ? 1u : 0u" not in DAEMON
     assert "const u32 sel_ant = ant_in_use(cur_ant);" in DAEMON
     # The fallback to one antenna survives a new channel only if DUAL took the radio down.

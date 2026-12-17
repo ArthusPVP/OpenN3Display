@@ -1969,13 +1969,13 @@ The comparison of the picture at 20 and 10 MHz (step 7) is still open: there was
 
 ### 34.8 Shipped for the next goggles run: `pld` at 10 MHz, weak colour, DUAL by default (2026-12-17, PC only)
 
-Written with the goggles disconnected. **The `pld` at 10 MHz, the new colour rule and DUAL as the default have not run on the goggles.** The rest of the two hooks is what ran in §34.6 and §34.7.
+Written with the goggles disconnected. **The `pld` at 10 MHz, the new colour rule and DUAL as the default had not run on the goggles at that point; §34.10 has the results.** The rest of the two hooks is what ran in §34.6 and §34.7.
 
 Both hooks and the userspace files in `device/prebuilt/analog/` are now built from this source:
 
 | Hook | Before | Now | Limit |
 |---|---|---|---|
-| `s2_ap_hook.bin` | 22,603 B | 23,457 B (`5ccf05ab...`, the file tested last in §34.7) | 24,576 B, 1,119 B free |
+| `s2_ap_hook.bin` | 22,603 B | 23,457 B (`5ccf05ab...`, the file tested last in §34.7). In 0.4.1 23,485 B (`94242308...`): built again after the merge, with the 64-bit shift in `dcf_ratio()` | 24,576 B, 1,091 B free |
 | `s2_cp_hook_n3.bin` | 6,827 B | 6,904 B (`0ca8f3ae...`) | 6,912 B, 8 B free |
 
 So the in-band gain of §34.3 is now active by default. `/data/local/tmp/odji/no_gain_v2` goes back to the old way. 20 MHz needs the `bw5_experimental` flag as before (§34.9).
@@ -1988,7 +1988,7 @@ So the in-band gain of §34.3 is now active by default. `/data/local/tmp/odji/no
 | Loop alone, from the timing model | 25.5, the same with `pld` | 63 % |
 | **Estimate with `pld`**, one line at 8.9-17 cycles | 27.7-29.8 | **68-73 %** |
 
-The estimate is the model plus the line cost that mode 6 reached on the goggles (8.9 cycles) up to a careful 17. Nothing of it is measured for this loop. A test runs the assembly in an interpreter and checks that the results with and without `pld` are the same.
+The estimate is the model plus the line cost that mode 6 reached on the goggles (8.9 cycles) up to a careful 17. Measured since: 28.4 cycles, 70 % (§34.10). A test runs the assembly in an interpreter and checks that the results with and without `pld` are the same.
 
 At 20 MHz `pld` was not the only gain. Of the 23 cycles saved there (45.2 to 22.2), about 6 come from the shorter loop and about 17 from the memory.
 
@@ -2050,3 +2050,73 @@ Share of fields in colour, from synthetic signals:
 4. It runs on one antenna only, so it gives up DUAL, and the launcher does not attach DJI's UI in this mode.
 
 **Next, in this order:** measure the rate again before giving up after an antenna change; find the second cause of lost blocks; compare the picture with 10 MHz at a strong and a medium signal.
+
+### 34.10 Version 0.4.1 on the goggles (2026-12-17, 00:45 to 01:10)
+
+Installed with `analog-update` from 0.3.4 to 0.4.1. VTX on B1 (5733 MHz), close to the goggles, about -30 dB. One boot, no panic, no `site=5`. The antenna setting was never touched. AP hook `94242308...`, CP hook `0ca8f3ae...`.
+
+**Update.** All files match their checksums, the `/vendor` copies are the same as the ones in `/data`, both stamps match, `/vendor` is `ro`, one `0x1c00` socket, `N3 guard ready`.
+
+**CP load at 10 MHz with `pld`.** 100 readings of `readmem 611ff000 80`, which includes `611ff020 4c`, in DUAL with the tracker on. Only readings of a finished job count (`done_seq` = `req_seq`).
+
+| | Cycles per sample | Load (budget 40.6) |
+|---|---|---|
+| Before (§34.1, §34.6) | 36.3-36.75 | 89-90 % |
+| **Job of 8,192 samples, typical** | **28.34-28.38** | **69.8 %** |
+| Job of 8,192 samples, highest | 32.4 | 80 % |
+| 40 jobs of all sizes, by samples | 28.97 | 71.3 % |
+| 20 jobs after the 5 minutes | 28.83 | 71.0 % |
+
+The estimate in §34.8 was 27.7-29.8. Very small jobs (176-320 samples) cost 31-33.6 per sample because of the fixed part.
+
+**Starts.** Six from the PC and two through `menu_trigger`, with 0 to 30 s between a stop and the next start:
+
+| | |
+|---|---|
+| DUAL without a setting, in-band gain, `dcfit=1`, 60 fps, guarded UI attached | 8 of 8 |
+| Started in the 16-byte format (`dup=1`) | 6 of 8, each fixed with one retune |
+| Fell back to one antenna, `site=5`, radio reset | 0 |
+| Blocks lost before that retune | 72, 98, 86, 94, 95, 94; none in the two starts without `dup=1` |
+| Blocks lost afterwards | 0 in all 8 |
+| Gain | down to index 1 or 2 in single steps, then steady |
+
+So a start in DUAL is not free of lost blocks: those in the 16-byte format lose them in the first moments, before the retune.
+
+**5 minutes in one go** (329 s, 10 MHz, DUAL, tracker on, picture in memory). This closes step 1 of §34.5:
+
+| | |
+|---|---|
+| fps | 60 in all 155 reports, 59.91 on average |
+| Lines in sync | 99-100 % |
+| Lost blocks, ring overruns, restarts, freezes | 0 new, 0, 0, 0 |
+| Gain | index 2 throughout, no step |
+| Lag (`m7lag_us`), mean / highest | 1.6 / 3.0 ms |
+| Decoder (`dec_us`) | 6.7-6.9 ms |
+| Colour | on in all reports |
+| `RT throttling`, `site=5`, panic | 0 |
+
+**Colour.**
+
+- On the VTX: on in every report and in every field of the recordings.
+- Tuned away to R8 and R7 (2.2 s recorded on each): no lock, so no field and no colour.
+- Retuned while recording: the signal ended inside one field. About 100 of its 240 rows show coloured noise, from the next field on everything is grey.
+- **A weak live signal was not tested.** The VTX was too near. Tuned 3 to 6 MHz below it the signal to noise stayed at 30-35 dB, with colour in every field, and at 7 MHz the lock was gone.
+- Instead, receiver noise was added on the PC to a recording from this session (1.09 s, 64 fields). It was added before the hook's average of two samples, so these values are about 3 dB easier than those in §34.8:
+
+| Noise added, C/N | Old rule, fields in colour | New rule |
+|---|---|---|
+| 14 and 12 dB | 100 % | 100 % |
+| 10 dB | 62 % | 98 % |
+| 8 dB | 12 % | 98 % |
+| 6 and 5 dB | 3 % | 98 % |
+| 3 dB | 0 % | 97 % |
+
+The missing fields are the first one or two, until the average is there. The colour is noisy: at 8 dB its mean deviation from grey is 8.0 against 1.9 in the clean recording.
+
+**Test picture, then Start.** `synth 6` through `menu_trigger`, twice: 53-58 fps, over after 7.9 and 8.3 s by itself. A start right after it was accepted within 0.5 s and had a picture after 13.3 and 16.1 s. This is the launcher and the supervisor. **The 8 s hold of the buttons is in `mod_n3_menu.so` and needs a press on the goggles; that was not done.**
+
+**Gain after a near transmitter.** Tuned from B1 (index 1) to an empty channel, the gain was at index 5 after about 10 s. Steps up come every 2.5 s at most (`N3_AGC_COOL_US`), so full gain takes up to about half a minute. This is older than 0.4.1 and intended, but a weak VTX on another channel starts with too little gain.
+
+**At the end.** `/vendor` `ro`, one `0x1c00` socket, `dji_gfsk_agent`, `sys_perf_log`, `dji_media_server` and `dji_sdrs_agent` running, stock radio, no flag files, the stored panics and tombstones the same as before. `init.svc.dji_glasses` is `stopped` with `dji.glasses_service=0`, as at the beginning: with the menu installed, the menu helper runs the DJI screen and not `init`.
+
+**Not checked:** a press on the buttons, a start after a power-on (it runs the `/vendor` copies), a weak signal on the goggles, PAL, recording, and an O4 link to an aircraft afterwards.

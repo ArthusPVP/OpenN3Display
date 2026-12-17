@@ -2467,6 +2467,61 @@ static void touch_file(const char *path)
     s64 fd = sys_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd >= 0) sys_close((int)fd);
 }
+
+/* ---- A start without a picture ----
+ * Until the first picture the pilot sees only the renderer's wait screen, and nothing ends a
+ * session started from Settings > Analog. So a start may set up the radio START_TRIES_MAX times;
+ * then it ends and the goggles go back to O4. After the first picture there is no limit: in
+ * flight the receiver tries for as long as the session lives. */
+#define PATH_RF_STATUS  ODJI_DIR "/rf-popup.txt"   /* STATE|PCT|LINE1|LINE2, as in s2_rf_switch.sh */
+#define START_TRIES_MAX 3u
+static u32 g_start_tries;   /* radio setups run since set-mode analog, while there is no picture */
+
+static void start_status(const char *state, const char *text)
+{
+    char b[160], *p = b;
+    p = buf_str(p, state);
+    p = buf_str(p, "|0|");
+    p = buf_str(p, text);
+    p = buf_str(p, "|\n");
+    write_file_atomic(ODJI_DIR "/rf-popup.daemon.tmp", PATH_RF_STATUS, b, (size_t)(p - b));
+}
+
+/* s2_rf_switch.sh removes its own message when it ends. */
+static void start_retry_note(void)
+{
+    if (g_start_tries == 0u || g_start_tries >= START_TRIES_MAX) return;
+    char b[96], *p = b;
+    p = buf_str(p, "Radio setup failed, trying again (");
+    p = buf_u64(p, g_start_tries + 1u);
+    p = buf_str(p, " of ");
+    p = buf_u64(p, START_TRIES_MAX);
+    buf_str(p, ")");
+    start_status("SETUP", b);
+}
+
+/* The radio channel of a start, with the fine tuning. 0: mhz can't be tuned. */
+static u32 start_nf(u32 mhz)
+{
+    u32 nf = g_nf_override ? g_nf_override : mhz_to_nf(mhz);
+    if (nf && !g_nf_override && g_finetune_nf != 0) {
+        u32 fnf = (u32)((s32)nf + g_finetune_nf);
+        if (fnf >= 0x08ecu && fnf <= 0x0adfu) nf = fnf;
+    }
+    return nf;
+}
+
+/* The renderer shows the message and exits on disp_stop; the launcher then restores the stock
+ * radio and the UI. The radio is not reverted here: that is the launcher's, and the script
+ * would remove the message. */
+static void start_give_up(void)
+{
+    err_str("s2_sdr_daemon: ERROR: no picture after 3 radio setups; ending Analog, back to O4\n");
+    start_status("ERROR", "Radio did not start after 3 tries - returning to O4");
+    touch_file(ODJI_DIR "/disp_stop");
+}
+_Static_assert(START_TRIES_MAX == 3u, "start_give_up() names the number");
+
 static int run_rf_switch(const char *action)
 {
     const int revert = (action[0] == 'r' && action[1] == 'e' && action[2] == 'v');
@@ -2494,6 +2549,7 @@ static int run_rf_switch(const char *action)
         sys_close((int)vfd);
         script = PATH_RF_SWITCH_V;
     }
+    if (!revert) g_start_tries++;   /* only here: a refusal above is not a try */
     s64 pid = sc6(SYS_clone, (u64)SIGCHLD, 0, 0, 0, 0, 0);
     if (pid < 0) return -1;
     if (pid == 0) {
@@ -4273,6 +4329,8 @@ int c_main(int argc, char **argv)
     u64 last_recov_us = 0ULL;
     u32 recov_fast_tries = 0u;
     u32 dead_streak = 0u; /* stream failures since the last good epoch (radio alive but not streaming) */
+    int start_wait = 0;      /* 1 = no picture yet since set-mode analog: START_TRIES_MAX applies */
+    u32 start_frames = 0u;   /* frames at that moment */
     int site5_reclock = 0;
     u32 dup_streak = 0u;
     u32 dup_fix_tries = 0u;
@@ -4373,19 +4431,27 @@ int c_main(int argc, char **argv)
                             PUBLISH_TUNED_CH();  /* status/menu reflect the requested channel even during recovery */
                             int was_analog = (cur_mode == 1);
                             int fresh = !was_analog || fd < 0; /* radio not yet set up for this mode */
+                            if (!was_analog) {
+                                g_start_tries = 0u;
+                                start_wait = 1;
+                                if (worker_ok) frames = g_pipe_frames;
+                                start_frames = frames;
+                                sys_unlink(PATH_RF_STATUS); /* an earlier session's message */
+                            }
                             /* Already analog with a live fd (menu Apply): skip the probe, its 100 ms drain
                              * laps the warm ring. The stream loop detects a dead link. */
-                            if (!fresh || ensure_analog_rf(&fd) == 0) {
+                            const int rf_ok = !fresh || ensure_analog_rf(&fd) == 0;
+                            /* Also after a failed setup: the recovery sets up the radio with these.
+                             * Not before it: the bandwidth depends on what the hook reports. */
+                            if (!was_analog) {
+                                pick_startup_bw();
+                                g_dcfit = path_exists(PATH_NO_DCFIT) ? 0u : 1u;
+                            }
+                            if (rf_ok) {
                                 u32 rb = 0;
                                 /* Already analog (menu apply re-sends this line): SET_BW stops the
                                  * warm DMA on the M7, a sample gap the worker is never told about. */
-                                if (fresh) {
-                                    if (!was_analog) {
-                                        pick_startup_bw();
-                                        g_dcfit = path_exists(PATH_NO_DCFIT) ? 0u : 1u;
-                                    }
-                                    s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
-                                }
+                                if (fresh) s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
                                 /* On fresh Switch-Aircraft / Analog entry without explicit freq,
                                  * check if current channel has carrier; if empty, auto-lock R1-R8 (~0.35s)! */
                                 if (!was_analog && !had_freq && !g_nf_override) {
@@ -4401,11 +4467,7 @@ int c_main(int argc, char **argv)
                                         PUBLISH_TUNED_CH();
                                     }
                                 }
-                                u32 nf = g_nf_override ? g_nf_override : mhz_to_nf(cur_freq);
-                                if (nf && !g_nf_override && g_finetune_nf != 0) {
-                                    u32 fnf = (u32)((s32)nf + g_finetune_nf);
-                                    if (fnf >= 0x08ecu && fnf <= 0x0adfu) nf = fnf;
-                                }
+                                u32 nf = start_nf(cur_freq);
                                 if (nf) {
                                     if (fresh || nf != last_tuned_nf) {
                                         if (!fresh) pipe_drain();
@@ -4445,7 +4507,25 @@ int c_main(int argc, char **argv)
                                     out_str(smsg);
                                 }
                             } else {
-                                cur_mode = 0;
+                                /* Stay in analog without a radio: the recovery below tries again. It used
+                                 * to go to digital here, and the renderer waited for good. */
+                                if (fd >= 0) close_sparrow2_bulk10(fd);
+                                fd = -1;
+                                g_usb_2k_framing = 0;
+                                cur_mode = 1;
+                                last_tuned_nf = start_nf(cur_freq);
+                                dup_streak = 0u;
+                                dup_fix_tries = 0u;
+                                dead_streak = 0u;
+                                site5_reclock = 0;
+                                pipe_pending_reset = 1;
+                                g_ant_probe_idx = 0u;
+                                g_ant_probe_rem = (ant_in_use(cur_ant) == 0u) ? 1u : 0u;
+                                g_probe_gap_us = 2500000ULL;
+                                mset(g_psd_peak, 0, sizeof(g_psd_peak));
+                                recov_fast_tries = 2u;      /* the hook did not answer just now: set up, don't probe */
+                                last_recov_us = now_us();
+                                if (start_wait) start_retry_note();
                                 write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
                             }
                         } else if (starts_with(line, "set-mode digital")) {
@@ -4454,6 +4534,7 @@ int c_main(int argc, char **argv)
                                 sleep_ms(20);
                             int was_active = (cur_mode != 0 || g_rf_hooked != 0);
                             cur_mode = 0;
+                            start_wait = 0;
                             last_tuned_nf = 0u;
                             dup_streak = 0u;
                             dup_fix_tries = 0u;
@@ -4498,6 +4579,7 @@ int c_main(int argc, char **argv)
                                 if (want_digital) {
                                     __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                                     cur_mode = 0;
+                                    start_wait = 0;
                                     last_tuned_nf = 0u;
                                     dup_streak = 0u;
                                     dup_fix_tries = 0u;
@@ -5072,6 +5154,10 @@ int c_main(int argc, char **argv)
                     }
                     frames  = g_pipe_frames;
                     cur_dbm = g_pipe_dbm;
+                    if (start_wait && frames != start_frames) {
+                        start_wait = 0;
+                        g_start_tries = 0u;
+                    }
                     hsync   = g_pipe_hsync;
                 } else {
                     {
@@ -5176,6 +5262,7 @@ int c_main(int argc, char **argv)
                 cur_dbm = compute_rssi_dbm(pk_iq);
                 hsync = 0u;
                 frames++;
+                start_wait = 0;
                 render_live_video_canvas(cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm, cur_ant,
                                          hsync, frames, 0, (const s8 *)g_iq_buf, rsp.len);
                 if (frames == 1u || (frames & 15u) == 0u) {
@@ -5201,6 +5288,17 @@ int c_main(int argc, char **argv)
                 if (recov_fast_tries < 2u) {
                     recov_fast_tries++;
                     ok_rec = probe_hook_live(&fd);
+                } else if (start_wait && g_start_tries >= START_TRIES_MAX) {
+                    /* Every setup of this start failed, or none brought a picture. */
+                    start_give_up();
+                    __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
+                    cur_mode = 0;
+                    start_wait = 0;
+                    last_tuned_nf = 0u;
+                    dead_streak = 0u;
+                    site5_reclock = 0;
+                    recov_fast_tries = 0u;
+                    last_recov_us = 0ULL;
                 } else if (dead_streak >= 3u || (site5_reclock && dead_streak >= 1u)) {
                     out_str("s2_sdr_daemon: radio answers but won't stream -> direct Sparrow2 reset + Analog RF setup...\n");
                     dead_streak = 0u;
@@ -5232,8 +5330,10 @@ int c_main(int argc, char **argv)
                     pipe_pending_reset = 1;
                     g_usb_2k_framing = 0;
                     g_spec_disabled = 0; /* fresh link: pipelining may work again */
+                    if (start_wait) sys_unlink(PATH_RF_STATUS);   /* "trying again" is over */
                     out_str("s2_sdr_daemon: Analog RF auto-recovered!\n");
                 } else {
+                    if (start_wait) start_retry_note();
                     write_analog_status(0, -110, frames, (u32)((tnow - t_start) / 1000000ULL));
                 }
             }

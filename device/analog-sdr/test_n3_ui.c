@@ -1148,6 +1148,18 @@ static void draw_banner(void)
     CHECK(touched(&screen, 20, 320, 200, 352) && !touched(&screen, 0, 0, 640, 320));
     ui_banner(&list, "N3 ANALOG A1 (5865 MHZ) | STARTING SDR STREAM... (HOLD BACK 1.2s TO EXIT) and far more than fits here");
     CHECK(list.area[0].right <= UI_RIGHT);
+    /* the wait screen: up to two more lines on top, none of the messages shortened */
+    ui_banner(&list, "Analog R5, 5806 MHz | Hold Back to leave");
+    ui_banner_above(&list, "Radio did not start after 3 tries - returning to O4", UI_FG);
+    CHECK(!strstr(list.item[list.count - 1].s, "..."));
+    ui_banner_above(&list, "Menu files out of date - run Update in PC app", UI_PICK);
+    CHECK(!strstr(list.item[list.count - 1].s, "..."));
+    CHECK(list.areas == 3 && list.area[0].end <= list.area[1].first && list.area[1].end <= list.area[2].first);
+    show(&screen, &list);
+    for (int i = 0; i < 3; i++)
+        CHECK(touched(&screen, 20, (int)list.area[i].first, 200, (int)list.area[i].end));
+    ui_banner_above(&list, "one too many", UI_FG);
+    CHECK(list.areas == 3);
 }
 static void suite_draw(void)
 {

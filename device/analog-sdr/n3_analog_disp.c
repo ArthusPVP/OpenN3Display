@@ -50,6 +50,12 @@
 #define DEFAULT_SHM_PATH  "/data/local/tmp/odji/sdr-shm.bin"
 #define DEFAULT_CMD_PATH  "/data/local/tmp/odji/analog.cmd"
 #define PATH_DISP_STOP    "/data/local/tmp/odji/disp_stop"
+#define RF_POPUP_PATH     "/data/local/tmp/odji/rf-popup.txt" /* STATE|PCT|LINE1|LINE2 */
+#define DAEMON_PID_PATH   "/data/local/tmp/odji/sdr_daemon.pid"
+#define VENDOR_STAMP_PATH "/vendor/odji_analog.stamp"
+#define DATA_STAMP_PATH "/data/dji/analog/analog.stamp"
+#define WAIT_DAEMON_GRACE_US 3000000ULL /* the receiver may still be starting */
+#define WAIT_LAST_WORD_US 2000000ULL    /* how long the reason for leaving stays on screen */
 #define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"
 #define CHOICE_CONF_PATH "/data/dji/analog/choice.conf" /* Settings > Analog: channel of the next start */
 #define ANALOG_CONF_VERSION 2 /* 2: HYBRID default, rf_bw no longer saved */
@@ -133,10 +139,12 @@ typedef int (*fn_disp_blend_t)(void *, int8_t, duss_disp_blend_t *);
 typedef int (*fn_disp_push_t)(void *, int8_t, void *);
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_signal = 0; /* g_stop came from a signal: end at once */
 
 static void on_sig(int sig)
 {
     (void)sig;
+    g_signal = 1;
     g_stop = 1;
 }
 
@@ -709,6 +717,54 @@ static size_t read_tail(const char *path, char *buf, size_t cap)
     }
     buf[n] = 0;
     return n;
+}
+
+/* ---- Until the first picture ----
+ * The wait screen is all the pilot sees, so it says what the radio setup is doing, or why
+ * there will be no picture. */
+
+/* What s2_rf_switch.sh or the receiver says about the radio setup; out is empty if nothing.
+ * Returns 1 if it is an error. Text without any '|' is taken as it is. */
+static int wait_status(const char *path, char *out, size_t cap)
+{
+    char text[256];
+    const char *part[4] = { text, "", "", "" };
+    out[0] = 0;
+    size_t n = read_tail(path, text, sizeof text);
+    while (n && strchr(" \t\r\n", text[n - 1])) text[--n] = 0;
+    for (int i = 1; i < 4; i++) {
+        char *bar = strchr(part[i - 1], '|');
+        if (!bar) break;
+        *bar = 0;
+        part[i] = bar + 1;
+    }
+    if (!part[1][0]) {
+        snprintf(out, cap, "%s", text);
+        return 0;
+    }
+    if (!strcmp(text, "DONE")) return 0;
+    const int error = !strcmp(text, "ERROR"), pct = atoi(part[1]);
+    const char *line = error || !part[3][0] ? part[2] : part[3];
+    if (!error && pct > 0 && pct < 100) snprintf(out, cap, "%s (%d %%)", line, pct);
+    else snprintf(out, cap, "%s", line);
+    return error;
+}
+
+/* The menu's copies in /vendor are from another build than the files in /data. */
+static int wait_menu_outdated(const char *vendor, const char *data)
+{
+    char v[2048], d[2048];
+    return read_tail(vendor, v, sizeof v) && read_tail(data, d, sizeof d) && strcmp(v, d) != 0;
+}
+
+/* Only ESRCH means that the receiver is gone. After a power-on it runs in another SELinux
+ * domain, and kill() fails with EPERM or EACCES although it is alive. No pid: unknown. */
+static int wait_daemon_gone(const char *pid_path)
+{
+    char text[16];
+    read_tail(pid_path, text, sizeof text);
+    const int pid = atoi(text);
+    return pid > 0 && kill(pid, 0) != 0 && errno == ESRCH;
 }
 
 static void *ui_reader_main(void *arg)
@@ -1354,27 +1410,59 @@ int main(int argc, char **argv)
 
     /* Live SHM mode */
     shm_link link = {0};
-    uint64_t t_wait_osd = 0;
+    uint64_t t_wait_osd = 0, daemon_check = t_start + WAIT_DAEMON_GRACE_US;
     uint32_t surf_seq = 0;
+    const char *outdated = NULL;
+    if (wait_menu_outdated(VENDOR_STAMP_PATH, DATA_STAMP_PATH)) {
+        outdated = "Menu files out of date - run Update in PC app";
+        fprintf(stderr, "n3_analog_disp: %s and %s differ\n", VENDOR_STAMP_PATH, DATA_STAMP_PATH);
+    }
     while (!g_stop) {
+        char status[96];
+        const char *last_word = NULL; /* why Analog ends without a picture */
         input_poll(&ic);
-        if (shm_attach(shm_path, &link) > 0) break;
+        if (g_stop) {
+            /* The receiver gave up: it left the reason and asked for the end with disp_stop.
+             * Any other stop has no error message and ends at once. */
+            if (!g_signal && access(PATH_DISP_STOP, F_OK) == 0 && wait_status(RF_POPUP_PATH, status, sizeof status)) {
+                g_stop = 0; /* next_surface() leaves when it is set; a signal sets it again */
+                last_word = status;
+            } else break;
+        } else if (shm_attach(shm_path, &link) > 0) break;
         uint64_t now = now_us();
+        if (!last_word && now >= daemon_check) {
+            daemon_check = now + 500000ULL;
+            if (wait_daemon_gone(DAEMON_PID_PATH) && access(shm_path, F_OK) != 0)
+                last_word = "Receiver stopped - returning to O4";
+        }
         if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) {
             fprintf(stderr, "n3_analog_disp: timed out waiting for %s\n", shm_path);
             _exit(0);
         }
-        if ((now - t_start) >= 1000000ULL && (now - t_wait_osd) >= 500000ULL) {
+        if (last_word || ((now - t_start) >= 1000000ULL && (now - t_wait_osd) >= 500000ULL)) {
             t_wait_osd = now;
             memset(work_canvas, 0, CANVAS_W * CANVAS_H * sizeof(uint32_t));
-            char msg[96];
-            const char *stage = access(shm_path, F_OK) ? "Starting the receiver" : "Starting the picture";
-            snprintf(msg, sizeof msg, "Analog %c%d, %u MHz | %s | Hold Back to leave",
-                     k_band_names[ic.band_idx], ic.ch_idx + 1, (unsigned)k_ui_mhz[ic.band_idx][ic.ch_idx], stage);
-            ui_banner(&ui, msg);
+            char msg[64];
+            if (last_word) {
+                fprintf(stderr, "n3_analog_disp: no picture: %s\n", last_word);
+            } else {
+                snprintf(msg, sizeof msg, "Analog %c%d, %u MHz | Hold Back to leave",
+                         k_band_names[ic.band_idx], ic.ch_idx + 1, (unsigned)k_ui_mhz[ic.band_idx][ic.ch_idx]);
+            }
+            ui_banner(&ui, last_word ? last_word : msg);
+            if (!last_word) {
+                wait_status(RF_POPUP_PATH, status, sizeof status);
+                ui_banner_above(&ui, access(shm_path, F_OK) == 0 ? "Starting the picture"
+                                     : status[0] ? status : "Starting the receiver", UI_FG);
+            }
+            if (outdated) ui_banner_above(&ui, outdated, UI_PICK);
             int slot = next_surface(surf_seq++);
             render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, &ui, ion_va[slot]);
             (void)disp_push(disp_inst, plane, desc[slot]);
+            if (last_word) {
+                for (const uint64_t until = now_us() + WAIT_LAST_WORD_US; !g_signal && now_us() < until; ) usleep(50000);
+                _exit(0);
+            }
         }
         usleep(50000);
     }

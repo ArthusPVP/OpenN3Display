@@ -420,7 +420,8 @@ def test_daemon_bandwidth_is_startup_only() -> None:
     assert "bw5_allowed()" in pick and "g_hook_caps & ODJI_CAP_BW5" in pick and "g_bw5_refused" in pick
     # Chosen on a fresh Analog entry only, before the first bandwidth write.
     entry = d[d.index('starts_with(line, "set-mode analog")'):]
-    assert entry.index("if (fresh) {") < entry.index("pick_startup_bw();") < entry.index("CMD_SET_BW, g_rf_bw")
+    assert (entry.index("ensure_analog_rf(&fd)") < entry.index("if (!was_analog) {\n                                pick_startup_bw();")
+            < entry.index("CMD_SET_BW, g_rf_bw"))
     # The scan no longer forces another bandwidth under a running session.
     scan = _c_func(d, "static u32 run_live_scan(")
     assert "CMD_SET_BW, g_rf_bw" in scan and "CMD_SET_BW, 4u" not in scan

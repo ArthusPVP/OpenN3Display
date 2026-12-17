@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Reproducible Android NDK build script for device/prebuilt/n3_video0_rx
 set -euo pipefail
 

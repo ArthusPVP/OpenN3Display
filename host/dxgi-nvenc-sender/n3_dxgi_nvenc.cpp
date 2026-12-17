@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * n3_dxgi_nvenc.cpp — Native zero-copy Windows DXGI Desktop Duplication ->
  * D3D11 VideoProcessor (GPU scale) -> NVENC H.264 ULL -> TCP [u32 LE len][AU]
@@ -15,7 +15,7 @@
  *   - retries a lost desktop duplication for up to --access-lost-sec while
  *     re-sending the last frame so the receiver's dead-link timer never fires.
  *
- * License: PolyForm Strict 1.0.0, see LICENSE.
+ * License: GPL-3.0-or-later, see LICENSE; linking permission in THIRD_PARTY_NOTICES.md 1.1.
  */
 
 #define WIN32_LEAN_AND_MEAN

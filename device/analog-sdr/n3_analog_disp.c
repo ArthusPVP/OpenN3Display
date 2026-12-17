@@ -1,9 +1,9 @@
-/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * n3_analog_disp.c ? zero-/vendor-write VIDEO0 NV12 renderer + 5D controls.
  * Scale native ARGB SHM3 directly into 1080p ION, including OSD and menu.
  *
- * License: PolyForm Strict 1.0.0, see LICENSE.
+ * License: GPL-3.0-or-later, see LICENSE; linking permission in THIRD_PARTY_NOTICES.md 1.1.
  */
 #define _GNU_SOURCE
 #include <arm_neon.h>

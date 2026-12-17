@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the N3 launcher's service lifecycle and the native DSP offline."""
 import os
 from pathlib import Path

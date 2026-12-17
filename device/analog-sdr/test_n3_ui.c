@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* PC tests for the goggles menu and HUD. argv[1] names the suite. */
 #include <stdio.h>
 #include <stdlib.h>

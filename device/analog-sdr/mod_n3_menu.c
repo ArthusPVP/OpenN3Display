@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * mod_n3_menu.c — Clean-room Embedded Wizard Settings > Analog menu mod
  * for DJI Goggles N3 (e3t_zv300, fw 01.00.0900).
@@ -27,7 +27,7 @@
  *     consecutive quick restart stands the hooks down so the stock UI always
  *     recovers. A start 30 s or more after the previous one resets the count.
  *
- * License: PolyForm Strict 1.0.0, see LICENSE.
+ * License: GPL-3.0-or-later, see LICENSE; linking permission in THIRD_PARTY_NOTICES.md 1.1.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

@@ -173,20 +173,19 @@ jobs:
       - name: Write corresponding-source pointer
         shell: pwsh
         run: |
-          "OpenN3Display.exe bundles GPL-3.0-or-later components (device/analog-sdr: s2_sdr_daemon_n3.c, s2_ap_hook.c, s2_cp_hook_n3.c, sdr/*)." | Set-Content SOURCE.txt
+          "OpenN3Display.exe and the goggles programs inside it are under GPL-3.0-or-later." | Set-Content SOURCE.txt
           "Corresponding source: ${{ github.server_url }}/${{ github.repository }}/tree/${{ github.sha }}" | Add-Content SOURCE.txt
 
       - name: Upload Windows Executable Artifact
         uses: actions/upload-artifact@v4
         with:
           name: OpenN3Display-windows-x64
-          # The exe bundles the GPL-3.0-or-later daemon and radio hooks: ship the
-          # licence texts and a pointer to the corresponding source (this commit).
+          # The app and the goggles programs in it are GPL-3.0-or-later: ship the licence
+          # texts and a pointer to the corresponding source (this commit).
           path: |
             dist/OpenN3Display.exe
             LICENSE
             LICENSE-MIT
             THIRD_PARTY_NOTICES.md
-            device/analog-sdr/sdr/LICENSE
             device/analog-sdr/LICENSE-Roboto.txt
             SOURCE.txt

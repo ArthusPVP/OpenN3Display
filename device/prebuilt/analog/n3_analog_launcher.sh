@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-or-later
 # n3_analog_launcher.sh — Standalone Zero-/vendor-Write Analog FPV Launcher for DJI Goggles N3 (01.00.0900)
 #
 # Installed to /data/dji/analog/ (survives reboots, zero /vendor writes).

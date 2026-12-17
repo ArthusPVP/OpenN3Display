@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Guided install, update and repair: what is offered, the order of steps, and going back."""
 
 from __future__ import annotations

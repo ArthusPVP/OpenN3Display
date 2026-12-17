@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The DC tracker is on by default, but only with a radio hook that has the new fit.
 
 The circle fit of older hooks breaks V-sync (docs/ANALOG_RESEARCH.md 11.5)."""

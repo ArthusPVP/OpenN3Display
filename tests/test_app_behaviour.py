@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Second batch of faults from the code review of 2026-12-16: the window, adb and the report."""
 
 from __future__ import annotations

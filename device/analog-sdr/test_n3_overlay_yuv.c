@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* n3_overlay_yuv.h must compose byte-identically to the per-pixel ARGB->YUV
  * compose_yuv_row it replaced in n3_analog_disp.c, and convert only what changed. */
 #include <assert.h>

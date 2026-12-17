@@ -2,6 +2,13 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.4.2] — (2026-12-17)
+
+- **New license:** OpenN3Display is now free software under GPL-3.0-or-later ([LICENSE](LICENSE)). You may use, share, change and sell it, as long as you pass on the source and the same rights. Our own programs come with a permission to link DJI's and NVIDIA's closed libraries. Files from OpenDJI and djAI stay MIT, and earlier versions keep their license. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Nothing else changed: the app, the PC sender and the programs on the goggles work as in 0.4.1.
+- The portable ZIP now contains the complete source code in `source/`, not only the part for the analog receiver.
+- The three Analog scripts for the goggles changed in their license line only, so the app offers an update of the goggles files once.
+
 ## [0.4.1] — (2026-12-17)
 
 - Fixed Analog staying on `Starting the receiver` for good when the first radio setup failed. The receiver now tries again. If three setups bring no picture, it stops, says so on the screen and goes back to the DJI screen. Once a picture has been there, it keeps trying for as long as the session runs. Offline tests only, not yet seen on the goggles.

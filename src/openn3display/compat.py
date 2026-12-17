@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Explicit device & firmware compatibility verification for DJI Goggles N3."""
 
 from __future__ import annotations

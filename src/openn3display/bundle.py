@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The Analog files on the goggles: stage, verify, swap, undo and compare.
 
 New files are pushed next to the old ones and checked there. The swap renames

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Offline analyzer & config generator for DJI Goggles N3 Sparrow2 LK dumps.
 
 Parses raw binary or LK ``dw`` text dumps of Sparrow2's decrypted memory
@@ -25,7 +25,7 @@ Both generated ``.conf`` files are consumed by ``s2_rf_switch.sh`` only after
 exact ``dw`` pre-verification in LK, so an address mismatch is always a safe
 no-op.
 
-License: MIT (OpenN3Display)
+License: GPL-3.0-or-later (OpenN3Display)
 """
 
 from __future__ import annotations

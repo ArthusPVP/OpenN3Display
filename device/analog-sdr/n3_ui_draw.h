@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* The in-flight menu, the HUD and the cards. No files, commands or clock.
  *
  * Positions are in units of a 640x360 layout, but nothing is drawn at that size: ui_draw()

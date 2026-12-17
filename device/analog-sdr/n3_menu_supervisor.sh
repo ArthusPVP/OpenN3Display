@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-or-later
 # n3_menu_supervisor.sh — Supervises native Settings > Analog menu trigger
 # and bridges Settings > Analog > Launch Analog <-> Sparrow2 Analog FPV.
 #

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Host tests for n3_scale_yuv.h.
  *
  * The parity tests compare the header's output (scalar path on x86, NEON on

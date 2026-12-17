@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """30.72 MSPS preparation (non-shipped hook builds): the CP lag-2 kernel, the AP
 rate handling, and the daemon's startup-only bandwidth rule.
 

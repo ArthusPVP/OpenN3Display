@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* N3 AVC access units -> single track ISO BMFF, no B frames.
  *
  * Crash-safe layout (audit P0-10). A battery pull is how most FPV sessions

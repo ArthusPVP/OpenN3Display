@@ -1,29 +1,26 @@
 # Third-Party Notices & Binary-to-Source Correspondence
 
-OpenN3Display contains code under three licences, separated by path (section 1).
+OpenN3Display is free software: Copyright (c) 2026 nitinbngowda and the authors
+named below, under the GNU General Public License, version 3 or (at your option)
+any later version (`LICENSE`). Files taken from OpenDJI and djAI stay under MIT.
 Every first-party source file carries an `SPDX-License-Identifier` line that
-matches this table.
+matches section 1.
 
 | Licence | Text | SPDX line |
 |---|---|---|
-| PolyForm Strict 1.0.0 (source-available, not open source) | `LICENSE` | `LicenseRef-PolyForm-Strict-1.0.0` |
+| GPL-3.0-or-later | `LICENSE` (same text in `device/analog-sdr/sdr/LICENSE`) | `GPL-3.0-or-later` |
 | MIT | `LICENSE-MIT` | `MIT` |
-| GPL-3.0-or-later | `device/analog-sdr/sdr/LICENSE` | `GPL-3.0-or-later` |
 
-Everything the project published before this change (16 December 2026), up to and
-including v0.3.4, was under MIT apart from the GPL files, and stays so for those
-versions.
+Versions published earlier stay under the licence they came with: up to and
+including v0.3.4 that was MIT apart from the GPL files, and for v0.4.0 and v0.4.1
+the project's own code was under the PolyForm Strict License 1.0.0.
 
-Binaries built from GPL-3.0-or-later sources (`s2_sdr_daemon`, `s2_ap_hook.bin`,
-`s2_cp_hook_n3.bin`) keep that licence. Every artifact that contains them must
-carry the GPL text and the corresponding source or a written offer for it
-(section 5). The PolyForm terms do not apply to them. They run on the goggles as
-separate programs: no PolyForm file is compiled into them, and no GPL file into
-`n3_analog_disp`, `mod_n3_menu.so`, `n3_video0_rx` or `n3_dxgi_nvenc.exe`.
+Every artifact that contains our programs must carry the GPL text and the
+corresponding source or a written offer for it (section 5).
 
 ## 1. Licences by path
 
-### PolyForm Strict 1.0.0 (`LICENSE`, Copyright (c) 2026 nitinbngowda)
+### GPL-3.0-or-later: our own code (Copyright (c) 2026 nitinbngowda)
 
 - `src/openn3display/` except `elf_validate.py`
 - `host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp`, `build.ps1`
@@ -32,30 +29,12 @@ separate programs: no PolyForm file is compiled into them, and no GPL file into
   `n3_conf.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`,
   `n3_overlay_yuv.h`, `n3_scale_yuv.h` (section 3.2), `n3_guard.h`, `n3_avc.h`,
   `n3_avc_queue.h`, `n3_mp4.h`, `n3_dvr.h`, `n3_play.h`, `make_ui_font.ps1`,
-  `test_n3_avc_writer.c`, `test_n3_overlay_yuv.c`, `test_n3_scale_yuv.c`,
-  `test_n3_ui.c`
+  `build_userspace.ps1`, `build_hooks.ps1`, `*.sh`, `n3_lk_load.c`,
+  `n3_lk_load.h`, `n3_lk_probe.py`, and the tests `test_n3_*.c`
 - `tests/`, `tools/`, `build_exe.ps1`
 - the documentation and pictures of this project
 
-### MIT (`LICENSE-MIT`)
-
-From other projects, so their licence stays:
-
-- `device/pc-display/` (except `include/OMX_*.h`, see below), `device/api.h`,
-  `device/scripts/`: from OpenDJI (section 4.3)
-- `src/openn3display/elf_validate.py`: adapted from OpenDJI
-  `mods/host/elf_validate.py`, commit `f528130` (section 4.3)
-- `device/analog-sdr/n3_mjdec.h`: adapted from djAI (section 3.1; the upstream
-  notice is kept in the file)
-
-Our own, kept under MIT because they build, install or start the GPL programs, and
-GPL-3.0 counts such scripts as part of the corresponding source:
-
-- `device/analog-sdr/`: `build_userspace.ps1`, `build_hooks.ps1`, `*.sh`,
-  `n3_lk_load.c`, `n3_lk_load.h`, `n3_lk_probe.py`, `test_n3_lk_load.c`
-- `device/analog-sdr/test_n3_media.c`, because it includes a GPL header
-
-### GPL-3.0-or-later (`device/analog-sdr/sdr/LICENSE`)
+### GPL-3.0-or-later: the receiver and radio hooks, descended from AnalG3N
 
 - `device/analog-sdr/s2_sdr_daemon_n3.c`
 - `device/analog-sdr/s2_ap_hook.c`, `s2_ap_hook.ld`, `s2_ring_snap.h`,
@@ -73,6 +52,35 @@ tracker that AnalG3N ported from djAI `73dd169` (MIT). The fit has been rewritte
 here; its chord equation and 64-bit helpers remain from djAI, whose notice is
 reproduced in section 4.2. The weak-signal acquisition in `sdr/cvbs/cvbs_sync.c` follows analog-n3
 `3cb70da` (GPL-3.0-or-later, Tamer Vassib).
+
+### MIT (`LICENSE-MIT`)
+
+From other projects, so their licence stays:
+
+- `device/pc-display/` (except `include/OMX_*.h`, see below), `device/api.h`,
+  `device/scripts/`: from OpenDJI (section 4.3)
+- `src/openn3display/elf_validate.py`: adapted from OpenDJI
+  `mods/host/elf_validate.py`, commit `f528130` (section 4.3)
+- `device/analog-sdr/n3_mjdec.h`: adapted from djAI (section 3.1; the upstream
+  notice is kept in the file)
+
+### 1.1 Linking permission (GPL-3.0 section 7)
+
+Four of our programs use closed libraries that come with the goggles or with the
+graphics driver: `n3_analog_disp`, `mod_n3_menu.so`, `n3_video0_rx` and
+`n3_dxgi_nvenc.exe`. For the files listed above as our own code:
+
+> Additional permission under GNU GPL version 3 section 7: if you modify this
+> Program, or any covered work, by linking or combining it with the software that
+> DJI installs on its goggles (such as `dji_glasses`, `libduml_hal.so` and
+> `libew_gls.so`) or with the NVIDIA display driver (such as `nvEncodeAPI64.dll`),
+> or with modified versions of these, the licensors of this Program grant you
+> additional permission to convey the resulting work.
+
+This permission does not cover the files that descend from AnalG3N or analog-n3:
+it is not ours to give. Those files are therefore not compiled into these four
+programs, and `tests/test_licenses.py` checks that. The receiver runs on the
+goggles as a separate program.
 
 ### Third-party files in the source tree
 
@@ -95,13 +103,13 @@ earlier package count only when they belong to the same version of the program).
 
 | Shipped binary / artifact | Licence | Source / upstream |
 |---|---|---|
-| `OpenN3Display.exe` (PyInstaller one-file) | PolyForm Strict app (with the MIT `elf_validate.py`) + PSF Python runtime + PyInstaller bootloader (GPL-2.0 with bootloader exception). **Also embeds** every file under `device/prebuilt/analog/` (including the GPL-3.0-or-later daemon and hooks), `device/prebuilt/n3_video0_rx`, `device/prebuilt/mod_pc_display_exp.so`, `n3_dxgi_nvenc.exe`, PyUSB and `libusb-package` (with `libusb-1.0.dll`) | `src/openn3display/`; `build_exe.ps1` |
-| `bin/n3_dxgi_nvenc.exe` | PolyForm Strict (includes the NVIDIA header, section 4.1) | `host/dxgi-nvenc-sender/` |
-| `device/prebuilt/n3_video0_rx` | PolyForm Strict | `device/video0-rx/n3_video0_rx.c` |
+| `OpenN3Display.exe` (PyInstaller one-file) | **GPL-3.0-or-later** app (with the MIT `elf_validate.py`) + PSF Python runtime + PyInstaller bootloader (GPL-2.0 with bootloader exception). **Also embeds** every file under `device/prebuilt/analog/` (including the GPL-3.0-or-later daemon and hooks), `device/prebuilt/n3_video0_rx`, `device/prebuilt/mod_pc_display_exp.so`, `n3_dxgi_nvenc.exe`, PyUSB and `libusb-package` (with `libusb-1.0.dll`) | `src/openn3display/`; `build_exe.ps1` |
+| `bin/n3_dxgi_nvenc.exe` | **GPL-3.0-or-later** with the linking permission of section 1.1 (includes the NVIDIA header, section 4.1) | `host/dxgi-nvenc-sender/` |
+| `device/prebuilt/n3_video0_rx` | **GPL-3.0-or-later** with the linking permission of section 1.1 | `device/video0-rx/n3_video0_rx.c` |
 | `device/prebuilt/mod_pc_display_exp.so` | MIT | `device/pc-display/` (OpenDJI MIT + Khronos OMX headers) |
-| `device/prebuilt/analog/n3_analog_disp` | PolyForm Strict, with the MIT `n3_mjdec.h` (section 4.2) and the Apache-2.0 font of section 1 | `n3_analog_disp.c`, `n3_shm.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_ui_font.h`, `n3_overlay_yuv.h`, `n3_dvr.h`, `n3_avc.h`, `n3_avc_queue.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h`, `n3_scale_yuv.h` |
-| `device/prebuilt/analog/mod_n3_menu.so` | PolyForm Strict | `mod_n3_menu.c`, `n3_conf.h`, `n3_guard.h` |
-| `device/prebuilt/analog/n3_lk_load` | MIT | `n3_lk_load.c`, `n3_lk_load.h`; `build_userspace.ps1` |
+| `device/prebuilt/analog/n3_analog_disp` | **GPL-3.0-or-later** with the linking permission of section 1.1, with the MIT `n3_mjdec.h` (section 4.2) and the Apache-2.0 font of section 1 | `n3_analog_disp.c`, `n3_shm.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_ui_font.h`, `n3_overlay_yuv.h`, `n3_dvr.h`, `n3_avc.h`, `n3_avc_queue.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h`, `n3_scale_yuv.h` |
+| `device/prebuilt/analog/mod_n3_menu.so` | **GPL-3.0-or-later** with the linking permission of section 1.1 | `mod_n3_menu.c`, `n3_conf.h`, `n3_guard.h` |
+| `device/prebuilt/analog/n3_lk_load` | **GPL-3.0-or-later** | `n3_lk_load.c`, `n3_lk_load.h`; `build_userspace.ps1` |
 | `device/prebuilt/analog/die_probe`, `s2_usb3_ctl` | MIT | OpenDJI `sdr/` (https://github.com/open-dji/OpenDJI); no source or build script in this repository |
 | `device/prebuilt/analog/s2_sdr_daemon` | **GPL-3.0-or-later** | `s2_sdr_daemon_n3.c` + `sdr/**`; `build_userspace.ps1` |
 | `device/prebuilt/analog/s2_ap_hook.bin`, `s2_cp_hook_n3.bin` | **GPL-3.0-or-later** | `s2_ap_hook.c`/`.ld`, `s2_cp_hook_n3.c`/`.ld` + `sdr/` headers; `build_hooks.ps1` |
@@ -138,9 +146,8 @@ shared library; none is statically linked into OpenN3Display code.
 - **libusb** (`libusb-1.0.dll`, supplied by the `libusb-package` wheel pinned
   as `libusb-package==1.0.30.1` in `requirements.txt`; PyUSB pinned as
   `pyusb==1.3.1`). LGPL-2.1-or-later; it is loaded as a separate DLL
-  (`ctypes`), not linked into OpenN3Display code. `LICENSE` allows the changes
-  and the reverse engineering that the LGPL asks for. Exact DLL version recorded
-  at packaging time.
+  (`ctypes`), not linked into OpenN3Display code. Exact DLL version recorded at
+  packaging time.
 
 ## 3. Provenance notes
 
@@ -168,7 +175,8 @@ the public caller API and fixed-point Catmull-Rom / bilinear / OSD-mask math
 specification verified in `test_n3_scale_yuv.c`, without referencing AnalG3N's
 code. Both `n3_scale_yuv.h`, `test_n3_scale_yuv.c`, and the compiled renderer
 `device/prebuilt/analog/n3_analog_disp` are therefore our own work. They were MIT
-until 2026-12-16 and are under PolyForm Strict since.
+up to v0.3.4, under PolyForm Strict in v0.4.0 and v0.4.1, and are under
+GPL-3.0-or-later since.
 
 ### 3.3 Other attributions
 
@@ -250,20 +258,18 @@ SOFTWARE.
 `Copyright (c) 2026 OpenDJI contributors` (OpenDJI `mods/LICENSE`), both MIT. The
 permission notice is the same text as in section 4.2.
 
-## 5. Distribution obligations for the GPL components
+## 5. Distribution obligations
 
-Any artifact that contains `s2_sdr_daemon`, `s2_ap_hook.bin` or
-`s2_cp_hook_n3.bin` (the repository's `device/prebuilt/analog/`,
+Any artifact that contains our programs (the repository's `device/prebuilt/`,
 `OpenN3Display.exe`, the Portable ZIP, and the CI artifact
 `OpenN3Display-windows-x64`) must ship with:
 
-- `LICENSE`, `LICENSE-MIT`, this file, and the GPL-3.0 text
-  (`device/analog-sdr/sdr/LICENSE`);
+- `LICENSE` (the GPL-3.0 text), `LICENSE-MIT` and this file;
 - the corresponding source, or a written offer for it. The source is the
   repository commit the artifact was built from.
 
-Status: the Portable ZIP copies `LICENSE`, `LICENSE-MIT`, this file and
-`source/device/analog-sdr/` (including `sdr/LICENSE`). The CI artifact
+Status: the Portable ZIP copies `LICENSE`, `LICENSE-MIT` and this file, and puts
+every file of the repository it was built from into `source/`. The CI artifact
 `OpenN3Display-windows-x64` contains `OpenN3Display.exe`, `LICENSE`, `LICENSE-MIT`, this file,
 the GPL text, the Roboto licence and `SOURCE.txt` with the URL of the commit it
 was built from. A single `OpenN3Display.exe` from `build_exe.ps1` without

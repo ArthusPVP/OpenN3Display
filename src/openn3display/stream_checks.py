@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Checks before a stream. They all run while the DJI screen is still on."""
 
 from __future__ import annotations

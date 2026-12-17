@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Low-latency GPU capture, H.264 Annex-B AU framing, and TCP streamer."""
 
 from __future__ import annotations

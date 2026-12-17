@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """What the window does with clicks and answers, with stand-ins for the goggles."""
 
 from __future__ import annotations

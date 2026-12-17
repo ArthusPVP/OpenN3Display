@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Host tests for n3_lk_load.h against a model of Sparrow2 in LK: a console that echoes,
  * executes dw/mw/mb/mc on a sparse memory and prompts with "] " (the format recorded in
  * rf-switch.log on 2026-12-14), and the fastboot download/flash exchange. Faults are injected

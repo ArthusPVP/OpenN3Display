@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Analog menu, HUD and Settings > Analog page on the goggles."""
 
 from __future__ import annotations
@@ -98,7 +98,7 @@ def test_font_licence_travels_with_the_font() -> None:
     assert "Version 2.0, January 2004" in _source("LICENSE-Roboto.txt")
     notices = (repo / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
     assert "n3_ui_font.h" in notices and "Roboto" in notices
-    assert '"LICENSE-Roboto.txt"' in (repo / "build_exe.ps1").read_text(encoding="utf-8")
+    assert "ls-files" in (repo / "build_exe.ps1").read_text(encoding="utf-8")  # the ZIP holds every tracked file
     assert "device/analog-sdr/LICENSE-Roboto.txt" in (repo / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 
 

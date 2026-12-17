@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Which channel is on: our own changes, the PC app's, and what a search ends on.
  * No files or commands.
  *

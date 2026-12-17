@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
-"""30.72 MSPS preparation (non-shipped hook builds): the CP 2:1 kernel, the AP
+"""30.72 MSPS preparation (non-shipped hook builds): the CP lag-2 kernel, the AP
 rate handling, and the daemon's startup-only bandwidth rule.
 
 The kernel tests run the Thumb-2 text of s2_cp_hook_n3.c in a small interpreter,
 so the checked instructions are the ones that get assembled. They prove the
 arithmetic, not the timing: cycle cost and the rate the N3 really delivers at
-bw=5 need the bench."""
+bw=5 need the bench. sdr/test_n3_lag2.c runs the same arithmetic on FM video."""
 from __future__ import annotations
 
 import random
 import re
+import shutil
+import struct
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -22,15 +25,23 @@ def _read(name: str) -> str:
     return (ROOT / name).read_text(encoding="utf-8").replace("\r\n", "\n")
 
 
-def _kernel() -> tuple[list[tuple[str, list[str]]], dict[str, list[int]]]:
-    """(instructions, label -> positions) of cp_demod_asm, CP_NO_IF_LPF undefined."""
+Kernel = tuple[list[tuple[str, list[str]]], dict[str, list[int]]]
+
+
+def _kernel(if_filter: bool = True) -> Kernel:
+    """(instructions, label -> positions) of cp_demod_asm; if_filter=False is CP_NO_IF_LPF defined."""
     src = _read("s2_cp_hook_n3.c")
     step = re.search(r"#define CP_STEP64\(TMP\) \\\n((?:.*\\\n)*.*)\n", src).group(1)
+    step_r = re.search(r"#define CP_STEP64R\(OUT, HOLD\) \\\n((?:.*\\\n)*.*)\n", src).group(1)
     body = src[src.index('"push    {r4-r11, lr}'):src.index('"pop     {r4-r11, pc}')] + '"pop     {r4-r11, pc}\\n\\t"'
     assert "#else" not in body
+    if not if_filter:
+        body = re.sub(r"^#ifndef CP_NO_IF_LPF\n.*?^#endif\n", "", body, flags=re.M | re.S)
     body = re.sub(r"^#.*$", "", body, flags=re.M)
     body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
     body = re.sub(r'CP_STEP64\("(r\d+)"\)', lambda m: step.replace("\\\n", "\n").replace('" TMP "', m.group(1)), body)
+    body = re.sub(r'CP_STEP64R\("(r\d+)", "(r\d+)"\)', lambda m: step_r.replace("\\\n", "\n")
+                  .replace('" OUT "', m.group(1)).replace('" HOLD "', m.group(2)), body)
     text = "".join(re.findall(r'"([^"]*)"', body)).replace("\\t", " ").replace("\\n", "\n")
     code: list[tuple[str, list[str]]] = []
     labels: dict[str, list[int]] = {}
@@ -46,7 +57,8 @@ def _kernel() -> tuple[list[tuple[str, list[str]]], dict[str, list[int]]]:
     return code, labels
 
 
-CODE, LABELS = _kernel()
+KERNEL = _kernel()
+NO_FILTER = _kernel(if_filter=False)
 LUT = [int(v) for v in re.findall(
     r"-?\d+", _read("s2_cp_hook_n3.c").split("g_lut64[4096] = {")[1].split("};")[0])]
 REGS = {**{f"r{i}": i for i in range(13)}, "sp": 13, "lr": 14, "r14": 14, "pc": 15}
@@ -73,8 +85,10 @@ def pack(i: int, q: int) -> int:
 SRC, DST, STATE, LUTA, STACK = 0x1000, 0x400000, 0x800000, 0x900000, 0xA00000
 
 
-def run_kernel(words: list[int], groups: int, state: list[int], mode: int) -> tuple[bytes, list[int], int]:
+def run_kernel(words: list[int], groups: int, state: list[int], mode: int,
+               kernel: Kernel = KERNEL) -> tuple[bytes, list[int], int]:
     """Runs cp_demod_asm; returns (output bytes, state words, executed instructions)."""
+    code, labels = kernel
     r = [0] * 16
     mem: dict[int, int] = {}
     out: dict[int, int] = {}
@@ -109,7 +123,7 @@ def run_kernel(words: list[int], groups: int, state: list[int], mode: int) -> tu
         return v
 
     while True:
-        op, a = CODE[pc]
+        op, a = code[pc]
         steps += 1
         assert steps < 20_000_000
         base = op[:-2] if op.endswith(".w") else op
@@ -119,11 +133,13 @@ def run_kernel(words: list[int], groups: int, state: list[int], mode: int) -> tu
             it = [lt] + ([not lt] if base == "ite" else [])
             continue
         run = it.pop(0) if it else True
-        if base in ("addlo", "addhs", "ldrlo"):
+        if base in ("addlo", "addhs", "ldrlo", "movlo"):
             base = base[:3]
         if not run:
             continue
-        if base == "push":
+        if base == "pld":
+            assert re.fullmatch(r"\[r0, #\d+\]", a[0]), a   # a hint, and only ahead in the ring
+        elif base == "push":
             r[13] -= 36
             for k, reg in enumerate([*range(4, 12), 14]):
                 st(r[13] + 4 * k, r[reg])
@@ -134,10 +150,11 @@ def run_kernel(words: list[int], groups: int, state: list[int], mode: int) -> tu
             assert r[13] + 36 == STACK
             n = max(out) - DST + 1 if out else 0
             return bytes(out[DST + k] for k in range(n)), [ld(STATE + 4 * k) for k in range(len(state))], steps
-        elif base in ("b", "beq", "bne", "bhi"):
-            taken = {"b": True, "beq": eq, "bne": not eq, "bhi": not lt and not eq}[base]
+        elif base in ("b", "beq", "bne", "bhi", "bls"):
+            taken = {"b": True, "beq": eq, "bne": not eq, "bhi": not lt and not eq,
+                     "bls": lt or eq}[base]
             if taken:
-                pos = LABELS[a[0][:-1]]
+                pos = labels[a[0][:-1]]
                 pc = min(p for p in pos if p > here) if a[0][-1] == "f" else max(p for p in pos if p <= here)
         elif base == "cmp":
             x, y = r[REGS[a[0]]], val(a[1:])
@@ -159,12 +176,17 @@ def run_kernel(words: list[int], groups: int, state: list[int], mode: int) -> tu
                 st(addr, r[t])
             if len(a) > 2:
                 r[REGS[m[1]]] += int(a[2][1:])
-        elif base == "ldmia":
+        elif base in ("ldmia", "stmia"):
             regs = [REGS[x.strip()] for x in a[1].strip("{}").split(",")]
             p = REGS[a[0].rstrip("!")]
+            assert regs == sorted(regs) and p not in regs
             for k, reg in enumerate(regs):
-                r[reg] = ld(r[p] + 4 * k)
-            r[p] += 4 * len(regs)
+                if base == "ldmia":
+                    r[reg] = ld(r[p] + 4 * k)
+                else:
+                    st(r[p] + 4 * k, r[reg])
+            if a[0].endswith("!"):
+                r[p] += 4 * len(regs)
         elif base in ("shadd16", "shsub16"):
             x, y = lanes(r[REGS[a[1]]]), lanes(r[REGS[a[2]]])
             g = 1 if base == "shadd16" else -1
@@ -214,17 +236,26 @@ def fm_signal(n: int, amp: int, seed: int) -> list[int]:
     return res
 
 
+def lag2_reference(raw: list[int], state: list[int]) -> tuple[bytes, list[int]]:
+    """What lag-2 means: every second 30.72 MSPS sample through the 15.36 MSPS discriminator
+    (mode 0) without the [1,1]/2 I/Q filter."""
+    even = raw[::2]
+    out, st, _ = run_kernel(ring(even), len(even) // 4, state, 0, NO_FILTER)
+    return out, st
+
+
 @pytest.mark.parametrize("amp,thr", [(1500, 0), (300, 2000), (30000, 131072), (6, 100)])
-def test_mode6_equals_mode0_on_the_averaged_stream(amp: int, thr: int) -> None:
+def test_mode6_is_the_discriminator_on_every_second_sample(amp: int, thr: int) -> None:
     raw = fm_signal(2048, amp, amp)
     state = list(RESET)
     state[3], state[5] = pack(40, -25), thr
-    dec = [avg(raw[2 * k], raw[2 * k + 1]) for k in range(1024)]
-    ref, ref_state, _ = run_kernel(ring(dec), 1024 // 4, state, 0)
+    ref, ref_state = lag2_reference(raw, state)
     got, got_state, _ = run_kernel(ring(raw), 1024 // 2, state, 6)
     assert len(got) == 1024 and got == ref
-    # prev_za, prev_ang and raw_prev_a carry over exactly; the B lane is unused.
-    assert [got_state[i] for i in (0, 2, 6)] == [ref_state[i] for i in (0, 2, 6)]
+    # prev_za and prev_ang carry over exactly; the B lane and the filter memory are unused.
+    assert [got_state[i] for i in (0, 2)] == [ref_state[i] for i in (0, 2)]
+    if thr == 100:
+        assert len(set(got)) < 64   # the click hold was active, so it was compared too
 
 
 def test_mode6_on_extreme_and_random_words() -> None:
@@ -232,8 +263,13 @@ def test_mode6_on_extreme_and_random_words() -> None:
     raw = [rng.choice([0x7FFF7FFF, 0x80008000, 0x7FFF8000, 0, rng.getrandbits(32)]) for _ in range(512)]
     state = list(RESET)
     state[3] = pack(-300, 211)
-    dec = [avg(raw[2 * k], raw[2 * k + 1]) for k in range(256)]
-    assert run_kernel(ring(raw), 128, state, 6)[0] == run_kernel(ring(dec), 64, state, 0)[0]
+    assert run_kernel(ring(raw), 128, state, 6)[0] == lag2_reference(raw, state)[0]
+
+
+def test_mode6_ignores_the_samples_between() -> None:
+    raw = fm_signal(256, 900, 5)
+    other = [w if k % 2 == 0 else 0x7FFF8000 for k, w in enumerate(raw)]
+    assert run_kernel(ring(raw), 64, RESET, 6)[0] == run_kernel(ring(other), 64, RESET, 6)[0]
 
 
 def test_mode6_state_is_continuous_across_jobs() -> None:
@@ -255,14 +291,44 @@ def test_mode6_demodulates_a_constant_offset() -> None:
         assert all(abs(v - want) <= 2.5 for v in vals), (step, want, vals[:8])
 
 
-def test_mode6_is_lighter_than_the_dual_kernel() -> None:
-    """Same bytes per output as mode 2 (dup=1 dual), which already runs on hardware.
-    This bounds the instruction count only; stalls need the bench."""
-    n = 64
+def test_mode6_is_the_lightest_kernel_and_preloads_both_lines() -> None:
+    """Instruction count only; stalls need the bench. The line fetches decide here: without the
+    preloads the measured ~44 cycles per 32 B line would take half of the budget (AR section 34)."""
+    n = 256
     words = ring(fm_signal(2 * n, 900, 1))
-    m6 = run_kernel(words, n // 2, RESET, 6)[2]
-    m2 = run_kernel(words, n // 4, RESET, 2)[2]   # groups = outputs / 4
-    assert m6 < m2
+    per = {m: run_kernel(words, n // g, RESET, m)[2] / n for m, g in ((6, 2), (2, 4), (0, 4))}
+    assert per[6] < 23.0 and per[6] < per[0] < per[2]
+    code, labels = KERNEL
+    start = labels["61"][0]
+    loop = code[start:next(k for k in range(start, len(code)) if code[k][0] == "bne.w")]
+    assert [a[0] for op, a in loop if op == "pld"] == ["[r0, #256]", "[r0, #288]"]   # 64 B per turn
+    assert sum(op.startswith("ldr") and a[1].startswith("[r0") for op, a in loop) == 4
+    assert sum(op.startswith("str") for op, a in loop) == 1
+
+
+def test_lag2_on_synthetic_fm_video(tmp_path: Path) -> None:
+    """sdr/test_n3_lag2.c: the C model is the kernel bit for bit, and on a 30.72 MSPS FM-CVBS
+    signal it equals the sum of the two 30.72 MSPS phase steps (the FM-domain [1,1] decimation)."""
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("no host C compiler")
+    exe, lut = tmp_path / "lag2.exe", tmp_path / "lut.bin"
+    lut.write_bytes(bytes(v & 0xFF for v in LUT))
+    subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", str(ROOT / "sdr" / "test_n3_lag2.c"), "-lm",
+                    "-o", str(exe)], check=True, timeout=90)
+    # 1. C model == interpreted assembly, click hold included.
+    for amp, thr in ((900, 0), (40, 300), (30000, 131072)):
+        raw = fm_signal(1024, amp, amp + 1)
+        state = list(RESET)
+        state[3], state[5] = pack(40, -25), thr
+        words = tmp_path / "words.bin"
+        words.write_bytes(struct.pack(f"<{len(raw)}I", *raw))
+        out = subprocess.run([str(exe), str(lut), str(words), str(state[3]), str(thr)], check=True, timeout=60,
+                             capture_output=True).stdout
+        assert out == run_kernel(ring(raw), 256, state, 6)[0]
+    # 2. The signal tests.
+    res = subprocess.run([str(exe), str(lut)], capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stdout + res.stderr
 
 
 def test_kernel_modes_below_6_still_dispatch() -> None:
@@ -333,11 +399,11 @@ def test_daemon_bandwidth_is_startup_only() -> None:
 
 def test_capability_bit_matches_in_hook_and_daemon() -> None:
     bits = []
-    for cap in ("ODJI_CAP_BW5", "ODJI_CAP_DCFIT"):
+    for cap in ("ODJI_CAP_BW5", "ODJI_CAP_DCFIT", "ODJI_CAP_GAIN_V2"):
         pat = rf"#define {cap}\s+\((1u << \d+)\)"
         bits.append(re.search(pat, _read("sdr/s2_cp_offload.h"))[1])
         assert bits[-1] == re.search(pat, _read("s2_sdr_daemon_n3.c"))[1]
-    assert len(set(bits)) == 2
+    assert len(set(bits)) == 3
     hook = _read("s2_ap_hook.c")
     # Each bit means one thing: "not 0" no longer says that 20 MHz works.
     assert "hook_caps() == 0u" not in hook and "hook_caps() != 0u" not in hook

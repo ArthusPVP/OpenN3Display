@@ -33,7 +33,7 @@
 #define CP_OP_DEMOD_15M     2u  /* Full 15.36 MSPS [1,1]/2 IF + 360-MRC + 42.3dB LUT + Click Blank */
 #define CP_OP_DEMOD_7M_BW   3u  /* 7.68 MSPS 2:1 anti-aliased B/W 360-MRC + Click Blank            */
 #define CP_OP_RESET_STATE   4u  /* Reset CP continuous discriminator / IF / DC state               */
-#define CP_OP_DEMOD_30M     5u  /* 30.72 MSPS 1-antenna ring, I/Q averaged 2:1, then as DEMOD_15M.
+#define CP_OP_DEMOD_30M     5u  /* 30.72 MSPS 1-antenna ring, lag-2 discriminator to 15.36 MSPS.
                                  * n_samps counts 15.36 MSPS outputs (16 ring bytes each)          */
 
 /* Feature word: the CP hook sets bench[CP_CAPS_WORD] before cp_ready (older hooks leave 0). */
@@ -43,6 +43,7 @@
 /* CMD_PING status bits from the AP hook (older hooks answer 0). */
 #define ODJI_CAP_BW5        (1u << 0)     /* 20 MHz: separate ring, rate check, 30.72 -> 15.36 MSPS */
 #define ODJI_CAP_DCFIT      (1u << 1)     /* FM flag 16384 is the chord fit of s2_dcf.h, which keeps V-sync intact */
+#define ODJI_CAP_GAIN_V2    (1u << 2)     /* CMD_IQ_FIELD_FM takes a gain in a2 (n3_gain_map.h) */
 
 /* Job flags (bitmask) */
 #define CP_FLG_DUAL_MRC     (1u << 0)  /* 2-antenna instantaneous 360-deg coherent MRC (ANT2+ANT3) */

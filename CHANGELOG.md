@@ -11,6 +11,7 @@ All notable changes to **OpenN3Display** are documented in this file.
 - A complete `/vendor` backup is never replaced by a new one, and a backup that fails halfway leaves the earlier files alone. Offline tests only.
 - `analog-install` and Persistent Root now refuse goggles whose firmware is unknown or not supported, `analog-scan` refuses a firmware known to be unsupported, and `analog-install` refuses while Analog is running. Offline tests only.
 - Starting a stream no longer fails silently when the settings file can't be written.
+- Analog, for a later radio hook: the receiver can send the gain with every picture request instead of as a separate command, with evenly spaced gain steps. With the radio hook in this version nothing changes. Tested on the goggles, but not yet for 5 minutes in one go or with a medium signal ([§34.7](docs/ANALOG_RESEARCH.md#347-on-the-goggles-second-session-2026-12-16-1844-to-2121)).
 - Packaging: the portable build now includes the licences, versions and source commit of FFmpeg and the adb notice, and stops if one is missing. `build_exe.ps1 -RebuildSender` no longer ends up in the wrong folder.
 
 ## [0.4.0] — New Analog Menu and HUD, Channel Search, MP4 Recording, Guided Setup (2026-12-16)

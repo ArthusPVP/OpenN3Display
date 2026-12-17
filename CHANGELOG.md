@@ -11,6 +11,15 @@ All notable changes to **OpenN3Display** are documented in this file.
 - A complete `/vendor` backup is never replaced by a new one, and a backup that fails halfway leaves the earlier files alone. Offline tests only.
 - `analog-install` and Persistent Root now refuse goggles whose firmware is unknown or not supported, `analog-scan` refuses a firmware known to be unsupported, and `analog-install` refuses while Analog is running. Offline tests only.
 - Starting a stream no longer fails silently when the settings file can't be written.
+- A phone or an emulator on USB no longer gets in the way. With several devices on adb, every command now goes to the goggles only, a phone alone is no longer taken for them, and two pairs of goggles are refused with a clear message. Offline tests only, with a stand-in for adb.
+- Closing the window while something is still running no longer freezes it. It stays responsive, its title names what it is waiting for, and it closes when that is done, after 45 s at the latest. An install is still never cut off.
+- Fixed all buttons staying off until a restart of the app when an operation started while the goggles were being read. Offline tests only.
+- When the app can't read goggles that already have ADB on, for example because they are still starting, it now says so and tries again about every 15 s. Before, it blamed developer access and stopped. Offline tests only.
+- Connecting now says why it failed, for example a missing driver or `adb.exe`, instead of "Timed out after 20s". When the goggles don't answer in time, the app says that instead of showing the start of a script.
+- The check before a stream tests only the chosen encoder, or stops at the first one that works, and Cancel ends it between two tests.
+- One bad value in the settings file resets only that setting, and the old file is kept as `settings.json.bad`.
+- The support report now collects the logs the goggles really write (Analog start, radio, menu, PC stream), lists the missing ones, and replaces the Windows user folder with `%USERPROFILE%`.
+- Smaller fixes: adb from WinGet is found without PATH, errors in background tasks reach the log, and hidden pages no longer keep the app busy. On the command line, `stream` reports a DJI screen that didn't come back, and the backup commands use the folder from the settings.
 - Packaging: the portable build now includes the licences, versions and source commit of FFmpeg and the adb notice, and stops if one is missing. `build_exe.ps1 -RebuildSender` no longer ends up in the wrong folder.
 
 ## [0.4.0] — New Analog Menu and HUD, Channel Search, MP4 Recording, Guided Setup (2026-12-16)

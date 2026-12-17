@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import subprocess
 import sys
 
 from . import __version__
 from .analog import AnalogController
-from .config import PRESETS, VALID_ENCODER_MODES, VALID_TRANSPORT_MODES, StreamConfig, load_settings
+from .config import VALID_ENCODER_MODES, VALID_TRANSPORT_MODES, StreamConfig, load_settings
 from .device import DeviceController
 from .gpu_probe import detect_best_encoder
 from .install import Installer, steps
@@ -31,7 +32,7 @@ def _analog_version(cfg: StreamConfig, *, update: bool, reinstall: bool) -> int:
         return 1
     try:
         g = inst.read()
-    except RuntimeError as exc:
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(f"FAILED: {exc}")
         return 1
     print(f"On the goggles    : {g.version or 'not installed'}{' (this PC only)' if g.pc_only else ''}")
@@ -80,10 +81,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("restore", help="Restore stock goggle UI (setprop dji.glasses_service 1)")
 
     p_vb = sub.add_parser("verify-backups", help="Verify vendor.img and vendor_2.img against manifest.json")
-    p_vb.add_argument("--backup-dir", default=r"C:\n3-backup")
+    p_vb.add_argument("--backup-dir", default=None, help="Default: the folder in the settings")
 
     p_bv = sub.add_parser("backup-vendor", help="Read-only backup of /dev/block/by-name/vendor and vendor_2 with SHA-256 manifest")
-    p_bv.add_argument("--backup-dir", default=r"C:\n3-backup")
+    p_bv.add_argument("--backup-dir", default=None, help="Default: the folder in the settings")
 
     sub.add_parser("analog-status", help="Compare the Analog version on the goggles with this one")
     p_au = sub.add_parser("analog-update", help="Install, update or repair Analog, Settings > Analog and Persistent Root")
@@ -161,12 +162,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     if args.cmd == "verify-backups":
-        ok, msg = verify_vendor_backups(args.backup_dir)
+        ok, msg = verify_vendor_backups(args.backup_dir or cfg.backup_dir)
         print(("OK: " if ok else "FAILED: ") + msg)
         return 0 if ok else 1
 
     if args.cmd == "backup-vendor":
-        ok, msg = ModManager(cfg, on_log=print).backup_vendor_partitions(args.backup_dir)
+        ok, msg = ModManager(cfg, on_log=print).backup_vendor_partitions(args.backup_dir or cfg.backup_dir)
         print(("OK: " if ok else "FAILED: ") + msg)
         return 0 if ok else 1
 
@@ -293,6 +294,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg = replace(cfg, encoder_mode=dev.encoder or cfg.encoder_mode)  # type: ignore[arg-type]
 
         worker: StreamWorker | None = None
+        screen_back = True
         try:
             worker = StreamWorker(
                 cfg,
@@ -314,9 +316,14 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         finally:
             if started_device:
-                dev.restore_stock_ui()
+                try:
+                    screen_back, why = dev.restore_stock_ui()
+                except (OSError, subprocess.SubprocessError) as exc:
+                    screen_back, why = False, str(exc)
+                if not screen_back:
+                    print(f"ERROR: the DJI screen didn't come back: {why}", file=sys.stderr)
 
-        return 0 if (stats is None or stats.frames > 0) else 1
+        return 0 if screen_back and (stats is None or stats.frames > 0) else 1
 
     return 0
 

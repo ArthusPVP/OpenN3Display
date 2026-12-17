@@ -32,7 +32,9 @@ Download or build `OpenN3Display-Portable-Windows-x64.zip` and unzip it anywhere
 4. **Stream.** Open the **Stream** page and click **Start streaming** (or press **`Ctrl+Alt+S`**, also inside a fullscreen sim). The app checks USB, ADB, firmware, Analog, the encoder and the network before it switches the DJI screen off.
    - **Fast** (25 to 30 ms) needs a fixed network address on this PC. The app sets it when you click **Set up**, and Windows asks for permission.
    - **Plug and play** needs no setup and is about 10 ms slower.
-5. Click **Stop streaming** (or press **`Ctrl+Alt+S`**) to bring the DJI screen back. The **Device** page shows the state of each part, and **Logs** saves a report for troubleshooting.
+5. Click **Stop streaming** (or press **`Ctrl+Alt+S`**) to bring the DJI screen back. The **Device** page shows the state of each part, and **Logs** saves a report for troubleshooting. The report lists the goggles' logs it could not find, and shows your Windows user folder as `%USERPROFILE%`.
+
+A phone or an emulator may stay connected: the app sends its ADB commands to the goggles only. Connect only one pair of goggles at a time.
 
 ---
 
@@ -75,10 +77,11 @@ openn3display stream --backend omx --bitrate 12M --fps 60
 openn3display restore
 
 # Read-only backup of /vendor and /vendor_2 with SHA-256 manifest
-openn3display backup-vendor --backup-dir C:\n3-backup
+# (folder: `backup_dir` in the settings, C:\n3-backup by default; --backup-dir DIR picks another)
+openn3display backup-vendor
 
 # Verify partition backup SHA-256 checksums
-openn3display verify-backups --backup-dir C:\n3-backup
+openn3display verify-backups
 
 # Install / manage 5.8 GHz Analog FPV (/data/dji/analog/) & optional native Settings > Analog menu (/vendor)
 openn3display analog-status        # compare the goggles with this version, changes nothing

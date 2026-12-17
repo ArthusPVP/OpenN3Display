@@ -90,7 +90,7 @@ def find_ffmpeg(preferred: str = "") -> str:
 
 
 def find_adb(preferred: str = "") -> str:
-    """Locate adb.exe from preferred override, bundled portable bin/, PATH, or Android SDK."""
+    """Locate adb.exe from preferred override, bundled portable bin/, PATH, Android SDK or WinGet."""
     if preferred and Path(preferred).is_file():
         return str(Path(preferred))
     for cand in _portable_bin_candidates("adb.exe"):
@@ -104,6 +104,10 @@ def find_adb(preferred: str = "") -> str:
         sdk_adb = Path(local_app) / "Android" / "Sdk" / "platform-tools" / "adb.exe"
         if sdk_adb.is_file():
             return str(sdk_adb)
+        winget = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
+        matches = sorted(winget.glob("Google.PlatformTools*/platform-tools/adb.exe"), reverse=True)
+        if matches:
+            return str(matches[0])
     return "adb"
 
 

@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import sys
 from typing import Callable, Literal
 
@@ -293,6 +294,21 @@ def save_settings(cfg: StreamConfig, path: Path | None = None) -> Path:
     return target
 
 
+def _usable_settings(data: dict) -> tuple[StreamConfig, list[str]]:
+    """Take over every value that works. Returns the settings and the names of the others."""
+    cfg, bad = StreamConfig(), []
+    for key, value in data.items():
+        if key not in StreamConfig.__dataclass_fields__:
+            continue
+        try:
+            trial = StreamConfig.from_dict({**cfg.to_dict(), key: value})
+            trial.validate()
+            cfg = trial
+        except Exception:
+            bad.append(key)
+    return cfg, bad
+
+
 def load_settings(
     path: Path | None = None,
     on_warn: Callable[[str], None] | None = None,
@@ -300,17 +316,25 @@ def load_settings(
     target = path or settings_file_path()
     if not target.is_file():
         return StreamConfig()
+    cfg, bad = StreamConfig(), []
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError(f"Expected JSON object in {target}, got {type(data).__name__}")
-        cfg = StreamConfig.from_dict(data)
-        cfg.validate()
-        return cfg
+        cfg, bad = _usable_settings(data)
+        if not bad:
+            return cfg
+        msg = f"Some settings in {target} can't be used and were reset: {', '.join(bad)}."
     except Exception as exc:
         msg = f"Failed to load settings from {target} ({exc}); falling back to defaults."
-        if on_warn is not None:
-            on_warn(msg)
-        else:
-            print(f"WARNING: {msg}", file=sys.stderr)
-        return StreamConfig()
+    try:  # the next change of a setting replaces the file
+        kept = target.with_suffix(target.suffix + ".bad")
+        shutil.copyfile(target, kept)
+        msg += f" The old file is kept as {kept.name}."
+    except OSError:
+        pass
+    if on_warn is not None:
+        on_warn(msg)
+    else:
+        print(f"WARNING: {msg}", file=sys.stderr)
+    return cfg

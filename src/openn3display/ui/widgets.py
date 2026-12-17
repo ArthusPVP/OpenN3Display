@@ -274,6 +274,9 @@ class Mark(tk.Label):
             self.configure(image=self.theme.picture("warning" if mark == "warn" else mark))
 
     def _spin(self) -> None:
+        if not self.winfo_viewable() and self.cget("image"):  # on a hidden page: rest
+            self._job = self.after(500, self._spin)
+            return
         self.configure(image=self.theme.picture(f"spin{self._frame}"))
         self._frame = (self._frame + 1) % sprites.SPIN_FRAMES
         self._job = self.after(75, self._spin)

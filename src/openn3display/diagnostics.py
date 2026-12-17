@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import platform
+import re
 import threading
 import zipfile
 from datetime import datetime
@@ -17,12 +18,17 @@ DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB per log file (current + .1 back
 GOGGLES_LOG_FILES: tuple[tuple[str, str], ...] = (
     ("/data/local/tmp/odji/sdr_daemon.log", "goggles/sdr_daemon.log"),
     ("/data/local/tmp/odji/analog_disp.log", "goggles/analog_disp.log"),
-    ("/data/local/tmp/odji/analog_launcher.log", "goggles/analog_launcher.log"),
+    ("/data/local/tmp/odji/analog_start.log", "goggles/analog_start.log"),
+    ("/data/local/tmp/odji/guard_attach.log", "goggles/guard_attach.log"),
     ("/data/local/tmp/odji/analog.status", "goggles/analog.status"),
-    ("/data/local/tmp/odji/rf_switch.log", "goggles/rf_switch.log"),
+    ("/data/local/tmp/odji/rf-switch.log", "goggles/rf-switch.log"),
+    ("/data/local/tmp/odji/lk-uart.log", "goggles/lk-uart.log"),
     ("/data/local/tmp/odji/menu_supervisor.log", "goggles/menu_supervisor.log"),
-    ("/data/local/tmp/odji/menu_helper.log", "goggles/menu_helper.log"),
-    ("/data/local/tmp/odji/video0_rx.log", "goggles/video0_rx.log"),
+    ("/data/local/tmp/odji/n3_menu.log", "goggles/n3_menu.log"),
+    ("/data/local/tmp/odji/vendor_txn.log", "goggles/vendor_txn.log"),
+    ("/data/local/tmp/odji/persist.log", "goggles/persist.log"),
+    ("/data/local/tmp/odji/v0.log", "goggles/v0.log"),
+    ("/data/local/tmp/odji/pc-display.log", "goggles/pc-display.log"),
     ("/data/dji/glasses_menu.log", "goggles/glasses_menu.log"),
     ("/data/dji/on_boot.sh", "goggles/on_boot.sh"),
 )
@@ -73,6 +79,12 @@ class RotatingLogWriter:
                 pass
 
 
+def _without_user_name(text: str) -> str:
+    """Hide the Windows user folder: people share the report. Covers \\, \\\\ (JSON) and / paths."""
+    parts = [re.escape(p) for p in re.split(r"[\\/]+", str(Path.home())) if p]
+    return re.sub(r"[\\/]+".join(parts) + r"(?![\w.-])", "%USERPROFILE%", text, flags=re.IGNORECASE)
+
+
 def export_support_bundle(
     device: Any | None = None,
     *,
@@ -103,15 +115,11 @@ def export_support_bundle(
     goggles_notes: list[str] = []
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        if pc_log.is_file():
-            zf.write(pc_log, arcname="pc/openn3display.log")
-            included.append("pc/openn3display.log")
-        if pc_log_bak.is_file():
-            zf.write(pc_log_bak, arcname="pc/openn3display.log.1")
-            included.append("pc/openn3display.log.1")
-        if cfg_path.is_file():
-            zf.write(cfg_path, arcname="pc/settings.json")
-            included.append("pc/settings.json")
+        for source, arcname in ((pc_log, "pc/openn3display.log"), (pc_log_bak, "pc/openn3display.log.1"),
+                                (cfg_path, "pc/settings.json")):
+            if source.is_file():
+                zf.writestr(arcname, _without_user_name(source.read_text(encoding="utf-8", errors="replace")))
+                included.append(arcname)
 
         if device is not None:
             try:
@@ -143,10 +151,14 @@ def export_support_bundle(
                 try:
                     # Tail last 256 KiB per remote log so a huge log never stalls export
                     res = device.shell(
-                        f"if [ -f '{remote_path}' ]; then tail -c 262144 '{remote_path}'; fi",
+                        f"[ -f '{remote_path}' ] || exit 3; tail -c 262144 '{remote_path}'",
                         timeout=4.0,
                     )
-                    if res.returncode == 0 and res.stdout:
+                    if res.returncode == 3:
+                        goggles_notes.append(f"{remote_path}: not on the goggles")
+                    elif res.returncode != 0:
+                        goggles_notes.append(f"{remote_path}: {(res.stderr or '').strip() or 'could not be read'}")
+                    elif res.stdout:
                         zf.writestr(arcname, res.stdout)
                         included.append(arcname)
                 except Exception as exc:
@@ -170,7 +182,7 @@ def export_support_bundle(
             summary_lines.append("=== Last Device Status ===")
             summary_lines.append(status_text.strip())
 
-        zf.writestr("summary.txt", "\n".join(summary_lines) + "\n")
+        zf.writestr("summary.txt", _without_user_name("\n".join(summary_lines) + "\n"))
         included.insert(0, "summary.txt")
 
     return zip_path, included

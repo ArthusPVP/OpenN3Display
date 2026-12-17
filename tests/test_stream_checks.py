@@ -41,7 +41,7 @@ def dev(monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(d, "ping_host", lambda *_: True)
     monkeypatch.setattr(stream_checks, "goggles_on_usb", lambda: "ready")
     monkeypatch.setattr(
-        stream_checks, "detect_best_encoder", lambda _p: EncoderProbeResult("dxgi-nvenc", ("dxgi-nvenc",), {})
+        stream_checks, "detect_best_encoder", lambda _p, **_k: EncoderProbeResult("dxgi-nvenc", ("dxgi-nvenc",), {})
     )
     monkeypatch.setattr(stream_checks.time, "sleep", lambda _s: None)
     return d
@@ -58,7 +58,7 @@ def break_driver(d: Any, mp: pytest.MonkeyPatch) -> None:
 
 
 def break_encoder(d: Any, mp: pytest.MonkeyPatch) -> None:
-    mp.setattr(stream_checks, "detect_best_encoder", lambda _p: EncoderProbeResult("d3d11-nvenc", (), {}))
+    mp.setattr(stream_checks, "detect_best_encoder", lambda _p, **_k: EncoderProbeResult("d3d11-nvenc", (), {}))
 
 
 CASES = {

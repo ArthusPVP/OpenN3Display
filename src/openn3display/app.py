@@ -101,7 +101,7 @@ class OpenN3DisplayApp(tk.Tk):
         self._stream_worker: StreamWorker | None = None
         self._started_device = False
         self._fsm = StateMachine()
-        self._tasks = DeviceTaskRunner(self._fsm)
+        self._tasks = DeviceTaskRunner(self._fsm, on_bg_error=self._log)
         self._hotkey = GlobalHotkey()
 
         self.m = Model()
@@ -218,7 +218,7 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _finish_resize(self) -> None:
         self._resize_restore_id = None
-        if self._closing or not self._resize_hidden:
+        if self._destroyed or not self._resize_hidden:  # it stays open while closing waits for a task
             return
         self._resize_hidden = False
         px = self.theme.px
@@ -411,10 +411,12 @@ class OpenN3DisplayApp(tk.Tk):
             m, tick = self.m, self._ticks
             epoch = self._status_epoch
             if m.setup == "restart":
-                if tick % 2 == 0:
+                if tick % 2 == 0 and m.restart != "no_menu":  # that answer is final
                     self._tasks.submit_background("watch", lambda: self._watch_restart(epoch))
             elif m.connect != "read":
-                known, quiet, net = m.goggles is not None, m.connect == "", m.fast_ready
+                # ADB is on but reading failed: the goggles may still be starting, so look again.
+                retry = m.connect == "failed" and m.adb_came_on and tick % 10 == 0
+                known, quiet, net = m.goggles is not None, m.connect == "" or retry, m.fast_ready
                 self._tasks.submit_background("watch", lambda: self._watch_goggles(epoch, known, quiet, net, tick))
         self._safe_after(WATCH_MS, self._watch)
 
@@ -523,6 +525,7 @@ class OpenN3DisplayApp(tk.Tk):
             else:
                 self._forget_goggles()
                 self.m.connect, self.m.connect_error = ("failed" if error else ""), error
+                self.m.adb_came_on = bool(error)  # there is only an error when ADB answered
                 self._render()
 
         if not self._tasks.submit_background("all_status", work):
@@ -543,6 +546,8 @@ class OpenN3DisplayApp(tk.Tk):
     ) -> bool:
         """Run ``fn`` on a worker thread while nothing else may touch the goggles."""
         self._status_epoch += 1
+        if self.m.connect == "read":
+            self.m.connect = ""  # the answer of a running reading is dropped, so nothing else clears this
         self.m.notices.pop(self._page, None)
 
         def _on_err(exc: Exception) -> None:
@@ -752,7 +757,7 @@ class OpenN3DisplayApp(tk.Tk):
         return self._analog.bands.value or "R", int(self._analog.channels.value or 5)
 
     def _on_pick_channel(self, band: str, ch: int) -> None:
-        if not self._fsm.is_idle:
+        if not self._fsm.is_idle or self.m.working:
             return
         self._analog.choose(band, ch)
         if self.m.live.running:
@@ -915,9 +920,13 @@ class OpenN3DisplayApp(tk.Tk):
         self._log("Stop requested.")
         self._fsm.transition(AppState.STOPPING, label="STOPPING...")
         self._tasks.cancel_active()
-        if self._stream_worker:
-            self._stream_worker.stop()
+        self._stop_worker()
         self._set(stream="stopping")
+
+    def _stop_worker(self) -> None:
+        worker = self._stream_worker  # one look: the stream's thread clears it when the stream ends
+        if worker:
+            worker.stop()
 
     # ------------------------------------------------------------ Device --
 
@@ -929,8 +938,7 @@ class OpenN3DisplayApp(tk.Tk):
         if self._tasks.has_active_exclusive:
             self._log("Restore: stopping the current task first.")
             self._tasks.cancel_active()
-            if self._stream_worker:
-                self._stream_worker.stop()
+            self._stop_worker()
 
             def _wait() -> None:
                 deadline = time.monotonic() + 45.0
@@ -1075,18 +1083,26 @@ class OpenN3DisplayApp(tk.Tk):
                 "Wait until this step has finished, then close the app.",
             )
             return
+        if self._closing:
+            return
         self._hotkey.stop()
-        if self._stream_worker:
-            self._stream_worker.stop()
+        self._stop_worker()
         if self._tasks.has_active_exclusive:
-            try:
-                self.title(f"{__app_name__}: bringing the DJI screen back")
-                self.update_idletasks()
-            except tk.TclError:
-                pass
+            last = "bringing the DJI screen back" if self._streaming else f"finishing first ({self._fsm.label})"
+            self.title(f"{__app_name__}: {last}")
         # Cancel active work and give it up to 45 s to bring the DJI screen back.
-        if not self._tasks.shutdown(timeout=45.0):
-            print("WARNING: active device task did not finish within 45s shutdown timeout", file=sys.stderr)
+        self._tasks.begin_shutdown()
+        self._close_by = time.monotonic() + 45.0
+        self._wait_closed()
+
+    def _wait_closed(self) -> None:
+        """Close once the last task has ended. Waiting here for its thread could block both:
+        a worker's after() returns only when this thread has handled it."""
+        if self._tasks.has_active_exclusive:
+            if self._tasks.has_active_critical or time.monotonic() < self._close_by:
+                self.after(50, self._wait_closed)  # not _safe_after: that one is off while closing
+                return
+            self._log("The last task didn't end within 45 s. Closing anyway.")
         self._destroyed = True
         self.destroy()
 

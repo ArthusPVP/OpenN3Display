@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Callable, Literal
 
-from .compat import check_device_compatibility
+from .compat import check_device_compatibility, load_compatibility_manifest
 from .config import StreamConfig
 from .elf_validate import ElfValidationError, validate_executable
 from .paths import bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root, find_zadig
@@ -231,6 +231,26 @@ rm -f glasses_start
 PERSIST_UNKNOWN = "Status check failed"  # check_persistent_root() got no answer: neither yes nor no
 _DJI_SERVICES_LOCK = threading.RLock()
 _LAST_ADB_RESTART_AT = 0.0
+_goggles_serial = ""  # stays empty while the goggles are the only device on adb
+_NAME_SH = "echo DEV=$(getprop ro.product.device)"
+
+
+class AdbTimeout(subprocess.TimeoutExpired):
+    """The normal text is the whole command line, with the reason behind it."""
+
+    def __str__(self) -> str:
+        return f"The goggles didn't answer within {self.timeout:g} s."
+
+
+def _device_name(out: str | None) -> str:
+    """The device name in the output of _NAME_SH, or "" if it isn't there."""
+    m = re.search(r"^DEV=(\S+)", out or "", re.M)
+    return m.group(1) if m else ""
+
+
+def _is_another_device(name: str) -> bool:
+    """True for a phone or an emulator. No name is no proof: the goggles may still be starting."""
+    return bool(name) and name not in load_compatibility_manifest()["targets"]
 
 
 class DeviceController:
@@ -250,10 +270,50 @@ class DeviceController:
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=flags, **text)
 
+    def adb_command(self, *args: str) -> list[str]:
+        return [self.adb_exe, *(("-s", _goggles_serial) if _goggles_serial else ()), *args]
+
     def adb(self, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess:
+        """Run one adb command. With several devices on adb it goes to the goggles only."""
+        if args[0] in ("kill-server", "start-server", "devices"):
+            return self._adb([self.adb_exe, *args], timeout)
+        used = _goggles_serial
+        r = self._adb(self.adb_command(*args), timeout)
+        # With both of these adb ran nothing, so the command can safely be sent again.
+        wrong = f"device '{used}' not found" if used else "more than one device"
+        if r.returncode and wrong in (r.stderr or ""):
+            why = self._find_goggles()
+            if why:
+                r.stderr = why
+            elif _goggles_serial != used:
+                r = self._adb(self.adb_command(*args), timeout)
+        return r
+
+    def _find_goggles(self) -> str:
+        """Find the goggles among several devices. Returns what is wrong, or ""."""
+        global _goggles_serial
+        rows = [ln.split() for ln in self._adb([self.adb_exe, "devices"], 10.0).stdout.splitlines()[1:]]
+        found = []
+        for serial in [row[0] for row in rows if row[1:2] == ["device"]]:
+            try:
+                name = _device_name(self._adb([self.adb_exe, "-s", serial, "shell", _NAME_SH], 5.0).stdout)
+            except subprocess.TimeoutExpired:
+                continue
+            if name and not _is_another_device(name):
+                found.append(serial)
+        if len(found) > 1:
+            return "More than one pair of goggles is connected. Unplug all but one."
+        if found:
+            _goggles_serial = found[0]
+        return ""
+
+    def _adb(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess:
         # The goggles send UTF-8 on every PC. Read in the encoding of a Chinese Windows, a dash in
         # a log raises and stdout is None. PowerShell and netsh do use the PC's encoding: not in _run.
-        return self._run([self.adb_exe, *args], timeout=timeout, encoding="utf-8", errors="replace")
+        try:
+            return self._run(cmd, timeout=timeout, encoding="utf-8", errors="replace")
+        except subprocess.TimeoutExpired as exc:
+            raise AdbTimeout(exc.cmd, exc.timeout) from exc
 
     def shell(self, command: str, timeout: float = 20.0) -> subprocess.CompletedProcess:
         return self.adb("shell", command, timeout=timeout)
@@ -291,13 +351,14 @@ class DeviceController:
         return True, [line.strip() for line in res.stdout.splitlines() if line.strip()], ""
 
     def wait_for_adb_ready(self, timeout: float = 4.0) -> bool:
-        """Poll `adb get-state` briefly until an attached goggles ADB interface is ready."""
+        """Poll `adb get-state` briefly until the goggles answer. A phone doesn't count."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
                 st_r = self.adb("get-state", timeout=2.0)
                 if st_r.returncode == 0 and "device" in (st_r.stdout or "").lower():
-                    return True
+                    if _goggles_serial or not _is_another_device(_device_name(self.shell(_NAME_SH, timeout=2.0).stdout)):
+                        return True
             except Exception:
                 pass
             time.sleep(0.2)
@@ -526,10 +587,16 @@ class DeviceController:
         through `none` -> `rndis,mass_storage,bulk,acm,adb` with `service.adb.root=1`.
         Leaves boot partitions untouched; a reboot always returns the goggles to stock.
         """
+        def root() -> bool:
+            chk = self.shell(f"id; {_NAME_SH}", timeout=5.0)
+            # An emulator has root too.
+            return chk.returncode == 0 and "uid=0" in chk.stdout and not _is_another_device(_device_name(chk.stdout))
+
         try:
-            chk = self.shell("id", timeout=5.0)
-            if chk.returncode == 0 and "uid=0" in chk.stdout:
+            if root():
                 return True, "ADB root session already active"
+        except FileNotFoundError:
+            return False, "adb.exe wasn't found on this PC. Use the portable version of the app, or install adb."
         except Exception:
             pass
 
@@ -540,26 +607,32 @@ class DeviceController:
             "setprop sys.usb.config none; sleep 1; "
             "setprop sys.usb.config rndis,mass_storage,bulk,acm,adb)"
         )
+        why = ""  # set when the goggles never got the command
         try:
             rc, err = self.run_in_dji_services(cmd, timeout=20.0)
             if rc != 0:
                 self._log(f"USB trigger returned rc={rc} ({err}); polling for ADB re-enumeration...")
+            if rc in (1, 4):  # the helper is missing, or it can't open the goggles on USB
+                why = f"The app couldn't reach the goggles over USB: {err or f'code {rc}'}"
+        except ImportError as exc:
+            why = f"A part of the app is missing: {exc}"
+            self._log(why)
         except Exception as exc:
             # Expected when `sys.usb.config none` drops USB bulk IN mid-request (Errno 32 Pipe error)
             self._log(f"USB re-enumerating after ADB toggle ({exc}); waiting for ADB...")
 
-        deadline = time.monotonic() + timeout_sec
+        # Without the command only Persistent Root can still bring ADB up, right after a start.
+        deadline = time.monotonic() + (min(timeout_sec, 5.0) if why else timeout_sec)
         while time.monotonic() < deadline:
             try:
-                chk = self.shell("id", timeout=5.0)
-                if chk.returncode == 0 and "uid=0" in chk.stdout:
+                if root():
                     self._log("ADB root session active (uid=0).")
                     return True, "ADB root session enabled (session-only; resets on reboot)"
             except Exception:
                 pass
             time.sleep(0.5)
 
-        return False, f"Timed out after {timeout_sec:.0f}s waiting for ADB root session"
+        return False, why or f"Timed out after {timeout_sec:.0f}s waiting for ADB root session"
 
     def sync_video0_binary(self) -> tuple[bool, str]:
         """Validate and push standalone `n3_video0_rx` to `/data/local/tmp/odji/` (zero /vendor writes)."""

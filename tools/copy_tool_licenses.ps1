@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Puts the licence texts and versions of the FFmpeg and adb we ship into the package.
 # Stops the build when one is missing (THIRD_PARTY_NOTICES.md section 2.1).
 #

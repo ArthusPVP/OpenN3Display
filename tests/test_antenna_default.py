@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """DUAL (ANT2 + ANT3 combined) is the antenna mode Analog starts with, and how it falls back to one antenna.
 
 The daemon's own lines are cut out of s2_sdr_daemon_n3.c and compiled with stand-ins for the radio."""

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Faults the code review of 2026-12-16 found in the PC app and the packaging scripts."""
 
 from __future__ import annotations
@@ -443,11 +443,11 @@ def test_licences_of_an_earlier_package_count_for_the_same_version_only(tmp_path
 
 @windows_only
 def test_our_own_licence_is_not_taken_for_the_one_of_ffmpeg(tmp_path: Path) -> None:
-    """<repo>/bin/ffmpeg.exe: the LICENSE one folder up is PolyForm."""
+    """<repo>/bin/ffmpeg.exe: the LICENSE one folder up is ours."""
     ff, adb = tool_folders(tmp_path)
     earlier, out = tmp_path / "earlier", tmp_path / "licenses"
     assert copy_licenses(ff, adb, earlier).returncode == 0
-    (tmp_path / "ffmpeg-9/LICENSE").write_text("PolyForm", encoding="ascii")
+    (tmp_path / "ffmpeg-9/LICENSE").write_text("ours", encoding="ascii")
     (tmp_path / "ffmpeg-9/README.txt").unlink()
     assert copy_licenses(ff, adb, out, earlier).returncode == 0
     assert (out / "ffmpeg-LICENSE.txt").read_text() == "GPL text"

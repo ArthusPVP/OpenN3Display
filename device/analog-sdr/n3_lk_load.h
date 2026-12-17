@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* n3_lk_load.h - Sparrow2 LK stage of s2_rf_switch.sh as one process (Goggles N3, 01.00.0900).
  *
  * Same images, same order, same addresses and same checks as lk_stage_shell() in

@@ -10,7 +10,7 @@
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-6aa9ff)
 ![PC streaming latency](https://img.shields.io/badge/PC%20streaming-25--30%20ms-4cc38a)
 ![Analog](https://img.shields.io/badge/analog-60%20fps-4cc38a)
-[![License](https://img.shields.io/badge/license-PolyForm%20Strict%20%2B%20GPL--3.0-8b909a)](#license)
+[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-8b909a)](#license)
 
 [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/nitinbn)
 
@@ -251,10 +251,12 @@ Tools: [NVIDIA Video Codec SDK](https://developer.nvidia.com/nvidia-video-codec-
 
 ## License
 
-**Free to use for noncommercial purposes. Please don't copy, share or change it without permission.**
+Copyright (c) 2026 nitinbngowda. **OpenN3Display is free software under the GNU General Public License, version 3 or later** ([LICENSE](LICENSE)).
 
-- The app, the PC sender, the PC receiver, the goggles menu and the renderer are under the **PolyForm Strict License 1.0.0** ([LICENSE](LICENSE)). You may download and use them for noncommercial purposes. Sharing them, changing them or using them commercially needs my written permission: [open an issue](https://github.com/nitinbngowda/OpenN3Display/issues) to ask.
-- The analog radio and decoder code (`s2_sdr_daemon`, `s2_ap_hook.bin`, `s2_cp_hook_n3.bin` and their sources) is under **GPL-3.0-or-later** ([text](device/analog-sdr/sdr/LICENSE)).
-- Files from OpenDJI and djAI, and the scripts that build and start the GPL programs, are under **MIT** ([LICENSE-MIT](LICENSE-MIT)).
-- Versions published before this change, up to v0.3.4, stay under the license they came with.
+- You may use, share, change and sell it. If you pass it on, changed or not, you have to pass on the source code and these same rights too.
+- Our own programs that use DJI's or NVIDIA's closed libraries come with a [linking permission](THIRD_PARTY_NOTICES.md#11-linking-permission-gpl-30-section-7) for that.
+- The analog radio and decoder code descends from AnalG3N and is under the same license.
+- Files from OpenDJI and djAI stay under **MIT** ([LICENSE-MIT](LICENSE-MIT)).
+- It comes without any warranty.
+- Earlier versions stay under the license they came with: MIT up to v0.3.4, PolyForm Strict for our own code in v0.4.0 and v0.4.1.
 - Bundled tools keep their own licenses. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists every file.

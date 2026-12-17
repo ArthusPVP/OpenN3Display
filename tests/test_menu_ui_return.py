@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """After a PC stream the DJI screen comes back with Settings > Analog when that menu is installed."""
 
 from __future__ import annotations

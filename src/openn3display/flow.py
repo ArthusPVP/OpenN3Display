@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Which screen to show, and its wording, for a given state. No Tk and no device access."""
 
 from __future__ import annotations

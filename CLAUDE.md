@@ -1,7 +1,7 @@
 # OpenN3Display — Claude Code Project Guide
 
 > **Target hardware:** DJI Goggles N3 (`ro.product.device = e3t_zv300`, external fw `01.00.0900` / `01.00.09.00`, Sparrow2 `za530_lite`) on **Windows x64 (PowerShell 5.1)**.
-> **Repo state:** Hobbyist source-available 25–30 ms Windows-to-goggles `VIDEO0` PC streamer + **receive-only** 5.8 GHz analog FM/CVBS receiver (`44–60 FPS`, dual-antenna, optional hardware `vc8000e` MP4 / MJPEG-AVI DVR, optional native `Settings > Analog` menu & guarded 5D joystick UI).
+> **Repo state:** Hobbyist open-source (GPL-3.0-or-later) 25–30 ms Windows-to-goggles `VIDEO0` PC streamer + **receive-only** 5.8 GHz analog FM/CVBS receiver (`44–60 FPS`, dual-antenna, optional hardware `vc8000e` MP4 / MJPEG-AVI DVR, optional native `Settings > Analog` menu & guarded 5D joystick UI).
 
 ---
 
@@ -18,11 +18,10 @@
      - `POSIX symbol interposition via dlsym(RTLD_NEXT)` (not *"binary injection"*)
      - `order of operations between radio reset and live UI guard` (not *"kernel panic trigger"*)
      - `lease & process synchronization` (not *"lock override"*)
-3. **Strict license separation ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [CONTRIBUTING.md](CONTRIBUTING.md)):**
-   - **PolyForm Strict 1.0.0** (`LICENSE`, SPDX `LicenseRef-PolyForm-Strict-1.0.0`): `src/openn3display/` except `elf_validate.py`, `host/dxgi-nvenc-sender/`, `device/video0-rx/`, the renderer, menu, HUD and DVR files in `device/analog-sdr/` (`n3_*.h`, `n3_analog_disp.c`, `mod_n3_menu.c`), `tests/`, `tools/`, `build_exe.ps1`.
-   - **MIT** (`LICENSE-MIT`): code from OpenDJI and djAI (`device/pc-display/`, `device/api.h`, `device/scripts/`, `elf_validate.py`, `n3_mjdec.h`), and whatever builds, installs or starts the GPL programs (`device/analog-sdr/*.sh`, `build_userspace.ps1`, `build_hooks.ps1`, `n3_lk_load.{h,c}`, `n3_lk_probe.py`). GPL-3.0 counts those scripts as source, so never move them to PolyForm.
-   - **GPL-3.0-or-later:** `device/analog-sdr/s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, `device/analog-sdr/sdr/*`.
-   - Never include a PolyForm file from a GPL file or the other way round. The full list by path is in `THIRD_PARTY_NOTICES.md` §1.
+3. **License rules ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [CONTRIBUTING.md](CONTRIBUTING.md)):**
+   - **GPL-3.0-or-later** (`LICENSE`): all of our own code, and the receiver and radio hooks that descend from AnalG3N (`device/analog-sdr/s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, `device/analog-sdr/sdr/*`).
+   - **MIT** (`LICENSE-MIT`): only code from OpenDJI and djAI (`device/pc-display/`, `device/api.h`, `device/scripts/`, `elf_validate.py`, `n3_mjdec.h`). Keep their notices.
+   - Never include a file that descends from AnalG3N in `n3_analog_disp.c`, `mod_n3_menu.c`, `n3_video0_rx.c` or `n3_dxgi_nvenc.cpp`: they use closed DJI or NVIDIA libraries under a linking permission that covers only our own code. The full list by path and the permission are in `THIRD_PARTY_NOTICES.md` §1.
    - **Never copy AGPL-3.0 code** (`tinkerglass`, `OpenG3`, `E420Z`, `toolya`); attribute independent concepts cleanly in [docs/REFERENCES.md](docs/REFERENCES.md).
 
 ---

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Log writes off the video and USB threads, and the freeze counter (docs/ANALOG_RESEARCH.md §30)."""
 
 from __future__ import annotations

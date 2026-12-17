@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Entry point for `python -m openn3display` and the packaged Windows executable."""
 
 from __future__ import annotations

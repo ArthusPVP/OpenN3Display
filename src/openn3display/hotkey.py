@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A keyboard shortcut that works in every program, also in a full-screen game.
 
 Windows posts the key press to the thread that registered it. On the Tk thread Tk's own loop

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* n3_lk_load - stage the volatile Analog RX image into Sparrow2 over LK fastboot (Goggles N3 only).
  *
  *   n3_lk_load --check [options]          check device, files and hashes; touches no hardware

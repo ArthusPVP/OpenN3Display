@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """OpenN3Display — Low-latency Windows desktop-to-DJI Goggles N3 streamer."""
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 __app_name__ = "OpenN3Display"

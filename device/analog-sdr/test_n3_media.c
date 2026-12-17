@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Offline ABI/queue and mux/replay tests. No device libraries are loaded. */
 #include <assert.h>
 #include <stdint.h>

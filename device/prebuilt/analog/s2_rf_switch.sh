@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-or-later
 # s2_rf_switch.sh — 100% On-Device Volatile Analog RF Setup & Stock Revert
 #
 # Runs completely standalone inside DJI Goggles 3 (e3t_zv902) or Goggles N3 (e3t_zv300)

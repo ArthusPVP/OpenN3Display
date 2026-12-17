@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Central finite-state machine (AppState) and unified DeviceTaskRunner for OpenN3Display.
 
 Replaces scattered lifecycle booleans, locks, and ad-hoc threads with validated

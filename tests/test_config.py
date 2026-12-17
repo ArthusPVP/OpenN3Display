@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for configuration models, presets, backup verification, and bundled assets."""
 
 from __future__ import annotations

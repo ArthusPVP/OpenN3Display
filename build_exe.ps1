@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 param(
     [switch]$OneDir,
     [switch]$Portable,
@@ -181,22 +181,18 @@ try {
         if (Test-Path $NoticesSrc) {
             Copy-Item $NoticesSrc (Join-Path $DistDir "THIRD_PARTY_NOTICES.md") -Force
         }
-        # Keep the SDR sources, GPL text and both build recipes with
-        # the binaries. Do not include local outputs or bench builds.
-        $AnalogSource = Join-Path $DistDir "source\device\analog-sdr"
-        New-Item -ItemType Directory -Force -Path $AnalogSource | Out-Null
-        foreach ($pattern in @("*.c", "*.h", "*.ld", "*.sh", "build_userspace.ps1", "build_hooks.ps1", "LICENSE-Roboto.txt")) {
-            Copy-Item (Join-Path $Root "device\analog-sdr\$pattern") $AnalogSource
+        # GPL-3.0: the package carries the source it was built from. That is every file git
+        # tracks, as it is now in the working folder; local outputs and bench builds stay out.
+        $SourceDir = Join-Path $DistDir "source"
+        $Tracked = @(& git -c core.quotepath=off ls-files)
+        if ($LASTEXITCODE -ne 0 -or $Tracked.Count -eq 0) {
+            throw "The portable package must contain the source code (GPL-3.0). Build it from a git checkout."
         }
-        $OmxHeaders = Join-Path $DistDir "source\device\pc-display\include"
-        New-Item -ItemType Directory -Force -Path $OmxHeaders | Out-Null
-        Copy-Item (Join-Path $Root "device\pc-display\include\OMX_*.h") $OmxHeaders
-        foreach ($part in @("sdr", "sdr\cvbs")) {
-            $subdir = Join-Path $AnalogSource $part
-            New-Item -ItemType Directory -Force -Path $subdir | Out-Null
-            Get-ChildItem (Join-Path $Root "device\analog-sdr\$part") -File |
-                Where-Object { $_.Extension -in ".c", ".h", ".inc" -or $_.Name -eq "LICENSE" } |
-                Copy-Item -Destination $subdir
+        foreach ($rel in $Tracked) {
+            if (-not (Test-Path -LiteralPath $rel -PathType Leaf)) { throw "Source file missing: $rel" }
+            $target = Join-Path $SourceDir $rel
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+            Copy-Item -LiteralPath $rel -Destination $target -Force
         }
 
         $ZipPath = Join-Path $Root "dist\OpenN3Display-Portable-Windows-x64.zip"

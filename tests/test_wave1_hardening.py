@@ -272,7 +272,7 @@ def test_close_is_refused_while_a_vendor_transaction_runs() -> None:
     with patch.object(app_mod.messagebox, "showwarning") as warn:
         fake._on_close()
     warn.assert_called_once()
-    fake._tasks.shutdown.assert_not_called()
+    fake._tasks.begin_shutdown.assert_not_called()
     fake.destroy.assert_not_called()
 
 

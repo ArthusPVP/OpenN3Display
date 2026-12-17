@@ -126,8 +126,10 @@ class StateMachine:
 class DeviceTaskRunner:
     """Unified coordinator for exclusive device operations and deduplicated background tasks."""
 
-    def __init__(self, fsm: StateMachine) -> None:
+    def __init__(self, fsm: StateMachine, on_bg_error: Callable[[str], None] | None = None) -> None:
         self.fsm = fsm
+        self._on_bg_error = on_bg_error
+        self._bg_errors: set[str] = set()
         self._lock = threading.Lock()
         self._active_thread: threading.Thread | None = None
         self._active_critical = False
@@ -211,6 +213,13 @@ class DeviceTaskRunner:
         def _bg() -> None:
             try:
                 work()
+            except Exception as exc:  # the packaged app has no console to print it on
+                text = f"Background task {name} failed: {type(exc).__name__}: {exc}"
+                with self._lock:
+                    new = text not in self._bg_errors
+                    self._bg_errors.add(text)
+                if new and self._on_bg_error is not None:
+                    self._on_bg_error(text)
             finally:
                 with self._lock:
                     self._bg_running.discard(name)
@@ -228,11 +237,18 @@ class DeviceTaskRunner:
         with self._lock:
             self._cancel_event.set()
 
-    def shutdown(self, timeout: float = 45.0) -> bool:
-        """Transition to CLOSING, cancel active work, and join the exclusive thread."""
+    def begin_shutdown(self) -> None:
+        """Accept no more work and cancel the active task, without waiting for it."""
         self.fsm.force(AppState.CLOSING)
+        self.cancel_active()
+
+    def shutdown(self, timeout: float = 45.0) -> bool:
+        """Transition to CLOSING, cancel active work, and join the exclusive thread.
+
+        Never call this on the Tk thread: a worker's ``after`` waits for that thread.
+        """
+        self.begin_shutdown()
         with self._lock:
-            self._cancel_event.set()
             t = self._active_thread
             critical = self._active_critical
         if t is not None and t.is_alive():

@@ -212,7 +212,9 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
   - `bundle.py` (compares the goggles with this app's files, staged copy and swap of `/data/dji/analog`, undo), `install.py` (`Installer`: Install / Update / Repair as steps, restart check), `stream_checks.py` (checks made while the DJI screen is still on), `usb_state.py` (finds the goggles on USB without a driver or ADB).
   - Guided install order: backup, copy, check, switch (files + menu), Persistent Root last. A failure before the switch changes nothing in use. The window never goes through the USB helper to read status, because that restarts ADB.
   - Tests never reach real goggles: `tests/conftest.py` blocks adb and the Windows permission prompt, `tests/fake_goggles.py` runs the device scripts in a temp folder, `tests/fake_app.py` runs the window's logic without a window.
-  - `streamer.py`, `gpu_probe.py`, `mod_manager.py`, `elf_validate.py`, `diagnostics.py`.
+  - `streamer.py`, `child_process.py` (the sender ends with the app, also after a crash), `hotkey.py` (Ctrl+Alt+S on its own thread), `gpu_probe.py`, `mod_manager.py`, `elf_validate.py`, `diagnostics.py`.
+  - Run every adb command through `DeviceController.adb` / `shell`, or build it with `adb_command`. They pick the goggles when several devices are on adb. Never call `adb_exe` directly.
+  - Never wait for a worker on the Tk thread. A worker's `after()` returns only once that thread has handled it, so both would wait for each other. Closing uses `DeviceTaskRunner.begin_shutdown` and looks again every 50 ms.
 - **Host Native Sender (`host/dxgi-nvenc-sender/`):** `n3_dxgi_nvenc.cpp`, `nvEncodeAPI.h`, `build.ps1`.
 - **Device `VIDEO0` PC Receiver (`device/video0-rx/`):** `n3_video0_rx.c`, `v0_link.h` (shared link logic, also used by the sender; `test_video0_rx.c`) (`libduml_hal.so` + `/dev/vdec0` + `plane 5 gfx0` HUD).
 - **Device Analog SDR & Menu (`device/analog-sdr/`):**

@@ -204,7 +204,7 @@ class ModManager:
             err_b = b""
             try:
                 proc = subprocess.Popen(
-                    [self.dev.adb_exe, "exec-out", f"dd if={dev_node} bs=1048576 2>/dev/null"],
+                    self.dev.adb_command("exec-out", f"dd if={dev_node} bs=1048576 2>/dev/null"),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     creationflags=flags,

@@ -80,7 +80,7 @@ Neither needs a change to the goggles' system partitions while a PC is connected
 - **Install, Update or Repair.** The app compares the goggles with its own files and offers only what is needed. Updates keep your channel, settings and recordings.
 - **Undo built in.** The vendor partitions are backed up before they are changed, every file is verified, and a failed switch puts the old version back.
 - **One click to remove everything** and return to stock.
-- **Support report** as a ZIP from the **Logs** page.
+- **Support report** as a ZIP from the **Logs** page, without your Windows user name.
 
 <details>
 <summary><b>Technical details of Analog</b></summary>

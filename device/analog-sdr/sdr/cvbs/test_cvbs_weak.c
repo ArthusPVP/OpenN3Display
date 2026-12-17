@@ -73,6 +73,131 @@ static void test_even_pictures(void)
             }
 }
 
+/* Colour on a weak signal (HYBRID, what the goggles run). Counted from field 12 on: the killer needs a moment. */
+#define SETTLED 12
+typedef struct {
+    int n, on, tinted;                 /* fields, fields with colour, fields with any chroma sample off neutral */
+    double re, im, tt;                 /* decoded bars against the truth, complex least squares */
+    double turn2; int lines;           /* hue of one line against its field, squared degrees: coloured streaks */
+    int last_on;                       /* last field with colour, also before SETTLED */
+} col_t;
+
+static void colour(const cvbs_t *d, int idx, void *ctx)
+{
+    col_t *c = ctx;
+    int rows, par;
+    const uint8_t *f = (const uint8_t *)cvbs_field(d, &rows, &par);
+    const int on = cvbs_stats(d)->color;
+    if (on) c->last_on = idx;
+    if (idx < SETTLED) return;
+    c->n++;
+    c->on += on;
+    int tint = 0;
+    for (int y = 0; y < rows; y++)
+        for (int x = CVBS_W; x < CVBS_YUV_ROW; x++) tint |= f[y * CVBS_YUV_ROW + x] != 128;
+    c->tinted += tint;
+    double lre[CVBS_H_MAX], lim[CVBS_H_MAX], fre = 0.0, fim = 0.0;
+    const int r0 = 8, r1 = rows / 3 - 8;
+    for (int y = r0; y < r1; y++) {
+        const uint8_t *cb = f + y * CVBS_YUV_ROW + CVBS_W, *cr = cb + CVBS_W / 2;
+        lre[y] = lim[y] = 0.0;
+        for (int b = 1; b < 7; b++) {                              /* the six coloured bars */
+            const float *t = BARS_LOW[b];
+            const double ty = 0.2126 * t[0] + 0.7152 * t[1] + 0.0722 * t[2];
+            const double tu = 224.0 * (t[2] - ty) / 1.8556, tv = 224.0 * (t[0] - ty) / 1.5748;
+            double u = 0.0, v = 0.0;
+            for (int x = b * 40 + 10; x < b * 40 + 30; x++) { u += (cb[x] - 128) / 20.0; v += (cr[x] - 128) / 20.0; }
+            lre[y] += u * tu + v * tv;
+            lim[y] += v * tu - u * tv;
+            c->tt += tu * tu + tv * tv;
+        }
+        fre += lre[y];
+        fim += lim[y];
+    }
+    c->re += fre;
+    c->im += fim;
+    for (int y = r0; y < r1 && on; y++) {
+        const double turn = atan2(lim[y] * fre - lre[y] * fim, lre[y] * fre + lim[y] * fim) * 180.0 / M_PI;
+        c->turn2 += turn * turn;
+        c->lines++;
+    }
+}
+
+static const char *const std_name[2] = { "NTSC", "PAL" };
+static col_t colour_run(int pal, int picture, double att, double cnr, unsigned k, double seconds, run_t *r)
+{
+    const gen_t g = { pal ? &CVBS_STD_PAL_BG : &CVBS_STD_NTSC_M, 15.36e6, cnr, att, 0, picture };
+    col_t c = { 0 };
+    bars = BARS_LOW;
+    g_seed = 777u + 1013u * k;
+    *r = run(&g, (long)(seconds * g.fs), colour, &c);
+    return c;
+}
+
+static void test_colour_holds(void)
+{
+    static const int cnr[] = { 20, 10, 8 };
+    run_t r;
+    for (int pal = 0; pal < 2; pal++)
+        for (unsigned i = 0; i < sizeof cnr / sizeof *cnr; i++)
+            for (unsigned k = 0; k < (cnr[i] < 20 ? 2 : 1); k++) {
+                const col_t c = colour_run(pal, 3, 0.6, cnr[i], k, 0.45, &r);
+                const double gain = sqrt(c.re * c.re + c.im * c.im) / c.tt, hue = atan2(c.im, c.re) * 180.0 / M_PI;
+                const double streak = c.lines ? sqrt(c.turn2 / c.lines) : 180.0;
+                printf("%s colour %2d dB run %u: on in %d of %d fields, gain %.2f, hue %+.1f deg, line to line %.1f deg\n",
+                       std_name[pal], cnr[i], k, c.on, c.n, gain, hue, streak);
+                CHECK(c.n >= (pal ? 7 : 10) && c.on == c.n, "%s at %d dB: colour in %d of %d fields", std_name[pal],
+                      cnr[i], c.on, c.n);
+                CHECK(gain > 0.70 && gain < 1.20 && fabs(hue) < 8.0, "%s at %d dB: colour gain %.2f, hue %.1f",
+                      std_name[pal], cnr[i], gain, hue);
+                CHECK(streak < 23.0, "%s at %d dB: hue differs by %.1f deg from line to line", std_name[pal], cnr[i],
+                      streak);
+            }
+}
+
+/* No colour in the signal, so none may appear: a black-and-white camera down to the edge of the lock, and
+ * one with an interferer near the subcarrier, which is as steady as a burst but also there after it. */
+static void test_colour_stays_off(void)
+{
+    run_t r;
+    int fields = 0;
+    for (int pal = 0; pal < 2; pal++)
+        for (int picture = 3; picture <= 4; picture++)
+            for (int cnr = 16; cnr >= 4; cnr -= picture == 4 ? 4 : 6) {
+                if (picture == 4 && cnr < 8) break;      /* as strong as a burst and in deep noise: not always told apart */
+                const col_t c = colour_run(pal, picture, 0.0, cnr, 0, 0.45, &r);
+                fields += c.n;
+                CHECK(cnr < 8 || c.n >= (pal ? 7 : 10), "%s without colour at %d dB: %d fields", std_name[pal], cnr, c.n);
+                CHECK(!c.last_on && !c.tinted, "%s %s at %d dB: false colour in %d of %d fields", std_name[pal],
+                      picture == 4 ? "interferer" : "black and white", cnr, c.on, c.n);
+            }
+    printf("no colour in the signal: 0 of %d fields may show any\n", fields);
+}
+
+/* The transmitter goes off while colour is on. The line flywheel runs on for a moment over pure noise: no rainbow. */
+#define FADE_S 0.3
+static double g_fade_to;
+static double fade_cnr(double t) { return t < FADE_S ? 10.0 : g_fade_to; }
+
+static void test_colour_ends_with_the_signal(void)
+{
+    static const double to[] = { 0.0, -6.0, -60.0 };
+    run_t r;
+    for (int pal = 0; pal < 2; pal++)
+        for (int i = 0; i < 3; i++) {
+            g_fade_to = to[i];
+            g_cnr_at = fade_cnr;
+            const col_t c = colour_run(pal, 3, 0.6, 10, 0, 0.55, &r);
+            g_cnr_at = 0;
+            const double f0 = FADE_S * (pal ? 50.0 : 59.94);
+            printf("%s fade from 10 to %.0f dB at field %.1f: last colour in field %d of %d\n", std_name[pal], to[i], f0,
+                   c.last_on, r.fields);
+            CHECK(c.last_on >= SETTLED, "%s: no colour before the fade", std_name[pal]);
+            CHECK(r.fields >= f0 + 3.0 && c.last_on <= f0 + 1.0, "%s fade to %.0f dB: colour until field %d, signal until %.1f",
+                  std_name[pal], to[i], c.last_on, f0);
+        }
+}
+
 int main(void)
 {
     const cvbs_std_t *S[2] = { &CVBS_STD_NTSC_M, &CVBS_STD_PAL_BG };
@@ -96,6 +221,9 @@ int main(void)
         }
     }
     test_even_pictures();
+    test_colour_holds();
+    test_colour_stays_off();
+    test_colour_ends_with_the_signal();
     for (unsigned k = 0; k < 8; k++) {                  /* no carrier: the picture must stay off */
         gen_t g = { S[k & 1], 15.36e6, -60, 0.6, 0, 0 };
         g_seed = 4242u + 7919u * k;

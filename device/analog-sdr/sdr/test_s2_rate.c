@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Host test for s2_rate.h (ring rate meter, 2:1 average) and the short-ring snap. */
+/* Host test for s2_rate.h (ring rate meter) and the short-ring snap. */
 #include <stdio.h>
 #include <stdlib.h>
 #include "s2_rate.h"
@@ -52,20 +52,6 @@ static void test_meter(void)
         CHECK(!(rate_in_band(m, RATE_NOM_Q20) && rate_in_band(m, RATE_NOM_Q20 << 1)), "overlap at %u", m);
 }
 
-static void test_avg(void)
-{
-    srand(1);
-    for (int k = 0; k < 2000000; k++) {
-        uint32_t a = ((uint32_t)rand() << 17) ^ ((uint32_t)rand() << 3) ^ (uint32_t)rand();
-        uint32_t b = ((uint32_t)rand() << 17) ^ ((uint32_t)rand() << 3) ^ (uint32_t)rand();
-        if (k < 4) { a = (k & 1) ? 0x80008000u : 0x7fff7fffu; b = (k & 2) ? 0x80008000u : 0x7fff7fffu; }
-        const uint32_t r = rate_iq_avg2(a, b);
-        const int si = (int16_t)a + (int16_t)b, sq = (int16_t)(a >> 16) + (int16_t)(b >> 16);
-        const int wi = (si - (si & 1)) / 2, wq = (sq - (sq & 1)) / 2;
-        if ((int16_t)r != wi || (int16_t)(r >> 16) != wq) { CHECK(0, "avg %08x %08x -> %08x", a, b, r); return; }
-    }
-}
-
 /* Reader/writer race on the 20 MHz ring with a worst-case poll gap: one full chunk
  * of work plus one 1 ms tick. The writer must never lap the reader unnoticed. */
 static void test_short_ring(void)
@@ -101,7 +87,6 @@ static void test_short_ring(void)
 int main(void)
 {
     test_meter();
-    test_avg();
     test_short_ring();
     if (fails) {
         printf("test_s2_rate: %d failure(s)\n", fails);

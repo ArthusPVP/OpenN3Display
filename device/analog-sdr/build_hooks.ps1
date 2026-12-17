@@ -4,13 +4,13 @@
 # Output goes to build/hooks/ (gitignored). The shipped device/prebuilt/analog/*.bin
 # are NOT touched unless -Install names the hook to ship, e.g. -Install s2_ap_hook.
 #
-# Provenance note: the shipped s2_ap_hook.bin comes from this script since 2026-12-16
-# (docs/ANALOG_RESEARCH.md 33.7). The sources up to commit 284ef2d reproduce it. Since then
-# dcf_ratio() in sdr/s2_dcf.h shifts in 64 bits: the same result for every value that can
-# occur, but other machine code, so a new build has another hash and needs a bench check.
-# The shipped s2_cp_hook_n3.bin is older and was built by an unrecorded command line: neither arm-none-eabi-gcc 14.2 nor clang reproduces it, and its
-# source changed afterwards. A CP hook from this script therefore differs from the shipped one
-# by more than the latest edits: bench-verify it (n3-analog-bench) before -Install s2_cp_hook_n3.
+# Provenance note: both shipped hooks come from this script (arm-none-eabi-gcc 14.2):
+# s2_ap_hook.bin since 2026-12-16 (docs/ANALOG_RESEARCH.md 33.7), s2_cp_hook_n3.bin since 34.8.
+# Before that the CP hook came from an unrecorded command line that no compiler here reproduces.
+# Bench-verify a changed hook (n3-analog-bench) before a release.
+#
+# Install both at once from PowerShell (powershell -File cannot pass a list):
+#   ./device/analog-sdr/build_hooks.ps1 -Install s2_ap_hook, s2_cp_hook_n3
 #
 # Flags follow the AnalG3N/analog-n3 sdr/build.sh hook recipe. The N3 AP hook needs
 # -DENABLE_CP_OFFLOAD (CP offload + RFIC gain path) and -I sdr (s2_cp_offload.h).

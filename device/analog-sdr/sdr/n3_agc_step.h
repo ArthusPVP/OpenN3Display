@@ -66,6 +66,13 @@ static inline int n3_agc_stepped(struct n3_agc *a, unsigned long long now_us, in
     return idx;
 }
 
+/* After a step whose gain travels with the stream request: the request already queued still runs
+ * at the old gain, so one more level belongs to it, and an overload in it earns no second step. */
+static inline void n3_agc_inband(struct n3_agc *a)
+{
+    a->stale++;
+}
+
 static inline int n3_agc_step(struct n3_agc *a, unsigned long long now_us, unsigned pk, int idx, int locked)
 {
     const int cool = now_us >= a->last_step_us + N3_AGC_COOL_US;
@@ -74,12 +81,12 @@ static inline int n3_agc_step(struct n3_agc *a, unsigned long long now_us, unsig
     const unsigned dn_thr = (idx >= 13) ? 750u : 850u;
     const unsigned stale = a->stale;
 
-    a->stale = 0u;
+    a->stale = stale ? stale - 1u : 0u;
     if (!stale && pk < dn_thr) a->fast = 0;
     else if (!stale && !locked) a->fast = 1;
     const int quick = !locked || a->fast;
     const unsigned again = quick ? 1u : 0u; /* a step already earned counts as the first high epoch */
-    if (pk >= N3_AGC_PK_OVERLOAD && idx >= 7) return n3_agc_stepped(a, now_us, idx - 2, again);
+    if (pk >= N3_AGC_PK_OVERLOAD && idx >= 7 && stale < 2u) return n3_agc_stepped(a, now_us, idx - 2, again);
     if (pk >= dn_thr && idx > 0 && (cool || quick)) {
         a->lo = 0u;
         if (quick && stale) return idx;

@@ -92,6 +92,7 @@ void cvbs_reset(cvbs_t *d)
     d->eh_n = d->eh_w = 0;
     d->active_h_edges = 0;
     d->porch_amp = d->agree = 0.0f;
+    d->agree_n = 1.0f;               /* an interferer until shown otherwise: colour waits for both averages */
     d->ref_re = d->ref_im = d->ref_mag = 0.0f;
     d->color_on = d->burst_rej = 0;
     d->need = 0;

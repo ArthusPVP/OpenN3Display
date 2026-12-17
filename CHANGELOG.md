@@ -2,10 +2,10 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
-## [Unreleased]
+## [0.4.1]
 
-- Fixed the app not opening at a Windows display scaling from 125 % to 149 %. Its icons were cut from one pixel outside their picture sheet, which stopped the window from being created. Tested on a PC by opening the window at nine scalings from 100 % to 300 %.
-- Fixed the Ctrl+Alt+S shortcut, which almost never worked: the window's own message loop took the key press first. With real key presses on a PC the old way caught 0 of 10 and the new one 10 of 10. The log now says when another program uses the shortcut.
+- Fixed the app not opening at a Windows display scaling from 125 % to 149 %. Its icons were cut from one pixel outside their picture sheet, which stopped the window from being created. Pictures at 125–149 % are now cut to exact edge sizes with fixed spinner bounds. Tested on a PC by opening the window at nine scalings from 100 % to 300 %.
+- Fixed the Ctrl+Alt+S shortcut, which almost never worked: the window's own message loop took the key press first. It now runs on its own thread, checks its own hotkey ID, uses a private `user32` handle, and stops cleanly before re-registering. The log says when another program uses the shortcut.
 - Fixed **Uninstall everything** refusing with "Safety abort" when the Analog files were already gone or never installed. It mistook its own command for a running session. Offline tests only.
 - The sender now ends with the app, also when the app crashes or is ended in Task Manager. Before, it kept the PC picture on the goggles and could fight the next stream. Tested on a PC with a stand-in for the sender.
 - A complete `/vendor` backup is never replaced by a new one, and a backup that fails halfway leaves the earlier files alone. Offline tests only.
@@ -20,17 +20,13 @@ All notable changes to **OpenN3Display** are documented in this file.
 - One bad value in the settings file resets only that setting, and the old file is kept as `settings.json.bad`.
 - The support report now collects the logs the goggles really write (Analog start, radio, menu, PC stream), lists the missing ones, and replaces the Windows user folder with `%USERPROFILE%`.
 - Smaller fixes: adb from WinGet is found without PATH, errors in background tasks reach the log, and hidden pages no longer keep the app busy. On the command line, `stream` reports a DJI screen that didn't come back, and the backup commands use the folder from the settings.
-- Packaging: the portable build now includes the licences, versions and source commit of FFmpeg and the adb notice, and stops if one is missing. `build_exe.ps1 -RebuildSender` no longer ends up in the wrong folder.
-
-## [0.4.1]
-
-- Pictures at a display scaling from 125 % to 149 % are now cut to exactly their size. Most of them had an empty edge one pixel wide. Checked with a real window on a PC.
 - The test picture in Settings > Analog no longer blocks **Start Analog** for 14 s after it has ended, and its row keeps its name instead of saying `Starting the test picture...` from then on. Offline tests only, not yet seen on the goggles.
-- Ctrl+Alt+S reacts only to its own key press, leaves the Windows functions that other modules share alone, and is given back before it is registered again.
-- The checksum lists (`SHA256SUMS.txt`) always have Unix line ends, so `sha256sum -c` also works in a checkout on Windows.
-- Radio code: a shift in the DC tracker (`dcf_ratio`) is now done in 64 bits. The old one was wrong only for values that can't occur, so the radio hook that ships is still the one tested on the goggles.
-- Packaging: a local portable build with a bare copy of `ffmpeg.exe` or `adb.exe` can use the licence files of an earlier package, if they belong to the same version. Without them it still stops.
-- CI also runs for `dev`. `docs/AGENT_KT.md` lists the licences as they are.
+- Analog: new radio hooks (`s2_ap_hook.bin` + `s2_cp_hook_n3.bin`). The gain now goes to the radio with every picture request instead of as a separate command, in even steps; the old jump of 15-17 dB between two steps is gone, and `dcf_ratio()` shifts in 64 bits. Tested on the goggles, but not yet for 5 minutes in one go or with a medium signal ([§34.7](docs/ANALOG_RESEARCH.md#347-on-the-goggles-second-session-2026-12-16-1844-to-2121)).
+- Analog: both antennas are combined by default (**DUAL**). If the radio can't do that, it goes back to the better single antenna by itself. AUTO, ANT2 and ANT3 can still be chosen in the menu. DUAL itself ran on the goggles before; as the default it has offline tests only ([§34.8](docs/ANALOG_RESEARCH.md#348-shipped-for-the-next-goggles-run-pld-at-10-mhz-weak-colour-dual-by-default-2026-12-17-pc-only)).
+- Analog: colour stays on with a weaker signal, down to about 8 dB signal to noise instead of about 12-14 dB. Noise and black-and-white cameras stay without colour in the tests. Synthetic signals only, not yet seen on the goggles.
+- Analog: the radio core fetches its data early (`pld`) at 10 MHz. Its load should drop from about 90 % to about 68-73 %. This is an estimate, not a measurement.
+- Analog, 20 MHz: still a bench option behind `bw5_experimental`, now supported by the included radio hooks. It runs at the full 30.72 MSPS on every start (20 of 20, was 4 of 7) at 55 % load (was 111 %), but still loses 4 to 10 blocks per second, and changing the antenna reset the radio in 6 of 12 tries ([§34.9](docs/ANALOG_RESEARCH.md#349-20-mhz-3072-msps-all-findings-in-one-place)).
+- Packaging & CI: the portable build now includes the licences, versions and source commit of FFmpeg and the adb notice (with version-verified fallback to an earlier package's `licenses` folder), and stops if one is missing. `build_exe.ps1 -RebuildSender` no longer ends up in the wrong folder. `SHA256SUMS.txt` always uses LF line endings, CI runs on `dev` as well as `main`, and `docs/AGENT_KT.md` matches `THIRD_PARTY_NOTICES.md`.
 
 ## [0.4.0] — New Analog Menu and HUD, Channel Search, MP4 Recording, Guided Setup (2026-12-16)
 

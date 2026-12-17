@@ -155,8 +155,6 @@ static inline uint64_t now_us(void)
 }
 
 static const char k_band_names[5] = { 'R', 'F', 'E', 'B', 'A' }; /* frequencies: k_ui_mhz */
-static const char *k_ant_names[4] = { "AUTO", "ANT2", "ANT3", "DUAL" };
-static const char *k_ant_cmds[4]  = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n", "set-antenna dual\n" };
 static int dvr_mode; /* 0: MP4, 1: AVI, 2: MP4 + HUD */
 #define SATURATION_MIN 30
 #define SATURATION_MAX 120
@@ -633,6 +631,9 @@ static void render_synth_frame(uint32_t *canvas, uint32_t frame)
     }
 }
 
+static const char *k_ant_names[ANT_MODES] = { "AUTO", "ANT2", "ANT3", "DUAL" };
+static const char *k_ant_cmds[ANT_MODES]  = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n", "set-antenna dual\n" };
+
 /* 5D Joystick / Back button control via /dev/input/event0..3 */
 typedef struct {
     int fds[4];
@@ -642,7 +643,7 @@ typedef struct {
     int fast_bw;      /* 0=QUALITY COLOR, 1=FAST B/W */
     int preset;       /* 0=QUALITY, 1=HYBRID */
     int auto_level;   /* 0=OFF, 1=OpenGoggles p2/p98 */
-    int ant_mode;     /* 0=AUTO, 1=ANT2, 2=ANT3, 3=DUAL */
+    int ant_mode;     /* ANT_* (n3_menu.h) */
     int vsign_pos;    /* 1=+1 (SMPTE 170M default), 0=-1 */
     int aspect_16_9;  /* 0=4:3, 1=16:9 */
     int show_osd;
@@ -779,7 +780,7 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->fast_bw = 0;      /* QUALITY COLOR */
     ic->preset = 1;       /* HYBRID (YUV) default: full-height live picture and MP4 (audit P1-2) */
     ic->auto_level = 0;   /* OFF default */
-    ic->ant_mode = 0;     /* Ignore legacy ant= entries. Manual selection lasts one session. */
+    ic->ant_mode = ANT_DEFAULT; /* Ignore legacy ant= entries. Manual selection lasts one session. */
     ic->vsign_pos = 1;    /* +1 (SMPTE 170M) */
     ic->aspect_16_9 = 1;  /* 16:9 FULL */
     ic->show_osd = show_osd;
@@ -983,7 +984,7 @@ static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
         send_analog_cmd(ic->cmd_path, cmd);
         break;
     case SET_ANTENNA:
-        ic->ant_mode = (ic->ant_mode + 4 + delta) % 4;
+        ic->ant_mode = (ic->ant_mode + ANT_MODES + delta) % ANT_MODES;
         send_analog_cmd(ic->cmd_path, k_ant_cmds[ic->ant_mode]);
         break;
     case SET_VSIGN:
@@ -1120,7 +1121,7 @@ static void input_poll(input_ctl_t *ic)
 /* What to draw now. frame_age: how long ago the last picture came. */
 static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age, uint64_t now)
 {
-    static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const ant[4] = { "Auto", "2", "3", "Dual" };
+    static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const ant[ANT_MODES] = { "Auto", "2", "3", "Dual" };
     static const char *const fmt[3] = { "MP4 clean", "AVI", "MP4 + HUD" };
     static hud_view hud;
     static char sat[8], trying[32];

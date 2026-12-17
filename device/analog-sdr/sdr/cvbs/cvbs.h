@@ -26,7 +26,7 @@ enum { CVBS_AUTO = 0, CVBS_NTSC = 1, CVBS_PAL = 2 };
 enum { CVBS_MODE_COLOR = 0, CVBS_MODE_MONO = 1 };
 enum { CVBS_DEINT_BOB = 0, CVBS_DEINT_ELA = 1, CVBS_DEINT_WEAVE = 2, CVBS_DEINT_ADAPTIVE = 3 };
 /* QUALITY: ARGB8888 fields (v10).  HYBRID: YUV fields (layout below), motion-adaptive temporal grain filter on
- * all planes (cfg.no_tnr = off), cross-line burst agreement holding weak colour, concealment held <= 2 fields. */
+ * all planes (cfg.no_tnr = off), concealment held <= 2 fields. */
 enum { CVBS_PRESET_QUALITY = 0, CVBS_PRESET_HYBRID = 1 };
 
 /* HYBRID field rows (cvbs_field, and cvbs_render_native_rows at 2 * stride bytes per row): CVBS_YUV_ROW bytes,

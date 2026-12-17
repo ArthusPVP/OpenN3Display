@@ -37,9 +37,11 @@ typedef struct {
     float   px[PX_N];                /* composite on the line-locked pixel grid (same offset from the H edge on all lines) */
     float   bre, bim;                /* burst phasor (absolute carrier phase) */
     float   porch_amp;               /* post-burst subcarrier amplitude */
+    float   nre, nim;                /* post-burst phasor, like bre / bim */
     float   cth, sth;                /* cos / sin of the carrier phase of pixel 0 */
     int64_t lam;                     /* line index, INT64_MIN = empty */
     int     ok;                      /* 0 = in a hole / not available */
+    int     dead;                    /* not ok because it was received, but holds no signal */
     int   nclk, nin;               /* FM clicks removed / input samples (noise telemetry) */
 } cvbs_aline_t;
 
@@ -95,7 +97,7 @@ struct cvbs {
     uint32_t clk_n, clk_s;           /* clicks / samples in the current field */
     int     burst_rej;               /* bursts skipped in a row as outliers */
     float   pal_pol;                 /* PAL V-switch polarity vs line number (EMA of +-1) */
-    float   agree;                   /* HYBRID: EMA of bursts agreeing with the line comb_d before (same phase) */
+    float   agree, agree_n;          /* share of lines whose burst / post-burst phase is that of the line comb_d before */
 
     cvbs_aline_t al[NAL];
     float   sinc[SP][ST];             /* input -> pixel grid: low-pass interpolator */

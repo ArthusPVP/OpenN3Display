@@ -36,6 +36,7 @@ static int fast_fault, fast_active;
 #endif
 #include "dvr_mjpeg.h"
 #include "sdr_gain.h"
+#include "n3_gain_map.h"
 #include "video_lock.h"
 #include "n3_agc_step.h"
 #include "n3_rt_budget.h"
@@ -187,6 +188,7 @@ struct linux_dirent64 {
 #define CP_CTRL_ADDR         0x611ff000u  /* Sparrow2 AP<->CP control block (s2_cp_offload.h) */
 #define ODJI_CAP_BW5         (1u << 0)    /* CMD_PING status: the hooks support 20 MHz (s2_cp_offload.h) */
 #define ODJI_CAP_DCFIT       (1u << 1)    /* ... and the DC tracker that keeps V-sync intact */
+#define ODJI_CAP_GAIN_V2     (1u << 2)    /* ... and a gain in a2 of CMD_IQ_FIELD_FM (sdr/n3_gain_map.h) */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
 
 struct __attribute__((packed)) odji_req {
@@ -574,10 +576,12 @@ static int spec_urb_reaped(struct usbdevfs_urb *u)
     return 1;
 }
 
+/* a2 is left out: it only carries the gain (0 for older hooks). A request queued with the previous gain
+ * is still the next epoch, so a gain step does not break the pipelining. */
 static int req_eq(const struct odji_req *a, const struct odji_req *b)
 {
     return a->magic == b->magic && a->cmd == b->cmd && a->a0 == b->a0 &&
-           a->a1 == b->a1 && a->a2 == b->a2 && a->a3 == b->a3;
+           a->a1 == b->a1 && a->a3 == b->a3;
 }
 
 static int spec_consume(int fd, u32 tmo);
@@ -737,6 +741,7 @@ static u32 g_rf_bw = 4u;
  * the session. The launcher in turn never attaches the guard while the flag exists. */
 #define PATH_BW5_EXPERIMENTAL ODJI_DIR "/bw5_experimental"
 #define PATH_BW5_ACTIVE       ODJI_DIR "/bw5_active"   /* for the renderer's RF BW row */
+#define PATH_NO_GAIN_V2       ODJI_DIR "/no_gain_v2"   /* opt-out: gain by command and the old steps, as with older hooks */
 #define PATH_GUARD_ACK        ODJI_DIR "/analog-ack"
 static int path_exists(const char *p)
 {
@@ -2020,6 +2025,10 @@ static volatile s32 g_rf_gain_mode = 0;  /* 0=AUTO, 1=LOW, 2=MED, 3=HIGH, 4=MAX,
 static volatile s32 g_rf_gain_idx  = 12; /* 0..13 (12 = stock 0 dB: r21=0x7c, r25=0x16) */
 static int          g_rfic_gain_unsupported = 0; /* N3: tpls=0 rb=0x0000 -> disable no-op USB AGC stalls */
 static struct n3_agc g_agc;
+static int g_gain_v2;   /* 1 = the gain travels with every stream request (ODJI_CAP_GAIN_V2) */
+
+/* a2 of a stream request. 0 is what every hook before ODJI_CAP_GAIN_V2 has always been sent. */
+static u32 gain_word(void) { return g_gain_v2 ? n3_gain_pack(g_rf_gain_idx) : 0u; }
 
 static void apply_rf_gain_idx_ex(int fd, s32 idx, int force)
 {
@@ -2029,10 +2038,19 @@ static void apply_rf_gain_idx_ex(int fd, s32 idx, int force)
     /* OpenGoggles e9cc748: suppress repeated same-value writes, except after a tune
      * or a radio reset, where the radio's copy of the gain is no longer ours. */
     if (idx == g_rf_gain_idx && !force) return;
+    if (g_gain_v2 && !force) {   /* the next stream request carries it: no USB round trip, no lost epoch */
+        g_rf_gain_idx = idx;
+        char gbuf[96], *gp = gbuf;
+        gp = buf_str(gp, "[sdr] HW RFIC gain -> idx="); gp = buf_u64(gp, (u64)idx);
+        gp = buf_str(gp, " r25=0x"); gp = buf_hex16(gp, n3_gain_code(idx));
+        gp = buf_str(gp, " in-band\n");
+        log_write(1, gbuf, (size_t)(gp - gbuf));
+        return;
+    }
     if (fd >= 0) {
         struct odji_rsp rsp;
         u32 res[4] = {0};
-        if (s2_cmd(fd, CMD_SET_RX_GAIN, (u32)idx, 0u, 0u, 0u,
+        if (s2_cmd(fd, CMD_SET_RX_GAIN, g_gain_v2 ? n3_gain_usb_arg(idx) : (u32)idx, 0u, 0u, 0u,
                    &rsp, res, sizeof(res), 1000) == 0) {
             g_rf_gain_idx = idx;
             if (res[2] == 0u && res[3] == 0u) {
@@ -2108,6 +2126,16 @@ static int g_dual_fallback = 0;
 /* DUAL dropped the radio off USB: stay on one antenna (across re-entry too) until the user
  * actually changes the antenna setting. */
 static int g_dual_crashed = 0;
+/* Antenna setting: 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1, 5 DUAL = ANT2 + ANT3 combined, the default. DUAL costs the CP
+ * no more than one antenna, and it rides through spells where either antenna alone fails (AR section 28). */
+#define ANT_DUAL    5u
+#define ANT_DEFAULT ANT_DUAL
+/* The setting as it can run now. DUAL becomes AUTO after its fallback, and at 20 MHz: the hook refuses two antennas
+ * there (0xe0000006), which would cost a radio reset on every start. */
+static u32 ant_in_use(u32 ant)
+{
+    return (ant >= ANT_DUAL && (g_dual_fallback || g_rf_bw == 5u)) ? 0u : ant;
+}
 static volatile u32 g_ant_probe_idx = 0u;
 
 /* Fast Raceband R1-R8 scan (~0.35 s) used on initial Analog entry when default channel is empty */
@@ -2508,6 +2536,8 @@ static int probe_hook_live(int *fdp)
     if (s2_cmd(*fdp, CMD_PING, 0, 0, 0, 0, &rsp, pinfo, sizeof(pinfo), 1000) == 0) {
         g_rf_hooked = 1;
         g_hook_caps = rsp.status;
+        g_gain_v2 = (g_hook_caps & ODJI_CAP_GAIN_V2) && !path_exists(PATH_NO_GAIN_V2);
+        if (g_gain_v2) out_str("[sdr] RF gain: in-band with every stream request\n");
         u32 cp_rdy = 0u;
         if (s2_cmd(*fdp, CMD_R32, CP_CTRL_ADDR, 1u, 0, 0, &rsp, &cp_rdy, 4u, 500) == 0 &&
             rsp.len >= 4u && cp_rdy == CP_READY_MAGIC) {
@@ -3467,7 +3497,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
 
 static s32 compute_rssi_dbm(u32 pk_iq)
 {
-    s32 gain_atten_db = (g_rf_gain_idx >= 13) ? -5 : ((12 - g_rf_gain_idx) * 2);
+    s32 gain_atten_db = n3_gain_atten_db(g_rf_gain_idx);
     s32 dbm = -112 + approx_20log10(pk_iq * 6u + 1u) - 10 + gain_atten_db;
     if (dbm < -115) dbm = -115;
     if (dbm > -20)  dbm = -20;
@@ -4230,7 +4260,7 @@ int c_main(int argc, char **argv)
     u32 cur_freq = 5806u;
     u32 cur_band = 4u;
     u32 cur_ch   = 5u;
-    u32 cur_ant  = 0u;
+    u32 cur_ant  = ANT_DEFAULT;
     u32 last_tuned_nf = 0u;
     s32 cur_dbm  = -105;
     u32 frames   = 0u;
@@ -4400,7 +4430,7 @@ int c_main(int argc, char **argv)
                                         }
                                         pipe_pending_reset = 1;
                                         g_ant_probe_idx = 0u;
-                                        g_ant_probe_rem = (cur_ant == 0u) ? 1u : 0u;
+                                        g_ant_probe_rem = (ant_in_use(cur_ant) == 0u) ? 1u : 0u;
                                         g_probe_gap_us = 2500000ULL;
                                         mset(g_psd_peak, 0, sizeof(g_psd_peak));
                                     }
@@ -4445,7 +4475,8 @@ int c_main(int argc, char **argv)
                             if (ensure_analog_rf(&fd) == 0) {
                                 pipe_drain();
                                 if (g_rf_gain_mode == 0 && g_rf_gain_idx != 12) {
-                                    apply_rf_gain_idx(fd, 12); /* full sensitivity during band scan */
+                                    /* full sensitivity during band scan; by command, a scan sends no stream requests */
+                                    apply_rf_gain_idx_ex(fd, 12, g_gain_v2);
                                 }
                                 int do_all = starts_with(line + 7, "all");
                                 u32 bb = cur_band, bc = cur_ch > 0 ? cur_ch - 1u : 0u;
@@ -4495,7 +4526,7 @@ int c_main(int argc, char **argv)
                                     g_dual_fallback = g_dual_crashed;
                                     pipe_pending_reset = 1;
                                     g_ant_probe_idx = 0u;
-                                    g_ant_probe_rem = (cur_ant == 0u) ? 1u : 0u;
+                                    g_ant_probe_rem = (ant_in_use(cur_ant) == 0u) ? 1u : 0u;
                                     g_probe_gap_us = 2500000ULL;
                                 }
                                 cur_mode = 1;
@@ -4509,7 +4540,7 @@ int c_main(int argc, char **argv)
                             else if (starts_with(av, "ant3"))   cur_ant = 2u;
                             else if (starts_with(av, "rx0"))    cur_ant = 3u;
                             else if (starts_with(av, "rx1"))    cur_ant = 4u;
-                            else if (starts_with(av, "dual"))   cur_ant = 5u; /* clean 0x0c ANT2+ANT3 MRC */
+                            else if (starts_with(av, "dual"))   cur_ant = ANT_DUAL; /* clean 0x0c ANT2+ANT3 MRC */
                             else {
                                 s32 v = parse_dec(av);
                                 if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 5u : (u32)v;
@@ -4810,7 +4841,7 @@ int c_main(int argc, char **argv)
                 __atomic_store_n(&g_poll_max_us, poll_us, __ATOMIC_RELAXED);
             int is_probe = 0;
             u32 asel;
-            const u32 sel_ant = (cur_ant >= 5u && g_dual_fallback) ? 0u : cur_ant;
+            const u32 sel_ant = ant_in_use(cur_ant);
             if (sel_ant >= 1u && sel_ant <= 4u) {
                 asel = sel_ant - 1u; /* 1=ANT2(0), 2=ANT3(1), 3=RX0(2), 4=RX1(3) */
             } else if (sel_ant >= 5u) {
@@ -4950,7 +4981,7 @@ int c_main(int argc, char **argv)
                  * route/antenna state, i.e. before the stores and epoch signal below. */
                 int spec_fail = 0;
                 {
-                    struct odji_req want = { ODJI_MAGIC, CMD_IQ_FIELD_FM, epoch_bytes, asel, 0u, fm_flags };
+                    struct odji_req want = { ODJI_MAGIC, CMD_IQ_FIELD_FM, epoch_bytes, asel, gain_word(), fm_flags };
                     if (g_spec_pending && !req_eq(&g_spec_req, &want)) {
                         g_stream_err_site = 0u;
                         spec_fail = (spec_consume(fd, 3000) != 0);
@@ -4981,7 +5012,7 @@ int c_main(int argc, char **argv)
                 u64 t_u0 = now_us();
                 if (g_fail_stream) { g_fail_stream--; spec_fail = 1; STREAM_FAIL(9u, 0); }
                 if (!spec_fail &&
-                    s2_cmd_stream_to_ring(fd, CMD_IQ_FIELD_FM, epoch_bytes, asel, 0u, fm_flags,
+                    s2_cmd_stream_to_ring(fd, CMD_IQ_FIELD_FM, epoch_bytes, asel, gain_word(), fm_flags,
                                           &rsp, 3000) == 0) {
                     dead_streak = 0u;
                     site5_reclock = 0;
@@ -5034,7 +5065,10 @@ int c_main(int argc, char **argv)
                         u64 agc_now_us = now_us();
                         int agc_locked = n3_agc_locked(__atomic_load_n(&g_last_good_us, __ATOMIC_RELAXED), agc_now_us);
                         s32 agc_idx = n3_agc_step(&g_agc, agc_now_us, cur_pk_iq, g_rf_gain_idx, agc_locked);
-                        if (agc_idx != g_rf_gain_idx) apply_rf_gain_idx(fd, agc_idx);
+                        if (agc_idx != g_rf_gain_idx) {
+                            apply_rf_gain_idx(fd, agc_idx);
+                            if (g_gain_v2 && g_spec_pending) n3_agc_inband(&g_agc);
+                        }
                     }
                     frames  = g_pipe_frames;
                     cur_dbm = g_pipe_dbm;
@@ -5058,7 +5092,7 @@ int c_main(int argc, char **argv)
                      * chain ran clean. Come back on the best single antenna instead of looping. */
                     /* Latch DUAL off only when the radio actually dropped off USB (site 13 =
                      * POLLHUP), not on every stream error (audit P0-7). */
-                    if (cur_ant >= 5u && !g_dual_fallback && g_stream_err_site == 13u) {
+                    if (cur_ant >= 5u && !g_dual_fallback && g_stream_err_site == 13u && g_rf_bw != 5u) {
                         g_dual_fallback = 1;
                         g_dual_crashed = 1;
                         g_ant_probe_idx = 0u;
@@ -5101,7 +5135,7 @@ int c_main(int argc, char **argv)
                         recov_fast_tries = 2u; /* skip fast re-probes of a radio that won't stream */
                         last_recov_us = 0ULL;
                     } else if (site5 && !site5_reclock) {
-                        if (cur_ant == 0u) {
+                        if (sel_ant == 0u) {
                             g_auto_ant_idx ^= 1u; /* avoid chain-specific Sparrow2 slow-start (ANT2 <-> ANT3) */
                         }
                         out_str("[sdr] DMA arm timeout (site=5 0xe0000005), L1C queue healthy -> re-arming in place...\n");
@@ -5134,7 +5168,7 @@ int c_main(int argc, char **argv)
                         last_recov_us = 0ULL;
                     }
                 }
-            } else if (s2_cmd(fd, CMD_IQ_FIELD_FM, probe_bytes, asel, 0u,
+            } else if (s2_cmd(fd, CMD_IQ_FIELD_FM, probe_bytes, asel, gain_word(),
                               (cur_vmode == 1) ? (2u | (cp_on ? 64u : 0u)) : (cp_on ? 64u : 32u),
                               &rsp, g_iq_buf, FM_FIELD_PAL_B, 3000) == 0 && rsp.len > 0u) {
                 /* no decode worker (its thread failed to start): live static from the capture only */

@@ -22,6 +22,16 @@ All notable changes to **OpenN3Display** are documented in this file.
 - Smaller fixes: adb from WinGet is found without PATH, errors in background tasks reach the log, and hidden pages no longer keep the app busy. On the command line, `stream` reports a DJI screen that didn't come back, and the backup commands use the folder from the settings.
 - Packaging: the portable build now includes the licences, versions and source commit of FFmpeg and the adb notice, and stops if one is missing. `build_exe.ps1 -RebuildSender` no longer ends up in the wrong folder.
 
+## [0.4.1]
+
+- Pictures at a display scaling from 125 % to 149 % are now cut to exactly their size. Most of them had an empty edge one pixel wide. Checked with a real window on a PC.
+- The test picture in Settings > Analog no longer blocks **Start Analog** for 14 s after it has ended, and its row keeps its name instead of saying `Starting the test picture...` from then on. Offline tests only, not yet seen on the goggles.
+- Ctrl+Alt+S reacts only to its own key press, leaves the Windows functions that other modules share alone, and is given back before it is registered again.
+- The checksum lists (`SHA256SUMS.txt`) always have Unix line ends, so `sha256sum -c` also works in a checkout on Windows.
+- Radio code: a shift in the DC tracker (`dcf_ratio`) is now done in 64 bits. The old one was wrong only for values that can't occur, so the radio hook that ships is still the one tested on the goggles.
+- Packaging: a local portable build with a bare copy of `ffmpeg.exe` or `adb.exe` can use the licence files of an earlier package, if they belong to the same version. Without them it still stops.
+- CI also runs for `dev`. `docs/AGENT_KT.md` lists the licences as they are.
+
 ## [0.4.0] — New Analog Menu and HUD, Channel Search, MP4 Recording, Guided Setup (2026-12-16)
 
 - **New license:** our own code is now under the PolyForm Strict License 1.0.0 instead of MIT. You may use it for noncommercial purposes; sharing, changing or commercial use needs permission. The analog radio and decoder code stays GPL-3.0-or-later, and files from OpenDJI and djAI stay MIT. Versions published before this change keep their license. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

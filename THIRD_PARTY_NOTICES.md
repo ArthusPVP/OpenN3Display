@@ -88,7 +88,8 @@ the packaging machine.
 
 In the portable ZIP, `licenses/` holds the FFmpeg licence, its build notes with the
 source commit, the adb notice and both version outputs
-(`tools/copy_tool_licenses.ps1`; the build stops when one is missing).
+(`tools/copy_tool_licenses.ps1`; the build stops when one is missing. Files kept from an
+earlier package count only when they belong to the same version of the program).
 
 ## 2. Binary-to-source correspondence
 

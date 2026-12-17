@@ -257,17 +257,22 @@ static void write_trigger(const char *cmd)
 /* The menu stays up for another 3 to 12 s after the press (the radio may only be reset once this
  * program has stopped), so the button says that it was pressed. Another press in that time would
  * wait in menu_trigger and start Analog again after the user has left it. The sender of a press
- * is the pressed row. Returns 0 for a press that does not count. */
+ * is the pressed row. Returns 0 for a press that does not count.
+ *
+ * The test picture only holds the buttons while it runs: 6 s and the time to start it. With the
+ * guarded UI this program and the open page outlive it, so its row keeps its text (text NULL):
+ * nothing would change it back. */
 #define START_AGAIN_SEC 20
-static int press_taken(void *sender, const char *text)
+#define TEST_AGAIN_SEC 8
+static int press_taken(void *sender, const char *text, int hold_sec)
 {
-    static time_t pressed;
+    static time_t held_until;
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
-        if (pressed && now.tv_sec - pressed < START_AGAIN_SEC) return 0;
-        pressed = now.tv_sec;
+        if (now.tv_sec < held_until) return 0;
+        held_until = now.tv_sec + hold_sec;
     }
-    if (sender && g_ew_cast && g_set_caption && g_vmt_item && g_ew_cast(sender, g_vmt_item))
+    if (text && sender && g_ew_cast && g_set_caption && g_vmt_item && g_ew_cast(sender, g_vmt_item))
         g_set_caption(sender, g_ew_str(text));
     return 1;
 }
@@ -275,7 +280,7 @@ static int press_taken(void *sender, const char *text)
 static void start_analog(void *obj, void *sender)
 {
     (void)obj;
-    if (!press_taken(sender, "Starting Analog...")) return;
+    if (!press_taken(sender, "Starting Analog...", START_AGAIN_SEC)) return;
     char cmd[96];
     snprintf(cmd, sizeof cmd, "start %c %d %u\n",
              k_bands[g_sel_band], g_sel_ch + 1, k_freqs[g_sel_band][g_sel_ch]);
@@ -286,7 +291,7 @@ static void start_analog(void *obj, void *sender)
 static void start_test(void *obj, void *sender)
 {
     (void)obj;
-    if (!press_taken(sender, "Starting the test picture...")) return;
+    if (!press_taken(sender, NULL, TEST_AGAIN_SEC)) return;
     mlog("Settings > Analog > Test picture (6s) triggered!");
     write_trigger("synth 6\n");
 }

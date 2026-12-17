@@ -1607,6 +1607,8 @@ The DJI screen has to stop before the radio may be reset, so nothing changed for
 
 Another press within 20 s no longer counts. It used to wait in `menu_trigger` and would have started Analog again after the user had left it.
 
+Changed in 0.4.1: the test picture holds both buttons for 8 s instead of 20, and its row keeps its text. With the guarded UI the page outlives the 6 s test, so Start Analog stayed dead for another 14 s and the row kept reading `Starting the test picture...`. Offline tests only.
+
 Loaded by the goggles' UI without trouble. **Not checked:** the text itself, which needs a press on the goggles.
 
 ### 33.3 The combined radio hook (§27 and §28)

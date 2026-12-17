@@ -246,6 +246,12 @@ class Switch(tk.Canvas):
             self.create_rectangle(self.theme.px(14), self._high - 2, self._wide - self.theme.px(14), self._high, fill=FG, width=0)
 
 
+def _show_picture(label: tk.Label, theme: Theme, name: str) -> None:
+    """The label keeps its size from picture to picture, so nothing beside it moves."""
+    width, height = theme.picture_room(name)
+    label.configure(image=theme.picture(name), width=width, height=height)
+
+
 class Mark(tk.Label):
     """The round state picture in front of a row. "now" spins."""
 
@@ -271,13 +277,13 @@ class Mark(tk.Label):
         if mark == "now":
             self._spin()
         else:
-            self.configure(image=self.theme.picture("warning" if mark == "warn" else mark))
+            _show_picture(self, self.theme, "warning" if mark == "warn" else mark)
 
     def _spin(self) -> None:
         if not self.winfo_viewable() and self.cget("image"):  # on a hidden page: rest
             self._job = self.after(500, self._spin)
             return
-        self.configure(image=self.theme.picture(f"spin{self._frame}"))
+        _show_picture(self, self.theme, f"spin{self._frame}")
         self._frame = (self._frame + 1) % sprites.SPIN_FRAMES
         self._job = self.after(75, self._spin)
 
@@ -302,10 +308,10 @@ class Goggles(tk.Label):
         if name == "find":
             self._move()
         else:
-            self.configure(image=self.theme.picture(name))
+            _show_picture(self, self.theme, name)
 
     def _move(self) -> None:
-        self.configure(image=self.theme.picture(f"find{self._frame}"))
+        _show_picture(self, self.theme, f"find{self._frame}")
         self._frame = (self._frame + 1) % 3
         self._job = self.after(400, self._move)
 

@@ -41,8 +41,17 @@ try {
     $DistRoot = Join-Path $Root "dist"
     $StageDist = $DistRoot
     $UsedStage = $false
+    $KeptLicenses = Join-Path $Root "build\licenses_kept"
     if ($OneDir) {
         $TargetDir = Join-Path $DistRoot "OpenN3Display"
+        # The last package is deleted below, but its licence files may be needed again
+        # (tools\copy_tool_licenses.ps1).
+        $OldLicenses = Join-Path $TargetDir "licenses"
+        if (Test-Path $OldLicenses) {
+            if (Test-Path $KeptLicenses) { Remove-Item $KeptLicenses -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $KeptLicenses) | Out-Null
+            Copy-Item $OldLicenses $KeptLicenses -Recurse -Force
+        }
         if (Test-Path $TargetDir) {
             Remove-Item $TargetDir -Recurse -Force -ErrorAction SilentlyContinue
             if (Test-Path $TargetDir) {
@@ -127,7 +136,10 @@ try {
             Copy-Item $ZadigSrc (Join-Path $BinDir "zadig-2.9.exe") -Force
         }
 
-        & (Join-Path $Root "tools\copy_tool_licenses.ps1") -Ffmpeg $ffPath -Adb $adbPath -Out (Join-Path $DistDir "licenses")
+        $Staged = @($KeptLicenses) + @(Get-Item (Join-Path $Root "build\dist_backup_*\licenses"),
+            (Join-Path $Root "build\dist_backup_*\OpenN3Display\licenses") -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+        & (Join-Path $Root "tools\copy_tool_licenses.ps1") -Ffmpeg $ffPath -Adb $adbPath `
+            -Out (Join-Path $DistDir "licenses") -Staged $Staged
 
         $AdbDir = Split-Path -Parent $adbPath
         Write-Host "Bundling ADB + DLLs from $AdbDir..."

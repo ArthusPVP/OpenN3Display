@@ -24,6 +24,7 @@ from openn3display.analog import AnalogController
 from openn3display.config import StreamConfig
 from openn3display.device import DeviceController
 from openn3display.mod_manager import ModManager, verify_vendor_backups
+from test_shared_picture import run_menu_buttons
 from test_window import window  # noqa: F401  (fixture)
 
 REPO = Path(__file__).resolve().parents[1]
@@ -73,8 +74,48 @@ def test_a_taken_shortcut_is_reported_and_freed_again() -> None:
     second.stop()
 
 
+@windows_only
+def test_only_our_own_shortcut_counts_and_user32_stays_untouched() -> None:
+    from openn3display.hotkey import GlobalHotkey
+
+    shared = ctypes.windll.user32
+    names = ("RegisterHotKey", "UnregisterHotKey", "GetMessageW", "PostThreadMessageW")
+    before = [(getattr(shared, n).argtypes, getattr(shared, n).restype) for n in names]
+    hotkey = GlobalHotkey(key=0x85, modifiers=0x4007)  # Ctrl+Alt+Shift+F22
+    if not hotkey.start():
+        pytest.skip("Windows refused to register a shortcut here")
+
+    def hit(shortcut: int, seconds: float) -> bool:
+        shared.PostThreadMessageW(hotkey.thread_id, 0x0312, shortcut, 0)
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if hotkey.pressed():
+                return True
+            time.sleep(0.005)
+        return False
+
+    try:
+        assert not hit(hotkey.ID + 1, 0.3)
+        assert hit(hotkey.ID, 5.0)
+    finally:
+        hotkey.stop()
+    assert not hotkey.running
+    assert [(getattr(shared, n).argtypes, getattr(shared, n).restype) for n in names] == before
+
+
+def test_registering_again_gives_the_old_shortcut_back_first() -> None:
+    app = headless_app()
+    calls = MagicMock()
+    app._hotkey = calls.old
+    with patch.object(app_mod, "GlobalHotkey", calls.new):
+        app._register_global_hotkey()
+    assert [c[0] for c in calls.mock_calls[:3]] == ["old.stop", "new", "new().start"]
+    assert app._hotkey is calls.new.return_value
+
+
 def test_the_log_says_when_the_shortcut_is_taken() -> None:
     app = headless_app()
+    app._hotkey = MagicMock()
     with patch.object(app_mod, "GlobalHotkey") as hotkey:
         hotkey.return_value.start.return_value = False
         app._register_global_hotkey()
@@ -356,9 +397,9 @@ def tool_folders(tmp_path: Path) -> tuple[Path, Path]:
     return ff, adb
 
 
-def copy_licenses(ff: Path, adb: Path, out: Path) -> subprocess.CompletedProcess[str]:
+def copy_licenses(ff: Path, adb: Path, out: Path, *staged: Path) -> subprocess.CompletedProcess[str]:
     return powershell("-File", str(REPO / "tools/copy_tool_licenses.ps1"), "-Ffmpeg", str(ff), "-Adb", str(adb),
-                      "-Out", str(out))
+                      "-Out", str(out), *(x for s in staged for x in ("-Staged", str(s))))
 
 
 @windows_only
@@ -382,6 +423,83 @@ def test_packaging_stops_without_a_licence(tmp_path: Path, missing: str) -> None
     assert copy_licenses(ff, adb, tmp_path / "licenses").returncode != 0
 
 
+@windows_only
+@pytest.mark.parametrize("missing", ["ffmpeg-9/LICENSE", "ffmpeg-9/README.txt", "platform-tools/NOTICE.txt"])
+def test_licences_of_an_earlier_package_count_for_the_same_version_only(tmp_path: Path, missing: str) -> None:
+    ff, adb = tool_folders(tmp_path)
+    earlier, out = tmp_path / "earlier", tmp_path / "licenses"
+    assert copy_licenses(ff, adb, earlier).returncode == 0
+    (tmp_path / missing).unlink()
+    r = copy_licenses(ff, adb, out, earlier)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == {p.name: p.read_bytes() for p in earlier.iterdir()}
+
+    shutil.rmtree(out)
+    changed = ff if missing.startswith("ffmpeg") else adb
+    changed.write_text("@echo version 10-test\r\n", encoding="ascii")
+    assert copy_licenses(ff, adb, out, earlier).returncode != 0
+    assert not out.exists()
+
+
+@windows_only
+def test_our_own_licence_is_not_taken_for_the_one_of_ffmpeg(tmp_path: Path) -> None:
+    """<repo>/bin/ffmpeg.exe: the LICENSE one folder up is PolyForm."""
+    ff, adb = tool_folders(tmp_path)
+    earlier, out = tmp_path / "earlier", tmp_path / "licenses"
+    assert copy_licenses(ff, adb, earlier).returncode == 0
+    (tmp_path / "ffmpeg-9/LICENSE").write_text("PolyForm", encoding="ascii")
+    (tmp_path / "ffmpeg-9/README.txt").unlink()
+    assert copy_licenses(ff, adb, out, earlier).returncode == 0
+    assert (out / "ffmpeg-LICENSE.txt").read_text() == "GPL text"
+
+
 def test_the_portable_build_copies_the_licences() -> None:
     build = (REPO / "build_exe.ps1").read_text(encoding="utf-8")
-    assert r"tools\copy_tool_licenses.ps1" in build
+    assert r"tools\copy_tool_licenses.ps1" in build and "-Staged $Staged" in build
+    # kept before the last package is deleted
+    assert build.index("Copy-Item $OldLicenses $KeptLicenses") < build.index("Remove-Item $TargetDir -Recurse")
+
+
+@windows_only
+@pytest.mark.parametrize("script", ["build_exe.ps1", "tools/copy_tool_licenses.ps1"])
+def test_the_packaging_scripts_parse(script: str) -> None:
+    r = powershell("-Command", "$e = $null; [void][Management.Automation.Language.Parser]::ParseFile("
+                   f"'{REPO / script}', [ref]$null, [ref]$e); $e | Out-String; exit $e.Count")
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+# ------------------------------------------------------------------ checksums and the goggles' menu
+
+@pytest.mark.parametrize("folder", ["device/prebuilt", "device/prebuilt/analog", "host/dxgi-nvenc-sender"])
+def test_checksum_lists_have_unix_line_ends_and_are_right(folder: str) -> None:
+    """With CRLF, sha256sum looks for files whose names end in a carriage return."""
+    assert "SHA256SUMS.txt text eol=lf" in (REPO / ".gitattributes").read_text(encoding="utf-8").splitlines()
+    data = (REPO / folder / "SHA256SUMS.txt").read_bytes()
+    assert b"\r" not in data
+    for line in data.decode("ascii").splitlines():
+        sha, name = line.split("  ")
+        assert hashlib.sha256((REPO / folder / name).read_bytes()).hexdigest() == sha, name
+
+
+def test_the_test_picture_does_not_hold_start_analog_after_it_ended(tmp_path: Path) -> None:
+    """The page outlives the test with the guarded UI. Start Analog was dead for 14 s after it."""
+    run_menu_buttons(tmp_path, r"""
+    start_test(NULL, button);
+    CHECK(writes == 1 && !strcmp(last, "synth 6\n"));
+    CHECK(captions == 0);             /* nobody would change the text back */
+    now_s += 3;                       /* still running */
+    start_test(NULL, other);
+    start_analog(NULL, button);
+    CHECK(writes == 1);
+    now_s += 5;                       /* over */
+    start_analog(NULL, button);
+    CHECK(writes == 2 && !strcmp(last, "start A 1 5865\n"));
+    CHECK(captions == 1 && !strcmp(caption, "Starting Analog..."));
+    now_s += 19;                      /* a start still holds both for 20 s */
+    start_test(NULL, button);
+    start_analog(NULL, button);
+    CHECK(writes == 2);
+    now_s += 1;
+    start_test(NULL, button);
+    CHECK(writes == 3);
+""")

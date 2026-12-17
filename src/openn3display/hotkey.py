@@ -10,9 +10,26 @@ from __future__ import annotations
 import ctypes
 import sys
 import threading
+from typing import Any
 
 WM_QUIT, WM_HOTKEY = 0x0012, 0x0312
 CTRL_ALT = 0x4003  # with MOD_NOREPEAT
+
+
+def _user32() -> Any:
+    """A handle of our own: ctypes.windll.user32 is shared with every other module, and so are its types."""
+    from ctypes import wintypes
+
+    dll = ctypes.WinDLL("user32", use_last_error=True)
+    for name, result, args in (
+        ("RegisterHotKey", wintypes.BOOL, (wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)),
+        ("UnregisterHotKey", wintypes.BOOL, (wintypes.HWND, ctypes.c_int)),
+        ("GetMessageW", ctypes.c_int, (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)),
+        ("PostThreadMessageW", wintypes.BOOL, (wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)),
+    ):
+        fn = getattr(dll, name)
+        fn.restype, fn.argtypes = result, args
+    return dll
 
 
 class GlobalHotkey:
@@ -47,14 +64,16 @@ class GlobalHotkey:
         return True
 
     def stop(self) -> None:
+        """Give the shortcut back. Does nothing when it was never ours."""
         if self._thread is not None and self._registered:
-            ctypes.windll.user32.PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0)
+            _user32().PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0)
             self._thread.join(2.0)
+            self._registered = self._thread.is_alive()
 
     def _loop(self) -> None:
         from ctypes import wintypes
 
-        user32, msg = ctypes.windll.user32, wintypes.MSG()
+        user32, msg = _user32(), wintypes.MSG()
         self.thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
         self._registered = bool(user32.RegisterHotKey(None, self.ID, self._modifiers, self._key))
         self._ready.set()
@@ -62,7 +81,7 @@ class GlobalHotkey:
             return
         try:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                if msg.message == WM_HOTKEY:
+                if msg.message == WM_HOTKEY and msg.wParam == self.ID:
                     self._hit.set()
         finally:
             user32.UnregisterHotKey(None, self.ID)

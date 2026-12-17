@@ -191,6 +191,10 @@ int main(void)
     for (uint32_t k = 0; k < N; k += SEG) (void)dcf_update(src + k * 2u, 2u, SEG, lng, &i10, &q10, &ma, &idle);
     CHECK(abs(i10) <= (32767 << 10) && abs(q10) <= (32767 << 10), "full scale: DC %d %d", i10 >> 10, q10 >> 10);
 
+    /* the shift back has to happen in 64 bits: a value with bit 63 set needs a shift of 32 */
+    CHECK(dcf_ratio(1ull << 63, 1u) == 1ull << 63, "ratio of 2^63: %llx", (unsigned long long)dcf_ratio(1ull << 63, 1u));
+    CHECK(dcf_ratio(3ull << 40, 3u) == 1ull << 40, "ratio of 3 * 2^40: %llx", (unsigned long long)dcf_ratio(3ull << 40, 3u));
+
     if (fails) return 1;
     printf("s2_dcf: all checks passed\n");
     return 0;

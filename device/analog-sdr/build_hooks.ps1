@@ -5,8 +5,10 @@
 # are NOT touched unless -Install names the hook to ship, e.g. -Install s2_ap_hook.
 #
 # Provenance note: the shipped s2_ap_hook.bin comes from this script since 2026-12-16
-# (docs/ANALOG_RESEARCH.md 33.7). The shipped s2_cp_hook_n3.bin is older and was built by an
-# unrecorded command line: neither arm-none-eabi-gcc 14.2 nor clang reproduces it, and its
+# (docs/ANALOG_RESEARCH.md 33.7). The sources up to commit 284ef2d reproduce it. Since then
+# dcf_ratio() in sdr/s2_dcf.h shifts in 64 bits: the same result for every value that can
+# occur, but other machine code, so a new build has another hash and needs a bench check.
+# The shipped s2_cp_hook_n3.bin is older and was built by an unrecorded command line: neither arm-none-eabi-gcc 14.2 nor clang reproduces it, and its
 # source changed afterwards. A CP hook from this script therefore differs from the shipped one
 # by more than the latest edits: bench-verify it (n3-analog-bench) before -Install s2_cp_hook_n3.
 #

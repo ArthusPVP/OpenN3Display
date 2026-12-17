@@ -463,6 +463,34 @@ def test_window_opens_with_every_picture_at_each_display_scaling(window: Any) ->
 
 
 @pytest.mark.parametrize("window", [100, 125, 150, 200], indirect=True)
+def test_a_picture_is_as_large_as_its_place_on_the_sheet(window: Any, request: pytest.FixtureRequest) -> None:
+    """At 125 % most pictures were made a pixel larger than the part copied into them: an empty edge."""
+    percent = request.node.callspec.params["window"]
+    for name in (*sprites.PICTURES, *sprites.ICONS):
+        x, y, w, h = sprites.box(name)
+        left, top, right, bottom = (round(v * percent / 100) for v in (x, y, x + w, y + h))
+        img = window.theme.picture(name)
+        assert (img.width(), img.height()) == (right - left, bottom - top), name
+
+
+@pytest.mark.parametrize("window", [125], indirect=True)
+def test_the_turning_mark_keeps_its_size(window: Any) -> None:
+    """Its frames are 27 or 28 pixels wide at 125 %: the text beside it must not shake."""
+    from openn3display.ui.widgets import Mark
+
+    mark = Mark(window, window.theme, "now")
+    sizes, frames = set(), set()
+    for frame in range(sprites.SPIN_FRAMES):
+        mark.configure(image="")
+        mark._frame = frame
+        mark._spin()
+        frames.add(window.theme.picture(f"spin{frame}").width())
+        sizes.add((mark.winfo_reqwidth(), mark.winfo_reqheight()))
+    mark.destroy()
+    assert len(frames) == 2 and len(sizes) == 1
+
+
+@pytest.mark.parametrize("window", [100, 125, 150, 200], indirect=True)
 def test_pictures_have_no_strip_of_their_neighbour(window: Any) -> None:
     """At 125 % the grey circle had a red edge, from the icon to the right of it."""
     todo = window.theme.picture("todo")

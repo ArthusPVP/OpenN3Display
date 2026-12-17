@@ -38,7 +38,10 @@
    - `sys_perf_log=running`, `dji_media_server=running/1`, `dji_gfsk_agent=running/1`
    - Temporary test `.avi`/`.mp4` clips deleted from `/data/local/tmp/odji/dvr/` (protecting `/data` ~`488 MiB` shared partition)
    - RNDIS ping `192.168.60.2` `< 1 ms`, `0%` loss (when RNDIS interface configured)
-8. **Preserve license boundaries:** our own code under PolyForm Strict 1.0.0 (`src/openn3display/`, `host/dxgi-nvenc-sender/`, `device/video0-rx/`, `device/pc-display/`, `device/analog-sdr/n3_analog_disp.c`, `mod_n3_menu.c`, `n3_guard.h`, `n3_lk_probe.py` and the other files listed in `THIRD_PARTY_NOTICES.md` §1) stays strictly separated from `GPL-3.0-or-later` (`device/analog-sdr/s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, `sdr/*`); see `THIRD_PARTY_NOTICES.md`.
+8. **Preserve license boundaries:** three licences, kept apart by path. `THIRD_PARTY_NOTICES.md` §1 has the full list; `tests/test_licenses.py` checks the file headers against it.
+   - **PolyForm Strict 1.0.0** (our own code): `src/openn3display/` except `elf_validate.py`, `host/dxgi-nvenc-sender/` except NVIDIA's `nvEncodeAPI.h`, `device/video0-rx/`, the renderer, menu, HUD and DVR files in `device/analog-sdr/` (`n3_analog_disp.c`, `mod_n3_menu.c`, `n3_guard.h` and the other `n3_*.h`, except the MIT files below and the Apache-2.0 font `n3_ui_font.h`), `tests/`, `tools/`, `build_exe.ps1`.
+   - **MIT:** code from OpenDJI and djAI (`device/pc-display/`, `device/api.h`, `device/scripts/`, `elf_validate.py`, `n3_mjdec.h`), and our own files that build, install or start the GPL programs (`device/analog-sdr/*.sh`, `build_userspace.ps1`, `build_hooks.ps1`, `n3_lk_load.{h,c}`, `n3_lk_probe.py`). GPL-3.0 counts those as source, so they never move to PolyForm.
+   - **GPL-3.0-or-later:** `device/analog-sdr/s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, `sdr/*`. A PolyForm file and a GPL file never include each other.
 
 ---
 

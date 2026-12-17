@@ -69,7 +69,7 @@ def test_a_restarted_receiver_is_always_noticed() -> None:
 
 # ---------------------------------------------------------------- Start Analog
 
-HARNESS = r"""
+MENU_HARNESS = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -98,6 +98,12 @@ static void write_trigger(const char *c) { writes++; snprintf(last, sizeof last,
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 int main(void)
 {
+@MAIN@
+    return 0;
+}
+"""
+
+START_PRESSES = r"""
     start_analog(NULL, button);
     CHECK(writes == 1 && !strcmp(last, "start A 1 5865\n"));
     CHECK(captions == 1 && !strcmp(caption, "Starting Analog..."));
@@ -115,23 +121,26 @@ int main(void)
     now_s += 30;
     start_analog(NULL, NULL);
     CHECK(writes == 4);
-    return 0;
-}
 """
 
 
-def test_start_answers_the_press_and_counts_once(tmp_path: Path) -> None:
+def run_menu_buttons(tmp_path: Path, main: str) -> None:
+    """Compile the two buttons of mod_n3_menu.c against stand-ins and run the statements in main."""
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
         pytest.skip("Host C compiler unavailable")
     src = _source("mod_n3_menu.c")
-    code = "\n".join([src[src.index("#define START_AGAIN_SEC"):].split("\n", 1)[0],
+    code = "\n".join([*re.findall(r"^#define \w+_AGAIN_SEC .*$", src, re.M),
                       *(_function(src, f) for f in ("press_taken", "start_analog", "start_test"))])
-    (tmp_path / "t.c").write_text(HARNESS.replace("@CODE@", code), encoding="utf-8")
+    (tmp_path / "t.c").write_text(MENU_HARNESS.replace("@CODE@", code).replace("@MAIN@", main), encoding="utf-8")
     subprocess.run([compiler, "-O1", "-Wall", "-Wextra", "-Werror", tmp_path / "t.c", "-o", tmp_path / "t.exe"],
                    check=True, timeout=90)
     out = subprocess.run([tmp_path / "t.exe"], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stdout
+
+
+def test_start_answers_the_press_and_counts_once(tmp_path: Path) -> None:
+    run_menu_buttons(tmp_path, START_PRESSES)
 
 
 def test_the_label_is_optional() -> None:

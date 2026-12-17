@@ -114,7 +114,7 @@ static int32_t dcf_div(int64_t n, int64_t d, int32_t e)
 static uint64_t dcf_ratio(uint64_t mm, uint32_t p)
 {
     const uint32_t nb = dcf_bits((int64_t)mm), s = nb > 32u ? nb - 32u : 0u;
-    return (uint64_t)((uint32_t)dcf_asr((int64_t)mm, s) / p) * (1u << s);
+    return (uint64_t)((uint32_t)dcf_asr((int64_t)mm, s) / p) * (1ULL << s);
 }
 
 /* Sums over chords: h = dz / 2, m = (|d1|^2 - |d2|^2) / 4, so h . (DC error) = m. Samples are clipped to 13

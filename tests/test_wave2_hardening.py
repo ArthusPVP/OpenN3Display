@@ -436,6 +436,40 @@ def test_settle_block_is_shared_and_runs_before_every_stop() -> None:
     assert sw.index("wait_glasses_settled") < sw.index("setprop dji.glasses_service 0")
 
 
+SETTLE_FUNCS = ("now_s", "boot_age_s", "first_glasses_start_s", "glasses_start_s", "note_glasses_bound",
+                "glasses_bound_age", "wait_glasses_settled")
+SETTLE_VARS = ("GLASSES_UP", "GLASSES_SETTLE_SEC", "GLASSES_BRINGUP_SEC")
+
+
+def test_settle_copies_stay_identical_apart_from_logging() -> None:
+    """Issue #29 #7: the launcher (su / dji_services) and the supervisor (start_dji_system) run in
+    different SELinux domains and cannot source one shared file, so each carries a copy. The whole
+    copy, comments included, may differ only in the one message line (echo vs log), and neither
+    script may define a shared name a second time outside it, which would override the copy."""
+    head = "# dji_glasses must have been bound for GLASSES_SETTLE_SEC before it is stopped\n"
+    blocks = {}
+    for name in ("n3_analog_launcher.sh", "n3_menu_supervisor.sh"):
+        src = _read(name)
+        start = src.index(head)
+        end = src.index("\n}\n", src.index("wait_glasses_settled() {", start)) + 3
+        blocks[name] = src[start:end]
+        rest = src[:start] + src[end:]
+        for fn in SETTLE_FUNCS:
+            assert re.search(rf"^{fn}\(\) {{$", blocks[name], re.M), (name, fn)
+            assert not re.search(rf"^\s*{fn}\(\)", rest, re.M), f"{name}: {fn} defined outside the shared block"
+        for var in SETTLE_VARS:
+            assert re.search(rf"^{var}=", blocks[name], re.M), (name, var)
+            assert not re.search(rf"^\s*{var}=", rest, re.M), f"{name}: {var} set outside the shared block"
+    launcher = blocks["n3_analog_launcher.sh"].splitlines()
+    supervisor = blocks["n3_menu_supervisor.sh"].splitlines()
+    assert len(launcher) == len(supervisor)
+    diff = [(a, b) for a, b in zip(launcher, supervisor) if a != b]
+    assert len(diff) == 1, diff
+    (a, b), = diff
+    assert a.lstrip().startswith('echo "dji_glasses bound ') and b.lstrip().startswith('log "dji_glasses bound ')
+    assert a.replace('echo "', 'log "', 1) == b
+
+
 @pytest.mark.parametrize("bound,stamp,expect", [
     (False, "bootA 1000", ""),        # UI not bound: nothing to wait for
     (True, "bootA 995", "10"),        # bound 5 s ago: wait the other 10 s

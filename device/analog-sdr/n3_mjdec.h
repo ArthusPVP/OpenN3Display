@@ -29,8 +29,10 @@ SOFTWARE.
  *
  * Compiles both in the freestanding ARM64 s2_sdr_daemon (-nostdlib -nostdinc)
  * and in a standard host C test. No libc, no allocation: the caller passes the
- * output buffer, all scratch is static. Generic enough for any baseline
- * sequential JFIF (parses DQT/SOF0/DHT/DRI/SOS); tuned for our 4:2:0 frames.
+ * output buffer, all scratch is static. Handles baseline sequential JFIF
+ * (DQT/SOF0/DHT/SOS) with our fixed 4:2:0 layout. Restart intervals (DRI) are
+ * rejected: our encoder never writes them, and decoding without resync would
+ * show garbage.
  *
  * The integer IDCT follows the one in stb_image (Sean Barrett, public domain / MIT),
  * which in turn derives from the Independent JPEG Group's jidctint.
@@ -90,7 +92,7 @@ typedef struct {
     mjd_u16 qt[4][64];       /* quant tables, in natural order */
     mjd_huff_t hdc[4], hac[4];
     int hmax, vmax;
-    int restart;             /* DRI interval, 0 = none */
+    int restart;             /* DRI interval; mjd_parse rejects anything but 0 */
 } mjd_ctx_t;
 
 /* Decoded 8-bit component planes (padded to whole MCUs). */
@@ -286,9 +288,10 @@ static int mjd_parse(mjd_ctx_t *c, const mjd_u8 *jpg, mjd_u32 len)
             }
             break;
         }
-        case 0xdd:                                /* DRI */
+        case 0xdd:                                /* DRI: restart markers not supported */
             if (seg != 4) return -6;
             c->restart = mjd_be16(q);
+            if (c->restart != 0) return -8;
             break;
         case 0xda: {                              /* SOS -> entropy data follows */
             if (seg != 12 || q[0]!=3 || c->ncomp!=3) return -7;
@@ -330,7 +333,6 @@ static int mjd_decode_planes(mjd_ctx_t *c, const mjd_u8 *jpg, mjd_u32 len, int d
     mjd_bits_t b; b.p = jpg + data_off; b.end = jpg + len;
     b.bitbuf = 0; b.bitcnt = 0; b.marker = 0;
 
-    int rst = c->restart, mcu_cnt = 0;
     for (int my = 0; my < mcuy; my++) {
         for (int mx = 0; mx < mcux; mx++) {
             for (int ci = 0; ci < c->ncomp; ci++) {
@@ -372,13 +374,6 @@ static int mjd_decode_planes(mjd_ctx_t *c, const mjd_u8 *jpg, mjd_u32 len, int d
                         }
                     }
                 }
-            }
-            if (rst && ++mcu_cnt == rst && !(my == mcuy - 1 && mx == mcux - 1)) {
-                mcu_cnt = 0;
-                /* align to byte, consume RSTn marker, reset DC predictors */
-                b.bitcnt = 0;
-                if (b.marker >= 0xd0 && b.marker <= 0xd7) b.marker = 0;
-                for (int i = 0; i < c->ncomp; i++) c->comp[i].dcpred = 0;
             }
         }
     }

@@ -8,6 +8,10 @@ on:
     branches: [main, dev]
   workflow_dispatch:
 
+# Build and test only: nothing here pushes, tags or publishes a release.
+permissions:
+  contents: read
+
 jobs:
   c-unit-tests:
     runs-on: ubuntu-latest

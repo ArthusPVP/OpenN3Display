@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Mocked unit tests for DeviceController, ModManager, and StreamWorker safety invariants."""
+"""Mocked unit tests for DeviceController and StreamWorker safety invariants."""
 
 from __future__ import annotations
 
@@ -7,12 +7,10 @@ import hashlib
 from pathlib import Path
 import subprocess
 import sys
-import types
 import pytest
 
 from openn3display.config import StreamConfig
-from openn3display.device import DEVICE_LAUNCHER, DEVICE_SCRATCH, DeviceController, DeviceStatus
-from openn3display.mod_manager import ModManager, PreflightResult
+from openn3display.device import DEVICE_LAUNCHER, DEVICE_SCRATCH, DeviceController
 from openn3display.streamer import StreamWorker
 
 
@@ -97,46 +95,6 @@ def test_sync_launcher_creates_dir_and_pushes_lf(monkeypatch, tmp_path: Path):
     assert len(pushed_bytes) == 1
     assert b"\r\n" not in pushed_bytes[0]
     assert hashlib.sha256(pushed_bytes[0]).hexdigest() == want_hash
-
-
-def test_mod_manager_remounts_ro_on_unexpected_exception(monkeypatch, tmp_path: Path):
-    # Create fake OpenDJI tools/root/vendor_push.py
-    tools_root = tmp_path / "tools" / "root"
-    tools_root.mkdir(parents=True)
-    (tools_root / "vendor_push.py").write_text("# stub\n", encoding="utf-8")
-
-    cfg = StreamConfig(opendji_root=str(tmp_path))
-    mgr = ModManager(cfg)
-
-    fake_pf = PreflightResult(
-        ok=True,
-        status=DeviceStatus(adb_ok=True, vendor_is_ro=True),
-        local_mod_md5="deadbeef",
-        local_mod_bytes=123,
-        backups_ok=True,
-        backup_details="vendor.img=OK",
-        warnings=[],
-        blockers=[],
-    )
-    monkeypatch.setattr(mgr, "preflight", lambda require_battery_known=True: fake_pf)
-
-    remount_cmds: list[str] = []
-    monkeypatch.setattr(mgr.dev, "shell", lambda cmd, timeout=20.0: (remount_cmds.append(cmd), _cp(0))[1])
-    monkeypatch.setattr(mgr.dev, "adb", lambda *args, timeout=20.0: _cp(0))
-
-    fake_vp = types.ModuleType("vendor_push")
-    fake_vp.rce_cmd = lambda *a, **kw: (0, "", "")
-
-    def exploding_push(*a, **kw):
-        raise RuntimeError("USB disconnect mid-push")
-
-    fake_vp.push = exploding_push
-    monkeypatch.setitem(sys.modules, "vendor_push", fake_vp)
-
-    ok, msg = mgr.install_experimental_mod()
-    assert ok is False
-    assert "USB disconnect mid-push" in msg
-    assert "mount -o remount,ro /vendor" in remount_cmds
 
 
 def test_stream_worker_cleans_up_on_bad_csv_path(tmp_path: Path):
@@ -252,53 +210,6 @@ def test_elf_validate_rejects_bad_inputs():
         validate_bytes(bad_arch)
 
 
-def test_mod_manager_preflight_blocks_bad_elf_and_active_mapping(monkeypatch, tmp_path: Path):
-    bad_so = tmp_path / "bad.so"
-    bad_so.write_bytes(b"not an elf" * 16)
-
-    mgr = ModManager(StreamConfig(backup_dir=str(tmp_path), opendji_root=str(tmp_path)))
-    monkeypatch.setattr("openn3display.mod_manager.bundled_mod_so", lambda: bad_so)
-    monkeypatch.setattr(
-        mgr.dev,
-        "query_status",
-        lambda: DeviceStatus(
-            adb_ok=True,
-            glasses_service_prop="1",
-            init_svc_state="running",
-            mailbox_0x1c00=True,
-            vendor_is_ro=True,
-            battery_percent=80,
-        ),
-    )
-    monkeypatch.setattr(mgr.dev, "find_mapped_pids", lambda _p: (True, ["5236:dji_glasses"], ""))
-
-    pf = mgr.preflight()
-    assert pf.ok is False
-    assert any("ELF validation failed" in b for b in pf.blockers)
-    assert any("currently mapped by 5236:dji_glasses" in b for b in pf.blockers)
-
-
-def test_mod_manager_remove_refuses_when_mapped(monkeypatch):
-    mgr = ModManager(StreamConfig())
-    shell_calls: list[str] = []
-    monkeypatch.setattr(mgr.dev, "find_mapped_pids", lambda _p: (True, ["5236:odji_pcd"], ""))
-    monkeypatch.setattr(mgr.dev, "shell", lambda cmd, timeout=20.0: (shell_calls.append(cmd), _cp(0))[1])
-
-    ok, msg = mgr.remove_experimental_mod()
-    assert ok is False
-    assert "EBUSY" in msg
-    assert shell_calls == []
-
-
-def test_mod_manager_fails_closed_when_mapping_check_errors(monkeypatch, tmp_path: Path):
-    mgr = ModManager(StreamConfig(backup_dir=str(tmp_path), opendji_root=str(tmp_path)))
-    monkeypatch.setattr(mgr.dev, "find_mapped_pids", lambda _p: (False, [], "adb offline"))
-
-    ok, msg = mgr.remove_experimental_mod()
-    assert ok is False
-    assert "could not verify active mappings" in msg
-
-
 def test_config_rejects_nan_and_inf_durations():
     for bad in (float("nan"), float("inf"), -float("inf")):
         with pytest.raises(ValueError, match="finite"):
@@ -315,65 +226,6 @@ def test_split_aus_bounds_junk_without_aud():
     assert len(buf) == len(AUD) - 1
     assert split_aus(buf, flush=True) == []
     assert len(buf) == 0
-
-
-def test_install_blocks_unknown_battery_by_default(monkeypatch, tmp_path: Path):
-    mgr = ModManager(StreamConfig(backup_dir=str(tmp_path), opendji_root=str(tmp_path)))
-    monkeypatch.setattr(
-        mgr.dev,
-        "query_status",
-        lambda: DeviceStatus(
-            adb_ok=True,
-            glasses_service_prop="1",
-            init_svc_state="running",
-            mailbox_0x1c00=True,
-            vendor_is_ro=True,
-            battery_percent=None,
-        ),
-    )
-    monkeypatch.setattr(mgr.dev, "find_mapped_pids", lambda _p: (True, [], ""))
-    ok, msg = mgr.install_experimental_mod()
-    assert ok is False
-    assert "Battery %" in msg
-
-
-def test_mod_manager_skips_push_when_already_installed_same_md5(monkeypatch):
-    mgr = ModManager(StreamConfig())
-    fake_pf = PreflightResult(
-        ok=True,
-        status=DeviceStatus(adb_ok=True, vendor_is_ro=True, exp_mod_md5="abc123"),
-        local_mod_md5="abc123",
-        local_mod_bytes=29304,
-        backups_ok=True,
-        backup_details="vendor.img=OK",
-        warnings=[],
-        blockers=[],
-    )
-    monkeypatch.setattr(mgr, "preflight", lambda require_battery_known=True: fake_pf)
-    monkeypatch.setattr(mgr.dev, "sync_launcher_script", lambda: (True, "Synced"))
-
-    ok, msg = mgr.install_experimental_mod()
-    assert ok is True
-    assert "skipped /vendor write" in msg
-
-
-def test_mod_manager_refuses_overwrite_when_different_md5_without_force(monkeypatch):
-    mgr = ModManager(StreamConfig())
-    fake_pf = PreflightResult(
-        ok=True,
-        status=DeviceStatus(adb_ok=True, vendor_is_ro=True, exp_mod_md5="oldmd5"),
-        local_mod_md5="newmd5",
-        local_mod_bytes=29304,
-        backups_ok=True,
-        backup_details="vendor.img=OK",
-        warnings=[],
-        blockers=[],
-    )
-    monkeypatch.setattr(mgr, "preflight", lambda require_battery_known=True: fake_pf)
-
-    ok, msg = mgr.install_experimental_mod(force=False)
-    assert ok is False
-    assert "already exists with a different MD5" in msg
 
 
 def test_validate_executable_accepts_prebuilt_video0_rx_and_rejects_junk():

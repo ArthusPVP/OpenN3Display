@@ -1122,6 +1122,14 @@ static int serve_tcp(rx_ctx_t *c, int port, int grace_ms, int restore_ui)
     int one = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 
+    /* INADDR_ANY on purpose: the PC reaches this port over two interfaces,
+     * RNDIS (192.168.60.2, "rndis-tcp") and the loopback end of `adb forward`
+     * ("usb-adb", PC side 127.0.0.1). Binding one address would break the
+     * other mode.
+     * A new connection also takes over from the current client (W_HANDOVER in
+     * wait_fd_or_stop) on purpose: a sender that reconnects means the old link
+     * is dead even when TCP has not noticed yet, so waiting for it to time out
+     * would leave VIDEO0 frozen for seconds. */
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;

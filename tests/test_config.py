@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Unit tests for configuration models, presets, backup verification, and bundled assets."""
+"""Unit tests for configuration models, backup verification, and bundled assets."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import pytest
 
-from openn3display.config import PRESETS, OmxConfig, StreamConfig, load_settings, save_settings
+from openn3display.config import OmxConfig, StreamConfig, load_settings, save_settings
 from openn3display.mod_manager import verify_vendor_backups
 from openn3display.paths import bundled_launcher_sh, bundled_mod_so
 
@@ -31,13 +31,6 @@ def test_omx_validation_bounds():
         OmxConfig(main_buf=2).validate()
     with pytest.raises(ValueError):
         OmxConfig(ts_mode="invalid").validate()  # type: ignore[arg-type]
-
-
-def test_all_presets_validate():
-    for name, preset in PRESETS.items():
-        cfg = StreamConfig.from_dict(preset)
-        cfg.validate()
-        assert cfg.fps >= 60, name
 
 
 def test_settings_roundtrip(tmp_path: Path):

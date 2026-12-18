@@ -34,7 +34,6 @@
 #define MP4_MAX 54000u                  /* frames per file: 15 min at 60 fps */
 #define MP4_BYTES_MAX (1u << 30)        /* sample bytes per file */
 #define MP4_FRONT (2u * 1024u * 1024u)  /* two moov slots, worst case ~0.9 MiB each */
-#define MP4_FRONT_V1 (1024u * 1024u)    /* single-moov layout of earlier builds */
 #define MP4_SLOT_A 512u
 #define MP4_SLOT_B (MP4_FRONT / 2u)
 #define MP4_TIMESCALE 90000u

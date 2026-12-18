@@ -158,6 +158,26 @@ def test_native_worker_reports_failure_after_reconnect_window() -> None:
             StreamWorker(StreamConfig(encoder_mode="dxgi-nvenc")).run()
 
 
+@pytest.mark.parametrize(
+    "extra,expect",
+    [({}, []), ({"csv_log_path": "f.csv"}, ["--csv"]), ({"bufsize": "800K"}, ["--bufsize"]),
+     ({"csv_log_path": "f.csv", "bufsize": "800K"}, ["--csv", "--bufsize"])],
+)
+def test_native_worker_warns_about_ffmpeg_only_options(extra: dict, expect: list[str], tmp_path: Path) -> None:
+    """Issue #29 #13: --csv and --bufsize do nothing in dxgi-nvenc mode; say so instead of dropping them."""
+    logs: list[str] = []
+    if "csv_log_path" in extra:
+        extra = {**extra, "csv_log_path": str(tmp_path / "f.csv")}
+    with patch("openn3display.streamer.find_dxgi_nvenc", return_value="fake.exe"), patch(
+        "openn3display.streamer.subprocess.Popen", return_value=_FakeProc([])
+    ):
+        StreamWorker(StreamConfig(encoder_mode="dxgi-nvenc", **extra), on_log=logs.append).run()
+    warned = [m for m in logs if "ignored in dxgi-nvenc mode" in m]
+    assert [flag for flag in ("--csv", "--bufsize") if any(flag in m for m in warned)] == expect
+    assert len(warned) == len(expect)
+    assert not (tmp_path / "f.csv").exists()  # the native path never opens it
+
+
 # ------------------------------------------------------- sender source checks
 
 

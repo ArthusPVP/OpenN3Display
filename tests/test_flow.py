@@ -71,10 +71,13 @@ def test_same_version_offers_no_update() -> None:
     assert [a for _t, a in strip.buttons] == ["reinstall", "uninstall"]
 
 
-def test_newer_goggles_get_no_button_at_all() -> None:
+def test_newer_goggles_only_offer_a_newer_app() -> None:
     m = model(goggles("older", "older", version="99.0.0"))
     strip = flow.version_strip(m)
-    assert flow.offer(m) is None and strip is not None and strip.buttons == ()
+    assert flow.offer(m) is None and strip is not None
+    assert strip.buttons == (("Check for updates", "app_update_check"),)  # nothing that changes the goggles
+    m.app_update, m.app_new_version, m.app_can_install = "available", "99.0.0", True
+    assert flow.version_strip(m).buttons == (("Update app", "app_update"),)
 
 
 @pytest.mark.parametrize(("g", "why"), [
@@ -209,12 +212,12 @@ def test_device_page_offers_fixes_only_where_needed() -> None:
     assert rows["Fast network for streaming"].button == ("Set up", "network")
     assert rows["Persistent Root"].button is None
     assert rows["Graphics card"].detail.startswith("Intel")
-    assert all(r.button is None for r in flow.device_rows(model(usb="absent")))
+    assert all(r.button is None for r in flow.device_rows(model(usb="absent")) if r.title != flow.APP_ROW)
 
 
 def test_dji_screen_off_is_fine_during_analog_but_not_otherwise() -> None:
     def screen(**state: Any) -> flow.Row:
-        return flow.device_rows(model(goggles(), dji_screen=False, **state))[-1]
+        return next(r for r in flow.device_rows(model(goggles(), dji_screen=False, **state)) if r.title == "DJI screen")
 
     assert screen(live=Live(True)).mark == "done"
     assert screen().mark == "warn"

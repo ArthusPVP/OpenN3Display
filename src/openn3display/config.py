@@ -19,6 +19,7 @@ TransportMode = Literal["usb-adb", "rndis-tcp"]
 VALID_ENCODER_MODES = ("auto", "dxgi-nvenc", "d3d11-nvenc", "nvenc-cpu", "qsv-zc", "amf-d3d11", "testsrc2")
 VALID_RECEIVER_BACKENDS = ("video0", "omx")
 VALID_TRANSPORT_MODES = ("usb-adb", "rndis-tcp")
+VALID_UPDATE_CHANNELS = ("stable", "prerelease")
 _HOST_RE = re.compile(r"\A[A-Za-z0-9._-]{1,253}\Z")
 _RATE_RE = re.compile(r"\A[1-9]\d*[kKmM]\Z")
 
@@ -100,6 +101,8 @@ class StreamConfig:
     opendji_root: str = ""
     backup_dir: str = r"C:\n3-backup"
     csv_log_path: str = ""
+    update_checks: bool = True  # look for a new version of this app on GitHub
+    update_channel: str = "stable"  # "stable" or "prerelease"
     omx: OmxConfig = field(default_factory=OmxConfig)
 
     def effective_host(self) -> str:
@@ -158,6 +161,10 @@ class StreamConfig:
             raise ValueError("duration_sec must be a finite number >= 0")
         if not math.isfinite(self.listen_timeout_sec) or not (5 <= self.listen_timeout_sec <= 300):
             raise ValueError("listen_timeout_sec must be a finite number between 5 and 300")
+        if not isinstance(self.update_checks, bool):
+            raise ValueError("update_checks must be true or false")
+        if self.update_channel not in VALID_UPDATE_CHANNELS:
+            raise ValueError(f"Unsupported update_channel: {self.update_channel!r} (stable or prerelease)")
         self.omx.validate()
 
     def to_dict(self) -> dict:

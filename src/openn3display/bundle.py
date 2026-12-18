@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from . import __version__
 from .paths import bundled_analog_dir
+from .update import version_key
 
 ANALOG_FILES = (
     "die_probe",
@@ -151,10 +152,6 @@ def install_info_text(version: str = __version__) -> str:
     return f"version={version}\n"
 
 
-def _version(text: str) -> tuple[int, ...]:
-    return tuple(int(x) for x in re.findall(r"\d+", text)[:4])
-
-
 def stage_bundle(dev: Any) -> tuple[bool, str]:
     """Push the new files to the staging folder. The installed version is not touched."""
     r = dev.shell("df -k /data 2>/dev/null | tail -n 1", timeout=8.0)
@@ -230,7 +227,7 @@ class Installed:
 
     @property
     def newer(self) -> bool:
-        return self.data != "same" and _version(self.version) > _version(__version__)
+        return self.data != "same" and version_key(self.version) > version_key(__version__)
 
     @property
     def state(self) -> Literal["none", "same", "older", "damaged", "newer"]:

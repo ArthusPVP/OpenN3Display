@@ -131,6 +131,15 @@ class Model:
     other_work: bool = False  # restoring the DJI screen, installing the driver, setting up the network
     notices: dict[str, Strip] = field(default_factory=dict)  # page: message
 
+    # This PC app's own updates (update.py). They never touch the goggles.
+    app_update: Literal["none", "checking", "available", "downloading", "ready", "failed"] = "none"
+    app_new_version: str = ""
+    app_notes: str = ""
+    app_update_error: str = ""
+    app_can_install: bool = False  # signed release for this kind of install; else only the releases page
+    app_checked: bool = False  # a check found nothing newer
+    app_progress: int = 0  # percent of the download
+
     @property
     def working(self) -> bool:
         """Something is talking to the goggles; buttons that would start more are off."""
@@ -148,8 +157,10 @@ class Model:
 def allowed(m: Model, action: str) -> bool:
     """Whether a button may be used now. Leaving, reading and stopping always work."""
     if action in ("home", "stream_back", "uninstall_no", "report", "stop_stream", "scan_close", "notice_close",
-                  "open_logs", "open_clips", "clear_logs"):
+                  "open_logs", "open_clips", "clear_logs", "app_update_check", "app_update_later", "open_releases"):
         return True
+    if action == "app_update" and m.app_update in ("checking", "downloading"):
+        return False
     if action == "restore":  # the way out of a hung stream or Analog session
         return not (m.setup == "install" or m.pc_files or m.uninstall == "run" or m.connect or m.other_work)
     return not m.working
@@ -468,6 +479,7 @@ def version_strip(m: Model) -> Strip | None:
         return Strip(
             f"The goggles have Analog {g.installed.version}",
             f"That is newer than this app ({__version__}). Get the newest app to change it.",
+            (app_update_button(m),),
         )
     if g.pc_only:
         return Strip(
@@ -665,7 +677,47 @@ def device_rows(m: Model) -> tuple[Row, ...]:
         screen = Row("done", "DJI screen", "Off while Analog or your PC is showing.", button=restore)
     else:
         screen = Row("warn", "DJI screen", "Not running.", button=restore)
-    return usb, adb, net, persist, card, screen
+    return usb, adb, net, persist, card, screen, app_version_row(m)
+
+
+# ------------------------------------------------------------------ This app's updates
+
+APP_ROW = "App version"
+
+
+def app_update_button(m: Model) -> tuple[str, str]:
+    """What gets this PC app newer. Never "Update now": that button updates the goggles."""
+    if m.app_update in ("available", "ready"):
+        return ("Update app", "app_update") if m.app_can_install else ("Open releases", "open_releases")
+    return ("Check for updates", "app_update_check")
+
+
+def app_version_row(m: Model) -> Row:
+    new = m.app_new_version
+    if m.app_update == "checking":
+        return Row("now", APP_ROW, f"{__version__}. Looking for a newer one.")
+    if m.app_update == "downloading":
+        return Row("now", APP_ROW, f"Downloading {new} ({m.app_progress}%). It is checked before anything changes.")
+    if m.app_update == "ready":
+        return Row("warn", APP_ROW, f"{new} is downloaded and checked. The app restarts to finish.",
+                   button=app_update_button(m))
+    if m.app_update == "available":
+        how = "" if m.app_can_install else " Get it from the releases page."
+        return Row("warn", APP_ROW, f"{__version__}. Version {new} is available.{how}", button=app_update_button(m))
+    if m.app_update == "failed":
+        return Row("warn", APP_ROW, f"{__version__}. The update didn't finish: {last_line(m.app_update_error, 120)}",
+                   button=app_update_button(m))
+    return Row("done", APP_ROW, f"{__version__}." + (" Up to date." if m.app_checked else ""),
+               button=app_update_button(m))
+
+
+def app_update_notice(m: Model) -> Strip:
+    """Shown once per new version, and after Check for updates."""
+    lines = (ln.strip().lstrip("#*-• ").strip() for ln in m.app_notes.splitlines())
+    first = last_line(next((ln for ln in lines if ln), ""), 140)
+    text =(f"{first} " if first else "") + "Your settings are kept. The goggles are updated afterwards, from the Analog page."
+    return Strip(f"OpenN3Display {m.app_new_version} is available", text,
+                 (app_update_button(m), ("Later", "app_update_later")))
 
 
 def device_view(m: Model) -> View | None:

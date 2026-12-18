@@ -71,7 +71,8 @@ static u64 clock_us = 10000000ULL;
 static u64 now_us(void) { return clock_us; }
 static void sleep_ms(u32 ms) { clock_us += ms * 1000ULL; }
 static int ui_bound(void) { return bound; }
-static void out_str(const char *s) { (void)s; }
+static char said[16384];
+static void out_str(const char *s) { strncat(said, s, sizeof said - strlen(said) - 1); }
 static char errors[4096];
 static void err_str(const char *s) { strncat(errors, s, sizeof errors - strlen(errors) - 1); }
 static char *buf_str(char *p, const char *s) { while (*s) *p++ = *s++; *p = 0; return p; }
@@ -111,7 +112,17 @@ static int s2_cmd(int fd, u32 cmd, u32 a, u32 b, u32 c, u32 d, struct odji_rsp *
     if (cmd == CMD_SET_BW) tuned_bw = (int)a;
     return 0;
 }
-static int n3_tune_and_clock(int fd, u32 nf) { (void)fd; tuned = (int)nf; return 0; }
+static int tune_rc, traced_tunes;            /* tune_rc -3: L1C stops in the tune (issues 14-16) */
+static int g_start_trace;
+static u32 g_first_tune;
+static char first_tunes[256];                /* g_first_tune of every tune, e.g. "1 1 2 3 " */
+static void start_trace(int fd, const char *s) { (void)fd; (void)s; }
+static int n3_tune_and_clock(int fd, u32 nf)
+{
+    (void)fd; tuned = (int)nf; traced_tunes += g_start_trace;
+    if (strlen(first_tunes) < sizeof first_tunes - 16) sprintf(first_tunes + strlen(first_tunes), "%u ", g_first_tune);
+    return tune_rc;
+}
 static void mset(void *p, int v, size_t n) { memset(p, v, n); }
 static u32 mhz_to_nf(u32 mhz) { return mhz == 5806u ? 0x0a3cu : 0u; }
 static const char *BAND_NAMES[] = { "A", "B", "E", "F", "R" };
@@ -386,3 +397,70 @@ def test_wait_loop_shows_the_reason_and_ends() -> None:
     assert "g_signal = 1;" in _between(DISP, "static void on_sig(int sig)", "\n}\n")
     # The stop request of the launcher or the PC has no error message: no delay.
     assert re.search(r"access\(PATH_DISP_STOP, F_OK\) == 0 && wait_status\(", loop)
+
+
+def test_a_radio_that_stops_in_every_first_tune_is_reset_and_given_up(tmp_path: Path) -> None:
+    """Issues 14-16: L1C stopped during the first tune after each setup. The receiver re-armed
+    in place, said "auto-recovered", and only reset after a second failure. Now every stop
+    leads straight to the next setup, and the start ends after three."""
+    out = _run(tmp_path, _receiver() + r'''
+int main(void)
+{
+    hook = 1; tune_rc = -3;
+    set_mode_analog();
+    u64 t0 = clock_us;
+    while (cur_mode == 1 && clock_us - t0 < 600000000ULL) step();
+    printf("mode=%d setups=%d traced=%d tuned=%d recovered=%d stopped=%d first=%s/%u s=%llu|%s\n", cur_mode, setups,
+           traced_tunes, tuned != 0, !!strstr(said, "auto-recovered"),
+           !!strstr(said, "L1C stopped in the first tune"), first_tunes, g_first_tune,
+           (clock_us - t0) / 1000000ULL, status_file);
+    return 0;
+}''')
+    m = re.fullmatch(r"mode=0 setups=3 traced=4 tuned=1 recovered=0 stopped=1 first=1 1 2 3 /0 s=(\d+)\|ERROR\|0\|Radio did not start after 3 tries - returning to O4\|\s*", out)
+    assert m, out
+    assert int(m[1]) < 60          # three setups of 12 s each, no in-place rounds in between
+    # "first=1 1 2 3": the radio answered at once (no setup: 1), then setups 1-3, each its own
+    # first tune, so each waits for its own window of DJI's schedule (first_tune_wait_ms).
+
+
+def test_only_the_first_tune_after_a_setup_waits_for_djis_schedule(tmp_path: Path) -> None:
+    out = _run(tmp_path, _receiver() + r'''
+int main(void)
+{
+    streams = 1;
+    set_mode_analog();                       /* setup 1, then its first tune */
+    run_s(2);
+    printf("setups=%d first=%s/%u\n", setups, first_tunes, g_first_tune);
+    return 0;
+}''')
+    assert out == "setups=1 first=1 /0\n"
+
+
+def test_one_stop_then_a_good_setup_brings_the_picture(tmp_path: Path) -> None:
+    out = _run(tmp_path, _receiver() + r'''
+int main(void)
+{
+    hook = 1; tune_rc = -3; streams = 1;
+    set_mode_analog();
+    tune_rc = 0;
+    run_s(30);
+    printf("mode=%d fd=%d setups=%d frames=%d recovered=%d\n", cur_mode, fd, setups, frames > 0,
+           !!strstr(said, "Analog RF auto-recovered!"));
+    return 0;
+}''')
+    assert out == "mode=1 fd=3 setups=1 frames=1 recovered=1\n"
+
+
+def test_an_unconfirmed_tune_is_not_called_recovered(tmp_path: Path) -> None:
+    out = _run(tmp_path, _receiver() + r'''
+int main(void)
+{
+    hook = 1; tune_rc = -3; streams = 1;
+    set_mode_analog();
+    tune_rc = -2;
+    run_s(30);
+    printf("mode=%d setups=%d recovered=%d unconfirmed=%d\n", cur_mode, setups,
+           !!strstr(said, "auto-recovered"), !!strstr(said, "channel switch not confirmed"));
+    return 0;
+}''')
+    assert out == "mode=1 setups=1 recovered=0 unconfirmed=1\n"

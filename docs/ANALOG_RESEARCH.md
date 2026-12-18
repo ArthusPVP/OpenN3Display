@@ -2120,3 +2120,97 @@ The missing fields are the first one or two, until the average is there. The col
 **At the end.** `/vendor` `ro`, one `0x1c00` socket, `dji_gfsk_agent`, `sys_perf_log`, `dji_media_server` and `dji_sdrs_agent` running, stock radio, no flag files, the stored panics and tombstones the same as before. `init.svc.dji_glasses` is `stopped` with `dji.glasses_service=0`, as at the beginning: with the menu installed, the menu helper runs the DJI screen and not `init`.
 
 **Not checked:** a press on the buttons, a start after a power-on (it runs the `/vendor` copies), a weak signal on the goggles, PAL, recording, and an O4 link to an aircraft afterwards.
+
+## 35. Analog does not start for some users: L1C stops in the first tune (GitHub issues 14-16, 2026-12-18, PC only)
+
+Written from the users' logs, with no goggles connected. Nothing here was tested on the goggles.
+
+### 35.1 What the logs show
+
+- **#15, DJI's radio log (`SDRUART`).** The failing start and the passing start look the same up to 2.03 s on the radio's clock. Then the frame counter (`ssfn`) in the failing log stops at 434, about 2.05 s, and stays there. At 3.16 s comes `L1C assert errcode0=0x250 errcode1=0x637`. The passing log keeps counting past 36 s with no assert. The reporter says 12 of 12 failed starts look like this; one was checked here. This is a different crash from the one fixed on 2026-12-14 (`0x232/0x2123`, §20.3).
+- **#16, our log.** Every setup is followed by `tune: no confirmed channel switch`. Its two queue readings were `produced=1064 consumed=1064` and `produced=1042 consumed=1042`. L1C produces about 2 messages per ms while it runs (§20.3), so it had stopped about 0.5 s after the radio booted. The receiver read that as a healthy queue and re-armed in place, then printed `Analog RF auto-recovered!` after a tune that had failed.
+- **#14.** The same lines as #16, with no radio log. Probably the same stop, not proven.
+- In all three the tune fails before the first stream request, so the DC tracker was not involved (it is only sent with stream requests).
+
+### 35.2 DJI's own commands next to the stop
+
+DJI's `dji_sdrs_agent` takes the radio again about 0.4 s before our setup reports OK, and DJI's radio log prints its configuration commands as `phy_arg_*`. Our hook writes L1C's scan slots directly and never goes through DJI's code, so these lines are DJI's, not ours.
+
+| Radio time | Passing log | Failing log |
+|---|---|---|
+| ~1.84 s | `phy_arg_2 0 0 4 3 ...` | the same |
+| 2.032 s | `phy_arg_1 ... 2d9f ...` | the same |
+| ~2.05 s | counter runs on | counter stops at 434 |
+| later | `phy_arg_2`/`phy_arg_1` every ~640 ms, no stop | nothing moves; assert at 3.16 s |
+
+The reporter's other failing starts stopped at 1108. In the passing log that is about 50 ms after the next `phy_arg_1` (2.672 s). So both known stop points come shortly after one of DJI's channel commands, while the same commands keep coming in a passing session without harm.
+
+**Hypothesis, not proven:** L1C stops when one of DJI's channel commands lands while our first tune has released the slot hold. With the hold applied (the normal state while streaming), DJI's commands do not move L1C2. Our timing could not be put on the radio's clock, because our logs had no radio time. §35.3 adds it.
+
+**More from #15's comments (read 2026-12-18, PC only).** Two users report the same thing: Analog starts when a USB-C cable with nothing at the other end is plugged in, and fails without it. The reporter then added `sleep 2` to `s2_rf_switch.sh` before it returns, which delays our first tune and nothing in the radio's boot. Both assert times moved by 1.95 s (3.76 to 5.71 s, 3.16 to 5.11 s). With the delay, retries 2-3 started in four of the reporter's runs, but attempt 1 still failed. Starting right after an O4 session with a linked air unit still failed.
+
+What this settles and what it leaves:
+
+- Our first tune sets it off. The radio's boot is the same in every log (hook tick 1609, first `phy_arg_1` at 2.032 s), and the stop moves with our timing.
+- It is not certain to happen. The same tune passes with a cable, with the delay on retries, and once without either. So the outcome depends on when the tune runs. Retries run with no dwell and stop at the same frame (434) every time, so in-place retries without a change of timing cannot help.
+- On the radio clock (`ssfn` is 1 per ms, fitted on 257 readings of the passing log, residual ±1), DJI's `phy_arg_1` comes at 416, 1056, 1696, 2350, 2977, ... (period 627-658 ms). The two stock stops are 18 ms (frame 434) and 52 ms (frame 1108) after one. With the 1.95 s shift and an assert ~1.04-1.11 s after the stop, the delayed runs stop about 30-80 ms after one. L1C2's own 480 ms slot schedule and the CP's 500 ms `0x8018` command do not put both stock stops at the same phase.
+- The first tune is the only slot switch in a session onto a slot whose bandwidth has just changed: the start sends `CMD_SET_BW` 4 to the stock `0x00050402`, so slot 1 goes from 5 to 4, and the tune then releases the hold. §20.3 found that a bandwidth change followed by a released hold stalls the same `0xc001` consumer about once in 3-5 switches.
+
+**Root cause, as far as these logs go (not proven on goggles):** after slot 1's bandwidth has changed, the first tune releases the slot hold and waits up to 800 ms per hop for L1C2 to switch. DJI's CP keeps reconfiguring the radio every ~640 ms (`phy_arg_2`, then `phy_arg_1` ~195 ms later). When a `phy_arg_1` falls inside that open window, L1C's `0xc001` consumer stops 20-50 ms later, the tune is never confirmed, and L1C asserts `0x250/0x637` about 1.1 s later; Sparrow2 then drops off USB (`rc=-19`). Which side of a `phy_arg_1` the window falls on depends only on the Android-side delay between radio boot and our tune. That explains the cable (a change of Android timing, not of the radio), the shift experiment and the identical retries. What `0x250/0x637` checks is unknown: L1C's image is encrypted on disk and can only be read over LK.
+
+**What would refute it:** a failing start-trace (§35.3) in which no `phy_arg_1` falls between `hold released` and the stop. A start whose window contains a `phy_arg_1` and still passes would make it weaker.
+
+### 35.3 What changed in the receiver
+
+- **Start trace.** On the first tune after each radio setup, the receiver logs one line per step: `[sdr] start <step>: radio_ms=... c001=produced/consumed cur=... slots=.../... bw=... hold=...`. `radio_ms` is the hook's PING tick, the same milliseconds as DJI's `SDRUART` log. The steps are `radio online`, `first bandwidth sent`, `before tune`, `hold released`, `bandwidth sent`, each hop as `tune 0x... -> 0x... in N ms`, and `held`. Reads only: PING, L1C DTCM (`0x712070a0`, `0x7125331c`-`0x71253328`, `0x71238dac`) and the L1C2 hold word `0x73029db0`. Each line costs about 6 commands, a few ms; the confirmed tune is logged only after the hold is back, so the trace adds no time while the hold is released after a switch.
+- **A stopped L1C is named.** The queue check returns 2 when produced and consumed both stand still over 20 ms and again over a further 100 ms (`[sdr] L1C has stopped`). The tune stops hopping after the first failed hop when L1C has stopped, instead of three hops of up to 1.6 s each, and returns -3.
+- **No in-place re-arm of a stopped radio.** A -3 in the start, in the recovery, or a site=5 with a stopped L1C leads straight to `reset-setup`. The start limit (three setups, `START_TRIES_MAX`, new in 0.4.1) still ends a start that never brings a picture.
+- **No false success.** `Analog RF auto-recovered!` is printed only after a confirmed tune. Otherwise the log says `radio set up again; channel switch not confirmed` or `radio set up again, but L1C stopped in the first tune`.
+- **Support report.** It now includes the end (256 KiB) of DJI's three newest `SDRUART` logs as `goggles/sdruart.log`, streamed over adb, never copied to `/data`.
+
+These changes make a failing start shorter and its report readable. They do not stop L1C from stopping; §35.4 tries to.
+
+### 35.4 The first tune waits for a gap in DJI's schedule (2026-12-18, PC only)
+
+Written from the logs and the code, with no goggles connected. It rests on the hypothesis of §35.2, which no goggles test has checked yet.
+
+**What the logs give.** Every stop in #15 came 18-81 ms after a `phy_arg_1`: 18 ms (frame 434) and 52 ms (frame 1108) on stock, about 34 and 81 ms in the `sleep 2` runs. If stops were unrelated to `phy_arg_1`, four out of four landing in the first 81 ms of a ~640 ms period would happen by chance with p ≈ (81/640)^4 ≈ 3·10^-4. The first `phy_arg_1` was at 2.032 s in every log of the report, and the stops moved with our timing.
+
+**Why v0.4.1 could not avoid it.** The first tune released the hold, then hopped to `nf±1` and back. Each hop waits for L1C2's next slot change (every 480 ms) plus 35 ms, so the hold stayed open for 0.5-1.0 s, often longer than the 627-658 ms between two `phy_arg_1`. When it opened depended only on Android. Setups 2 and 3 run without the 700 ms dwell (the UI is down), so they opened it at about 1.99 s every time, right before the 2.032 s `phy_arg_1`.
+
+**The aux hop.** It exists so that the tune to `nf` is always a real switch: a tune to the channel L1C is already on returns at once with `ms = 0`, and the hold may only be re-applied after a real switch (§20.3, P0-4). When L1C is on another channel, the tune to `nf` is a real switch by itself. That one switch also applies the new bandwidth: after `CMD_SET_BW 4` both slot bytes of `0x7125331c` are 4, so whichever slot L1C lands on is at 10 MHz. At 20 MHz the hook parks slot 0 on a neighbouring channel (§34.2), so a switch that reaches `nf` can only be slot 1. A second switch adds nothing but time with the hold open.
+
+**Change (`s2_sdr_daemon_n3.c`), for the first tune after each radio setup only:**
+
+- **Wait for a gap.** Before releasing the hold the receiver reads the radio clock (PING) and waits until 40-70 ms after a `phy_arg_1` (aim: 45 ms). It uses the times from the passing log (2032, 2672, 3312, 3966, 4593 ms) and one 640 ms period beyond, up to 5.3 s. A radio up longer than that (no setup ran, or a very late start) is not waited for. Each wait is checked against a new PING, so a late wake-up on Android moves on to the next gap. The log says `[sdr] first tune after setup N: radio_ms=..., waiting ... ms for DJI's radio schedule`.
+- **One hop.** It reads `CUR_NF` and tunes straight to `nf` when L1C is elsewhere. The hold now stays open for at most one slot change + 35 ms + ~15 commands (≤ 530 ms in the model), and closes at least 15 ms before the next `phy_arg_1`. When L1C is already on `nf`, or `CUR_NF` can't be read, it goes through the neighbour as before; those two hops do not fit in a gap. After a setup L1C is expected on DJI's stock slot channels `0x0a00` (5746 MHz) or `0x0856` (below the band), so this should be rare. The start trace's `cur=` will show it.
+- **Each setup a different gap.** Setup *n* of a start (`g_start_tries`, 1-3) lets *n*-1 gaps pass. Each gap moves L1C2's own 480 ms slot schedule by about 160 ms against the open hold (640 mod 480), so three setups meet that schedule at three points about a third of a cycle apart. On v0.4.1 all three met it at the same point. This costs at most ~1.3 s on the third setup.
+- **Unchanged:** the hold is re-applied only after a confirmed switch (`ms > 0`). Channel changes, fine tuning, `set-nf` and the DUAL heal still use the two hops verified in §20.3. `START_TRIES_MAX` stays 3. Neither radio hook changed.
+
+**Tests (PC, `tests/test_radio_halt.py`).** A model radio with L1C2's 480 ms schedule, DJI's `phy_arg_1` times, and L1C stopping 18 ms after a `phy_arg_1` that falls while the hold is open:
+
+- v0.4.1's two hops from 1.985-1.995 s stop at every slot phase, as the retries in #15 did.
+- The new first tune passes in all 15,015 runs: start times 1.609-4.300 s in 7 ms steps, 13 slot phases, setups 1-3, with the start trace on. Each run opens the hold 40-80 ms after a `phy_arg_1` and closes it at least 15 ms before the next one.
+- The three setups open the hold at least 100 ms apart on the 480 ms schedule. A late wake-up of 100 ms moves to the next gap.
+- When L1C is already on `nf`, the neighbour hop is still made.
+- `first_tune_wait_ms()` is checked against a table of cases. `tests/test_analog_startup.py` checks that only the first tune after each setup waits, with that setup's number.
+
+**What would show it wrong:** a start trace from the goggles in which the hold opens 40-70 ms after a `phy_arg_1` in `sdruart.log`, closes before the next one, and L1C still stops. It is also wrong if DJI's `phy_arg_1` does not come at the same radio times after every boot (power-on starts, other units). Then the wait is ~0.3 s on average spent for nothing, and the one-hop and stagger changes remain.
+
+### 35.5 Live goggles verification (2026-12-18, `e3t_zv300` fw `01.00.0900`)
+
+Installed via sanctioned `analog-update` (`0.4.1 -> 0.4.2` + §35.4 build; `/vendor` remounted `ro`, `0x1c00=1`).
+
+- **Tethered smoke test (`analog-start` → `analog-stop`):**
+  - `cur=0x0a000000` before the first tune (confirmed not on `nf=0x0a3c`).
+  - `first_tune_gate()` saw `radio_ms=2716` (just after `phy_arg_1`), opened the hold immediately (`2718 ms`), locked `0x0a00 -> 0x0a3c` in **23 ms**, and re-held at `2779 ms` (total open-hold window **61 ms**).
+  - `c001` advanced cleanly `2274/2274 -> 2406/2406`, `frames=193` in 9 s, `usb_halt_clears=0`, clean return to stock O4.
+- **Untethered cold-boot runs (`Settings > Analog`, USB-C completely unplugged):**
+  - **5 of 5 starts across 2 separate cold power-cycles** (`flight0329`: `SDRUART-0329-02/04/06`; `flight0330`: `SDRUART-0330-02/04`) locked on the **1st try** with **0 retries** and **0 L1C asserts**.
+  - On the final untethered start (`sdr_daemon.log`), the daemon reached `first_tune_gate()` at `radio_ms=2543` (directly inside the pre-`phy_arg_1` hazard window), waited **174 ms** until `radio_ms=2718`, tuned `0x0a00 -> 0x0a77` (A1 5865 MHz) in **147 ms**, and re-held at `2905 ms` (`c001=1918/1918 -> 2650/2650`), leaving ~391 ms of margin before the next `phy_arg_1` at `3.296 s`.
+  - **Unit-to-unit `phy_arg_1` phase:** across all 5 hooked starts on this unit, `hook` booted at `tick=1609` and `phy_arg_1` landed at **`1.995-1.999 s`, `2.635-2.639 s`, `3.275-3.296 s`, `3.915-3.941 s`** (~35 ms earlier than `famillion`'s `2.032 / 2.672 / 3.312 s`), still well inside the gate's safe window (`2718 ms` = ~81 ms after `2.637 s`).
+
+### 35.6 Next
+
+1. Confirm on the affected reporters' units (#14, #15, #16) — including starting immediately after an actively linked digital O4 Air Unit session — once released.
+2. If any failing report still comes in, its start trace (`[sdr] start ...`) and `goggles/sdruart.log` will show the exact step and `phy_arg_1` phase.

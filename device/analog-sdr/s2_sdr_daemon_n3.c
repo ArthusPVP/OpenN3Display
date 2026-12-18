@@ -407,6 +407,7 @@ static char *buf_hex16(char *p, u32 v)
     *p = 0;
     return p;
 }
+static char *buf_hex32(char *p, u32 v) { return buf_hex16(buf_hex16(p, v >> 16), v & 0xffffu); }
 
 static u32 parse_hex(const char *s)
 {
@@ -778,6 +779,175 @@ static void pick_startup_bw(void)
     }
 }
 
+/* L1C 0xc001 message queue (AP 0x712070a0, L1C DTCM, readable at runtime like
+ * `readmem 712070a0 8`; never the 0x710xxxxx ITCM): u16 produced at +2, consumed
+ * at +4. AR section 20.3: in a bad state the consumer stops for good and only a
+ * Sparrow2 reset recovers; in-place re-clocks never do (FV TRIED.md section 1).
+ * Returns 1 = consumer frozen, 2 = L1C stopped (nothing produced either), 0 = consumer
+ * moving, -1 = could not read. Case 2 is the start failure of issues 14-16 (produced=1064
+ * consumed=1064 for seconds); it used to read as "moving" and got an in-place re-arm. */
+static int l1c_c001_queue_frozen(int fd)
+{
+    struct odji_rsp rsp;
+    u32 a[2] = {0}, b[2] = {0};
+    if (fd < 0) return -1;
+    if (s2_cmd(fd, CMD_R32, 0x712070a0u, 2u, 0, 0, &rsp, a, sizeof(a), 1000) != 0 || rsp.len != 8u) return -1;
+    sleep_ms(20);
+    if (s2_cmd(fd, CMD_R32, 0x712070a0u, 2u, 0, 0, &rsp, b, sizeof(b), 1000) != 0 || rsp.len != 8u) return -1;
+    u32 prod_a = a[0] >> 16, cons_a = a[1] & 0xffffu;
+    u32 prod_b = b[0] >> 16, cons_b = b[1] & 0xffffu;
+    u32 backlog = (prod_b - cons_b) & 0xffffu;
+    char qb[128], *qp = qb;
+    qp = buf_str(qp, "[sdr] L1C 0xc001 queue: produced=");
+    qp = buf_u64(qp, prod_b);
+    qp = buf_str(qp, " consumed=");
+    qp = buf_u64(qp, cons_b);
+    qp = buf_str(qp, " backlog=");
+    qp = buf_u64(qp, backlog);
+    *qp++ = '\n';
+    log_write(1, qb, (size_t)(qp - qb));
+    if (backlog > 100u) return 1;
+    if (cons_b == cons_a && prod_b != prod_a) return 1;
+    if (prod_b == prod_a && cons_b == cons_a) {
+        /* A running L1C produces about 40 messages in 20 ms. Look once more over a longer
+         * span before calling it stopped, so that a short pause is not taken for a stop. */
+        u32 c[2] = {0};
+        sleep_ms(100);
+        if (s2_cmd(fd, CMD_R32, 0x712070a0u, 2u, 0, 0, &rsp, c, sizeof(c), 1000) != 0 || rsp.len != 8u) return -1;
+        if ((c[0] >> 16) == prod_a && (c[1] & 0xffffu) == cons_a) {
+            out_str("[sdr] L1C has stopped: 0xc001 counters unchanged for 120 ms\n");
+            return 2;
+        }
+    }
+    return 0;
+}
+
+/* Start trace (GitHub issues 14-16: L1C stopped about 0.5 s after the radio booted, while
+ * the first tune after a setup ran). One line per step of that tune, on the radio's own
+ * clock: the PING tick is the millisecond count of DJI's SDRUART log, where a stopped L1C
+ * shows as an ssfn that no longer moves, and where DJI's own commands show as phy_arg_*.
+ * Each line also has the L1C 0xc001 counters (about 2 per ms while L1C runs), the current
+ * channel word, the two scan slots, the bandwidth word and the L1C2 slot hold.
+ * Reads only, of words the hook already reads at runtime: L1C DTCM 0x712xxxxx and L1C2
+ * 0x73029db0, never the 0x710xxxxx ITCM. Each line costs about 6 commands (a few ms). */
+static int g_start_trace;
+static void start_trace(int fd, const char *step)
+{
+    if (!g_start_trace || fd < 0) return;
+    struct odji_rsp rsp;
+    u32 ping[8] = {0}, q[2] = {0}, scan[4] = {0}, cur = 0u, hold = 0u;
+    char lb[256], *p = lb;
+    p = buf_str(p, "[sdr] start ");
+    p = buf_str(p, step);
+    if (s2_cmd(fd, CMD_PING, 0, 0, 0, 0, &rsp, ping, sizeof(ping), 500) != 0 || rsp.len < 4u ||
+        s2_cmd(fd, CMD_R32, 0x712070a0u, 2u, 0, 0, &rsp, q, sizeof(q), 500) != 0 ||
+        s2_cmd(fd, CMD_R32, 0x7125331cu, 4u, 0, 0, &rsp, scan, sizeof(scan), 500) != 0 ||
+        s2_cmd(fd, CMD_R32, 0x71238dacu, 1u, 0, 0, &rsp, &cur, 4u, 500) != 0 ||
+        s2_cmd(fd, CMD_R32, 0x73029db0u, 1u, 0, 0, &rsp, &hold, 4u, 500) != 0) {
+        p = buf_str(p, ": the radio did not answer\n");
+        log_write(1, lb, (size_t)(p - lb));
+        return;
+    }
+    p = buf_str(p, ": radio_ms=");  p = buf_u64(p, ping[0]);
+    p = buf_str(p, " c001=");       p = buf_u64(p, q[0] >> 16);
+    p = buf_str(p, "/");            p = buf_u64(p, q[1] & 0xffffu);
+    p = buf_str(p, " cur=0x");      p = buf_hex32(p, cur);
+    p = buf_str(p, " slots=0x");    p = buf_hex32(p, scan[2]);
+    p = buf_str(p, "/0x");          p = buf_hex32(p, scan[3]);
+    p = buf_str(p, " bw=0x");       p = buf_hex32(p, scan[0]);
+    p = buf_str(p, " hold=0x");     p = buf_hex32(p, hold);
+    *p++ = '\n';
+    log_write(1, lb, (size_t)(p - lb));
+}
+
+/* "tune 0x0a3d -> 0x0a3d in 40 ms": the channel asked for, where L1C was when the hook
+ * answered, and how long it took (0 = no switch seen). */
+static void trace_tune(int fd, u32 want, int trc, const u32 *tres)
+{
+    if (!g_start_trace) return;
+    char sb[64], *p = sb;
+    p = buf_str(p, "tune 0x"); p = buf_hex16(p, want);
+    if (trc != 0) {
+        p = buf_str(p, " failed (USB)");
+    } else {
+        p = buf_str(p, " -> 0x"); p = buf_hex16(p, tres[0] & 0xffffu);
+        p = buf_str(p, " in ");   p = buf_u64(p, tres[1]);
+        p = buf_str(p, " ms");
+    }
+    start_trace(fd, sb);
+}
+
+/* ---- When the first tune after a radio setup opens the slot hold (GitHub issues 14-16) ----
+ * DJI's own radio configuration runs about every 640 ms after each radio boot: phy_arg_2,
+ * then phy_arg_1 about 195 ms later (DJI's SDRUART log). In issue 15 every stop of L1C came
+ * 18-81 ms after a phy_arg_1 that fell while our first tune had the slot hold released, and
+ * the stop moved with our timing, not the radio's (AR section 35.2). v0.4.1 opened the hold at
+ * a time set only by Android, for two hops (0.5-1.0 s, often longer than the period), and
+ * the setups after the first ran with no dwell, so they met the same phy_arg_1 every time.
+ * Times of phy_arg_1 on the radio clock (the PING tick, the milliseconds of SDRUART) in the
+ * passing log of issue 15; the first one was the same in every log of that report: */
+static const u32 k_phy_arg1_ms[] = { 2032u, 2672u, 3312u, 3966u, 4593u };
+#define PHY_ARG1_PERIOD_MS 640u   /* 627-658 ms seen; used for at most one period past the table */
+#define PHY_ARG1_KNOWN_MS  5300u  /* later than this the schedule is not known well enough: no wait */
+#define FIRST_TUNE_LO_MS   40u    /* open the hold 40-70 ms after a phy_arg_1: one hop (<= 480 ms */
+#define FIRST_TUNE_HI_MS   70u    /* to the next slot change + 35 ms settle, ~15 commands with the */
+#define FIRST_TUNE_AT_MS   45u    /* start trace) and the re-hold end >= 15 ms before the next one */
+
+/* The i-th phy_arg_1 after a radio boot on the radio clock; 0 when not known well enough. */
+static u32 phy_arg1_ms(u32 i)
+{
+    const u32 n = (u32)(sizeof(k_phy_arg1_ms) / sizeof(k_phy_arg1_ms[0]));
+    if (i > n + 8u) return 0u;
+    const u32 t = i < n ? k_phy_arg1_ms[i] : k_phy_arg1_ms[n - 1u] + (i - n + 1u) * PHY_ARG1_PERIOD_MS;
+    return t <= PHY_ARG1_KNOWN_MS ? t : 0u;
+}
+
+/* How long to wait at radio time radio_ms before the first tune opens the hold (0 = now).
+ * skip lets that many safe windows pass first. Each one moves L1C2's own 480 ms slot schedule
+ * by 160 ms against the window (640 mod 480), so the three setups of a start meet that
+ * schedule at three different points instead of at the same one. A radio that has been up
+ * longer than the schedule is known (no setup ran, or a late start) is not waited for. */
+static u32 first_tune_wait_ms(u32 radio_ms, u32 skip)
+{
+    u32 i = 0u, a;
+    for (;; i++) {
+        a = phy_arg1_ms(i);
+        if (a == 0u) return 0u;
+        if (radio_ms <= a + FIRST_TUNE_HI_MS) break;
+    }
+    while (skip && phy_arg1_ms(i + skip) == 0u) skip--;   /* only windows of the known schedule */
+    if (skip == 0u && radio_ms >= a + FIRST_TUNE_LO_MS) return 0u;
+    return phy_arg1_ms(i + skip) + FIRST_TUNE_AT_MS - radio_ms;
+}
+
+/* 0: an ordinary retune. n > 0: the first tune after radio setup n of this start (the caller
+ * sets it around that one n3_tune_and_clock call). */
+static u32 g_first_tune;
+
+/* Wait on the radio's own clock until the hold may open (above). Each wait is checked again
+ * against a fresh PING, so a late wake-up on Android moves on to the next window. */
+static void first_tune_gate(int fd)
+{
+    struct odji_rsp rsp;
+    u32 skip = (g_first_tune - 1u) % 3u;
+    for (u32 k = 0u; k < 3u; k++) {
+        u32 ping[8] = {0};
+        if (s2_cmd(fd, CMD_PING, 0, 0, 0, 0, &rsp, ping, sizeof(ping), 500) != 0 || rsp.len < 4u) return;
+        const u32 w = first_tune_wait_ms(ping[0], skip);
+        char lb[128], *p = lb;
+        p = buf_str(p, "[sdr] first tune after setup ");
+        p = buf_u64(p, g_first_tune);
+        p = buf_str(p, ": radio_ms=");
+        p = buf_u64(p, ping[0]);
+        p = buf_str(p, w ? ", waiting " : ", hold opens now\n");
+        if (w) { p = buf_u64(p, w); p = buf_str(p, " ms for DJI's radio schedule\n"); }
+        log_write(1, lb, (size_t)(p - lb));
+        if (w == 0u) return;
+        sleep_ms(w);
+        skip = 0u;               /* the chosen window is now the next one */
+    }
+}
+
 /* Release/re-apply the N3 (01.00.0900) L1C2 slot hold (0x73029db0: b 0x73029e34 <-> beq 0x73029e34).
  * Only writes if the word matches one of the two known values. */
 static void n3_set_slot_hold(int fd, int hold)
@@ -802,14 +972,17 @@ static void n3_set_slot_hold(int fd, int hold)
  * the same point the hook itself re-holds at. Tuning to the channel already in use
  * returns at once (ms = 0) without a switch, hence the hop through a neighbour.
  * The bw write goes in while released: L1C applies a new bw only on a slot switch,
- * and the hop provides two. No toggle through the other bw first: L1C can latch it. */
+ * and the hop provides two (the first tune after a setup needs only one, see the loop).
+ * No toggle through the other bw first: L1C can latch it. */
 /* Returns 0 only when a hop to nf was confirmed (CUR_NF == nf and lock ms > 0) and
  * the hold was re-applied. Otherwise the hold stays released (L1C2 keeps switching
  * slots on its own schedule, which is safe) and a non-zero value is returned so the
  * caller escalates: a hold written blind, at an unknown slot phase, is exactly the
  * write that froze the 0xc001 consumer (AR section 20.3, audit P0-4).
  *   -1  USB transport failure
- *   -2  no confirmed switch after three hops */
+ *   -2  no confirmed switch after three hops
+ *   -3  no confirmed switch, and L1C has stopped (its 0xc001 producer stands still):
+ *       hopping on cannot help, and only a Sparrow2 reset brings it back (issues 14-16) */
 static int n3_tune_and_clock(int fd, u32 nf)
 {
     struct odji_rsp rsp;
@@ -818,23 +991,53 @@ static int n3_tune_and_clock(int fd, u32 nf)
     u32 aux = (nf + 1u <= 0x0adfu) ? nf + 1u : nf - 1u;
     int trc = -1;
     int switched = 0;
+    int halted = 0;
+    const int first = g_first_tune != 0u;
+    if (first) first_tune_gate(fd);
+    start_trace(fd, "before tune");
     n3_set_slot_hold(fd, 0);
+    start_trace(fd, "hold released");
     s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
+    start_trace(fd, "bandwidth sent");
     for (u32 k = 0u; k < 3u; k++) {
-        (void)s2_cmd(fd, CMD_TUNE_5G, aux, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+        /* The first tune after a setup hops straight to nf when L1C is on another channel: that
+         * tune is itself a real slot switch (lock ms > 0, the re-hold condition below), and the
+         * one switch applies the new bandwidth, which both slots carry at 10 MHz (at 20 MHz the
+         * hook parks slot 0 on a neighbour, so the switch can only land on slot 1). One hop
+         * keeps the hold open for at most one 480 ms slot change + 35 ms instead of two, which
+         * fits between two of DJI's phy_arg_1 (first_tune_gate). Only when L1C is already on nf,
+         * or its channel can't be read, does it go through the neighbour as before (a tune to
+         * the channel in use returns at once, ms = 0). Ordinary retunes are unchanged. */
+        u32 curw = 0u;
+        const int hop_aux = !first ||
+            s2_cmd(fd, CMD_R32, 0x71238dacu, 1u, 0, 0, &rsp, &curw, 4u, 500) != 0 || rsp.len < 4u ||
+            ((curw >> 16) & 0xffffu) == nf;
+        if (hop_aux) {
+            tres[0] = 0u; tres[1] = 0u;
+            int arc = s2_cmd(fd, CMD_TUNE_5G, aux, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+            trace_tune(fd, aux, arc, tres);
+        }
         tres[0] = 0u; tres[1] = 0u;
         trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
         if (trc == 0 && rsp.status == 0u && (tres[0] & 0xffffu) == nf && tres[1] > 0u) {
             switched = 1;
             break;
         }
+        trace_tune(fd, nf, trc, tres);
         if (trc != 0) break; /* USB gone: the caller's recovery takes over */
+        if (l1c_c001_queue_frozen(fd) == 2) { halted = 1; break; }
     }
     if (!switched) {
         out_str("[sdr] tune: no confirmed channel switch; slot hold left released\n");
+        if (halted) {
+            out_str("[sdr] tune: L1C has stopped (0xc001 counters stand still) -> needs a Sparrow2 reset\n");
+            return -3;
+        }
         return trc != 0 ? -1 : -2;
     }
     n3_set_slot_hold(fd, 1);
+    trace_tune(fd, nf, trc, tres);
+    start_trace(fd, "held");
     return 0;
 }
 
@@ -2072,35 +2275,6 @@ static void apply_rf_gain_idx(int fd, s32 idx) { apply_rf_gain_idx_ex(fd, idx, 0
  * returned early because the index had not changed, so the gain was lost). */
 static void reapply_rf_gain(int fd) { apply_rf_gain_idx_ex(fd, g_rf_gain_idx, 1); }
 
-/* L1C 0xc001 message queue (AP 0x712070a0, L1C DTCM, readable at runtime like
- * `readmem 712070a0 8`; never the 0x710xxxxx ITCM): u16 produced at +2, consumed
- * at +4. AR section 20.3: in a bad state the consumer stops for good and only a
- * Sparrow2 reset recovers; in-place re-clocks never do (FV TRIED.md section 1).
- * Returns 1 = consumer frozen, 0 = consumer moving, -1 = could not read. */
-static int l1c_c001_queue_frozen(int fd)
-{
-    struct odji_rsp rsp;
-    u32 a[2] = {0}, b[2] = {0};
-    if (fd < 0) return -1;
-    if (s2_cmd(fd, CMD_R32, 0x712070a0u, 2u, 0, 0, &rsp, a, sizeof(a), 1000) != 0 || rsp.len != 8u) return -1;
-    sleep_ms(20);
-    if (s2_cmd(fd, CMD_R32, 0x712070a0u, 2u, 0, 0, &rsp, b, sizeof(b), 1000) != 0 || rsp.len != 8u) return -1;
-    u32 prod_a = a[0] >> 16, cons_a = a[1] & 0xffffu;
-    u32 prod_b = b[0] >> 16, cons_b = b[1] & 0xffffu;
-    u32 backlog = (prod_b - cons_b) & 0xffffu;
-    char qb[128], *qp = qb;
-    qp = buf_str(qp, "[sdr] L1C 0xc001 queue: produced=");
-    qp = buf_u64(qp, prod_b);
-    qp = buf_str(qp, " consumed=");
-    qp = buf_u64(qp, cons_b);
-    qp = buf_str(qp, " backlog=");
-    qp = buf_u64(qp, backlog);
-    *qp++ = '\n';
-    log_write(1, qb, (size_t)(qp - qb));
-    if (backlog > 100u) return 1;
-    if (cons_b == cons_a && prod_b != prod_a) return 1;
-    return 0;
-}
 static int g_pol_locked    = 0;
 static u64 g_last_good_us  = 0;
 static s32 g_ant_scores[4] = { -1000, -1000, -1000, -1000 };
@@ -2476,6 +2650,9 @@ static void touch_file(const char *path)
 #define PATH_RF_STATUS  ODJI_DIR "/rf-popup.txt"   /* STATE|PCT|LINE1|LINE2, as in s2_rf_switch.sh */
 #define START_TRIES_MAX 3u
 static u32 g_start_tries;   /* radio setups run since set-mode analog, while there is no picture */
+
+/* g_first_tune for the first tune after a radio setup: the number of that setup, at least 1. */
+static u32 first_tune_no(void) { return g_start_tries ? g_start_tries : 1u; }
 
 static void start_status(const char *state, const char *text)
 {
@@ -4451,7 +4628,13 @@ int c_main(int argc, char **argv)
                                 u32 rb = 0;
                                 /* Already analog (menu apply re-sends this line): SET_BW stops the
                                  * warm DMA on the M7, a sample gap the worker is never told about. */
-                                if (fresh) s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
+                                if (fresh) {
+                                    g_start_trace = 1;
+                                    start_trace(fd, "radio online");
+                                    s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
+                                    start_trace(fd, "first bandwidth sent");
+                                    g_start_trace = 0;
+                                }
                                 /* On fresh Switch-Aircraft / Analog entry without explicit freq,
                                  * check if current channel has carrier; if empty, auto-lock R1-R8 (~0.35s)! */
                                 if (!was_analog && !had_freq && !g_nf_override) {
@@ -4471,12 +4654,23 @@ int c_main(int argc, char **argv)
                                 if (nf) {
                                     if (fresh || nf != last_tuned_nf) {
                                         if (!fresh) pipe_drain();
+                                        g_start_trace = fresh;  /* the first tune after a setup */
+                                        g_first_tune = fresh ? first_tune_no() : 0u;
                                         int trc = n3_tune_and_clock(fd, nf);
+                                        g_first_tune = 0u;
+                                        g_start_trace = 0;
                                         if (trc == -2) trc = 0; /* hold left released; stream on */
                                         dup_streak = 0u;
                                         dup_fix_tries = 0u;
                                         dead_streak = 0u;
                                         site5_reclock = 0;
+                                        if (trc == -3) {
+                                            /* L1C stopped: the next recovery goes straight to reset-setup */
+                                            site5_reclock = 1;
+                                            dead_streak = 1u;
+                                            recov_fast_tries = 2u;
+                                            last_recov_us = 0ULL;
+                                        }
                                         g_dual_fallback = g_dual_crashed;
                                         if (g_rf_gain_mode != 0 && g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
                                             reapply_rf_gain(fd);
@@ -5208,8 +5402,9 @@ int c_main(int argc, char **argv)
                         /* Frozen (or unreadable) 0xc001 consumer: no in-place cure exists, so
                          * go straight to an orderly reset. In guarded mode run_rf_switch refuses
                          * and asks the launcher to leave the guard, reset and re-attach. */
-                        out_str(q_frozen > 0 ? "[sdr] site=5 with a frozen L1C 0xc001 consumer -> Sparrow2 reset\n"
-                                             : "[sdr] site=5, L1C queue unreadable -> Sparrow2 reset\n");
+                        out_str(q_frozen == 2 ? "[sdr] site=5 and L1C has stopped -> Sparrow2 reset\n"
+                              : q_frozen > 0  ? "[sdr] site=5 with a frozen L1C 0xc001 consumer -> Sparrow2 reset\n"
+                                              : "[sdr] site=5, L1C queue unreadable -> Sparrow2 reset\n");
                         site5_reclock = 1;
                         g_ant_probe_rem = 0u;
                         bb_pause_worker();
@@ -5315,23 +5510,47 @@ int c_main(int argc, char **argv)
                 }
                 if (ok_rec && fd >= 0) {
                     u32 rb = 0;
+                    g_start_trace = 1;
+                    start_trace(fd, "radio online");
                     s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
+                    start_trace(fd, "first bandwidth sent");
                     u32 nf = last_tuned_nf ? last_tuned_nf
                                            : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
-                    if (nf) {
-                        n3_tune_and_clock(fd, nf);
-                        last_tuned_nf = nf;
+                    g_first_tune = first_tune_no();
+                    int trc = nf ? n3_tune_and_clock(fd, nf) : 0;
+                    g_first_tune = 0u;
+                    g_start_trace = 0;
+                    if (nf) last_tuned_nf = nf;
+                    if (trc == -3 || trc == -1) {
+                        /* L1C stopped in the first tune (issues 14-16), or USB failed: not recovered.
+                         * After a stop the next round goes straight to reset-setup; the start
+                         * limit (START_TRIES_MAX) still ends a start that never brings a picture. */
+                        out_str(trc == -3 ? "s2_sdr_daemon: radio set up again, but L1C stopped in the first tune\n"
+                                          : "s2_sdr_daemon: radio set up again, but USB failed in the first tune\n");
+                        close_sparrow2_bulk10(fd);
+                        fd = -1;
+                        g_usb_2k_framing = 0;
+                        if (trc == -3) {
+                            site5_reclock = 1;
+                            dead_streak = 1u;
+                            recov_fast_tries = 2u;
+                        }
+                        if (start_wait) start_retry_note();
+                        write_analog_status(0, -110, frames, (u32)((tnow - t_start) / 1000000ULL));
+                    } else {
+                        dup_streak = 0u;
+                        dup_fix_tries = 0u; /* g_dual_fallback stays: recovery must not re-enter DUAL */
+                        if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
+                            reapply_rf_gain(fd);
+                        }
+                        pipe_pending_reset = 1;
+                        g_usb_2k_framing = 0;
+                        g_spec_disabled = 0; /* fresh link: pipelining may work again */
+                        if (start_wait) sys_unlink(PATH_RF_STATUS);   /* "trying again" is over */
+                        /* -2: L1C runs, but no channel switch was seen; the stream shows whether it works. */
+                        out_str(trc == 0 ? "s2_sdr_daemon: Analog RF auto-recovered!\n"
+                                         : "s2_sdr_daemon: radio set up again; channel switch not confirmed\n");
                     }
-                    dup_streak = 0u;
-                    dup_fix_tries = 0u; /* g_dual_fallback stays: recovery must not re-enter DUAL */
-                    if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
-                        reapply_rf_gain(fd);
-                    }
-                    pipe_pending_reset = 1;
-                    g_usb_2k_framing = 0;
-                    g_spec_disabled = 0; /* fresh link: pipelining may work again */
-                    if (start_wait) sys_unlink(PATH_RF_STATUS);   /* "trying again" is over */
-                    out_str("s2_sdr_daemon: Analog RF auto-recovered!\n");
                 } else {
                     if (start_wait) start_retry_note();
                     write_analog_status(0, -110, frames, (u32)((tnow - t_start) / 1000000ULL));

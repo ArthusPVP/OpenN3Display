@@ -7,15 +7,12 @@
       "product_name": "DJI Goggles N3",
       "supported_firmware": ["01.00.0900"],
       "firmware_prop_keys": [
+        "dji.prop.external_version",
         "ro.dji.version",
         "ro.build.display.id",
-        "ro.build.version.incremental",
-        "ro.build.description"
+        "ro.build.version.incremental"
       ],
-      "prebuilt_manifests": {
-        "pc_display": "device/prebuilt/SHA256SUMS.txt",
-        "analog": "device/prebuilt/analog/SHA256SUMS.txt"
-      },
+      "firmware_version_files": ["/etc/dji_version"],
       "memory_signatures": {
         "omc_check": { "addr": "0x88c", "expected": "00028781" },
         "l1c_band4_check": { "addr": "0x71047e3c", "expected": "0a8009eb" },

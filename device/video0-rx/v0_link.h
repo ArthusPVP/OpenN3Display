@@ -29,6 +29,17 @@
 extern "C" {
 #endif
 
+/* ----------------------------------------------------------- AU size limits
+ * V0_MAX_AU_BYTES is the largest AU the receiver can decode: one vdec stream
+ * buffer (STRM_BUF_BYTES in n3_video0_rx.c). The sender never sends a larger AU.
+ * A length in (V0_MAX_AU_BYTES, V0_HARD_CAP_AU_BYTES] is drained by the receiver
+ * without closing the link and answered with an IDR request. A length above the
+ * hard cap is not a plausible H.264 AU: the stream is desynchronised and the
+ * receiver closes the connection. */
+
+#define V0_MAX_AU_BYTES       (1024u * 1024u)
+#define V0_HARD_CAP_AU_BYTES  (16u * 1024u * 1024u)
+
 /* ------------------------------------------------------- back-channel codec */
 
 #define V0_BC_LEN       4
@@ -42,7 +53,8 @@ enum {
     V0_IDR_REASON_CONNECT    = 1, /* new session and no IDR arrived in time      */
     V0_IDR_REASON_DROP       = 2, /* receiver discarded an AU (reference broken) */
     V0_IDR_REASON_DECODE_ERR = 3, /* decoder reported an error                   */
-    V0_IDR_REASON_SUBMIT     = 4  /* decoder refused an AU                       */
+    V0_IDR_REASON_SUBMIT     = 4, /* decoder refused an AU                       */
+    V0_IDR_REASON_OVERSIZE   = 5  /* AU larger than V0_MAX_AU_BYTES was drained  */
 };
 
 static inline void v0_bc_encode(uint8_t out[V0_BC_LEN], uint8_t type, uint8_t arg)
@@ -383,6 +395,85 @@ static inline void v0_idr_on_encoded(v0_idr_policy_t *p, int forced, int is_idr)
     } else {
         p->frames_since_idr++;
     }
+}
+
+/* ------------------------------------------- sender: oversize AU policy
+ * An AU above V0_MAX_AU_BYTES is never sent (the receiver could only drain it).
+ * The receiver's reference chain then misses that frame, so the caller forces an
+ * IDR next. Each oversize AU also raises the encoder's QP floor by one step, so
+ * the recovery IDR is smaller and the skip cannot repeat forever: at the top
+ * floor (QP 51) no 4K picture comes near 1 MiB. After V0_QP_RELAX_FRAMES frames
+ * that all fit, the floor drops back one step towards the normal minimum. */
+
+#define V0_QP_FLOOR_BASE    12  /* the encoder's normal minQP */
+#define V0_QP_FLOOR_STEP    6
+#define V0_QP_FLOOR_MAX     51
+#define V0_QP_RELAX_FRAMES  600 /* ~10 s at 60 fps */
+
+typedef struct {
+    int qp_floor;           /* current minimum QP; V0_QP_FLOOR_BASE = normal */
+    uint32_t clean_frames;  /* AUs that fit since the last floor change */
+    unsigned skipped;       /* oversize AUs never sent */
+} v0_oversize_t;
+
+static inline void v0_oversize_init(v0_oversize_t *o)
+{
+    o->qp_floor = V0_QP_FLOOR_BASE;
+    o->clean_frames = 0;
+    o->skipped = 0;
+}
+
+/* Returns 1 to send the AU, 0 to skip it (the caller must then force an IDR on
+ * the next frame). *floor_changed is set when the caller must apply o->qp_floor
+ * to the encoder. */
+static inline int v0_oversize_check(v0_oversize_t *o, size_t au_bytes, int *floor_changed)
+{
+    *floor_changed = 0;
+    if (au_bytes <= V0_MAX_AU_BYTES) {
+        if (o->qp_floor > V0_QP_FLOOR_BASE && ++o->clean_frames >= V0_QP_RELAX_FRAMES) {
+            o->qp_floor -= V0_QP_FLOOR_STEP;
+            if (o->qp_floor < V0_QP_FLOOR_BASE) o->qp_floor = V0_QP_FLOOR_BASE;
+            o->clean_frames = 0;
+            *floor_changed = 1;
+        }
+        return 1;
+    }
+    o->skipped++;
+    o->clean_frames = 0;
+    if (o->qp_floor < V0_QP_FLOOR_MAX) {
+        o->qp_floor += V0_QP_FLOOR_STEP;
+        if (o->qp_floor > V0_QP_FLOOR_MAX) o->qp_floor = V0_QP_FLOOR_MAX;
+        *floor_changed = 1;
+    }
+    return 0;
+}
+
+/* --------------------------------------------- rate-limited warning helper
+ * Returns 1 when a warning may be printed now (first event, then at most once
+ * per interval); events in between are only counted in *suppressed. */
+
+typedef struct {
+    uint64_t last_us;
+    int has_last;
+    unsigned suppressed;
+} v0_ratelog_t;
+
+static inline void v0_ratelog_init(v0_ratelog_t *r)
+{
+    r->last_us = 0;
+    r->has_last = 0;
+    r->suppressed = 0;
+}
+
+static inline int v0_ratelog_ok(v0_ratelog_t *r, uint64_t now_us, uint64_t interval_us)
+{
+    if (r->has_last && now_us - r->last_us < interval_us) {
+        r->suppressed++;
+        return 0;
+    }
+    r->last_us = now_us;
+    r->has_last = 1;
+    return 1;
 }
 
 #ifdef __cplusplus

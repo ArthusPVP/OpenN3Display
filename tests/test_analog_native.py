@@ -206,7 +206,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx"])
+@pytest.mark.parametrize("suite", ["cvbs", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -228,6 +228,8 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [sdr / "test_dvr_mjpeg.c"]
     elif suite == "n3_media":
         sources = [ROOT / "test_n3_media.c"]
+    elif suite == "n3_dvr":  # recorder/guard state machine of n3_dvr.h (also tests/test_wave3_dvr.py)
+        sources = [ROOT / "test_n3_dvr.c"]
     elif suite == "ring_snap":
         sources = [ROOT / "test_ring_snap.c"]
     elif suite == "s2_rate":
@@ -243,7 +245,8 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
     exe = tmp_path / f"test_{suite}.exe"
     # CI sets N3_TEST_CFLAGS (e.g. ASan/UBSan) on top of the default -O3.
     extra = os.environ.get("N3_TEST_CFLAGS", "").split()
-    subprocess.run([compiler, "-O3", *extra, "-I", ROOT.parent / "pc-display" / "include", *sources, "-lm", "-o", exe], check=True, timeout=90)
+    shim = ["-I", ROOT / "test_shim"] if suite == "n3_dvr" else []  # <sys/file.h> for MinGW
+    subprocess.run([compiler, "-O3", *extra, *shim, "-I", ROOT.parent / "pc-display" / "include", *sources, "-lm", "-o", exe], check=True, timeout=90)
     subprocess.run([exe], cwd=tmp_path, check=True, timeout=90)
 
 

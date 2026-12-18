@@ -11,6 +11,8 @@
  *   - encode rate capped at --max-fps (default: --fps), newest capture wins;
  *   - infinite GOP with IDR on connect and on receiver request ('N3I?' back-channel);
  *     receivers without a back-channel keep the periodic --gop IDR cadence;
+ *   - never sends an AU above V0_MAX_AU_BYTES: it is skipped and the next frame
+ *     is a forced IDR at a raised QP floor (v0_oversize_t);
  *   - reconnects for up to --reconnect-sec after a send failure or peer close;
  *   - retries a lost desktop duplication for up to --access-lost-sec while
  *     re-sending the last frame so the receiver's dead-link timer never fires.
@@ -95,6 +97,25 @@ bool send_frame(SOCKET s, const uint8_t hdr[4], const uint8_t* payload, size_t p
     return hdr_off == 4 && pay_off == payload_len;
 }
 
+// Bounded-QP VBR: minQP = floor (V0_QP_FLOOR_BASE normally, raised after an
+// oversize AU, see v0_oversize_t), maxQP 36 (P/B) / 34 (I) but never below it.
+constexpr uint32_t kMaxQpInter = 36;
+constexpr uint32_t kMaxQpIntra = 34;
+
+void apply_qp_bounds(NV_ENC_RC_PARAMS& rc, int floor) {
+    const uint32_t f = static_cast<uint32_t>(floor);
+    rc.minQP.qpInterP = f;
+    rc.minQP.qpIntra = f;
+    rc.minQP.qpInterB = f;
+    rc.maxQP.qpInterP = std::max(kMaxQpInter, f);
+    rc.maxQP.qpIntra = std::max(kMaxQpIntra, f);
+    rc.maxQP.qpInterB = std::max(kMaxQpInter, f);
+}
+
+// Largest cursor patch read back on the single-GPU path (high-DPI and
+// accessibility cursors reach 256 px and more). Larger shapes are clipped.
+constexpr int kCursorStageMax = 512;
+
 struct Config {
     std::string host = "127.0.0.1";
     int port = 5572;
@@ -139,7 +160,13 @@ struct DxgiNvenc {
 
     ID3D11Texture2D* enc_tex = nullptr;
     ID3D11Texture2D* vp_in_tex = nullptr;
-    ID3D11Texture2D* cur_stage = nullptr; // tiny 128x128 staging for cursor readback in dGPU mode
+    // Staging texture for cursor readback in single-GPU mode. Grows (never shrinks)
+    // to the largest cursor patch seen, up to kCursorStageMax per side.
+    ID3D11Texture2D* cur_stage = nullptr;
+    UINT cur_stage_w = 0;
+    UINT cur_stage_h = 0;
+    UINT cur_stage_fail_w = 0; // last size CreateTexture2D refused: not retried every frame
+    UINT cur_stage_fail_h = 0;
     DXGI_FORMAT enc_fmt = DXGI_FORMAT_NV12;
     NV_ENC_BUFFER_FORMAT nv_fmt = NV_ENC_BUFFER_FORMAT_NV12;
 
@@ -156,6 +183,9 @@ struct DxgiNvenc {
     void* enc = nullptr;
     NV_ENC_REGISTERED_PTR reg_res = nullptr;
     NV_ENC_OUTPUT_PTR bitstream = nullptr;
+    // Kept for nvEncReconfigureEncoder (QP floor after an oversize AU).
+    NV_ENC_CONFIG enc_config{};
+    NV_ENC_INITIALIZE_PARAMS init_params{};
 
     ~DxgiNvenc() { cleanup(); }
 
@@ -182,6 +212,8 @@ struct DxgiNvenc {
         safe_release(vctx);
         safe_release(vdev);
         safe_release(cur_stage);
+        cur_stage_w = cur_stage_h = 0;
+        cur_stage_fail_w = cur_stage_fail_h = 0;
         safe_release(vp_in_tex);
         safe_release(enc_tex);
         safe_release(nv_upload);
@@ -575,7 +607,8 @@ struct DxgiNvenc {
         // while preserving zero-reorder, zero-B-frame ultra-low latency.
         // Rate control sees the real (capped) encode rate.
         const int enc_fps = (cfg.max_fps > 0 && cfg.max_fps < cfg.fps) ? cfg.max_fps : cfg.fps;
-        NV_ENC_CONFIG enc_cfg = preset_cfg.presetCfg;
+        NV_ENC_CONFIG& enc_cfg = enc_config;
+        enc_cfg = preset_cfg.presetCfg;
         enc_cfg.version = NV_ENC_CONFIG_VER;
         // Infinite GOP: every IDR is forced by the sender (connect, receiver
         // request, legacy --gop cadence or safety refresh), never inserted by NVENC.
@@ -588,13 +621,8 @@ struct DxgiNvenc {
         enc_cfg.rcParams.vbvInitialDelay = enc_cfg.rcParams.vbvBufferSize;
         enc_cfg.rcParams.lowDelayKeyFrameScale = 2;
         enc_cfg.rcParams.enableMinQP = 1;
-        enc_cfg.rcParams.minQP.qpInterP = 12;
-        enc_cfg.rcParams.minQP.qpIntra = 12;
-        enc_cfg.rcParams.minQP.qpInterB = 12;
         enc_cfg.rcParams.enableMaxQP = 1;
-        enc_cfg.rcParams.maxQP.qpInterP = 36;
-        enc_cfg.rcParams.maxQP.qpIntra = 34;
-        enc_cfg.rcParams.maxQP.qpInterB = 36;
+        apply_qp_bounds(enc_cfg.rcParams, V0_QP_FLOOR_BASE);
         enc_cfg.encodeCodecConfig.h264Config.idrPeriod = NVENC_INFINITE_GOPLENGTH;
         enc_cfg.encodeCodecConfig.h264Config.outputAUD = 1;
         enc_cfg.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
@@ -606,7 +634,8 @@ struct DxgiNvenc {
         enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
         enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
 
-        NV_ENC_INITIALIZE_PARAMS init_p{};
+        NV_ENC_INITIALIZE_PARAMS& init_p = init_params;
+        init_p = NV_ENC_INITIALIZE_PARAMS{};
         init_p.version = NV_ENC_INITIALIZE_PARAMS_VER;
         init_p.encodeGUID = NV_ENC_CODEC_H264_GUID;
         init_p.presetGUID = NV_ENC_PRESET_P1_GUID;
@@ -649,6 +678,58 @@ struct DxgiNvenc {
             return false;
         }
         bitstream = cb.bitstreamBuffer;
+        return true;
+    }
+
+    // Raise or lower the encoder's minimum QP without a new session (no IDR here;
+    // the caller forces one). Returns false if the driver refused.
+    bool set_qp_floor(int floor) {
+        if (!enc || !nv.nvEncReconfigureEncoder) return false;
+        apply_qp_bounds(enc_config.rcParams, floor);
+        NV_ENC_RECONFIGURE_PARAMS rp{};
+        rp.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        rp.reInitEncodeParams = init_params;
+        rp.reInitEncodeParams.encodeConfig = &enc_config;
+        rp.resetEncoder = 0;
+        rp.forceIDR = 0;
+        return nv.nvEncReconfigureEncoder(enc, &rp) == NV_ENC_SUCCESS;
+    }
+
+    // Make cur_stage at least pw x ph. Recreated only when a larger patch shows
+    // up, so an unchanged cursor costs no allocation per frame.
+    bool ensure_cursor_stage(int pw, int ph) {
+        const UINT w = static_cast<UINT>(pw);
+        const UINT h = static_cast<UINT>(ph);
+        if (cur_stage && w <= cur_stage_w && h <= cur_stage_h) return true;
+        // Round up to 64 px (at least 128) so a cursor growing a few pixels at a
+        // time does not recreate the texture each frame.
+        const auto round_up = [](UINT v) {
+            UINT r = std::max<UINT>(128u, (v + 63u) & ~63u);
+            return std::min<UINT>(r, static_cast<UINT>(kCursorStageMax));
+        };
+        const UINT nw = round_up(std::max(w, cur_stage_w));
+        const UINT nh = round_up(std::max(h, cur_stage_h));
+        if (nw == cur_stage_fail_w && nh == cur_stage_fail_h) return false;
+        safe_release(cur_stage);
+        cur_stage_w = cur_stage_h = 0;
+        D3D11_TEXTURE2D_DESC csd{};
+        csd.Width = nw;
+        csd.Height = nh;
+        csd.MipLevels = 1;
+        csd.ArraySize = 1;
+        csd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        csd.SampleDesc.Count = 1;
+        csd.Usage = D3D11_USAGE_STAGING;
+        csd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(dev->CreateTexture2D(&csd, nullptr, &cur_stage)) || !cur_stage) {
+            cur_stage = nullptr;
+            cur_stage_fail_w = nw;
+            cur_stage_fail_h = nh;
+            return false;
+        }
+        cur_stage_w = nw;
+        cur_stage_h = nh;
+        cur_stage_fail_w = cur_stage_fail_h = 0;
         return true;
     }
 
@@ -800,24 +881,13 @@ struct DxgiNvenc {
                                : static_cast<int>(ptr_info.Height);
             const int x0 = std::max(0, ptr_x);
             const int y0 = std::max(0, ptr_y);
-            const int x1 = std::min(static_cast<int>(src_w), ptr_x + cw);
-            const int y1 = std::min(static_cast<int>(src_h), ptr_y + ch);
+            // Same patch as the Optimus path, clipped to kCursorStageMax per side.
+            const int x1 = std::min({static_cast<int>(src_w), ptr_x + cw, x0 + kCursorStageMax});
+            const int y1 = std::min({static_cast<int>(src_h), ptr_y + ch, y0 + kCursorStageMax});
             const int pw = x1 - x0;
             const int ph = y1 - y0;
-            if (pw > 0 && ph > 0 && pw <= 128 && ph <= 128) {
-                if (!cur_stage) {
-                    D3D11_TEXTURE2D_DESC csd{};
-                    csd.Width = 128;
-                    csd.Height = 128;
-                    csd.MipLevels = 1;
-                    csd.ArraySize = 1;
-                    csd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                    csd.SampleDesc.Count = 1;
-                    csd.Usage = D3D11_USAGE_STAGING;
-                    csd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                    dev->CreateTexture2D(&csd, nullptr, &cur_stage);
-                }
-                if (cur_stage) {
+            if (pw > 0 && ph > 0) {
+                if (ensure_cursor_stage(pw, ph)) {
                     D3D11_BOX sbox{static_cast<UINT>(x0), static_cast<UINT>(y0), 0,
                                    static_cast<UINT>(x1), static_cast<UINT>(y1), 1};
                     ctx->CopySubresourceRegion(cur_stage, 0, 0, 0, 0, vp_in_tex, 0, &sbox);
@@ -1224,6 +1294,10 @@ int main(int argc, char** argv) {
     v0_idr_init(&idr, static_cast<uint32_t>(cfg.gop), static_cast<uint32_t>(cfg.idr_refresh_sec * enc_fps));
     v0_bc_parser_t bc;
     v0_bc_parser_init(&bc);
+    v0_oversize_t oversize;
+    v0_oversize_init(&oversize);
+    v0_ratelog_t oversize_log;
+    v0_ratelog_init(&oversize_log);
     bool link_down = false;
     bool dupl_lost = false;
     uint64_t lost_since_us = 0;
@@ -1384,6 +1458,34 @@ int main(int argc, char** argv) {
         const bool is_idr = (lb.pictureType == NV_ENC_PIC_TYPE_IDR);
         double send_ms = 0.0;
         bool send_ok = true;
+
+        // The receiver cannot decode an AU above V0_MAX_AU_BYTES (it would only
+        // drain it): never put one on the link. The receiver then misses this
+        // frame, so the next one is a forced IDR, encoded at a raised QP floor so
+        // it fits; the floor relaxes again after a clean stretch (v0_link.h).
+        int floor_changed = 0;
+        const bool fits = v0_oversize_check(&oversize, au_len, &floor_changed) != 0;
+        if (!fits) {
+            pipe.nv.nvEncUnlockBitstream(pipe.enc, pipe.bitstream);
+            v0_pace_mark(&pace, decided_us);
+            last_encode_us = mono_us();
+            v0_idr_on_encoded(&idr, force_idr ? 1 : 0, is_idr ? 1 : 0);
+            v0_idr_on_request(&idr); // recovery IDR on the next frame
+            fresh = true;            // re-encode this picture at the next pace slot
+            const bool qp_ok = floor_changed ? pipe.set_qp_floor(oversize.qp_floor) : true;
+            if (v0_ratelog_ok(&oversize_log, mono_us(), 1000000ULL)) {
+                std::fprintf(stderr, "Skipped %s AU of %u bytes (limit %u); next frame is an IDR at min QP %d%s (%u more since the last warning)\n",
+                             is_idr ? "IDR" : "P", au_len, V0_MAX_AU_BYTES, oversize.qp_floor,
+                             qp_ok ? "" : " [QP reconfigure refused]", oversize_log.suppressed);
+                std::fflush(stderr);
+                oversize_log.suppressed = 0;
+            }
+            continue;
+        }
+        if (floor_changed && !pipe.set_qp_floor(oversize.qp_floor)) {
+            std::fprintf(stderr, "QP floor relax to %d refused by the encoder\n", oversize.qp_floor);
+            std::fflush(stderr);
+        }
 
         if (sock != INVALID_SOCKET && au_len > 0) {
             uint8_t hdr[4] = {

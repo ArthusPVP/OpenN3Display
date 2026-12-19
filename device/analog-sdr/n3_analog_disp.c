@@ -167,6 +167,12 @@ static int dvr_mode; /* 0: MP4, 1: AVI, 2: MP4 + HUD */
 #define SATURATION_MIN 30
 #define SATURATION_MAX 120
 #define SATURATION_STEP 10
+/* Picture tuning sent to the receiver (analog.cmd set-brightness / set-contrast / set-gamma / set-sharpness /
+ * set-despike / set-mono-comb). The receiver documents and clamps the ranges; its headers are not included here
+ * (linking permission, THIRD_PARTY_NOTICES.md 1.1), so they are repeated. 0 is neutral / off for every one. */
+#define PICTURE_ADJ_MAX 20   /* brightness, contrast, gamma: -20..20 */
+#define PICTURE_ADJ_STEP 5
+#define SHARPNESS_MAX 3      /* 0 = the receiver's soft filter, 1..3 = sharper */
 
 /* Downsample/resample arbitrary native SHM3 frame (640 x src_h, e.g. 480 NTSC / 576 PAL / 240 FIELD / 360 UI)
  * into our 640x360 cached work canvas + blend top 640x16 overlay, for the menu, UI and pillarboxed paths. */
@@ -582,6 +588,17 @@ static void render_yuv_finish(const uint32_t *src, unsigned height, unsigned str
 static void *desc[NBUFS];
 static uint32_t submitted[NBUFS], recycled;
 
+/* Phase 0 timing (shm3: line). push_us: when each surface was pushed (0: not in flight), cleared by its recycle.
+ * Recycle callbacks (DJI's thread) add to recyc_*; the pushes (main thread) to inflight_*, the frames VIDEO0
+ * still holds right after each push. */
+static uint64_t push_us[NBUFS];
+static uint64_t recyc_us_sum;
+static uint32_t recyc_n;
+static uint32_t pushed_seq;          /* main thread: newest submitted[] sequence pushed */
+static uint64_t inflight_sum;        /* main thread */
+static uint32_t inflight_n;          /* main thread */
+static fn_disp_push_t real_disp_push;
+
 /* VIDEO0 may discard queued frames. A returned descriptor also retires
  * earlier submissions. Never overwrite an ION surface still in scanout. */
 static int recycle_frame(void *inst, int8_t plane, void *fb, void *user)
@@ -593,9 +610,36 @@ static int recycle_frame(void *inst, int8_t plane, void *fb, void *user)
         uint32_t old = __atomic_load_n(&recycled, __ATOMIC_RELAXED);
         while ((int32_t)(seq - old) > 0 &&
                !__atomic_compare_exchange_n(&recycled, &old, seq, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+        const uint64_t pushed = __atomic_exchange_n(&push_us[i], 0, __ATOMIC_RELAXED);
+        if (pushed) {
+            const uint64_t now = now_us();
+            __atomic_fetch_add(&recyc_us_sum, now > pushed ? now - pushed : 0, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&recyc_n, 1u, __ATOMIC_RELAXED);
+        }
         break;
     }
     return 0;
+}
+
+/* duss_hal_display_push_frame with the timing above; the result is the HAL's. */
+static int disp_push_counted(void *inst, int8_t plane, void *fb)
+{
+    int i = 0;
+    while (i < NBUFS && fb != desc[i]) i++;
+    if (i < NBUFS) {
+        const uint32_t seq = __atomic_load_n(&submitted[i], __ATOMIC_RELAXED);
+        if ((int32_t)(seq - pushed_seq) > 0) pushed_seq = seq;
+        __atomic_store_n(&push_us[i], now_us(), __ATOMIC_RELAXED);   /* before the push: it may recycle at once */
+    }
+    const int rc = real_disp_push(inst, plane, fb);
+    if (rc && i < NBUFS) {
+        __atomic_store_n(&push_us[i], 0, __ATOMIC_RELAXED);
+    } else if (!rc) {
+        const int32_t depth = (int32_t)(pushed_seq - __atomic_load_n(&recycled, __ATOMIC_ACQUIRE));
+        inflight_sum += depth > 0 ? (uint64_t)depth : 0u;
+        inflight_n++;
+    }
+    return rc;
 }
 
 static int next_surface(uint32_t frames)
@@ -656,6 +700,9 @@ typedef struct {
     int aspect_16_9;  /* 0=4:3, 1=16:9 */
     int show_osd;
     int saturation;
+    int brightness, contrast, gamma; /* -PICTURE_ADJ_MAX..PICTURE_ADJ_MAX, 0 = neutral */
+    int sharpness;                   /* 0..SHARPNESS_MAX, 0 = default */
+    int despike, mono_comb;          /* 0 = off */
     uint64_t back_down_us;
     uint64_t reopen_at;   /* next retry for missing input devices */
     const char *cmd_path;
@@ -841,6 +888,9 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->aspect_16_9 = 1;  /* 16:9 FULL */
     ic->show_osd = show_osd;
     ic->saturation = 60;
+    ic->brightness = ic->contrast = ic->gamma = 0;   /* picture tuning: neutral / off */
+    ic->sharpness = 0;
+    ic->despike = ic->mono_comb = 0;
     ic->back_down_us = 0;
     ic->cmd_path = cmd_path;
     for (int i = 0; i < 4; i++)
@@ -856,10 +906,12 @@ static void save_analog_conf(const input_ctl_t *ic)
     if (!fp) return;
     fprintf(fp,
             "conf_v=%d\nband=%c\nch=%d\nstd=%d\nfast_bw=%d\npreset=%d\nauto_level=%d\n"
-            "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\ndvr_mode=%d\n",
+            "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\ndvr_mode=%d\n"
+            "brightness=%d\ncontrast=%d\ngamma=%d\nsharpness=%d\ndespike=%d\nmono_comb=%d\n",
             ANALOG_CONF_VERSION, k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
             ic->fast_bw, ic->preset, ic->auto_level,
-            ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation, dvr_mode);
+            ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation, dvr_mode,
+            ic->brightness, ic->contrast, ic->gamma, ic->sharpness, ic->despike, ic->mono_comb);
     fclose(fp);
     (void)rename(tmp, ANALOG_CONF_PATH);
 }
@@ -929,6 +981,43 @@ static void channel_follow(input_ctl_t *ic, unsigned mhz, int live, uint64_t now
     }
 }
 
+/* A saved brightness / contrast / gamma: kept only on the menu's grid. Older confs have none (neutral). */
+static void picture_adj_load(int *out, const char *v)
+{
+    const int value = atoi(v);
+    if (value >= -PICTURE_ADJ_MAX && value <= PICTURE_ADJ_MAX && value % PICTURE_ADJ_STEP == 0) *out = value;
+}
+
+/* One menu step of brightness / contrast / gamma, wrapping round at the ends like Colour. */
+static int picture_adj_step(int value, int delta)
+{
+    value += delta * PICTURE_ADJ_STEP;
+    if (value > PICTURE_ADJ_MAX) value = -PICTURE_ADJ_MAX;
+    if (value < -PICTURE_ADJ_MAX) value = PICTURE_ADJ_MAX;
+    return value;
+}
+
+/* Menu value of brightness / contrast / gamma: "0", "+5", "-10". */
+static void picture_adj_text(char *out, size_t n, int value)
+{
+    snprintf(out, n, value ? "%+d" : "%d", value);
+}
+
+/* At the start, only what differs from the receiver's own defaults (all off / neutral): with an old conf, or
+ * none, nothing more is sent than before, and a value a bench script gave the receiver is not undone. */
+static void send_picture_tuning(const input_ctl_t *ic)
+{
+    char cmd[192], *p = cmd;
+    const char *const end = cmd + sizeof cmd;
+    if (ic->brightness) p += snprintf(p, (size_t)(end - p), "set-brightness %d\n", ic->brightness);
+    if (ic->contrast)   p += snprintf(p, (size_t)(end - p), "set-contrast %d\n", ic->contrast);
+    if (ic->gamma)      p += snprintf(p, (size_t)(end - p), "set-gamma %d\n", ic->gamma);
+    if (ic->sharpness)  p += snprintf(p, (size_t)(end - p), "set-sharpness %d\n", ic->sharpness);
+    if (ic->despike)    p += snprintf(p, (size_t)(end - p), "set-despike 1\n");
+    if (ic->mono_comb)  p += snprintf(p, (size_t)(end - p), "set-mono-comb 1\n");
+    if (p != cmd) send_analog_cmd(ic->cmd_path, cmd);
+}
+
 static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cli_ch_set)
 {
     send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
@@ -975,6 +1064,19 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             int value = atoi(v);
             if (value >= SATURATION_MIN && value <= SATURATION_MAX && value % SATURATION_STEP == 0)
                 ic->saturation = value;
+        } else if (strcmp(k, "brightness") == 0) {
+            picture_adj_load(&ic->brightness, v);
+        } else if (strcmp(k, "contrast") == 0) {
+            picture_adj_load(&ic->contrast, v);
+        } else if (strcmp(k, "gamma") == 0) {
+            picture_adj_load(&ic->gamma, v);
+        } else if (strcmp(k, "sharpness") == 0) {
+            const int value = atoi(v);
+            if (value >= 0 && value <= SHARPNESS_MAX) ic->sharpness = value;
+        } else if (strcmp(k, "despike") == 0) {
+            ic->despike = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "mono_comb") == 0) {
+            ic->mono_comb = atoi(v) ? 1 : 0;
         }
     }
     if (fp) fclose(fp);
@@ -994,6 +1096,7 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
              ic->vsign_pos,
              ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n", ic->saturation);
     send_analog_cmd(ic->cmd_path, cmd);
+    send_picture_tuning(ic);
     fprintf(stderr, "n3_analog_disp: %s %s (std=%d fast=%d preset=%d ant=%s vsign=%d)\n",
             !have_conf ? "defaults, no" : (conf_v >= ANALOG_CONF_VERSION ? "loaded" : "migrated"), ANALOG_CONF_PATH,
             ic->std_mode, ic->fast_bw, ic->preset, k_ant_names[ic->ant_mode], ic->vsign_pos);
@@ -1046,6 +1149,36 @@ static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
     case SET_VSIGN:
         ic->vsign_pos = !ic->vsign_pos;
         snprintf(cmd, sizeof cmd, "set-ntsc-vflip %d\n", ic->vsign_pos);
+        send_analog_cmd(ic->cmd_path, cmd);
+        break;
+    case SET_BRIGHTNESS:
+        ic->brightness = picture_adj_step(ic->brightness, delta);
+        snprintf(cmd, sizeof cmd, "set-brightness %d\n", ic->brightness);
+        send_analog_cmd(ic->cmd_path, cmd);
+        break;
+    case SET_CONTRAST:
+        ic->contrast = picture_adj_step(ic->contrast, delta);
+        snprintf(cmd, sizeof cmd, "set-contrast %d\n", ic->contrast);
+        send_analog_cmd(ic->cmd_path, cmd);
+        break;
+    case SET_GAMMA:
+        ic->gamma = picture_adj_step(ic->gamma, delta);
+        snprintf(cmd, sizeof cmd, "set-gamma %d\n", ic->gamma);
+        send_analog_cmd(ic->cmd_path, cmd);
+        break;
+    case SET_SHARPNESS:
+        ic->sharpness = (ic->sharpness + SHARPNESS_MAX + 1 + delta) % (SHARPNESS_MAX + 1);
+        snprintf(cmd, sizeof cmd, "set-sharpness %d\n", ic->sharpness);
+        send_analog_cmd(ic->cmd_path, cmd);
+        break;
+    case SET_DESPIKE:
+        ic->despike = !ic->despike;
+        snprintf(cmd, sizeof cmd, "set-despike %d\n", ic->despike);
+        send_analog_cmd(ic->cmd_path, cmd);
+        break;
+    case SET_MONO_COMB:
+        ic->mono_comb = !ic->mono_comb;
+        snprintf(cmd, sizeof cmd, "set-mono-comb %d\n", ic->mono_comb);
         send_analog_cmd(ic->cmd_path, cmd);
         break;
     case SET_COUNT:
@@ -1179,8 +1312,9 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
 {
     static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const ant[ANT_MODES] = { "Auto", "2", "3", "Dual" };
     static const char *const fmt[3] = { "MP4 clean", "AVI", "MP4 + HUD" };
+    static const char *const sharp[SHARPNESS_MAX + 1] = { "Off", "Low", "Medium", "High" };
     static hud_view hud;
-    static char sat[8], trying[32];
+    static char sat[8], trying[32], bright[8], contr[8], gam[8];
     const char *notice = dvr_notice_text();
     const int scanning = shm->mode == 2u && frame_age < SCAN_STEP_US, searching = scanning || ic->chan.n_tries;
     if (ic->chan.n_tries && !notice) {
@@ -1195,6 +1329,9 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
         hud = hud_update(&ic->hud, shm->hsync_score, shm->signal_db, frame_age, notice != NULL, now);
     }
     snprintf(sat, sizeof sat, "%d %%", ic->saturation);
+    picture_adj_text(bright, sizeof bright, ic->brightness);
+    picture_adj_text(contr, sizeof contr, ic->contrast);
+    picture_adj_text(gam, sizeof gam, ic->gamma);
     return (ui_view){
         .menu = &ic->menu, .hud = &hud, .channel = ic->chan.name, .mhz = ic->chan.mhz, .db = shm->signal_db,
         .searching = scanning ? shm->freq_mhz : 0,
@@ -1209,6 +1346,9 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
             [SET_STATUS_LINE] = ic->show_osd ? "On" : "Off", [SET_FORMAT] = fmt[dvr_mode],
             [SET_DECODER] = ic->preset ? "Hybrid" : "Quality", [SET_AUTOLEVEL] = ic->auto_level ? "On" : "Off",
             [SET_ANTENNA] = ant[ic->ant_mode], [SET_VSIGN] = ic->vsign_pos ? "+1" : "-1",
+            [SET_BRIGHTNESS] = bright, [SET_CONTRAST] = contr, [SET_GAMMA] = gam,
+            [SET_SHARPNESS] = sharp[ic->sharpness], [SET_DESPIKE] = ic->despike ? "On" : "Off",
+            [SET_MONO_COMB] = ic->mono_comb ? "On" : "Off",
         },
         .anim_ms = (unsigned)(now / 1000u),
     };
@@ -1289,6 +1429,9 @@ int main(int argc, char **argv)
         !disp_open || !disp_acquire || !disp_blend || !disp_push) {
         return 1;
     }
+    /* Every push goes through the counter (inflight= / recyc_us= on the shm3: line), unchanged otherwise. */
+    real_disp_push = disp_push;
+    disp_push = disp_push_counted;
 
     static duss_hal_dev_desc_t devs[3];
     devs[0] = (duss_hal_dev_desc_t){ "/dev/ion0", attach_ion, detach_ion, NULL };
@@ -1631,8 +1774,16 @@ int main(int argc, char **argv)
             unsigned avg_work = (unsigned)((scale_us + prestage_us) / nrep);
             blit_us = scale_us = prestage_us = 0;
             last_report_frames = frames;
-            fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u\n",
-                    frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work);
+            /* Phase 0: frames VIDEO0 held after each push (mean), and push-to-recycle time (mean) */
+            const uint32_t n_rec = __atomic_exchange_n(&recyc_n, 0u, __ATOMIC_RELAXED);
+            const uint64_t rec_sum = __atomic_exchange_n(&recyc_us_sum, 0, __ATOMIC_RELAXED);
+            const double inflight = inflight_n ? (double)inflight_sum / (double)inflight_n : 0.0;
+            inflight_sum = 0;
+            inflight_n = 0;
+            fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u"
+                            " inflight=%.2f recyc_us=%u recyc_n=%u\n",
+                    frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work,
+                    inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec);
             t_report = now;
         }
     }

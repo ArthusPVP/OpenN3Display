@@ -194,8 +194,12 @@ static void menu_back_and_rows(void)
         for (int r = 0; r < n; r++) { CHECK(act(&m, MK_UP, 11 * S) == ACT_NONE); up |= 1u << m.row; }
         CHECK(m.row == 0 && up == (1u << n) - 1);
     }
-    CHECK(menu_row_count(MP_MAIN) == 7 && menu_row_count(MP_PICTURE) == 5);
-    CHECK(menu_row_count(MP_RECORDINGS) == 2 && menu_row_count(MP_ADVANCED) == 5);
+    CHECK(menu_row_count(MP_MAIN) == 7 && menu_row_count(MP_PICTURE) == 8);
+    CHECK(menu_row_count(MP_RECORDINGS) == 2 && menu_row_count(MP_ADVANCED) == 8);
+    /* Picture tuning: Brightness, Contrast, Sharpness after Colour; Gamma, Streak and Mono comb filter under Advanced. */
+    CHECK(k_menu_picture[2] == SET_BRIGHTNESS && k_menu_picture[3] == SET_CONTRAST && k_menu_picture[4] == SET_SHARPNESS);
+    CHECK(k_menu_advanced[2] == SET_GAMMA && k_menu_advanced[3] == SET_DESPIKE && k_menu_advanced[4] == SET_MONO_COMB);
+    CHECK(k_menu_advanced[menu_row_count(MP_ADVANCED) - 1] == ROW_RADIO_WIDTH);
     /* Left and right do nothing on the main page: no row there has a value to change. */
     n3_menu m = at_page(MP_MAIN);
     for (int r = 0; r < 7; r++) {
@@ -857,7 +861,8 @@ static ui_view view(menu_page_t page)
     g_hud = (hud_view){ 3, WARN_NONE, 0 };
     return (ui_view){ .menu = &g_m, .hud = &g_hud, .channel = "A1", .mhz = 5865, .db = -44, .rec_s = -1,
                       .goggles_mv = 7945, .status_line = 1, .clip = "DJI_0005.MP4", .radio = "10 MHz",
-                      .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Quality", "Off", "Dual", "+1" } };
+                      .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Quality", "Off", "Dual", "+1",
+                                 "-20", "+20", "Medium", "-20", "Off", "Off" } };
 }
 
 static unsigned draw_checked(const ui_view *v, overlay_rect r[3])

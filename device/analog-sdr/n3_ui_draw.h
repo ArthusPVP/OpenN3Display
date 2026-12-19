@@ -364,6 +364,8 @@ static void ui_settings_page(ui_list *l, const ui_view *v)
         [SET_STANDARD] = "Video system", [SET_STATUS_LINE] = "Status line", [SET_FORMAT] = "Format",
         [SET_DECODER] = "Decoder", [SET_AUTOLEVEL] = "Auto level", [SET_ANTENNA] = "Antenna",
         [SET_VSIGN] = "NTSC V-sign", [ROW_CLIPS] = "Play clips", [ROW_RADIO_WIDTH] = "Radio width",
+        [SET_BRIGHTNESS] = "Brightness", [SET_CONTRAST] = "Contrast", [SET_SHARPNESS] = "Sharpness",
+        [SET_GAMMA] = "Gamma", [SET_DESPIKE] = "Streak filter", [SET_MONO_COMB] = "Mono comb filter",
     };
     static const ui_hint change[] = { { "‹ ›", "change" }, { "Back", "menu" }, { 0 } };
     static const ui_hint clips[] = { { "‹ ›", "pick" }, { "OK", "play" }, { "Back", "menu" }, { 0 } };

@@ -2,7 +2,8 @@
 /* test_cvbs.c - host tests with exact ground truth: a standard composite generator (525i / 625i half-line VBI)
  * at the levels measured on a real FPV link (sync 22 codes, burst + chroma at 0.6 x standard), optional FM noise
  * and 6 ms gap-fill holes, fed through a ring exactly as the daemon does.
- *   cc -O2 test_cvbs.c cvbs.c cvbs_sync.c cvbs_line.c cvbs_field.c -lm -o test_cvbs && ./test_cvbs */
+ *   cc -O2 test_cvbs.c cvbs.c cvbs_sync.c cvbs_line.c cvbs_field.c cvbs_yuv.c -lm -o test_cvbs && ./test_cvbs
+ * On x86 the AArch64 kernels of cvbs_yuv.c also run here, on test_neon_shim.h, against their scalar references. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +11,18 @@
 #include "cvbs_int.h"
 #include "channel.h"
 #include "../video_lock.h"
+#if !defined(__aarch64__)
+/* the AArch64 kernels of cvbs_yuv.c, on a C model of the intrinsics: checked against the scalar references here too */
+#include "test_neon_shim.h"
+#define W  CVBS_W
+#define C2 (CVBS_W / 2)
+#define RB CVBS_YUV_ROW
+#include "cvbs_yuv_neon.h"
+#undef W
+#undef C2
+#undef RB
+#define HAVE_NEON_MODEL 1
+#endif
 
 #define RING (1u << 20)
 static uint8_t ring[RING];
@@ -30,6 +43,14 @@ static const float BARS_LOW[8][3] = { {.6f,.6f,.6f}, {.6f,.6f,.3f}, {.3f,.6f,.6f
                                       {.6f,.3f,.6f}, {.6f,.3f,.3f}, {.3f,.3f,.6f}, {.3f,.3f,.3f} };
 static const float (*bars)[3] = BARS;
 
+/* picture 8: one-line FM-style dashes (both field parities, field rows DASH_R dark / DASH_R2 light), moving every field;
+ * picture 9: static OSD, an outlined white bar one line high at OSD_R (MAX7456 style) and a thin dark line at OSD_R2 */
+#define DASH_R  100
+#define DASH_R2 150
+#define DASH_LEN 24
+#define OSD_R   120
+#define OSD_R2  60
+
 /* reference picture at frame row fr (0 .. 2*rows-1), pixel x, field index f */
 static void picture(const gen_t *g, int fr, int x, int f, float *y, float *u, float *v)
 {
@@ -40,6 +61,22 @@ static void picture(const gen_t *g, int fr, int x, int f, float *y, float *u, fl
     if (g->picture == 5) { *y = (x < 320) ? 0.25f : 0.55f; return; }
     if (g->picture == 6) { *y = (x < 320) ? 0.00f : 0.96f; return; }
     if (g->picture == 7) { *y = 0.65f; return; }
+    if (g->picture == 8) {
+        const int row = fr >> 1, xd = 40 + (f * 37) % 520, xl = 40 + (f * 53 + 200) % 520;
+        *y = 0.7f;
+        if (row == DASH_R && x >= xd && x < xd + DASH_LEN) *y = 0.05f;
+        if (row == DASH_R2 && x >= xl && x < xl + DASH_LEN) *y = 1.0f;
+        return;
+    }
+    if (g->picture == 9) {
+        const int row = fr >> 1;
+        *y = 0.45f;
+        if (row >= OSD_R - 1 && row <= OSD_R + 1 && x >= 296 && x < 364) *y = 0.0f;
+        if (row == OSD_R && x >= 300 && x < 360) *y = 1.0f;
+        if (row == OSD_R2 && x >= 100 && x < 200) *y = 0.1f;
+        return;
+    }
+    if (g->picture == 10) { *y = (x < 320) ? 0.10f : 0.90f; return; }
     if (fr < rows2 / 3) {
         const float *c = bars[x * 8 / 640];
         *y = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
@@ -130,13 +167,29 @@ static double (*g_cnr_at)(double);
 static double g_tilt;                    /* drift of all levels along a field (AC-coupled transmitter), +- codes */
 static double g_detune;                  /* raw steps of 60 kHz that the transmitter is above the tuning */
 static double g_gap;                     /* lines missing from the stream after 0.15 s, without a mark */
+/* decoder settings on top of run()'s own (g_tune_on): preset, deint, mode, auto_level, no_tnr and the picture tuning */
+static int g_tune_on;
+static cvbs_cfg_t g_tune;
+/* strip bookkeeping of the last run: rows of each cvbs_step in order, contiguous from 0 to the field's end */
+static struct { int field, next, fbad, steps, bad, smin, smax, max_rows; } g_cov;
+
+/* The same signal is generated once for back-to-back runs that differ only in the decoder settings. The key is
+ * everything the generator reads (a time-varying CNR, g_cnr_at, may depend on more: never cached). */
+static struct { const cvbs_std_t *S; double fs, cnr, att, tilt, detune, gap; int picture; long n; unsigned seed;
+                const float (*bars)[3]; int ok; } g_sig_key;
+
 static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *), void *ctx)
 {
     static int8_t sig[16 << 20];
     const double blank = -29.0 + g_detune, sync = 22.0, gain = sync * g->S->span_ratio;
     double sig_n = g->cnr_db != 0 ? pow(10.0, -g->cnr_db / 20.0) / sqrt(2.0) : 0.0, phase = 0, pi_ = 1, pq_ = 0;
     unsigned seed = g_seed;
-    for (long k = 0; k < n; k++) {
+    const int cached = g_sig_key.ok && !g_cnr_at && g_sig_key.S == g->S && g_sig_key.fs == g->fs &&
+                       g_sig_key.cnr == g->cnr_db && g_sig_key.att == g->chroma_att && g_sig_key.picture == g->picture &&
+                       g_sig_key.n == n && g_sig_key.seed == g_seed && g_sig_key.bars == bars && g_sig_key.tilt == g_tilt &&
+                       g_sig_key.detune == g_detune && g_sig_key.gap == g_gap;
+    g_sig_key.ok = 0;
+    for (long k = 0; k < n && !cached; k++) {
         double code = blank + gain * level(g, 3e-3 + k / g->fs + (k >= (long)(0.15 * g->fs) ? g_gap / g->S->fh : 0.0));
         code += g_tilt * sin(2 * M_PI * g->S->fh * 2.0 / (g->S->id == CVBS_PAL ? 625 : 525) * k / g->fs);
         if (g_cnr_at && k % 1024 == 0) sig_n = pow(10.0, -g_cnr_at(k / g->fs) / 20.0) / sqrt(2.0);
@@ -153,6 +206,11 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
         long c = lround(code);
         sig[k] = (int8_t)(c < -127 ? -127 : (c > 127 ? 127 : c));
     }
+    if (!g_cnr_at) {
+        g_sig_key.S = g->S; g_sig_key.fs = g->fs; g_sig_key.cnr = g->cnr_db; g_sig_key.att = g->chroma_att;
+        g_sig_key.picture = g->picture; g_sig_key.n = n; g_sig_key.seed = g_seed; g_sig_key.bars = bars;
+        g_sig_key.tilt = g_tilt; g_sig_key.detune = g_detune; g_sig_key.gap = g_gap; g_sig_key.ok = 1;
+    }
     cvbs_t *d = calloc(1, cvbs_sizeof());
     cvbs_cfg_t cfg = { (uint32_t)g->fs, CVBS_AUTO, CVBS_MODE_COLOR, CVBS_DEINT_BOB, 0, 1, 0 };
     cfg.channel_filter = g->picture == 2;
@@ -162,7 +220,16 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
         cfg.deint = CVBS_DEINT_WEAVE;
     }
     if (g->picture == 5 || g->picture == 6) cfg.auto_level = 1;
+    if (g_tune_on) {
+        cfg.preset = g_tune.preset; cfg.deint = g_tune.deint; cfg.mode = g_tune.mode;
+        cfg.auto_level = g_tune.auto_level; cfg.no_tnr = g_tune.no_tnr;
+        cfg.ext_magic = g_tune.ext_magic; cfg.despike = g_tune.despike; cfg.mono_comb = g_tune.mono_comb;
+        cfg.contrast = g_tune.contrast; cfg.brightness = g_tune.brightness; cfg.gamma = g_tune.gamma;
+        cfg.sharpness = g_tune.sharpness; cfg.n_strips = g_tune.n_strips;
+    }
     cvbs_init(d, &cfg);
+    memset(&g_cov, 0, sizeof g_cov);
+    g_cov.smin = 1 << 30;
     cvbs_span_t holes[64];
     int nh = 0;
     if (g->hole_every_ms > 0) {
@@ -188,9 +255,22 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
         for (int it = 0; it < 64 && cvbs_need(d) <= v.wr; it++) {
             cvbs_out_t o;
             cvbs_step(d, &v, &o);
+            if (o.rows_to > o.rows_from) {
+                g_cov.fbad |= o.rows_from != g_cov.next;
+                g_cov.next = o.rows_to;
+                g_cov.steps++;
+                if (g_cov.field >= 2 && o.rows_to - o.rows_from > g_cov.max_rows) g_cov.max_rows = o.rows_to - o.rows_from;
+            }
             if (o.field_done) {
                 int rows, par;
                 cvbs_field(d, &rows, &par);
+                if (g_cov.field >= 2) {                      /* from the third field: whole fields, strip by strip */
+                    g_cov.bad += g_cov.fbad || g_cov.next != rows;
+                    if (g_cov.steps < g_cov.smin) g_cov.smin = g_cov.steps;
+                    if (g_cov.steps > g_cov.smax) g_cov.smax = g_cov.steps;
+                }
+                g_cov.field++;
+                g_cov.next = g_cov.fbad = g_cov.steps = 0;
                 r.fields++;
                 if (last_par >= 0) { r.par_seen++; r.par_ok += par != last_par; }
                 last_par = par;
@@ -447,6 +527,607 @@ static void test_gaps(void)
     g_gap = 0.0;
 }
 
+/* ================================================================ Phase 1A: picture tuning, kernels, strips */
+
+#define YR CVBS_YUV_ROW
+static unsigned k_seed = 99;
+static int krand(void) { k_seed = 1664525u * k_seed + 1013904223u; return (int)(k_seed >> 24); }
+
+static void tune_base(int preset, int deint, int mode)
+{
+    memset(&g_tune, 0, sizeof g_tune);
+    g_tune.preset = preset;
+    g_tune.deint = deint;
+    g_tune.mode = mode;
+    g_tune_on = 1;
+}
+
+static uint64_t fnv(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+
+/* every output of each field: the field rows, all native (deinterlaced) rows and the 640x360 canvas */
+typedef struct { uint64_t h; int fields; } fhash_t;
+static uint32_t g_nat[2 * CVBS_H_MAX * CVBS_W], g_canvas[640 * 360];
+static void hash_fields(const cvbs_t *d, int idx, void *ctx)
+{
+    fhash_t *hs = (fhash_t *)ctx;
+    int rows, par, nrows, frame_h, full;
+    const size_t rb = cvbs_is_yuv(d) ? YR : CVBS_W * 4;
+    const uint8_t *f = (const uint8_t *)cvbs_field(d, &rows, &par);
+    (void)idx;
+    hs->h = fnv(hs->h, f, (size_t)rows * rb);
+    hs->h = fnv(hs->h, &par, sizeof par);
+    cvbs_native_geometry(d, &nrows, &frame_h, &full);
+    cvbs_render_native_rows(d, g_nat, CVBS_W, 0, nrows);
+    hs->h = fnv(hs->h, g_nat, (size_t)nrows * rb);
+    cvbs_blit_640x360(d, g_canvas, 1);
+    hs->h = fnv(hs->h, g_canvas, sizeof g_canvas);
+    hs->fields++;
+}
+
+static uint64_t hash_run(const gen_t *g, long n, int *fields)
+{
+    fhash_t hs = { 1469598103934665603ull, 0 };
+    run(g, n, hash_fields, &hs);
+    if (fields) *fields = hs.fields;
+    return hs.h;
+}
+
+/* HYBRID fields CAP_FIRST .. CAP_FIRST + CAP_N - 1 of a run into slot g_cap_slot: field rows and native rows */
+#define CAP_N 6
+#define CAP_FIRST 6
+static uint8_t g_cap[2][CAP_N][CVBS_H_MAX * YR];
+static uint32_t g_capn[2][CAP_N][CVBS_H_MAX * YR / 2];
+static int g_cap_slot, g_cap_cnt[2], g_cap_rows[2], g_cap_nrows[2], g_cap_par[2][CAP_N];
+static void capture(const cvbs_t *d, int idx, void *ctx)
+{
+    const int k = idx - CAP_FIRST, s = g_cap_slot;
+    int rows, par, nrows, frame_h, full;
+    (void)ctx;
+    if (k < 0 || k >= CAP_N || !cvbs_is_yuv(d)) return;
+    const uint8_t *f = (const uint8_t *)cvbs_field(d, &rows, &par);
+    memcpy(g_cap[s][k], f, (size_t)rows * YR);
+    cvbs_native_geometry(d, &nrows, &frame_h, &full);
+    cvbs_render_native_rows(d, g_capn[s][k], CVBS_W, 0, nrows);       /* YUV: rows 2 * 640 bytes apart */
+    g_cap_rows[s] = rows;
+    g_cap_nrows[s] = nrows;
+    g_cap_par[s][k] = par;
+    g_cap_cnt[s] = k + 1;
+}
+
+static run_t capture_run(const gen_t *g, double seconds, int slot)
+{
+    g_cap_slot = slot;
+    g_cap_cnt[slot] = 0;
+    return run(g, (long)(seconds * g->fs), capture, NULL);
+}
+
+static const cvbs_std_t *std_of(int pal) { return pal ? &CVBS_STD_PAL_BG : &CVBS_STD_NTSC_M; }
+
+/* --- cfg: magic gate, clamping, strip count only at a field boundary */
+static void test_cfg_sanitize(void)
+{
+    cvbs_t *d = calloc(1, cvbs_sizeof());
+    cvbs_cfg_t c = { .fs = 15360000, .std = CVBS_NTSC };
+    c.ext_magic = CVBS_CFG_EXT_MAGIC;
+    c.contrast = 100; c.brightness = -100; c.gamma = 127; c.sharpness = 9; c.n_strips = 2; c.despike = 7; c.mono_comb = 2;
+    cvbs_init(d, &c);
+    CHECK(d->cfg.contrast == CVBS_ADJ_MAX && d->cfg.brightness == -CVBS_ADJ_MAX && d->cfg.gamma == CVBS_ADJ_MAX &&
+          d->cfg.sharpness == CVBS_SHARP_MAX && d->cfg.despike == 1 && d->cfg.mono_comb == 1 && d->n_str == CVBS_STRIPS &&
+          d->gamma_on, "cfg clamped to the documented ranges");
+    c.n_strips = 99;
+    cvbs_config(d, &c);
+    CHECK(d->n_str == CVBS_STRIPS_MAX, "n_strips clamped to %d (got %d)", CVBS_STRIPS_MAX, d->n_str);
+    c.n_strips = 6;
+    d->strip = 2;                                            /* mid-field: the new count waits for the next field */
+    cvbs_config(d, &c);
+    CHECK(d->n_str == CVBS_STRIPS_MAX && d->n_str_req == 6, "strip count changed inside a field");
+    d->strip = 0;
+    cvbs_reset(d);
+    CHECK(d->n_str == 6, "strip count not taken at the field boundary");
+    c.ext_magic = 0;                                         /* no magic: every tuning field off / neutral */
+    cvbs_config(d, &c);
+    CHECK(!d->cfg.despike && !d->cfg.mono_comb && !d->cfg.contrast && !d->cfg.brightness && !d->cfg.gamma &&
+          !d->cfg.sharpness && d->cfg.n_strips == CVBS_STRIPS && !d->gamma_on, "tuning fields honoured without the magic");
+    free(d);
+}
+
+/* --- default off: all new fields 0, explicitly neutral with the magic, or garbage without it: identical output */
+static void test_default_off(void)
+{
+    static const struct { int pal, preset, deint, mode; } C[] = {
+        { 0, CVBS_PRESET_QUALITY, CVBS_DEINT_ELA, CVBS_MODE_COLOR },
+        { 1, CVBS_PRESET_QUALITY, CVBS_DEINT_ADAPTIVE, CVBS_MODE_COLOR },
+        { 0, CVBS_PRESET_HYBRID, CVBS_DEINT_ADAPTIVE, CVBS_MODE_COLOR },
+        { 1, CVBS_PRESET_HYBRID, CVBS_DEINT_BOB, CVBS_MODE_COLOR },
+        { 0, CVBS_PRESET_HYBRID, CVBS_DEINT_WEAVE, CVBS_MODE_MONO },
+    };
+    bars = BARS;
+    for (unsigned i = 0; i < sizeof C / sizeof *C; i++) {
+        gen_t g = { std_of(C[i].pal), 15.36e6, 0, 0.6, 0, 0 };
+        uint64_t h[3];
+        int nf[3];
+        for (int v = 0; v < 3; v++) {
+            tune_base(C[i].preset, C[i].deint, C[i].mode);
+            if (v == 1) { g_tune.ext_magic = CVBS_CFG_EXT_MAGIC; g_tune.n_strips = CVBS_STRIPS; }
+            if (v == 2) {
+                g_tune.ext_magic = 0x12345678u; g_tune.despike = 1; g_tune.mono_comb = 1; g_tune.contrast = 17;
+                g_tune.brightness = -9; g_tune.gamma = 13; g_tune.sharpness = 3; g_tune.n_strips = 8;
+            }
+            h[v] = hash_run(&g, (long)(0.2 * g.fs), &nf[v]);
+        }
+        g_tune_on = 0;
+        CHECK(nf[0] >= 8 && nf[1] == nf[0] && nf[2] == nf[0] && h[1] == h[0] && h[2] == h[0],
+              "default-off case %u: outputs differ (%d/%d/%d fields)", i, nf[0], nf[1], nf[2]);
+    }
+}
+
+/* --- deinterlacer kernels: vector == scalar reference, bit for bit; the edges of the motion test */
+static void fill_rows(int mode, uint8_t *A, uint8_t *B, uint8_t *A2, uint8_t *B2, uint8_t *pr)
+{
+    for (int x = 0; x < YR; x++) {
+        int a, b;
+        if (mode == 0 || mode == 2) {                        /* random; only the extremes (16-bit costs, ties) */
+            for (int k = 0; k < 5; k++) {
+                uint8_t *p = k == 0 ? A : k == 1 ? B : k == 2 ? A2 : k == 3 ? B2 : pr;
+                p[x] = (uint8_t)(mode ? (krand() & 1 ? 255 : 0) : krand());
+            }
+            continue;
+        }
+        if (mode == 1) { a = (x * 3 + 40) & 255; b = ((x + 2) * 3 + 40) & 255; }   /* diagonal ramps */
+        else if (mode == 3) { a = 100 + krand() % 3; b = 100 + krand() % 3; }       /* cost ties */
+        else { a = krand(); b = krand(); }
+        A[x] = (uint8_t)a;
+        B[x] = (uint8_t)b;
+        pr[x] = (uint8_t)krand();
+        const int m = mode == 4 ? (x % CVBS_W) / 40 * 3 - 12 : krand() % 7 - 3;   /* 4: motion across all weights */
+        A2[x] = (uint8_t)clampi(a - m, 0, 255);
+        B2[x] = (uint8_t)clampi(b - (mode == 4 ? m : krand() % 7 - 3), 0, 255);
+    }
+    if (mode == 5) { memcpy(A2, A, YR); memcpy(B2, B, YR); }   /* still: the woven row, exactly */
+}
+
+static void adaptive_impl(int impl, const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2,
+                          const uint8_t *pr, uint8_t *o)
+{
+    memset(o, 0xa5, YR);
+    if (impl == 0) cvbs_adaptive_row_ref(A, B, A2, B2, pr, o);
+    else if (impl == 1) cvbs_adaptive_row(A, B, A2, B2, pr, o);
+#ifdef HAVE_NEON_MODEL
+    else adaptive_row_neon(A, B, A2, B2, pr, o);
+#endif
+}
+
+static void ela_impl(int impl, const uint8_t *A, const uint8_t *B, uint8_t *o)
+{
+    memset(o, 0x5a, YR);
+    if (impl == 0) cvbs_ela_row_ref(A, B, o);
+    else if (impl == 1) cvbs_ela_row(A, B, o);
+#ifdef HAVE_NEON_MODEL
+    else ela_row_neon(A, B, o);
+#endif
+}
+
+#ifdef HAVE_NEON_MODEL
+#define N_IMPL 3
+#else
+#define N_IMPL 2
+#endif
+
+static void test_deint_kernels(void)
+{
+    static uint8_t A[YR], B[YR], A2[YR], B2[YR], pr[YR], ref[YR], out[YR];
+    int bad_ela = 0, bad_ad = 0, bad_still = 0, bad_div = 0;
+    for (int t = 0; t < 600; t++) {
+        const int mode = t % 6;
+        fill_rows(mode, A, B, A2, B2, pr);
+        ela_impl(0, A, B, ref);
+        for (int i = 1; i < N_IMPL; i++) { ela_impl(i, A, B, out); bad_ela += memcmp(ref, out, YR) != 0; }
+        adaptive_impl(0, A, B, A2, B2, pr, ref);
+        for (int i = 1; i < N_IMPL; i++) { adaptive_impl(i, A, B, A2, B2, pr, out); bad_ad += memcmp(ref, out, YR) != 0; }
+        if (mode == 5) bad_still += memcmp(ref, pr, YR) != 0;
+    }
+    printf("deinterlacer kernels: %d implementations x 600 rows, ELA %d / ADAPTIVE %d differ\n", N_IMPL, bad_ela, bad_ad);
+    CHECK(!bad_ela, "ELA row: vector differs from the scalar reference in %d rows", bad_ela);
+    CHECK(!bad_ad, "ADAPTIVE row: vector differs from the scalar reference in %d rows", bad_ad);
+    CHECK(!bad_still, "ADAPTIVE on a still picture is not the woven row");
+    /* the vector arithmetic: m = S / 5 as a doubling multiply-high, ((o - p) * 32 j) >> 8 == ((o - p) * j) >> 3 */
+    for (int S = 0; S <= 2550; S++) bad_div += ((2 * S * 6554) >> 16) != S / 5;
+    for (int dd = -255; dd <= 255; dd++)
+        for (int j = 0; j <= 8; j++) bad_div += ((dd * 32 * j) >> 8) != ((dd * j) >> 3);
+    CHECK(!bad_div, "ADAPTIVE vector arithmetic identities fail %d times", bad_div);
+    /* motion test at the row ends: the 5-px sum repeats the edge pixel. A change of 40 at pixel 0 (and W-1) only:
+     * sums 120 / 80 / 40 / 0 at x = 0 / 1 / 2 / 3 -> weights 256 / 256 / 64 / 0 of ELA (100) over the woven row (50) */
+    memset(A, 100, YR); memset(B, 100, YR); memset(pr, 50, YR);
+    memcpy(A2, A, YR); memcpy(B2, B, YR);
+    A2[0] = A2[CVBS_W - 1] = 60;
+    static const int ex[4] = { 100, 100, 62, 50 };
+    for (int i = 0; i < N_IMPL; i++) {
+        adaptive_impl(i, A, B, A2, B2, pr, out);
+        int ok = 1;
+        for (int k = 0; k < 4; k++) {
+            ok &= out[k] == ex[k] && out[CVBS_W - 1 - k] == ex[k];
+            if (k < 3) {                                       /* chroma pairs (0,1) (2,3) (4,5): stronger weight */
+                const int w = k == 0 ? 100 : k == 1 ? 62 : 50, c = CVBS_W / 2;
+                ok &= out[CVBS_W + k] == w && out[CVBS_W + c + k] == w;
+                ok &= out[CVBS_W + c - 1 - k] == w && out[CVBS_W + 2 * c - 1 - k] == w;
+            }
+        }
+        CHECK(ok, "ADAPTIVE edge pixels (implementation %d): %d %d %d %d", i, out[0], out[1], out[2], out[3]);
+    }
+}
+
+/* --- gamma table and its row kernel */
+static void test_gamma_lut(void)
+{
+    uint8_t lut[256], a[640], b[640], c[640];
+    cvbs_gamma_lut(0, lut);
+    int id = 1;
+    for (int v = 0; v < 256; v++) id &= lut[v] == v;
+    CHECK(id, "gamma 0 is not the identity");
+    for (int gm = -CVBS_ADJ_MAX; gm <= CVBS_ADJ_MAX; gm += 5) {
+        cvbs_gamma_lut(gm, lut);
+        int mono = 1, dir = 1, bad = 0;
+        for (int v = 1; v < 256; v++) mono &= lut[v] >= lut[v - 1];
+        for (int v = 0; v < 256; v++) dir &= gm > 0 ? lut[v] >= v : gm < 0 ? lut[v] <= v : lut[v] == v;
+        const int ends = lut[0] == 0 && lut[16] == 16 && lut[235] == 235 && lut[255] == 255;
+        CHECK(mono && dir && ends, "gamma %d table: monotonic %d, direction %d, ends %d", gm, mono, dir, ends);
+        if (gm == CVBS_ADJ_MAX) CHECK(lut[125] >= 135, "gamma +%d lifts mid grey 125 to %d only", gm, lut[125]);
+        if (gm == -CVBS_ADJ_MAX) CHECK(lut[125] <= 115, "gamma -%d lowers mid grey 125 to %d only", -gm, lut[125]);
+        for (int x = 0; x < 640; x++) a[x] = b[x] = c[x] = (uint8_t)krand();
+        cvbs_gamma_row_ref(lut, a, 640);
+        cvbs_gamma_row(lut, b, 640);
+        bad += memcmp(a, b, sizeof a) != 0;
+#ifdef HAVE_NEON_MODEL
+        gamma_row_neon(lut, c, 640);
+        bad += memcmp(a, c, sizeof a) != 0;
+#endif
+        CHECK(!bad, "gamma %d row kernel differs from the table", gm);
+    }
+}
+
+/* --- cored peaking on one chunk: +-3 code grain untouched, real edges peaked, overshoot bounded */
+static void test_sharpen_unit(void)
+{
+    float yb[64 + 6], Yb[64 + 4], *y = yb + 3, *Y = Yb + 2;   /* y[-3 .. 66], Y[-2 .. 65] */
+    const float thr = SHARP_CORE, pk = SHARP_PEAK, k = 0.5f;   /* span 219: one unit = one code */
+    int bad = 0;
+    for (int t = 0; t < 200; t++) {
+        for (int i = -3; i < 64 + 3; i++) y[i] = 120.0f + (float)(krand() % 7 - 3);
+        cvbs_sharpen_chunk_f32(y, Y, thr, k, pk);
+        for (int i = -2; i < 64 + 2; i++) bad += Y[i] != y[i];
+    }
+    CHECK(!bad, "cored sharpness changed %d pixels of +-3 code grain", bad);
+    for (int i = -3; i < 64 + 3; i++) y[i] = i < 32 ? 60.0f : 160.0f;
+    cvbs_sharpen_chunk_f32(y, Y, thr, k, pk);
+    CHECK(Y[31] < 60.0f && Y[32] > 160.0f && Y[31] >= 60.0f - k * pk && Y[32] <= 160.0f + k * pk &&
+          Y[10] == 60.0f && Y[50] == 160.0f, "peaking of a 100-code step: %.1f %.1f", Y[31], Y[32]);
+}
+
+/* --- despiker */
+static int row_dev(const uint8_t *row, const uint8_t *ref, int thr, int *maxdev)   /* sum |row - ref|; count > thr */
+{
+    int sum = 0, n = 0;
+    *maxdev = 0;
+    for (int x = 0; x < CVBS_W; x++) {
+        const int e = abs(row[x] - ref[x]);
+        sum += e;
+        n += e > thr;
+        if (e > *maxdev) *maxdev = e;
+    }
+    return sum | (n << 20);
+}
+
+static void test_despike_dash(void)
+{
+    for (int pal = 0; pal < 2; pal++) {
+        gen_t g = { std_of(pal), 15.36e6, 0, 0.6, 0, 8 };
+        for (int on = 0; on < 2; on++) {
+            tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_WEAVE, CVBS_MODE_COLOR);
+            g_tune.ext_magic = CVBS_CFG_EXT_MAGIC;
+            g_tune.despike = (uint8_t)on;
+            capture_run(&g, 0.25, on);
+        }
+        g_tune_on = 0;
+        const int n = g_cap_cnt[0] < g_cap_cnt[1] ? g_cap_cnt[0] : g_cap_cnt[1], rows = g_cap_rows[0];
+        int others = 0, ok_off = 1, ok_on = 1, worst_sum = 0, worst_n = 0, worst_max = 0;
+        for (int k = 0; k < n; k++) {
+            for (int y = 0; y < rows; y++)
+                if (y != DASH_R && y != DASH_R2) others += memcmp(g_cap[0][k] + y * YR, g_cap[1][k] + y * YR, YR) != 0;
+            for (int t = 0; t < 2; t++) {
+                const int r = t ? DASH_R2 : DASH_R;
+                const uint8_t *sky = g_cap[1][k] + (r + 6) * YR;          /* a row of plain sky */
+                int mx_off, mx_on;
+                const int off = row_dev(g_cap[0][k] + r * YR, sky, 32, &mx_off), on = row_dev(g_cap[1][k] + r * YR, sky, 32, &mx_on);
+                const int sum_on = on & 0xfffff, n_on = on >> 20, sum_off = off & 0xfffff;
+                ok_off &= mx_off >= (t ? 40 : 100);                     /* the dash is there without the despiker */
+                ok_on &= n_on <= 2 && sum_on <= 480 && 5 * sum_on < sum_off;
+                if (sum_on > worst_sum) worst_sum = sum_on;
+                if (n_on > worst_n) worst_n = n_on;
+                if (mx_on > worst_max) worst_max = mx_on;
+            }
+        }
+        printf("%s despiker, moving dashes: %d fields, residual worst sum %d, max %d, px > 32: %d; other rows changed: %d\n",
+               pal ? "PAL" : "NTSC", n, worst_sum, worst_max, worst_n, others);
+        CHECK(n >= 4 && ok_off, "%s: test dashes missing from the decoded picture", pal ? "PAL" : "NTSC");
+        CHECK(ok_on, "%s: one-line dashes not removed (worst residual sum %d, max %d)", pal ? "PAL" : "NTSC", worst_sum, worst_max);
+        CHECK(!others, "%s: despiker changed %d rows without a streak", pal ? "PAL" : "NTSC", others);
+    }
+}
+
+/* static OSD (outlined white bar, thin dark line): never touched, so the whole output is identical */
+static void test_despike_osd(void)
+{
+    for (int pal = 0; pal < 2; pal++)
+        for (int q = 0; q < 2; q++) {
+            gen_t g = { std_of(pal), 15.36e6, 0, 0.6, 0, 9 };
+            uint64_t h[2];
+            int nf[2];
+            for (int on = 0; on < 2; on++) {
+                tune_base(q ? CVBS_PRESET_HYBRID : CVBS_PRESET_QUALITY, q ? CVBS_DEINT_WEAVE : CVBS_DEINT_ELA, CVBS_MODE_COLOR);
+                g_tune.ext_magic = CVBS_CFG_EXT_MAGIC;
+                g_tune.despike = (uint8_t)on;
+                h[on] = hash_run(&g, (long)(0.25 * g.fs), &nf[on]);
+            }
+            g_tune_on = 0;
+            CHECK(nf[0] >= 8 && nf[1] == nf[0] && h[1] == h[0], "%s %s: static OSD changed by the despiker",
+                  pal ? "PAL" : "NTSC", q ? "HYBRID" : "QUALITY");
+        }
+}
+
+typedef struct { double s, s2; long n; } ystat_t;
+static void ystat_cb(const cvbs_t *d, int idx, void *ctx)
+{
+    ystat_t *st = (ystat_t *)ctx;
+    int rows, par;
+    const uint8_t *f = (const uint8_t *)cvbs_field(d, &rows, &par);
+    if (idx < 6) return;
+    for (int y = 8; y < rows - 8; y++)
+        for (int x = 16; x < CVBS_W - 16; x++) { const double v = f[y * YR + x]; st->s += v; st->s2 += v * v; st->n++; }
+}
+
+/* plain FM noise on an even grey: the despiker must not bias it nor add to it */
+static void test_despike_noise(void)
+{
+    gen_t g = { &CVBS_STD_NTSC_M, 15.36e6, 18, 0.6, 0, 150 };
+    ystat_t st[2];
+    memset(st, 0, sizeof st);
+    g_seed = 4321u;
+    for (int on = 0; on < 2; on++) {
+        tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_WEAVE, CVBS_MODE_COLOR);
+        g_tune.ext_magic = CVBS_CFG_EXT_MAGIC;
+        g_tune.despike = (uint8_t)on;
+        run(&g, (long)(0.25 * g.fs), ystat_cb, &st[on]);
+    }
+    g_tune_on = 0;
+    g_seed = 12345;
+    const double m0 = st[0].n ? st[0].s / st[0].n : 0, m1 = st[1].n ? st[1].s / st[1].n : 0;
+    const double sd0 = st[0].n ? sqrt(st[0].s2 / st[0].n - m0 * m0) : 0, sd1 = st[1].n ? sqrt(st[1].s2 / st[1].n - m1 * m1) : 0;
+    printf("despiker on FM noise (18 dB): mean %.2f -> %.2f, sd %.2f -> %.2f\n", m0, m1, sd0, sd1);
+    CHECK(st[0].n > 0 && st[1].n == st[0].n, "noise run: no fields");
+    CHECK(fabs(m1 - m0) < 0.5 && sd1 <= sd0 * 1.02 + 0.02, "despiker degrades plain noise: mean %.2f -> %.2f, sd %.2f -> %.2f",
+          m0, m1, sd0, sd1);
+}
+
+/* --- colour off: luma comb against the subcarrier left in the picture (dot crawl) */
+static double bar_ripple(const uint8_t *f)
+{
+    double s = 0.0;
+    int n = 0;
+    for (int y = 10; y < 30; y++)
+        for (int b = 1; b < 7; b++)
+            for (int x = b * 80 + 16; x < b * 80 + 64; x++) { s += abs(f[y * YR + x] - f[y * YR + x - 1]); n++; }
+    return s / n;
+}
+
+static void test_mono_comb(void)
+{
+    bars = BARS;
+    for (int pal = 0; pal < 2; pal++) {
+        gen_t g = { std_of(pal), 15.36e6, 0, 0.6, 0, 0 };
+        for (int mc = 0; mc < 2; mc++) {
+            tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_WEAVE, CVBS_MODE_MONO);
+            g_tune.ext_magic = CVBS_CFG_EXT_MAGIC;
+            g_tune.mono_comb = (uint8_t)mc;
+            capture_run(&g, 0.25, mc);
+        }
+        g_tune_on = 0;
+        const int n = g_cap_cnt[0] < g_cap_cnt[1] ? g_cap_cnt[0] : g_cap_cnt[1];
+        double r0 = 0.0, r1 = 0.0;
+        int grey = 1;
+        for (int k = 0; k < n; k++) {
+            r0 += bar_ripple(g_cap[0][k]) / n;
+            r1 += bar_ripple(g_cap[1][k]) / n;
+            for (int y = 0; y < g_cap_rows[1]; y++)
+                for (int x = CVBS_W; x < YR; x++) grey &= g_cap[1][k][y * YR + x] == 128;
+        }
+        printf("%s colour off, bars: subcarrier ripple %.2f codes/px, with the luma comb %.2f\n", pal ? "PAL" : "NTSC", r0, r1);
+        CHECK(n >= 4 && r0 > 2.0 && r1 < 0.35 * r0, "%s: luma comb does not remove the dot crawl (%.2f -> %.2f)",
+              pal ? "PAL" : "NTSC", r0, r1);
+        CHECK(grey, "%s: luma comb put colour into a monochrome picture", pal ? "PAL" : "NTSC");
+    }
+}
+
+/* --- contrast / brightness: the expected move of both halves of a two-level picture, clamped without wrapping */
+typedef struct { double sd, sb; long nd, nb; int dmin, dmax, bmin, bmax; } halves_t;
+static void halves_cb(const cvbs_t *d, int idx, void *ctx)
+{
+    halves_t *h = (halves_t *)ctx;
+    int rows, par;
+    const uint8_t *f = (const uint8_t *)cvbs_field(d, &rows, &par);
+    if (idx < 6) return;
+    for (int y = 20; y < rows - 20; y++)
+        for (int x = 40; x < 600; x++) {
+            if (x >= 280 && x < 360) continue;
+            const int v = f[y * YR + x];
+            if (x < 320) { h->sd += v; h->nd++; if (v < h->dmin) h->dmin = v; if (v > h->dmax) h->dmax = v; }
+            else { h->sb += v; h->nb++; if (v < h->bmin) h->bmin = v; if (v > h->bmax) h->bmax = v; }
+        }
+}
+
+static halves_t halves_run(int picture, int contrast, int brightness, int sharp)
+{
+    gen_t g = { &CVBS_STD_NTSC_M, 15.36e6, 0, 0.6, 0, picture };
+    halves_t h = { 0, 0, 0, 0, 255, 0, 255, 0 };
+    tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_WEAVE, CVBS_MODE_COLOR);
+    g_tune.ext_magic = CVBS_CFG_EXT_MAGIC;
+    g_tune.contrast = (int8_t)contrast;
+    g_tune.brightness = (int8_t)brightness;
+    g_tune.sharpness = (uint8_t)sharp;
+    run(&g, (long)(0.2 * g.fs), halves_cb, &h);
+    g_tune_on = 0;
+    if (h.nd) h.sd /= h.nd;
+    if (h.nb) h.sb /= h.nb;
+    return h;
+}
+
+static void test_contrast_brightness(void)
+{
+    const halves_t base = halves_run(10, 0, 0, 0);
+    static const int cb[4][2] = { { 0, 20 }, { 0, -20 }, { 20, 0 }, { -20, 0 } };
+    CHECK(base.nd && base.nb, "two-level picture: no fields");
+    for (int i = 0; i < 4; i++) {
+        const halves_t h = halves_run(10, cb[i][0], cb[i][1], 0);
+        const double g1 = 0.01 * cb[i][0];                        /* Y' - Y = (g - 1) (Y - 16.5 - 109.5) + brightness */
+        const double wd = g1 * (base.sd - 126.0) + cb[i][1], wb = g1 * (base.sb - 126.0) + cb[i][1];
+        printf("contrast %+d brightness %+d: dark %.1f -> %.1f (want %+.1f), bright %.1f -> %.1f (want %+.1f)\n",
+               cb[i][0], cb[i][1], base.sd, h.sd, wd, base.sb, h.sb, wb);
+        CHECK(fabs(h.sd - base.sd - wd) < 1.5 && fabs(h.sb - base.sb - wb) < 1.5,
+              "contrast %d brightness %d moved luma by %.1f / %.1f (want %.1f / %.1f)", cb[i][0], cb[i][1],
+              h.sd - base.sd, h.sb - base.sb, wd, wb);
+    }
+    const halves_t lo = halves_run(6, 20, -20, 0), hi = halves_run(6, 20, 20, 0);   /* black 0 % / white 96 % */
+    CHECK(lo.nd && lo.dmax <= 4, "black pushed below 0 must clamp to 0, not wrap (max %d)", lo.dmax);
+    CHECK(hi.nb && hi.bmin >= 250, "white pushed above 255 must clamp to 255, not wrap (min %d)", hi.bmin);
+}
+
+/* --- sharpness in the decoder: a steeper edge with an overshoot, flat areas as they were */
+static void edge_cb(const cvbs_t *d, int idx, void *ctx)
+{
+    double *e = (double *)ctx;                                  /* steepest step, highest overshoot, flat mean, n */
+    int rows, par;
+    const uint8_t *f = (const uint8_t *)cvbs_field(d, &rows, &par);
+    if (idx < 6) return;
+    for (int y = 20; y < rows - 20; y++) {
+        const uint8_t *r = f + y * YR;
+        for (int x = 300; x < 340; x++) { const int s = r[x + 1] - r[x]; if (s > e[0]) e[0] = s; if (r[x] > e[1]) e[1] = r[x]; }
+        for (int x = 400; x < 600; x++) { e[2] += r[x]; e[3] += 1; }
+    }
+}
+
+static void test_sharpness(void)
+{
+    double e[2][4];
+    memset(e, 0, sizeof e);
+    for (int s = 0; s < 2; s++) {
+        gen_t g = { &CVBS_STD_NTSC_M, 15.36e6, 0, 0.6, 0, 10 };
+        tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_WEAVE, CVBS_MODE_COLOR);
+        g_tune.ext_magic = CVBS_CFG_EXT_MAGIC;
+        g_tune.sharpness = (uint8_t)(2 * s);
+        run(&g, (long)(0.2 * g.fs), edge_cb, e[s]);
+    }
+    g_tune_on = 0;
+    const double f0 = e[0][3] ? e[0][2] / e[0][3] : 0, f1 = e[1][3] ? e[1][2] / e[1][3] : 0;
+    printf("sharpness 2: edge step %.0f -> %.0f codes/px, peak %.0f -> %.0f, flat %.2f -> %.2f\n", e[0][0], e[1][0], e[0][1],
+           e[1][1], f0, f1);
+    CHECK(e[1][0] > e[0][0] + 2 && e[1][1] > e[0][1] && fabs(f1 - f0) < 0.5, "sharpness does not peak the edge cleanly");
+}
+
+/* --- gamma in the decoder: field rows (grain filter, TNR, motion test) untouched, native rows = table of the plain ones */
+static void test_gamma_pipeline(void)
+{
+    uint8_t lut[256];
+    cvbs_gamma_lut(CVBS_ADJ_MAX, lut);
+    gen_t g = { &CVBS_STD_NTSC_M, 15.36e6, 0, 0.6, 0, 1 };      /* moving bar: the ADAPTIVE motion test at work */
+    for (int s = 0; s < 2; s++) {
+        tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_ADAPTIVE, CVBS_MODE_COLOR);
+        g_tune.ext_magic = CVBS_CFG_EXT_MAGIC;
+        g_tune.gamma = (int8_t)(s ? CVBS_ADJ_MAX : 0);
+        capture_run(&g, 0.25, s);
+    }
+    g_tune_on = 0;
+    const int n = g_cap_cnt[0] < g_cap_cnt[1] ? g_cap_cnt[0] : g_cap_cnt[1];
+    int field_same = 1, mapped = 1, moved = 0;
+    for (int k = 0; k < n; k++) {
+        field_same &= !memcmp(g_cap[0][k], g_cap[1][k], (size_t)g_cap_rows[0] * YR);
+        const uint8_t *a = (const uint8_t *)g_capn[0][k], *b = (const uint8_t *)g_capn[1][k];
+        for (int y = 0; y < g_cap_nrows[0]; y++)
+            for (int x = 0; x < YR; x++) {
+                const int va = a[y * YR + x], vb = b[y * YR + x];
+                mapped &= x < CVBS_W ? vb == lut[va] : vb == va;
+                moved += vb != va;
+            }
+    }
+    CHECK(n >= 4 && field_same, "gamma changed the field rows (it belongs after the grain filter / TNR / motion test)");
+    CHECK(mapped && moved > 0, "gamma: native rows are not the table applied to the plain ones");
+}
+
+/* --- strip count: the same fields, decoded in 4, 6 or 8 strips. The H grid is refitted after each strip (it is a
+ * tracking loop), so smaller strips fit at other times and the line positions can differ by a tiny fraction of a
+ * sample: the planes are compared to within that, the strip structure exactly. */
+static void test_strips(void)
+{
+    bars = BARS;
+    for (int pal = 0; pal < 2; pal++) {
+        gen_t g = { std_of(pal), 15.36e6, 0, 0.6, 0, 0 };
+        int fields0 = 0;
+        for (int si = 0; si < 3; si++) {
+            const int ns = si == 0 ? 4 : si == 1 ? 6 : 8;
+            tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_ADAPTIVE, CVBS_MODE_COLOR);
+            g_tune.ext_magic = CVBS_CFG_EXT_MAGIC;
+            g_tune.n_strips = (uint8_t)ns;
+            const run_t r = capture_run(&g, 0.25, si ? 1 : 0);
+            const int rows = g_cap_rows[si ? 1 : 0];
+            CHECK(g_cov.field > 4 && !g_cov.bad && g_cov.smin == ns && g_cov.smax == ns && g_cov.max_rows == (rows + ns - 1) / ns,
+                  "%s %d strips: %d bad fields, %d..%d steps per field, %d rows per strip", pal ? "PAL" : "NTSC", ns,
+                  g_cov.bad, g_cov.smin, g_cov.smax, g_cov.max_rows);
+            if (!si) { fields0 = r.fields; continue; }
+            CHECK(r.fields == fields0 && r.par_ok == r.par_seen, "%s %d strips: field cadence", pal ? "PAL" : "NTSC", ns);
+            const int n = g_cap_cnt[0] < g_cap_cnt[1] ? g_cap_cnt[0] : g_cap_cnt[1];
+            double sum[2] = { 0, 0 };
+            long cnt[2] = { 0, 0 }, same = 0;
+            int mx[2] = { 0, 0 }, par_ok = n >= 4;
+            for (int k = 0; k < n; k++) {
+                par_ok &= g_cap_par[0][k] == g_cap_par[1][k];
+                for (int i = 0; i < rows * YR; i++) {
+                    const int p = i % YR >= CVBS_W, e = abs(g_cap[0][k][i] - g_cap[1][k][i]);
+                    sum[p] += e; cnt[p]++; same += !e;
+                    if (e > mx[p]) mx[p] = e;
+                }
+            }
+            printf("%s %d strips vs 4: %.4f%% of bytes identical, Y mean %.4f max %d, CbCr mean %.4f max %d\n",
+                   pal ? "PAL" : "NTSC", ns, 100.0 * same / (cnt[0] + cnt[1] + 1e-9), sum[0] / (cnt[0] + 1e-9), mx[0],
+                   sum[1] / (cnt[1] + 1e-9), mx[1]);
+            CHECK(par_ok && sum[0] <= 0.1 * cnt[0] && sum[1] <= 0.1 * cnt[1] && mx[0] <= 6 && mx[1] <= 12,
+                  "%s %d strips: planes differ from 4 strips (Y mean %.3f max %d)", pal ? "PAL" : "NTSC", ns,
+                  sum[0] / (cnt[0] + 1e-9), mx[0]);
+        }
+    }
+    g_tune_on = 0;
+}
+
+static void test_phase1a(void)
+{
+    test_cfg_sanitize();
+    test_deint_kernels();
+    test_gamma_lut();
+    test_sharpen_unit();
+    test_default_off();
+    test_despike_dash();
+    test_despike_osd();
+    test_despike_noise();
+    test_mono_comb();
+    test_contrast_brightness();
+    test_sharpness();
+    test_gamma_pipeline();
+    test_strips();
+    bars = BARS;
+}
+
 int main(int argc, char **argv)
 {
     n3_video_lock video = {0};
@@ -555,6 +1236,7 @@ int main(int argc, char **argv)
     test_gaps();
     test_level_drift();
     test_carrier();
+    test_phase1a();
     printf(fails ? "cvbs: %d FAILED\n" : "cvbs: ALL PASS\n", fails);
     return fails != 0;
 }

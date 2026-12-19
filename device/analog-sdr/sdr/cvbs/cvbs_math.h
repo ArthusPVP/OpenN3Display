@@ -62,6 +62,31 @@ static inline double m_atan2(double y, double x)
     return y < 0.0 ? -r : r;
 }
 
+#define CVBS_LN2  0.69314718055994530942
+
+/* natural log, x > 0 (|rel err| < 1e-15): x = m 2^e, m in [1, 2), ln m = 2 atanh((m - 1) / (m + 1)) */
+static inline double m_ln(double x)
+{
+    if (x <= 0.0) return -1e300;
+    int e = 0;
+    while (x >= 2.0) { x *= 0.5; e++; }
+    while (x < 1.0) { x *= 2.0; e--; }
+    double z = (x - 1.0) / (x + 1.0), z2 = z * z, t = z, s = 0.0;
+    for (int k = 1; k < 40; k += 2) { s += t / k; t *= z2; }
+    return 2.0 * s + e * CVBS_LN2;
+}
+
+/* e^x for |x| < 700 (|rel err| < 1e-15): x = e ln2 + r, |r| <= ln2 / 2 */
+static inline double m_exp(double x)
+{
+    int e = (int)m_floor(x / CVBS_LN2 + 0.5);
+    double r = x - e * CVBS_LN2, t = 1.0, s = 1.0;
+    for (int k = 1; k < 20; k++) { t *= r / k; s += t; }
+    for (; e > 0; e--) s *= 2.0;
+    for (; e < 0; e++) s *= 0.5;
+    return s;
+}
+
 static inline void m_zero(void *p, uint64_t n)
 {
     /* p may be only 4-byte aligned (arrays of float). */

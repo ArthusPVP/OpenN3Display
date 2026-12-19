@@ -1158,6 +1158,25 @@ static int g_cv_inited;
 static u32 g_cv_fs;
 static int g_sat_pct = 60;            /* analog.cmd set-sat: colour saturation, % of the standard level */
 static int g_auto_level = 0;          /* analog.cmd set-auto-level 0|1: OpenGoggles 32-bin p2/p98 stretch */
+/* Picture tuning (cvbs.h, Phase 1A). Every default is off / neutral: the decoder output is the same as without
+ * these fields until a command changes one. Clamped here to the ranges cvbs.h documents (it clamps again). */
+static int g_despike    = 0;          /* analog.cmd set-despike 0|1: remove one-line FM streaks */
+static int g_mono_comb  = 0;          /* analog.cmd set-mono-comb 0|1: adaptive luma line comb when colour is off */
+static int g_contrast   = 0;          /* analog.cmd set-contrast -20..20 (percent about mid grey) */
+static int g_brightness = 0;          /* analog.cmd set-brightness -20..20 (video-range codes) */
+static int g_gamma      = 0;          /* analog.cmd set-gamma -20..20 (HYBRID native rows) */
+static int g_sharpness  = 0;          /* analog.cmd set-sharpness 0..3: 0 = [1 4 1] / 6 soften, 1..3 = peaking */
+static int g_n_strips   = CVBS_STRIPS; /* analog.cmd set-strips 4|6|8: strips per field (4 = today's grid) */
+/* Latency options for the Phase 2 bench, both off by default (analog.cmd, or a flag file read at start). */
+#define PATH_PIPE_EPOCH ODJI_DIR "/n3_pipe_epoch"   /* L2: queue the next epoch request on the sync N3 path */
+#define PATH_READ_8K    ODJI_DIR "/n3_read_8k"      /* L3: 8 KiB sync stream reads instead of 16 KiB */
+static int g_pipe_epoch = 0;          /* analog.cmd set-pipe-epoch 0|1 */
+static int g_read_8k    = 0;          /* analog.cmd set-read-8k 0|1 */
+static u64 g_di_us_acc  = 0ULL;       /* decode worker only: cvbs_render_native_rows time since the last [perf] */
+
+static int clamp_int(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+/* set-strips: 4, 6 or 8; anything else keeps the default grid. */
+static int strips_arg(int v) { return (v == 6 || v == 8) ? v : CVBS_STRIPS; }
 /* Legacy renderers use ARGB. The YUV-capable renderer advertises support. */
 static int g_renderer_yuv;
 static int g_cvbs_preset = CVBS_PRESET_HYBRID; /* matches the renderer default (audit P1-2) */
@@ -1627,6 +1646,15 @@ static void native_geom(int *rows, int *frame_h, unsigned *fmt)
     if (cvbs_is_yuv(g_cv)) *fmt |= SHM3_FMT_YUV;
 }
 
+/* cvbs_render_native_rows, timed: the deinterlace (weave / adaptive / ELA / bob) and copy of finished field rows
+ * into the SHM3 slot. Summed into g_di_us_acc for the [perf] line (di_us, per field). Decode worker only. */
+static void render_native_timed(u32 *dst, int r0, int r1)
+{
+    const u64 t0 = now_us();
+    cvbs_render_native_rows(g_cv, dst, (int)SHM3_MAX_W, r0, r1);
+    g_di_us_acc += now_us() - t0;
+}
+
 /* publish the finished rows of the open field (rows are final once a strip is done: concealed in place) */
 static void video_stage_rows(int field_rows_done)
 {
@@ -1649,7 +1677,7 @@ static void video_stage_rows(int field_rows_done)
     }
     int ready = cvbs_native_rows_ready(g_cv, field_rows_done);
     if (ready > (int)g_stage_rows) {
-        cvbs_render_native_rows(g_cv, g_shm->pixels[g_stage_slot], (int)SHM3_MAX_W, (int)g_stage_rows, ready);
+        render_native_timed(g_shm->pixels[g_stage_slot], (int)g_stage_rows, ready);
         g_stage_rows = (u32)ready;
         shm3_stage(g_stage_slot, g_stage_rows);
     }
@@ -1890,7 +1918,7 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         }
         slot = g_stage_slot;
         if ((int)g_stage_rows < rows) {
-            cvbs_render_native_rows(g_cv, g_shm->pixels[slot], (int)SHM3_MAX_W, (int)g_stage_rows, rows);
+            render_native_timed(g_shm->pixels[slot], (int)g_stage_rows, rows);
         }
         dvr_rows = (u32)rows;
         dvr_fmt  = (u32)fmt;
@@ -3343,6 +3371,15 @@ static s64 g_stream_err_rc;
 static u32 g_stream_err_got, g_stream_err_total;
 #define STREAM_FAIL(site, rc) (g_stream_err_site = (site), g_stream_err_rc = (s64)(rc))
 
+/* L2 on the sync N3 path ended in a failed read: back to unpipelined requests until the link is opened again
+ * (g_spec_disabled is cleared there). The callers' recovery reads or discards a request still queued. */
+static void pipe_epoch_fallback(void)
+{
+    if (g_spec_disabled) return;
+    g_spec_disabled = 1;
+    err_str("s2_sdr_daemon: stream read failed with L2 epoch pipelining -> pipelining off until the link reopens\n");
+}
+
 static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const struct odji_req *next)
 {
     g_stream_err_total = total;
@@ -3428,12 +3465,20 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const str
             if (got == total) return 0;
         }
     }
-    /* Fallback for non-2048 B USB framing (e.g. N3): 16 KiB (1.07 ms) live streaming reads */
+    /* Fallback for non-2048 B USB framing (e.g. N3): 16 KiB (1.07 ms) live streaming reads,
+     * 8 KiB (0.53 ms at 15.36 MSPS) with L3 (g_read_8k): each chunk reaches the ring sooner. */
     static u8 s_fb_chunk[16384u] __attribute__((aligned(64)));
+    const u32 fb_max = g_read_8k ? 8192u : (u32)sizeof(s_fb_chunk);
+    /* L2 (g_pipe_epoch): queue the next request before the epoch's last read, as the 2 KiB path does once
+     * its last URB is in flight, so the M7 starts the next epoch without waiting for the host's turnaround.
+     * spec_submit is a no-op once a request is queued (or pipelining was turned off); spec_read_hdr resends
+     * a request that never left the host and turns pipelining off; a failed read turns it off too. */
+    const int pipe = g_pipe_epoch && next;
     u32 zlp_n = 0u, halt_clears = 0u;
     while (got < total) {
         u32 rem = total - got;
-        u32 chunk = rem > sizeof(s_fb_chunk) ? (u32)sizeof(s_fb_chunk) : rem;
+        u32 chunk = rem > fb_max ? fb_max : rem;
+        if (pipe && rem <= fb_max) spec_submit(fd, next);
         s64 n = bulk_xfer(fd, EP_IN, s_fb_chunk, chunk, timeout_ms);
         /* -EPROTO (-71) / -EPIPE (-32) on the bulk IN: a protocol error or stall on
          * the endpoint, not a dead radio (2026-12-14 flight logs: site=16 rc=-71).
@@ -3446,9 +3491,9 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const str
             (void)sys_ioctl(fd, USBDEVFS_CLEAR_HALT, &ep);
             continue;
         }
-        if (n < 0) { STREAM_FAIL(16u, n); g_stream_err_got = got; return -1; }
+        if (n < 0) { STREAM_FAIL(16u, n); g_stream_err_got = got; if (pipe) pipe_epoch_fallback(); return -1; }
         if (n == 0) {
-            if (++zlp_n > 16u) { STREAM_FAIL(17u, 0); g_stream_err_got = got; return -1; }
+            if (++zlp_n > 16u) { STREAM_FAIL(17u, 0); g_stream_err_got = got; if (pipe) pipe_epoch_fallback(); return -1; }
             continue;
         }
         zlp_n = 0u;
@@ -3706,6 +3751,15 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.preset     = g_renderer_yuv ? g_cvbs_preset : CVBS_PRESET_QUALITY;
     c.channel_filter = cp_on && __atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED);
     c.fp16       = g_fp16_on && cpu_has_fp16();
+    /* c is filled field by field (not cleared): the magic tells the decoder the tuning fields below are set. */
+    c.ext_magic  = CVBS_CFG_EXT_MAGIC;
+    c.despike    = (u8)(g_despike ? 1 : 0);
+    c.mono_comb  = (u8)(g_mono_comb ? 1 : 0);
+    c.contrast   = (s8)clamp_int(g_contrast, -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
+    c.brightness = (s8)clamp_int(g_brightness, -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
+    c.gamma      = (s8)clamp_int(g_gamma, -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
+    c.sharpness  = (u8)clamp_int(g_sharpness, 0, CVBS_SHARP_MAX);
+    c.n_strips   = (u8)strips_arg(g_n_strips);
     if (reset_demod || !g_cv_inited || g_cv_fs != want_fs) {
         cvbs_init(g_cv, &c);
         g_cv_inited = 1;
@@ -4010,6 +4064,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " par="); pp = buf_u64(pp, (u64)g_par_calls); pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)g_par_disp);
                 pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)g_par_ok);
                 pp = buf_str(pp, " ren_us="); pp = buf_u64(pp, p_ren_us / p_fields);
+                pp = buf_str(pp, " di_us="); pp = buf_u64(pp, g_di_us_acc / p_fields);   /* native rows, per field */
                 pp = buf_str(pp, " arr2buf_us="); pp = buf_u64(pp, p_arr_n ? p_arr_us / p_arr_n : 0ULL);
                 pp = buf_str(pp, " q_us="); pp = buf_u64(pp, p_arr_n ? p_q_us / p_arr_n : 0ULL);
                 pp = buf_str(pp, " late="); pp = buf_u64(pp, (u64)p_late);
@@ -4039,11 +4094,16 @@ static void demod_worker_main(void)
                 const u64 mf = thread_major_faults();
                 pp = buf_str(pp, " majflt="); pp = buf_u64(pp, mf - majflt);
                 majflt = mf;
+                /* Phase 1B options in effect (all 0 / 4 by default): L2 pipelining, L3 8 KiB reads, strips per field */
+                pp = buf_str(pp, " l2="); pp = buf_u64(pp, (u64)(g_pipe_epoch && !g_spec_disabled));
+                pp = buf_str(pp, " l3="); pp = buf_u64(pp, (u64)g_read_8k);
+                pp = buf_str(pp, " strips="); pp = buf_u64(pp, (u64)strips_arg(g_n_strips));
                 *pp++ = '\n';
                 log_write(1, pb, (size_t)(pp - pb));
                 p_fields = p_steps = p_late = p_conc = 0u;
                 for (int i = 0; i < 8; i++) p_err[i] = 0u;
                 p_dec_us = p_ren_us = p_arr_us = 0ULL;
+                g_di_us_acc = 0ULL;
                 p_arr_n = 0u;
                 p_q_us = 0ULL;
             }
@@ -4431,6 +4491,11 @@ int c_main(int argc, char **argv)
         }
     }
     out_str("[sdr] AnalG3N v" ANALG3N_VERSION " s2_sdr_daemon\n");
+    /* Phase 2 bench flags (off unless the file exists; analog.cmd can change them later). */
+    g_pipe_epoch = path_exists(PATH_PIPE_EPOCH) ? 1 : 0;
+    g_read_8k    = path_exists(PATH_READ_8K) ? 1 : 0;
+    if (g_pipe_epoch) out_str("[sdr] " PATH_PIPE_EPOCH ": L2 epoch pipelining on\n");
+    if (g_read_8k)    out_str("[sdr] " PATH_READ_8K ": L3 8 KiB stream reads\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
     sdr_cmd_cursor cmd_cur = { 0, 0 };
@@ -4975,6 +5040,28 @@ int c_main(int argc, char **argv)
                             g_sat_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
                         } else if (starts_with(line, "set-auto-level ")) {
                             g_auto_level = parse_dec(line + 15) ? 1 : 0;
+                        } else if (starts_with(line, "set-despike ")) {
+                            g_despike = parse_dec(line + 12) ? 1 : 0;
+                        } else if (starts_with(line, "set-mono-comb ")) {
+                            g_mono_comb = parse_dec(line + 14) ? 1 : 0;
+                        } else if (starts_with(line, "set-contrast ")) {
+                            g_contrast = clamp_int(parse_dec(line + 13), -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
+                        } else if (starts_with(line, "set-brightness ")) {
+                            g_brightness = clamp_int(parse_dec(line + 15), -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
+                        } else if (starts_with(line, "set-gamma ")) {
+                            g_gamma = clamp_int(parse_dec(line + 10), -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
+                        } else if (starts_with(line, "set-sharpness ")) {
+                            g_sharpness = clamp_int(parse_dec(line + 14), 0, CVBS_SHARP_MAX);
+                        } else if (starts_with(line, "set-strips ")) {
+                            g_n_strips = strips_arg(parse_dec(line + 11));   /* the decoder switches at the next field */
+                        } else if (starts_with(line, "set-pipe-epoch ")) {
+                            g_pipe_epoch = parse_dec(line + 15) ? 1 : 0;     /* next stream read */
+                            out_str(g_pipe_epoch ? "[sdr] set-pipe-epoch: L2 epoch pipelining on\n"
+                                                 : "[sdr] set-pipe-epoch: L2 epoch pipelining off\n");
+                        } else if (starts_with(line, "set-read-8k ")) {
+                            g_read_8k = parse_dec(line + 12) ? 1 : 0;        /* next stream read */
+                            out_str(g_read_8k ? "[sdr] set-read-8k: L3 8 KiB stream reads\n"
+                                              : "[sdr] set-read-8k: L3 off, 16 KiB stream reads\n");
                         } else if (starts_with(line, "set-bw ")) {
                             /* Startup only: a live bw change stalls the L1C 0xc001 consumer about once
                              * in 3-5 switches (AR section 20.3). This picks the next Analog start. */

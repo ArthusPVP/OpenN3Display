@@ -466,6 +466,115 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
     rc->gv = rc->gu * sw;
 }
 
+/* ---------------------------------------------------------------- streak despiker (cfg.despike)
+ * FM clicks at a weak link leave one-line dashes, dark or light, that move from field to field. Composite domain,
+ * before the comb, on the lines the comb loads anyway (no latency): per pixel the line differences to the comb
+ * neighbours with the subcarrier notched out (N = 1 - the chroma band-pass, so chroma is no outlier), fu = N(s - u)
+ * and fd = N(s - w). An outlier: both of one sign, both > DSP_MIN of the span, within DSP_AGREE of each other (the
+ * lines above and below agree), over a run of >= DSP_RUN px. Never touched (OSD protection):
+ *  - pixels whose last same-parity field shows the same outlier there (+-2 px): OSD is static, FM dashes move;
+ *  - bright stroke pixels (>= DSP_OSD_HI) with a dark outline (<= DSP_OSD_LO) above or below within +-3 px, +-2 px
+ *    around them (the n3_scale_yuv.h stroke guard): a MAX7456 glyph's one-line bar on its first field.
+ * Correction, on the kept runs widened by DSP_EXT px (the dash's soft ends after the interpolation filter): the line
+ * as the comb models it from its neighbours, s' = (u + w) / 2 - bp(u + w), i.e. their luma and their chroma turned
+ * over (chroma is in antiphase comb_d lines apart, the comb's own assumption). That is s - (fu + fd) / 2 plus the
+ * dash's own chroma-band content: N = 1 - bp is a 5-tap smoother here ([.15 .17 .35 .17 .15]), so s - (fu + fd) / 2
+ * alone leaves a third of the dash at each of its ends, and the chroma under a streak is as broken as its luma.
+ * Colour off: s' = (u + w) / 2. Writes the line to out (PX_N floats) and returns 1 if any pixel changed, else 0 and
+ * out is unused. No history: no despiking. */
+static inline int prev_valid(const cvbs_t *d, const uint32_t *P, int row, int x)
+{
+    if (d->yuv) return ((const uint8_t *)P)[row * CVBS_YUV_ROW + x] != 0u;
+    return (P[row * CVBS_W + x] >> 24) != 0u;
+}
+static inline float prev_luma(const cvbs_t *d, const uint32_t *P, int row, int x)   /* 0 black .. 1 white */
+{
+    if (d->yuv) return (((const uint8_t *)P)[row * CVBS_YUV_ROW + x] - 16) * (1.0f / 219.0f);
+    const uint32_t p = P[row * CVBS_W + x];
+    return (float)((((p >> 16) & 255) + 2 * ((p >> 8) & 255) + (p & 255)) >> 2) * (1.0f / 255.0f);
+}
+
+int cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, const float *s, const float *u,
+                      const float *w, cvbs_scr_t *sc, float *out)
+{
+    const cvbs_std_t *S = d->std;
+    const uint32_t *P = d->spike_prev;
+    const float span = (float)S->span_ratio * d->depth_f;
+    const int cd = S->comb_d, r = (int)(lam - d->lam0 - S->first_active);
+    if (!P || !(span > 0.0f) || r - cd < 0 || r + cd >= d->rows) return 0;
+    const float b0 = d->bp[0], b1 = d->bp[1], b2 = d->bp[2];
+    const float tmin = DSP_MIN * span, tag = DSP_AGREE * span;
+    const int j0 = PXO, j1 = PXO + CVBS_W;                  /* the picture; the margins are never changed */
+    int8_t *fl = sc->fm;                                    /* flag per px index: -1 dark, +1 light, 0 */
+    int any = 0;
+#define DSP_D(a, j) (s[j] - a[j])
+#define DSP_N(a, j) (DSP_D(a, j) - (b0 * DSP_D(a, j) + b1 * (DSP_D(a, (j) - 1) + DSP_D(a, (j) + 1)) + \
+                                    b2 * (DSP_D(a, (j) - 2) + DSP_D(a, (j) + 2))))
+    for (int j = j0; j < j1; j++) {
+        const float fu = DSP_N(u, j), fd = DSP_N(w, j);
+        int8_t f = 0;
+        if ((fu > 0.0f) == (fd > 0.0f) && m_fabsf(fu) > tmin && m_fabsf(fd) > tmin && m_fabsf(fu - fd) < tag)
+            f = fu > 0.0f ? 1 : -1;
+        fl[j] = f;
+        any |= f;
+    }
+#undef DSP_N
+#undef DSP_D
+    if (!any) return 0;
+    /* vetoes, per flagged pixel (few) */
+    const float hiT = blank + (DSP_OSD_HI - 16) * (1.0f / 219.0f) * span, loT = blank + (DSP_OSD_LO - 16) * (1.0f / 219.0f) * span;
+    for (int j = j0; j < j1; j++) {
+        if (!fl[j]) continue;
+        const int x = j - PXO;
+        int veto = 0;
+        for (int k = -2; k <= 2 && !veto; k++) {
+            const int jj = j + k, xx = x + k;
+            if (s[jj] >= hiT)                               /* OSD stroke guard */
+                for (int q = -3; q <= 3 && !veto; q++) veto = u[jj + q] <= loT || w[jj + q] <= loT;
+            if (veto || xx < 0 || xx >= CVBS_W) continue;
+            for (int dr = -1; dr <= 1 && !veto; dr++) {      /* persistence gate (+-1 row absorbs V-sync lock-in jitter) */
+                const int rr = r + dr;
+                if (rr - cd < 0 || rr + cd >= d->rows) continue;
+                if (!prev_valid(d, P, rr, xx) || !prev_valid(d, P, rr - cd, xx) || !prev_valid(d, P, rr + cd, xx)) {
+                    veto = 1;                                /* partial/unrendered history row: never despike blind */
+                    break;
+                }
+                const float pc = prev_luma(d, P, rr, xx);
+                const float pu = pc - prev_luma(d, P, rr - cd, xx), pd = pc - prev_luma(d, P, rr + cd, xx);
+                veto = fl[j] > 0 ? (pu > DSP_PREV && pd > DSP_PREV) : (pu < -DSP_PREV && pd < -DSP_PREV);
+            }
+        }
+        if (veto) fl[j] = (int8_t)(2 * fl[j]);              /* +-2: vetoed, still splits runs below */
+    }
+    /* runs of one sign, unvetoed, >= DSP_RUN px -> 1; vetoed -> 4 (left alone, also by the widening); else 0 */
+    int kept = 0;
+    for (int j = j0; j < j1;) {
+        const int8_t f = fl[j];
+        int e = j + 1;
+        while (e < j1 && fl[e] == f) e++;
+        const int keep = (f == 1 || f == -1) && e - j >= DSP_RUN;
+        for (int i = j; i < e; i++) fl[i] = (int8_t)(keep ? 1 : (f == 2 || f == -2) ? 4 : 0);
+        kept |= keep;
+        j = e;
+    }
+    if (!kept) return 0;
+    for (int j = j0; j < j1; j++) {                         /* widen the kept runs into unflagged pixels -> 3 */
+        if (fl[j] != 1) continue;
+        for (int q = 1; q <= DSP_EXT; q++) {
+            if (j - q >= j0 && !fl[j - q]) fl[j - q] = 3;
+            if (j + q < j1 && !fl[j + q]) fl[j + q] = 3;
+        }
+    }
+    for (int j = 0; j < PX_N; j++) {
+        if (j < j0 || j >= j1 || (fl[j] != 1 && fl[j] != 3)) { out[j] = s[j]; continue; }
+        const float m2 = u[j] + w[j];                       /* twice the neighbours' mean */
+        out[j] = 0.5f * m2;
+        if (color)
+            out[j] -= b0 * m2 + b1 * (u[j - 1] + w[j - 1] + u[j + 1] + w[j + 1]) + b2 * (u[j - 2] + w[j - 2] + u[j + 2] + w[j + 2]);
+    }
+    return 1;
+}
+
 /* One row, in chunks of CH pixels through every stage, so the intermediates stay in L1 (the A55's 32 KB L1 does
  * not hold whole-row arrays for all stages, and it has no L2 here: whole-row passes ran at a third of the speed). */
 #define CH 64                                               /* CVBS_W % CH == 0 */
@@ -520,6 +629,9 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
 #undef RSUF
 #undef RATTR
 #undef RENDER_YUV_NEON
+
+/* the f32 renderer's luma peaking on one chunk (y[-3 .. CH+2] -> Y[-2 .. CH+1]), for the host tests */
+void cvbs_sharpen_chunk_f32(const float *y, float *Y, float thr, float k, float pmax) { sharpen_f32(y, Y, thr, k, pmax); }
 
 /* HYBRID: the same renderer writing YUV rows, 8 pixels per pass */
 #if defined(__aarch64__)

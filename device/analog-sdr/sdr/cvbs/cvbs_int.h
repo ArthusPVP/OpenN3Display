@@ -126,6 +126,11 @@ struct cvbs {
     int      gap_cut;                    /* last concealment decision (gaps across strips) */
     int      yuv;                        /* fields hold YUV rows (cfg.preset == HYBRID) */
     const uint8_t *grain_prev;           /* HYBRID: last same-parity field for the grain filter, 0 = none */
+    const uint32_t *spike_prev;          /* cfg.despike: last same-parity field (persistence gate), 0 = none */
+    int      n_str, n_str_req;           /* strips per field: in use (fixed within a field) / asked for by cfg */
+    int      gamma_on;                   /* gamma_lut is not the identity */
+    int8_t   gamma_lut_v;                /* cfg.gamma the table was built for */
+    uint8_t  gamma_lut[256];             /* HYBRID native rows: Y' = lut[Y] */
 
     int8_t   acq[ACQ_MAX];
     cvbs_stats_t st;
@@ -155,6 +160,21 @@ void   cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *
 void   cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc);
 void   cvbs_line_render(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvbs_scr_t *sc, uint32_t *dst,
                         uint8_t *yh, int tnr);
+int    cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, const float *s, const float *u,
+                         const float *w, cvbs_scr_t *sc, float *out);
+void   cvbs_sharpen_chunk_f32(const float *y, float *Y, float thr, float k, float pmax);   /* test hook */
+
+/* Despiker (cfg.despike), thresholds as fractions of the picture span (blank .. white). */
+#define DSP_MIN   0.25f              /* both notched line differences at least this large ... */
+#define DSP_AGREE 0.06f              /* ... and within this of each other (the lines above and below agree) */
+#define DSP_RUN   6                  /* flagged pixels in a row, one sign: FM streaks are dashes, noise is not */
+#define DSP_EXT   2                  /* corrected run widened by this much each side (soft dash ends) */
+#define DSP_PREV  0.125f             /* persistence gate: the same outlier in the last same-parity field (output) */
+#define DSP_OSD_HI 188               /* OSD stroke guard, BT.709 Y codes (as n3_scale_yuv.h): a bright pixel ... */
+#define DSP_OSD_LO 80                /* ... with a dark one within +-3 px on the lines above or below */
+/* Sharpness (cfg.sharpness): cored peaking, in BT.709 Y codes (219 = the picture span) */
+#define SHARP_CORE 4.0f              /* |high-pass| up to this is noise (FM grain ~4 codes): left alone */
+#define SHARP_PEAK 16.0f             /* largest overshoot added */
 
 /* cvbs_field.c */
 void   hold_lost_lines(cvbs_t *d, int r0, int r1);
@@ -165,6 +185,18 @@ void   cvbs_grain_row(uint8_t *cur, const uint8_t *prev);
 void   cvbs_grain_row_ref(uint8_t *cur, const uint8_t *prev);
 void   cvbs_conceal_yuv(cvbs_t *d, int a, int b);
 void   cvbs_render_native_rows_yuv(const cvbs_t *d, uint8_t *dst, int pitch, int r0, int r1);
+/* Missing frame row between YUV rows A (above) and B. ELA: edge-directed on Y (+-2 px), chroma averaged.
+ * ADAPTIVE: ELA, then per pixel the other field's row pr where A / B match A2 / B2 (same-parity field before).
+ * The plain functions are NEON on AArch64, bit-identical to the _ref ones. */
+void   cvbs_ela_row(const uint8_t *A, const uint8_t *B, uint8_t *o);
+void   cvbs_ela_row_ref(const uint8_t *A, const uint8_t *B, uint8_t *o);
+void   cvbs_adaptive_row(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2, const uint8_t *pr,
+                         uint8_t *o);
+void   cvbs_adaptive_row_ref(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2, const uint8_t *pr,
+                             uint8_t *o);
+void   cvbs_gamma_row(const uint8_t *lut, uint8_t *y, int n);             /* n % 16 == 0 */
+void   cvbs_gamma_row_ref(const uint8_t *lut, uint8_t *y, int n);
+void   cvbs_gamma_lut(int gamma, uint8_t *lut);                            /* returns the identity for gamma 0 */
 void   cvbs_blit_640x360_yuv(const cvbs_t *d, uint32_t *dst, int aspect_16_9);
 
 static inline float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }

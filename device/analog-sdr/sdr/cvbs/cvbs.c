@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* cvbs.c - decoder state machine: acquire -> per-strip tracking (V at strip 0, H grid, levels, render,
- * conceal) -> field close (strip 3 or deadline) -> flywheel to the next field. */
+ * conceal) -> field close (last strip or deadline) -> flywheel to the next field. */
 #include "cvbs_int.h"
 #include "cvbs_math.h"
 
@@ -12,6 +12,8 @@ _Static_assert(sizeof(cvbs_t) <= CVBS_STATE_BYTES, "raise CVBS_STATE_BYTES");
 
 uint32_t cvbs_sizeof(void) { return (uint32_t)sizeof(cvbs_t); }
 
+static int8_t clamp_adj(int v) { return (int8_t)clampi(v, -CVBS_ADJ_MAX, CVBS_ADJ_MAX); }
+
 static void apply_cfg(cvbs_t *d, const cvbs_cfg_t *c)
 {
     d->cfg = *c;
@@ -19,6 +21,28 @@ static void apply_cfg(cvbs_t *d, const cvbs_cfg_t *c)
     if (!d->cfg.ntsc_vsign) d->cfg.ntsc_vsign = 1;
     d->spu = (double)d->cfg.fs / 1e6;
     d->yuv = d->cfg.preset == CVBS_PRESET_HYBRID;
+    /* picture tuning (cvbs.h): off / neutral unless asked for with the magic, then clamped to the documented ranges */
+    cvbs_cfg_t *k = &d->cfg;
+    if (k->ext_magic != CVBS_CFG_EXT_MAGIC) {
+        k->despike = k->mono_comb = k->sharpness = k->n_strips = 0;
+        k->contrast = k->brightness = k->gamma = 0;
+    }
+    k->despike = k->despike != 0;
+    k->mono_comb = k->mono_comb != 0;
+    k->contrast = clamp_adj(k->contrast);
+    k->brightness = clamp_adj(k->brightness);
+    k->gamma = clamp_adj(k->gamma);
+    if (k->sharpness > CVBS_SHARP_MAX) k->sharpness = CVBS_SHARP_MAX;
+    d->n_str_req = k->n_strips ? clampi(k->n_strips, CVBS_STRIPS, CVBS_STRIPS_MAX) : CVBS_STRIPS;
+    k->n_strips = (uint8_t)d->n_str_req;
+    if (!d->n_str || (d->strip == 0 && !d->adv_pending)) d->n_str = d->n_str_req;   /* else: at the next field */
+    if (!k->gamma) {
+        d->gamma_on = 0;
+    } else if (!d->gamma_on || d->gamma_lut_v != k->gamma) {
+        cvbs_gamma_lut(k->gamma, d->gamma_lut);
+        d->gamma_lut_v = k->gamma;
+        d->gamma_on = 1;
+    }
 }
 
 static void drop_lines(cvbs_t *d)
@@ -87,6 +111,7 @@ void cvbs_reset(cvbs_t *d)
     m_zero(d->lost, sizeof d->lost);
     d->have_grid = d->locked = 0;
     d->strip = d->weak = d->vs_done = d->adv_pending = d->pushed = 0;
+    d->n_str = d->n_str_req;
     d->vs_prev_ok = d->v_miss = 0;
     d->yh_ok[0] = d->yh_ok[1] = 0;
     d->eh_n = d->eh_w = 0;
@@ -151,10 +176,11 @@ int cvbs_carrier_khz(const cvbs_t *d)
 
 /* ---------------------------------------------------------------- geometry */
 
+/* strip k of d->n_str (fixed within a field: a cfg change waits for field_advance) */
 static void strip_rows(const cvbs_t *d, int k, int *r0, int *r1)
 {
-    *r0 = k * d->rows / CVBS_STRIPS;
-    *r1 = (k + 1) * d->rows / CVBS_STRIPS;
+    *r0 = k * d->rows / d->n_str;
+    *r1 = (k + 1) * d->rows / d->n_str;
 }
 
 static int64_t row_lam(const cvbs_t *d, int r) { return d->lam0 + d->std->first_active + r; }
@@ -181,6 +207,7 @@ static void field_advance(cvbs_t *d)
     d->lam0 += d->step[d->par];
     if (d->il_score >= 2) d->par ^= 1;
     d->strip = 0;
+    d->n_str = d->n_str_req;
     d->active_h_edges = 0;
     d->vs_done = 0;
     for (int y = 0; y < d->rows; y++) d->row_ok[y] = 0;
@@ -188,7 +215,7 @@ static void field_advance(cvbs_t *d)
 
 static void close_field(cvbs_t *d, cvbs_out_t *o)
 {
-    int r0 = d->strip * d->rows / CVBS_STRIPS;
+    int r0 = d->strip * d->rows / d->n_str;
     if (r0 < d->rows) {
         hold_lost_lines(d, r0, d->rows);
         o->rows_from = r0;
@@ -206,8 +233,8 @@ static void close_field(cvbs_t *d, cvbs_out_t *o)
     d->clk_n = d->clk_s = 0;
     o->field_done = 1;
     o->hsync_on_time = d->rows ? 100 * d->active_h_edges / d->rows : 0;
-    d->strip = CVBS_STRIPS;
-    d->adv_pending = 1;              /* advance on the next call: the caller may still render this field */
+    d->strip = d->n_str;
+    d->adv_pending = 1;             /* advance on the next call: the caller may still render this field */
 }
 
 void cvbs_close_field(cvbs_t *d, cvbs_out_t *o)
@@ -484,6 +511,12 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         const uint32_t *f = cvbs_hist_k(d, k, &p);
         if (f && (d->il_score < 2 || p == d->par)) { d->grain_prev = (const uint8_t *)f; break; }
     }
+    d->spike_prev = 0;                               /* despiker persistence gate: need a valid same-parity field */
+    for (int k = 1; k <= 2 && d->cfg.despike && d->st.fields >= 3 && d->yh_ok[d->par & 1]; k++) {
+        int p;
+        const uint32_t *f = cvbs_hist_k(d, k, &p);
+        if (f && p == d->par) { d->spike_prev = f; break; }
+    }
     run_slices(d, r1 - r0, render_slice, &job);
     PROF_ADD(4, tr);
     PROF_T(tc);
@@ -494,5 +527,5 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     o->locked = d->locked;
     d->st.strips++;
     d->strip = k + 1;
-    if (d->strip == CVBS_STRIPS) close_field(d, o), o->rows_from = r0;
+    if (d->strip == d->n_str) close_field(d, o), o->rows_from = r0;
 }

@@ -11,6 +11,10 @@
 #define C2 (CVBS_W / 2)
 #define RB CVBS_YUV_ROW
 
+#if defined(__aarch64__)
+#include "cvbs_yuv_neon.h"
+#endif
+
 static inline const uint8_t *frow(const uint32_t *f, int y) { return (const uint8_t *)f + y * RB; }
 static inline uint8_t *crow(const cvbs_t *d, int y) { return (uint8_t *)d->fb + y * RB; }
 static inline int blend(int c, int p, int w) { return c + (((p - c) * w + 64) >> 7); }   /* w / 128 of p */
@@ -231,7 +235,7 @@ void cvbs_conceal_yuv(cvbs_t *d, int a, int b)
 static int full_frame(const cvbs_t *d) { return d->cfg.deint != CVBS_DEINT_BOB; }
 
 /* missing frame row between YUV rows A (above) and B: edge-directed on Y (+-2 px), chroma averaged */
-static void ela_yuv(const uint8_t *A, const uint8_t *B, uint8_t *o)
+void cvbs_ela_row_ref(const uint8_t *A, const uint8_t *B, uint8_t *o)
 {
     for (int x = 0; x < W; x++) {
         int bd = 0, be = 1 << 30;
@@ -246,9 +250,63 @@ static void ela_yuv(const uint8_t *A, const uint8_t *B, uint8_t *o)
     for (int x = W; x < RB; x++) o[x] = (uint8_t)((A[x] + B[x] + 1) >> 1);
 }
 
+/* ADAPTIVE: ELA, then per pixel the other field's row pr where still (signed luma change of the rows above/below
+ * against the same-parity field before, A2 / B2, summed over 5 px: FM noise cancels, motion does not); chroma
+ * follows the pair's stronger motion. */
+void cvbs_adaptive_row_ref(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2, const uint8_t *pr,
+                           uint8_t *o)
+{
+    cvbs_ela_row_ref(A, B, o);
+    int16_t dA[W + 4], dB[W + 4];
+    uint16_t wv[W];
+    for (int x = 0; x < W; x++) { dA[x + 2] = (int16_t)(A[x] - A2[x]); dB[x + 2] = (int16_t)(B[x] - B2[x]); }
+    dA[0] = dA[1] = dA[2]; dB[0] = dB[1] = dB[2];
+    dA[W + 2] = dA[W + 3] = dA[W + 1]; dB[W + 2] = dB[W + 3] = dB[W + 1];
+    for (int x = 0; x < W; x++) {
+        int sa = dA[x] + dA[x + 1] + dA[x + 2] + dA[x + 3] + dA[x + 4];
+        int sb = dB[x] + dB[x + 1] + dB[x + 2] + dB[x + 3] + dB[x + 4];
+        int m = (__builtin_abs(sa) + __builtin_abs(sb)) / 5;
+        wv[x] = (uint16_t)clampi((m - 6) * 32, 0, 256);               /* 0 still (woven) .. 256 moving (ELA) */
+        o[x] = (uint8_t)(pr[x] + (((o[x] - pr[x]) * (int)wv[x]) >> 8));
+    }
+    for (int i = 0; i < C2; i++) {
+        int w = wv[2 * i] > wv[2 * i + 1] ? wv[2 * i] : wv[2 * i + 1];
+        for (int c = W + i; c < RB; c += C2) o[c] = (uint8_t)(pr[c] + (((o[c] - pr[c]) * w) >> 8));
+    }
+}
+
+void cvbs_gamma_row_ref(const uint8_t *lut, uint8_t *y, int n)
+{
+    for (int i = 0; i < n; i++) y[i] = lut[y[i]];
+}
+
+#if defined(__aarch64__)
+void cvbs_ela_row(const uint8_t *A, const uint8_t *B, uint8_t *o) { ela_row_neon(A, B, o); }
+void cvbs_adaptive_row(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2, const uint8_t *pr,
+                       uint8_t *o) { adaptive_row_neon(A, B, A2, B2, pr, o); }
+void cvbs_gamma_row(const uint8_t *lut, uint8_t *y, int n) { gamma_row_neon(lut, y, n); }
+#else
+void cvbs_ela_row(const uint8_t *A, const uint8_t *B, uint8_t *o) { cvbs_ela_row_ref(A, B, o); }
+void cvbs_adaptive_row(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2, const uint8_t *pr,
+                       uint8_t *o) { cvbs_adaptive_row_ref(A, B, A2, B2, pr, o); }
+void cvbs_gamma_row(const uint8_t *lut, uint8_t *y, int n) { cvbs_gamma_row_ref(lut, y, n); }
+#endif
+
+/* Gamma on video-range luma: t = (Y - 16) / 219 -> t^(1 / g), g = 1 + gamma / 100 (> 1 lifts the mid tones).
+ * Black, white and the codes outside 16 .. 235 (sub-black, super-white OSD) map to themselves. Applied to the
+ * native rows only: the field buffers, the grain filter, concealment and the ADAPTIVE motion test stay linear. */
+void cvbs_gamma_lut(int gamma, uint8_t *lut)
+{
+    const double ig = 1.0 / (1.0 + gamma / 100.0);
+    for (int v = 0; v < 256; v++) {
+        if (!gamma || v <= 16 || v >= 235) { lut[v] = (uint8_t)v; continue; }
+        const double t = (v - 16) / 219.0, o = 16.0 + 219.0 * m_exp(ig * m_ln(t));
+        lut[v] = (uint8_t)clampi((int)(o + 0.5), 16, 235);
+    }
+}
+
 /* Same contract as cvbs_render_native_rows (cvbs_field.c), dst rows pitch bytes apart. ADAPTIVE: per pixel, the
- * other field's row where still (signed luma change of the rows above/below vs the same-parity field before,
- * summed over 5 px), ELA where moving; chroma follows the pair's stronger motion. */
+ * other field's row where still, ELA where moving (cvbs_adaptive_row). Gamma last, on the output row's luma only. */
 void cvbs_render_native_rows_yuv(const cvbs_t *d, uint8_t *dst, int pitch, int r0, int r1)
 {
     const int h = d->rows, il = d->il_score >= 2, p = il ? d->par : 0;
@@ -258,34 +316,19 @@ void cvbs_render_native_rows_yuv(const cvbs_t *d, uint8_t *dst, int pitch, int r
     const int prev_ok = prev && il && pp != d->par, p2_ok = p2 && pp2 == d->par;
     for (int y = r0; y < r1; y++) {
         uint8_t *o = dst + (long)y * pitch;
-        if (!full_frame(d)) { m_copy32((uint32_t *)o, (const uint32_t *)crow(d, clampi(y, 0, h - 1)), RB / 4); continue; }
-        if ((y & 1) == p) { m_copy32((uint32_t *)o, (const uint32_t *)crow(d, clampi((y - p) >> 1, 0, h - 1)), RB / 4); continue; }
-        const int ra = clampi((y - 1 - p) >> 1, 0, h - 1), rb = clampi(((y - 1 - p) >> 1) + 1, 0, h - 1);
-        const uint8_t *A = crow(d, ra), *B = crow(d, rb);
-        const uint8_t *pr = prev ? frow(prev, clampi((y - (1 - p)) >> 1, 0, h - 1)) : 0;
-        if (d->cfg.deint == CVBS_DEINT_WEAVE && prev_ok) {
-            m_copy32((uint32_t *)o, (const uint32_t *)pr, RB / 4);
-            continue;
+        if (!full_frame(d)) {
+            m_copy32((uint32_t *)o, (const uint32_t *)crow(d, clampi(y, 0, h - 1)), RB / 4);
+        } else if ((y & 1) == p) {
+            m_copy32((uint32_t *)o, (const uint32_t *)crow(d, clampi((y - p) >> 1, 0, h - 1)), RB / 4);
+        } else {
+            const int ra = clampi((y - 1 - p) >> 1, 0, h - 1), rb = clampi(((y - 1 - p) >> 1) + 1, 0, h - 1);
+            const uint8_t *A = crow(d, ra), *B = crow(d, rb);
+            const uint8_t *pr = prev ? frow(prev, clampi((y - (1 - p)) >> 1, 0, h - 1)) : 0;
+            if (d->cfg.deint == CVBS_DEINT_WEAVE && prev_ok) m_copy32((uint32_t *)o, (const uint32_t *)pr, RB / 4);
+            else if (d->cfg.deint == CVBS_DEINT_ADAPTIVE && prev_ok && p2_ok) cvbs_adaptive_row(A, B, frow(p2, ra), frow(p2, rb), pr, o);
+            else cvbs_ela_row(A, B, o);
         }
-        ela_yuv(A, B, o);
-        if (d->cfg.deint != CVBS_DEINT_ADAPTIVE || !prev_ok || !p2_ok) continue;
-        const uint8_t *A2 = frow(p2, ra), *B2 = frow(p2, rb);
-        int16_t dA[W + 4], dB[W + 4];
-        uint16_t wv[W];
-        for (int x = 0; x < W; x++) { dA[x + 2] = (int16_t)(A[x] - A2[x]); dB[x + 2] = (int16_t)(B[x] - B2[x]); }
-        dA[0] = dA[1] = dA[2]; dB[0] = dB[1] = dB[2];
-        dA[W + 2] = dA[W + 3] = dA[W + 1]; dB[W + 2] = dB[W + 3] = dB[W + 1];
-        for (int x = 0; x < W; x++) {
-            int sa = dA[x] + dA[x + 1] + dA[x + 2] + dA[x + 3] + dA[x + 4];
-            int sb = dB[x] + dB[x + 1] + dB[x + 2] + dB[x + 3] + dB[x + 4];
-            int m = (__builtin_abs(sa) + __builtin_abs(sb)) / 5;
-            wv[x] = (uint16_t)clampi((m - 6) * 32, 0, 256);           /* 0 still (woven) .. 256 moving (ELA) */
-            o[x] = (uint8_t)(pr[x] + (((o[x] - pr[x]) * (int)wv[x]) >> 8));
-        }
-        for (int i = 0; i < C2; i++) {
-            int w = wv[2 * i] > wv[2 * i + 1] ? wv[2 * i] : wv[2 * i + 1];
-            for (int c = W + i; c < RB; c += C2) o[c] = (uint8_t)(pr[c] + (((o[c] - pr[c]) * w) >> 8));
-        }
+        if (d->gamma_on) cvbs_gamma_row(d->gamma_lut, o, W);
     }
 }
 
@@ -312,7 +355,8 @@ void cvbs_blit_640x360_yuv(const cvbs_t *d, uint32_t *dst, int aspect_16_9)
             int x0 = clampi((int)fx, 0, W - 2), wx = (int)((fx - x0) * 256.0), c = W + (x0 >> 1);
             int ya = A[x0] + (((A[x0 + 1] - A[x0]) * wx) >> 8), yb = B[x0] + (((B[x0 + 1] - B[x0]) * wx) >> 8);
             int yv = ya + (((yb - ya) * w8) >> 8);
-            o[x] = yuv_argb(yv, (A[c] + B[c] + 1) >> 1, (A[c + C2] + B[c + C2] + 1) >> 1);
+            if (d->gamma_on) yv = d->gamma_lut[yv];        /* the DVR canvas looks like the live picture */
+            o[x] = yuv_argb(yv,(A[c] + B[c] + 1) >> 1, (A[c + C2] + B[c + C2] + 1) >> 1);
         }
     }
 }

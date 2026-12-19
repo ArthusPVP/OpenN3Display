@@ -180,9 +180,10 @@ This is rule 3 of v2. §34.7 found no rate in the first 3 ms in 6 of 12 tries af
 
 *(Baseline running on `2fa8927`.)*
 
-**Goal 1 (final, `0bd5b6c`)** [measured-offline]:
+**Goal 1 (final)** [measured-offline]:
 
 - `pytest tests/test_analog_native.py tests/test_batch2_rate30.py tests/test_licenses.py tests/test_wave2_hardening.py tests/test_sim_bw5_ring.py tests/test_bw5_avg7_prototype.py tests/test_gain_inband.py tests/test_dcfit_default.py tests/test_analog_startup.py tests/test_antenna_default.py`: **159 passed**.
+- Full suite `pytest tests`: **1006 passed** (after `tests/test_phase1b_wiring.py` learned the opt-in `bw5v2` field of the `[perf]` line, `a38d671`).
 - Hooks (`build_hooks.ps1`, no `-Install`, copied to `build/overnight/hooks/final/`):
 
 | File | Size | SHA-256 | Note |

@@ -36,7 +36,11 @@ static inline int rate_in_band(uint32_t meas, uint32_t nom)
 }
 
 /* 1 = 8 B per 15.36 MSPS sample, 2 = twice that (30.72 MSPS, or a duplicated
- * two-antenna ring), 0 = neither. */
+ * two-antenna ring), 0 = neither.
+ * Class 2 is ambiguous by rate alone. s2_ap_hook.c settles it with the samples: with two
+ * antennas it runs detect_dual_dup2() and calls a duplicated ring class 1, and it refuses
+ * any other class 2 with two antennas (0xe0000006). One antenna cannot make the
+ * duplicated format. So a wrong guess stops the start and never gives a wrong decode. */
 static inline uint32_t rate_class(uint32_t meas)
 {
     if (rate_in_band(meas, RATE_NOM_Q20)) return 1u;

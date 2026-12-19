@@ -42,6 +42,7 @@ static int fast_fault, fast_active;
 #include "n3_rt_budget.h"
 #include "n3_log_ring.h"
 #include "n3_freeze.h"
+#include "n3_lat_stats.h"   /* n3_lat_capture_us: slot.ts_us = field arrival (renderer lat_us=) */
 #include "sdr_shm3.h"
 #include "analg3n_version.h"
 
@@ -189,6 +190,9 @@ struct linux_dirent64 {
 #define ODJI_CAP_BW5         (1u << 0)    /* CMD_PING status: the hooks support 20 MHz (s2_cp_offload.h) */
 #define ODJI_CAP_DCFIT       (1u << 1)    /* ... and the DC tracker that keeps V-sync intact */
 #define ODJI_CAP_GAIN_V2     (1u << 2)    /* ... and a gain in a2 of CMD_IQ_FIELD_FM (sdr/n3_gain_map.h) */
+#define ODJI_CAP_BW5_V2      (1u << 3)    /* ... and the opt-in 20 MHz read-loop rules (s2_bw5_v2.h) */
+#define ODJI_CAP_PA_PREARM   (1u << 4)    /* ... and CMD_TUNE_5G a1 ODJI_TUNE_PA_PREARM (exp_pa_prearm) */
+#define ODJI_TUNE_PA_PREARM  (1u << 0)    /* CMD_TUNE_5G a1: arm the DUAL path alignment before the tune */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
 
 struct __attribute__((packed)) odji_req {
@@ -923,6 +927,9 @@ static u32 first_tune_wait_ms(u32 radio_ms, u32 skip)
 /* 0: an ordinary retune. n > 0: the first tune after radio setup n of this start (the caller
  * sets it around that one n3_tune_and_clock call). */
 static u32 g_first_tune;
+/* 1: this n3_tune_and_clock call sends ODJI_TUNE_PA_PREARM with its tunes (the caller sets it with g_first_tune,
+ * from pa_prearm_on()). */
+static u32 g_tune_prearm;
 
 /* Wait on the radio's own clock until the hold may open (above). Each wait is checked again
  * against a fresh PING, so a late wake-up on Android moves on to the next window. */
@@ -993,7 +1000,9 @@ static int n3_tune_and_clock(int fd, u32 nf)
     int switched = 0;
     int halted = 0;
     const int first = g_first_tune != 0u;
+    const u32 ta1 = g_tune_prearm ? ODJI_TUNE_PA_PREARM : 0u;   /* exp_pa_prearm: 0 unless DUAL at 10 MHz */
     if (first) first_tune_gate(fd);
+    if (ta1) out_str("[sdr] exp_pa_prearm: path alignment armed with the first tune (DUAL, 10 MHz)\n");
     start_trace(fd, "before tune");
     n3_set_slot_hold(fd, 0);
     start_trace(fd, "hold released");
@@ -1014,11 +1023,11 @@ static int n3_tune_and_clock(int fd, u32 nf)
             ((curw >> 16) & 0xffffu) == nf;
         if (hop_aux) {
             tres[0] = 0u; tres[1] = 0u;
-            int arc = s2_cmd(fd, CMD_TUNE_5G, aux, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+            int arc = s2_cmd(fd, CMD_TUNE_5G, aux, ta1, 0, 0, &rsp, tres, sizeof(tres), 3000);
             trace_tune(fd, aux, arc, tres);
         }
         tres[0] = 0u; tres[1] = 0u;
-        trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+        trc = s2_cmd(fd, CMD_TUNE_5G, nf, ta1, 0, 0, &rsp, tres, sizeof(tres), 3000);
         if (trc == 0 && rsp.status == 0u && (tres[0] & 0xffffu) == nf && tres[1] > 0u) {
             switched = 1;
             break;
@@ -1167,6 +1176,14 @@ static int g_contrast   = 0;          /* analog.cmd set-contrast -20..20 (percen
 static int g_brightness = 0;          /* analog.cmd set-brightness -20..20 (video-range codes) */
 static int g_gamma      = 0;          /* analog.cmd set-gamma -20..20 (HYBRID native rows) */
 static int g_sharpness  = 0;          /* analog.cmd set-sharpness 0..3: 0 = [1 4 1] / 6 soften, 1..3 = peaking */
+/* Weak-signal experiments (overnight Goal 4, offline bench only, not tested on the goggles): off by default; on with the
+ * file or with analog.cmd for this session. weak_adapt: ADAPTIVE motion test, grain filter and comb match follow the
+ * measured picture noise. chroma_smooth: vertical chroma average and noise-power coring on weak colour (HYBRID).
+ * Off: the decoder output is byte-identical (test_cvbs_quality.c). */
+#define PATH_EXP_WEAK_ADAPT    ODJI_DIR "/exp_weak_adapt"
+#define PATH_EXP_CHROMA_SMOOTH ODJI_DIR "/exp_chroma_smooth"
+static int g_weak_adapt    = 0;       /* analog.cmd set-weak-adapt 0|1 */
+static int g_chroma_smooth = 0;       /* analog.cmd set-chroma-smooth 0|1 */
 /* L2 epoch pipelining on the sync N3 path: on by default (section 36, m7lag_us 1250-2000 -> 250-1000). Off for
  * this session: set-pipe-epoch 0; off for good: the file no_pipe_epoch. A failed read turns it off until the
  * link reopens (pipe_epoch_fallback). */
@@ -1399,11 +1416,13 @@ static void shm3_stage(u32 s, u32 rows)
     shm_wake();
 }
 
+/* cap_us: CLOCK_MONOTONIC arrival of the field's last samples ([perf] arr2buf_us origin), 0 if unknown (UI
+ * screens, static, a field closed late): then the commit time. The renderer's lat_us= is push - this. */
 static void shm3_commit(u32 s, u32 mode, u32 freq_mhz, s32 sig_db, u32 ant_sel,
-                        u32 hsync_score, u32 flags, u32 hud_meta)
+                        u32 hsync_score, u32 flags, u32 hud_meta, u64 cap_us)
 {
     sdr_shm3_slot_t *sl = &g_shm->slot[s];
-    u64 t = now_us();
+    const u64 t = n3_lat_capture_us(cap_us, now_us());
     sl->ts_us = t;
     g_shm->mode         = mode;
     g_shm->freq_mhz     = freq_mhz;
@@ -1439,7 +1458,7 @@ static void shm_commit_draw_buf(u32 slot, u32 mode, u32 freq_mhz, s32 sig_db,
 {
     if (g_shm && slot < SHM3_NSLOTS) {
         for (u32 i = 0u; i < SHM3_OVL_W * SHM3_OVL_H; i++) g_shm->ovl[i] = 0u;
-        shm3_commit(slot, mode, freq_mhz, sig_db, ant_sel, hsync_score, 0u, 0u);
+        shm3_commit(slot, mode, freq_mhz, sig_db, ant_sel, hsync_score, 0u, 0u, 0ULL);
         return;
     }
     g_canvas.hdr.magic       = SDR_CANVAS_MAGIC;
@@ -1587,7 +1606,7 @@ static const char *ant_chain_name(u32 idx)
 static u32 g_live_fps = 0u;
 static u64 g_fps_win_us = 0ULL;
 static u32 g_fps_win_cnt = 0u;
-static u32 g_auto_ant_idx = 3u;  /* Start on RX1 (0x02), probe all 4 chains on lock */
+static u32 g_auto_ant_idx = 0u;  /* AUTO starts on ANT2 (a connected antenna; RX1 idles on N3), probes all 4 chains on lock */
 static s32 g_finetune_nf = 0;
 static volatile int g_locked_ntsc = 0;
 
@@ -1813,7 +1832,7 @@ static void dvr_submit_shm_video(const void *src_pixels, u32 rows, u32 src_fmt,
 
 static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_num,
                                    s32 sig_db, u32 ant_sel, u32 hsync_score,
-                                   u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes)
+                                   u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes, u64 cap_us)
 {
     u64 tnow = now_us();
     if (g_fps_win_us == 0ULL) {
@@ -1940,17 +1959,17 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
                          show_banner, rec_pill, dvr_sec);
         }
     }
-    shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta);
+    shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta, cap_us);
     dvr_submit_shm_video(g_shm->pixels[slot], dvr_rows, dvr_fmt, cvbs_ok, band_lbl, ch_num,
                          freq_mhz, sig_db, ant_sel, show_banner, rec_pill, dvr_sec);
 }
 
 static void render_live_video_canvas(u32 freq_mhz, const char *band_lbl, u32 ch_num,
                                      s32 sig_db, u32 ant_sel, u32 hsync_score,
-                                     u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes)
+                                     u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes, u64 cap_us)
 {
     render_live_video_band(freq_mhz, band_lbl, ch_num, sig_db, ant_sel, hsync_score,
-                           seq, cvbs_ok, bb, nbytes);
+                           seq, cvbs_ok, bb, nbytes, cap_us);
 }
 
 static void render_canvas(u32 mode, u32 freq_mhz, const char *band_lbl, u32 ch_num,
@@ -3148,6 +3167,28 @@ static int dcfit_on(void)
 {
     return g_dcfit && (g_hook_caps & ODJI_CAP_DCFIT) ? 1 : 0;
 }
+/* Opt-in 20 MHz read-loop rules in the AP hook (s2_bw5_v2.h): yield only on a low backlog, a later snap, up to
+ * three rate probes after a cold arm, the gain template sweep in pieces. Off by default; on with the file
+ * exp_bw5_v2 or set-bw5-v2 1 in analog.cmd. Sent only at 20 MHz and only to a hook that reports ODJI_CAP_BW5_V2,
+ * so no older hook ever sees the bit. Not tested on the goggles yet. */
+#define FM_FLAG_BW5_V2 0x10000u
+#define PATH_EXP_BW5_V2 ODJI_DIR "/exp_bw5_v2"
+static volatile u32 g_bw5_v2 = 0u;
+static int bw5_v2_on(void)
+{
+    return g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && g_rf_bw == 5u ? 1 : 0;
+}
+/* Opt-in path-alignment pre-arm (docs/overnight/2026-12-20-analog-limits-report.md 2.2b): the first tune after a radio
+ * setup asks the AP hook to arm n3_path_align.h before it switches, so a DUAL start whose antennas came up in different
+ * path modes (dup=1, 16 B/sample) is aligned by that switch instead of by a heal retune after the first stream. Off by
+ * default; on with the file exp_pa_prearm or set-pa-prearm 1 in analog.cmd. Sent only for DUAL at 10 MHz and only to a
+ * hook that reports ODJI_CAP_PA_PREARM. The first-tune order (single hop, first_tune_gate) is unchanged. */
+#define PATH_EXP_PA_PREARM ODJI_DIR "/exp_pa_prearm"
+static volatile u32 g_pa_prearm = 0u;
+static u32 pa_prearm_on(u32 ant)
+{
+    return g_pa_prearm && (g_hook_caps & ODJI_CAP_PA_PREARM) && g_rf_bw == 4u && ant_in_use(ant) >= ANT_DUAL ? 1u : 0u;
+}
 /* 24 KiB USB TX requests in the hook (ported from djAI): 12x fewer USB transfers. */
 #define FM_FLAG_BIGREQ 4096u
 static volatile u32 g_bigreq = 1u;
@@ -3760,6 +3801,8 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.gamma      = (s8)clamp_int(g_gamma, -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
     c.sharpness  = (u8)clamp_int(g_sharpness, 0, CVBS_SHARP_MAX);
     c.n_strips   = CVBS_STRIPS;   /* 6 and 8 strips were measured and rejected (section 36: RT throttle) */
+    c.weak_adapt    = (u8)(g_weak_adapt ? 1 : 0);
+    c.chroma_smooth = (u8)(g_chroma_smooth ? 1 : 0);
     if (reset_demod || !g_cv_inited || g_cv_fs != want_fs) {
         cvbs_init(g_cv, &c);
         g_cv_inited = 1;
@@ -4005,16 +4048,17 @@ static void demod_worker_main(void)
             __atomic_store_n(&g_pipe_click_x1000, clk, __ATOMIC_RELAXED);
             g_on_time_ref = !late;
             const u32 fnum = ++g_pipe_frames;
+            /* field's last samples in: stamped on the slot (lat_us=) and timed below (arr2buf_us=) */
+            const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;
             const u64 r0 = now_us();
             render_live_video_canvas(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant, hs,
-                                     ++g_shm_seq_counter, 1, NULL, 0u);
+                                     ++g_shm_seq_counter, 1, NULL, 0u, arr);
             const u64 r1 = now_us();
             p_ren_us += r1 - r0;
             n3_freeze_max(&fz.file, r1 - r0);
             const n3_freeze was = fz;
             const int frozen = n3_freeze_shown(&fz, r1, 1);
             if (frozen) freeze_report(frozen, &was, &fz, thread_major_faults() - majflt);
-            const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;   /* field's last samples in */
             if (arr && r1 >= arr && r1 - arr < 200000ULL) {
                 p_arr_us += r1 - arr; p_arr_n++;
                 if (wr_at_step > step_need) p_q_us += (wr_at_step - step_need) * 1000000ULL / g_cv_fs;
@@ -4085,6 +4129,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " pf="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_cp_ready, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " dcfit="); pp = buf_u64(pp, (u64)dcfit_on());
+                if (bw5_v2_on()) pp = buf_str(pp, " bw5v2=1");   /* only while the opt-in 20 MHz rules are sent */
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " rtdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_rt_drops, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " freezes="); pp = buf_u64(pp, (u64)fz.count);
@@ -4138,7 +4183,7 @@ static void demod_worker_main(void)
                 snow_us = t1;
                 u32 fnum = ++g_pipe_frames;
                 render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant, 0u,
-                                       ++g_shm_seq_counter, 0, (const s8 *)g_bb_ring, BB_RING_SZ);
+                                       ++g_shm_seq_counter, 0, (const s8 *)g_bb_ring, BB_RING_SZ, 0ULL);
                 const n3_freeze was = fz;
                 const int frozen = n3_freeze_shown(&fz, t1, 0);
                 if (frozen) freeze_report(frozen, &was, &fz, thread_major_faults() - majflt);
@@ -4493,6 +4538,17 @@ int c_main(int argc, char **argv)
     /* L2 epoch pipelining: on unless the opt-out file exists (analog.cmd set-pipe-epoch can change it later). */
     g_pipe_epoch = path_exists(PATH_NO_PIPE_EPOCH) ? 0 : 1;
     if (!g_pipe_epoch) out_str("[sdr] " PATH_NO_PIPE_EPOCH ": L2 epoch pipelining off\n");
+    /* Opt-in 20 MHz read-loop rules (s2_bw5_v2.h): off unless the file exists or set-bw5-v2 1. */
+    g_bw5_v2 = path_exists(PATH_EXP_BW5_V2) ? 1u : 0u;
+    if (g_bw5_v2) out_str("[sdr] " PATH_EXP_BW5_V2 ": 20 MHz read-loop rules v2 requested (used at 20 MHz with a hook that has them)\n");
+    /* Opt-in path-alignment pre-arm: off unless the file exists or set-pa-prearm 1. */
+    g_pa_prearm = path_exists(PATH_EXP_PA_PREARM) ? 1u : 0u;
+    if (g_pa_prearm) out_str("[sdr] " PATH_EXP_PA_PREARM ": path-alignment pre-arm requested (DUAL at 10 MHz, with a hook that has it)\n");
+    /* Opt-in decoder experiments: off unless the file exists or set-weak-adapt / set-chroma-smooth 1. */
+    g_weak_adapt = path_exists(PATH_EXP_WEAK_ADAPT) ? 1 : 0;
+    g_chroma_smooth = path_exists(PATH_EXP_CHROMA_SMOOTH) ? 1 : 0;
+    if (g_weak_adapt) out_str("[sdr] " PATH_EXP_WEAK_ADAPT ": noise-adaptive deinterlace / grain / comb thresholds on\n");
+    if (g_chroma_smooth) out_str("[sdr] " PATH_EXP_CHROMA_SMOOTH ": vertical chroma smoothing and coring on\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
     sdr_cmd_cursor cmd_cur = { 0, 0 };
@@ -4716,11 +4772,13 @@ int c_main(int argc, char **argv)
                                 if (nf) {
                                     if (fresh || nf != last_tuned_nf) {
                                         if (!fresh) pipe_drain();
+                                        g_tune_prearm = fresh ? pa_prearm_on(cur_ant) : 0u;   /* exp_pa_prearm */
                                         g_start_trace = fresh;  /* the first tune after a setup */
                                         g_first_tune = fresh ? first_tune_no() : 0u;
                                         int trc = n3_tune_and_clock(fd, nf);
                                         g_first_tune = 0u;
                                         g_start_trace = 0;
+                                        g_tune_prearm = 0u;
                                         if (trc == -2) trc = 0; /* hold left released; stream on */
                                         dup_streak = 0u;
                                         dup_fix_tries = 0u;
@@ -5024,6 +5082,10 @@ int c_main(int argc, char **argv)
                             g_filter_override = *mode == '1' ? 1 : *mode == '0' ? 0 : -1;
                         } else if (starts_with(line, "set-dcfit ")) {
                             g_dcfit = (parse_dec(line + 10) != 0) ? 1u : 0u;   /* next stream request */
+                        } else if (starts_with(line, "set-bw5-v2 ")) {
+                            g_bw5_v2 = (parse_dec(line + 11) != 0) ? 1u : 0u;  /* next stream request, 20 MHz only */
+                        } else if (starts_with(line, "set-pa-prearm ")) {
+                            g_pa_prearm = (parse_dec(line + 14) != 0) ? 1u : 0u;  /* next first tune, DUAL 10 MHz only */
                         } else if (starts_with(line, "set-ntsc-vflip ")) {
                             g_ntsc_vflip = parse_dec(line + 15) ? 1 : 0;
                         } else if (starts_with(line, "set-fp16 ")) {
@@ -5041,6 +5103,10 @@ int c_main(int argc, char **argv)
                             g_despike = parse_dec(line + 12) ? 1 : 0;
                         } else if (starts_with(line, "set-mono-comb ")) {
                             g_mono_comb = parse_dec(line + 14) ? 1 : 0;
+                        } else if (starts_with(line, "set-weak-adapt ")) {
+                            g_weak_adapt = parse_dec(line + 15) ? 1 : 0;
+                        } else if (starts_with(line, "set-chroma-smooth ")) {
+                            g_chroma_smooth = parse_dec(line + 18) ? 1 : 0;
                         } else if (starts_with(line, "set-contrast ")) {
                             g_contrast = clamp_int(parse_dec(line + 13), -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
                         } else if (starts_with(line, "set-brightness ")) {
@@ -5231,6 +5297,7 @@ int c_main(int argc, char **argv)
             if (!is_probe && g_gapfill) fm_flags |= FM_FLAG_GAP_FILL;
             if (!is_probe && cp_on && dcfit_on()) fm_flags |= FM_FLAG_DC_FIT;
             if (g_bigreq)               fm_flags |= FM_FLAG_BIGREQ;
+            if (cp_on && bw5_v2_on())   fm_flags |= FM_FLAG_BW5_V2;
             if (is_probe && now_us() < g_div_stale_until_us) {
                 g_ant_probe_rem = 0u; /* frozen-scan cooldown: don't burn worker on stale probes */
             } else if (worker_ok && is_probe) {
@@ -5537,7 +5604,7 @@ int c_main(int argc, char **argv)
                 frames++;
                 start_wait = 0;
                 render_live_video_canvas(cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm, cur_ant,
-                                         hsync, frames, 0, (const s8 *)g_iq_buf, rsp.len);
+                                         hsync, frames, 0, (const s8 *)g_iq_buf, rsp.len, 0ULL);
                 if (frames == 1u || (frames & 15u) == 0u) {
                     write_analog_status(cur_dbm > -80 ? 1 : 0, cur_dbm, frames,
                                         (u32)((now_us() - t_start) / 1000000ULL));
@@ -5594,9 +5661,11 @@ int c_main(int argc, char **argv)
                     start_trace(fd, "first bandwidth sent");
                     u32 nf = last_tuned_nf ? last_tuned_nf
                                            : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
+                    g_tune_prearm = pa_prearm_on(cur_ant);   /* exp_pa_prearm */
                     g_first_tune = first_tune_no();
                     int trc = nf ? n3_tune_and_clock(fd, nf) : 0;
                     g_first_tune = 0u;
+                    g_tune_prearm = 0u;
                     g_start_trace = 0;
                     if (nf) last_tuned_nf = nf;
                     if (trc == -3 || trc == -1) {

@@ -54,6 +54,7 @@ typedef unsigned long long u64; typedef long long s64;
 #define CMD_W32 3u
 #define CMD_TUNE_5G 9u
 #define CMD_SET_BW 10u
+#define ODJI_TUNE_PA_PREARM (1u << 0)
 struct odji_rsp { u32 magic, cmd, status, len; };
 static u32 g_rf_bw = 4u;
 static u64 t_ms = 1600;

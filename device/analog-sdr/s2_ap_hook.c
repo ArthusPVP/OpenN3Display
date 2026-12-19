@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "s2_ring_snap.h"
+#include "s2_bw5_v2.h"
 #include "sdr/s2_rate.h"
 #ifndef TARGET_G3_1400
 #include "sdr/n3_path_align.h"
@@ -360,8 +361,9 @@ static uint32_t hook_caps(void)
 {
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
     const cp_ctrl_t *cp = (const cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
-    if (cp->cp_ready == CP_READY_MAGIC && cp->bench[CP_CAPS_WORD] == CP_CAPS_30M) return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2 | ODJI_CAP_BW5;
-    return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2;
+    if (cp->cp_ready == CP_READY_MAGIC && cp->bench[CP_CAPS_WORD] == CP_CAPS_30M)
+        return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2 | ODJI_CAP_BW5 | ODJI_CAP_BW5_V2 | ODJI_CAP_PA_PREARM;
+    return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2 | ODJI_CAP_PA_PREARM;
 #endif
     return 0u;
 }
@@ -756,10 +758,18 @@ static __attribute__((noinline, minsize)) uint32_t g3_set_rx_gain(uint32_t arg, 
 }
 
 #ifndef TARGET_G3_1400
+/* `slice` words of the template sweep (n3_gain_map.h). */
+static __attribute__((noinline)) void n3_gain_sweep(uint32_t code, uint32_t slice)
+{
+    n3_gain_tpl_sweep_n(&g_gain_tpl, GAIN_TPL_MEM, GAIN_TPL_WORDS, code, slice);
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+}
+
 /* Gain from a2 of a stream request, at the start of its epoch: a few register writes when it changed, and one
- * slice of the template sweep in any case. The writes include the r21/r29 pulse of CMD_SET_RX_GAIN, at every
- * step: without it, or with it only at the start, half of the starts near a VTX stayed noisy at low gain. */
-static __attribute__((noinline)) void n3_gain_inline(uint32_t code)
+ * slice of the template sweep unless `sweep` is 0 (s2_bw5_v2.h then runs it in pieces inside the request).
+ * The writes include the r21/r29 pulse of CMD_SET_RX_GAIN, at every step: without it, or with it only at the
+ * start, half of the starts near a VTX stayed noisy at low gain. */
+static __attribute__((noinline)) void n3_gain_inline(uint32_t code, int sweep)
 {
     if (code != g_rfic_cur_r25 || !g_rfic_gain_custom) {
         g3_rfic_save_lut_once();
@@ -776,7 +786,7 @@ static __attribute__((noinline)) void n3_gain_inline(uint32_t code)
         g_cp_need_reseed = 1u;
         g_gain_steps++;
     }
-    n3_gain_tpl_sweep(&g_gain_tpl, GAIN_TPL_MEM, GAIN_TPL_WORDS, code);
+    if (sweep) n3_gain_sweep(code, N3_GAIN_TPL_SLICE);
     __asm__ volatile("dsb sy\n\t" ::: "memory");
 }
 #endif
@@ -2054,6 +2064,9 @@ static int cp_pipe_flush(uint32_t *io_inflight, uint32_t *io_pub, uint32_t *io_m
 }
 #endif
 static uint32_t g_rate_q20[2];       /* gap filler: ring bytes per 2^20 DWT cycles (EMA over streams), per stride (8 / 16 B) */
+/* s2_bw5_v2.h counters since the hook was loaded (readmem, address from arm-none-eabi-nm): [0] extra rate probes,
+ * [1] of those that found a rate, [2] guard snaps before a forced yield, [3] forced yields. */
+static uint32_t g_bw5v2_diag[4] __attribute__((used));
 
 static void dwt_enable(void)
 {
@@ -2108,6 +2121,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     total_out_bytes &= ~31u;
     if (total_out_bytes < 1024u) total_out_bytes = 1024u;
 
+    /* s2_bw5_v2.h, opt-in (FM flag 0x10000): only at bw=5, where the short ring is in use */
+    const int      v2_req     = (flags & BW5V2_FM_FLAG) && iq_bw5();
+    uint32_t       sweep_left = 0u;                  /* v2: template words still to sweep in this request */
 #ifdef TARGET_G3_1400
     if (bw_code == 4u || bw_code == 5u) (void)set_bw_code(bw_code);
     if (wait_win) {
@@ -2117,7 +2133,8 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     (void)wait_win;
     const uint32_t gain = n3_gain_unpack(bw_code);   /* a2 is a gain (n3_gain_map.h) or a bandwidth */
     if (gain != N3_GAIN_NONE) {
-        n3_gain_inline(gain);
+        n3_gain_inline(gain, !v2_req);
+        if (v2_req) sweep_left = N3_GAIN_TPL_SLICE;
         bw_code = 0u;
     }
     /* Only bw 4 (10 MHz) and 5 (20 MHz) are proven on N3; bw=3 and others hard-fault the radio. */
@@ -2249,8 +2266,15 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             /* Only a rate this code can decode may start: 15.36 MSPS as at 10 MHz, or 30.72 MSPS on
              * one antenna through a CP hook that has the 2:1 kernel. Otherwise say so (0xe0000006)
              * and stream nothing; the daemon goes back to 10 MHz. */
-            const uint32_t meas = iq_probe_rate(base, ring_base, ring_len, &prev_wr);
+            uint32_t meas = iq_probe_rate(base, ring_base, ring_len, &prev_wr);
             uint32_t cls = rate_class(meas);
+            /* v2: after an antenna change the first 3 ms gave no rate in 6 of 12 tries (section 34.7) */
+            for (uint32_t done = 1u; v2_req && bw5v2_probe_again(cls, done); done++) {
+                g_bw5v2_diag[0]++;
+                meas = iq_probe_rate(base, ring_base, ring_len, &prev_wr);
+                cls  = rate_class(meas);
+                if (cls != 0u) g_bw5v2_diag[1]++;
+            }
             g_diag[7] = meas;
             rd_off    = (prev_wr >= 4096u) ? ((prev_wr - 4096u) & ~255u) : 0u;
             dma_total = prev_wr - rd_off;
@@ -2397,7 +2421,13 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     uint32_t fill_pending = 0u, fill_at_total = 0u;
     /* snap above 6 ms + 4096 samples (latency cap), never past the 2.1 ms lap margin */
     const int      short_ring = bw5 && wide;   /* 2.3 ms deep: smaller chunks, tighter margin */
-    const uint32_t snap_at = short_ring ? ring_snap_short(ring_len) : ring_snap_threshold(ring_len, samp_shift);
+    const int      bw5v2      = v2_req && short_ring;   /* s2_bw5_v2.h rules 1, 2 and 4 */
+    const uint32_t snap_at = short_ring ? (bw5v2 ? ring_snap_short_v2(ring_len) : ring_snap_short(ring_len))
+                                        : ring_snap_threshold(ring_len, samp_shift);
+    int            v2_due     = 0;                     /* v2: the 25-tick yield is due at the top of the loop */
+#ifndef TARGET_G3_1400
+    if (sweep_left && !bw5v2) { n3_gain_sweep(gain, N3_GAIN_TPL_SLICE); sweep_left = 0u; }
+#endif
     int32_t  off_env = 0;
     int      off_env_ok = 0;
     if (warm_ok && !overruns) {   /* a seize can span the epoch boundary: continue the filler where it stopped */
@@ -2488,10 +2518,16 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         if (avail > max_avail) max_avail = avail;
         /* Margin 2.1 ms of DMA (either stride): one chunk plus a <= 1 tick yield between two
          * polls must not lap the ring, or the modulo avail above silently loses 10.6 ms. */
-        if (!dma_frozen && avail > snap_at) {
+        uint32_t snap_lim = snap_at, snap_keep = 4096u << samp_shift;
+        if (v2_due) {   /* v2 forced yield: a 1-tick sleep must start at or below the guard */
+            snap_lim  = bw5v2_yield_guard(ring_len);
+            snap_keep = BW5V2_YIELD_LOW;
+        }
+        if (!dma_frozen && avail > snap_lim) {
             /* Overrun snap, marked like a seize: at most 6.0000 ms (dup2=0) / 3.0000 ms (dup2=1),
              * always leaving 4096 samples unread (s2_ring_snap.h; N3's ring is smaller than a seize). */
-            const uint32_t skip = ring_snap_skip(avail, 4096u << samp_shift);
+            const uint32_t skip = ring_snap_skip(avail, snap_keep);
+            if (v2_due) g_bw5v2_diag[2]++;
             overruns++;
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
             cpc->ring_base++;
@@ -2506,6 +2542,13 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             rd_off += skip;
             if (rd_off >= ring_len) rd_off -= ring_len;
             avail -= skip;
+        }
+        if (v2_due) {
+            v2_due = 0;
+            g_bw5v2_diag[3]++;
+            VTASK_DELAY(1);
+            last_yield_tick = XTASK_GET_TICK();
+            continue;
         }
         /* Gap filler: read the ring up to where the seize began, then emit the missing samples as markers */
         uint32_t fill_n = 0u;
@@ -2594,6 +2637,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 VTASK_DELAY(1);
             }
             if (g_tx_err || tw > 1500u) break;
+            /* v2: one tick here plus a backlog at the snap point is within ~30 us of a lap at 20 MHz,
+             * two ticks lap silently. Poll and snap again before reading. */
+            if (bw5v2 && tw != 0u) continue;
         }
         uint32_t slot = tx_slot_seq & TX_RING_MASK;
         uint32_t *out_ptr32 = (uint32_t *)(g_fm_field + (slot * TX_SLOT_BYTES) + tx_fill);
@@ -2706,8 +2752,25 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
          * on a small backlog never fired in DUAL (never caught up), so they starved and
          * the die reset itself (reboot_reason 23 glb_rst_by_glb_sw). Costs <= 1 tick/25.
          * Don't stretch it: every 50 ticks (~1% for the stock tasks) reset the die again
-         * within ~7 min of DUAL (tested 2026-12-10). */
-        if (XTASK_GET_TICK() - last_yield_tick >= 25u) {
+         * within ~7 min of DUAL (tested 2026-12-10). v2 (s2_bw5_v2.h): the same yield from tick 20 on a low
+         * backlog, due at tick 25 whatever the backlog, so the gap between two yields is never longer. */
+        if (bw5v2) {
+            const uint32_t wr_now = REG32(base + 0x5cu);
+            const uint32_t back   = (wr_now >= ring_base && wr_now < ring_base + ring_len)
+                                  ? bw5v2_backlog((wr_now - ring_base) & ~31u, rd_off, ring_len) : ring_len;
+            const uint32_t act    = bw5v2_after_chunk(XTASK_GET_TICK() - last_yield_tick, back, sweep_left);
+            if (act == BW5V2_YIELD) {
+                VTASK_DELAY(1);
+                last_yield_tick = XTASK_GET_TICK();
+            } else if (act == BW5V2_YIELD_DUE) {
+                v2_due = 1;
+#ifndef TARGET_G3_1400
+            } else if (act == BW5V2_SWEEP) {
+                n3_gain_sweep(gain, BW5V2_SWEEP_STEP);
+                sweep_left -= BW5V2_SWEEP_STEP;
+#endif
+            }
+        } else if (XTASK_GET_TICK() - last_yield_tick >= 25u) {
             VTASK_DELAY(1);
             last_yield_tick = XTASK_GET_TICK();
         }
@@ -3297,6 +3360,10 @@ static void odji_sdr_task(void *arg)
                 break;
             }
             uint32_t ms = 0u;
+#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)   /* the builds that report ODJI_CAP_PA_PREARM */
+            /* exp_pa_prearm (host: DUAL at 10 MHz only): armed here, applied inside the tune like the shipped heal */
+            if (req->a1 & ODJI_TUNE_PA_PREARM) path_align_arm(&g_path_align);
+#endif
             uint32_t cur = tune_5g_sync(nf, &ms);
             uint32_t res[2] = { cur, ms };
             send_rsp(opened, CMD_TUNE_5G, (cur == nf) ? 0u : 0xe0000003u, res, sizeof(res));

@@ -139,8 +139,8 @@ def test_l2_pipelines_the_sync_path_and_falls_back() -> None:
 
 PERF_FIELDS = ["mode", "fp16", "std", "il", "clr", "di", "ant", "fps", "dec_us", "steps", "par", "ren_us", "di_us",
                "arr2buf_us", "q_us", "late", "conc%", "err", "clk", "burst%", "L", "reacq", "slips", "holes", "ovr",
-               "dup", "txw", "m7lag_us", "pf", "cp", "dcfit", "usb_ms", "rtdrop", "freezes", "freeze_max_ms",
-               "restarts", "poll_ms", "majflt", "l2"]
+               "dup", "txw", "m7lag_us", "pf", "cp", "dcfit", "bw5v2", "usb_ms", "rtdrop", "freezes", "freeze_max_ms",
+               "restarts", "poll_ms", "majflt", "l2"]   # bw5v2 only while the opt-in 20 MHz rules are sent
 
 
 def test_perf_line_keeps_its_fields_and_adds_di_us() -> None:
@@ -174,12 +174,55 @@ def test_shm3_line_keeps_its_fields_and_adds_the_timing() -> None:
     fmt = fmt[:fmt.index("\\n\"")]
     keys = re.findall(r"([\w]+)=", fmt)
     assert keys == ["frames", "fps", "freq", "rssi", "hsync", "mode", "blit_us", "fmt", "scale_us", "work_us",
-                    "inflight", "recyc_us", "recyc_n"]
+                    "inflight", "recyc_us", "recyc_n", "recyc_min_us", "lat_us"]
+    assert "lat_us=%u/%u" in fmt  # p50/p95 of push - slot ts_us over the 2 s window
+
+
+def test_latency_is_field_arrival_to_push() -> None:
+    """lat_us= measures from when the field's last samples arrived at the receiver to the VIDEO0 push."""
+    commit = _function(DAEMON, "shm3_commit")
+    assert "n3_lat_capture_us(cap_us, now_us())" in commit
+    assert commit.index("n3_lat_capture_us(") < commit.index("sl->ts_us = t;") < commit.index("g_shm->frame_ts_us  = t;")
+    worker = _function(DAEMON, "demod_worker_main")
+    # the arrival is looked up before the commit and handed to it; arr2buf_us keeps the same origin
+    arr = worker.index("const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;")
+    assert arr < worker.index("++g_shm_seq_counter, 1, NULL, 0u, arr);") < worker.index("p_arr_us += r1 - arr;")
+    assert "shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta, cap_us);" in DAEMON
+    assert "shm3_commit(slot, mode, freq_mhz, sig_db, ant_sel, hsync_score, 0u, 0u, 0ULL);" in DAEMON  # UI screens
+    main = _function(DISP, "main")
+    assert main.index("const uint64_t sts = sl->ts_us;") < main.index("rc = disp_push(disp_inst, plane, desc[slot]);")
+    assert main.index("rc = disp_push(disp_inst, plane, desc[slot]);") < main.index("n3_lat_add(&g_lat, sts, now_us());")
+    assert main.index("n3_lat_add(&g_lat, sts, now_us());") < main.index("n3_lat_report(&g_lat, &lat50, &lat95);")
+
+
+def test_exp_disp_latest_is_opt_in_and_leaves_the_default_untouched() -> None:
+    """The bounded VOP queue runs only with /data/local/tmp/odji/exp_disp_latest; without it nothing changes."""
+    policy = _source("n3_disp_policy.h")
+    assert '#define N3_DP_FLAG_PATH        "/data/local/tmp/odji/exp_disp_latest"' in policy
+    assert "if (!present) return c;" in _function(policy, "n3_dp_parse")          # no file: cap 0
+    assert _function(policy, "n3_dp_decide").index("if (c.cap == 0u) return N3_DP_PUSH;") < \
+        _function(policy, "n3_dp_decide").index("N3_DP_DROP")
+    read = _function(DISP, "exp_disp_latest_read")
+    assert "if (fd < 0) return n3_dp_parse(0, NULL, 0);" in read
+    main = _function(DISP, "main")
+    gate = main.index("if (g_dl.cap) {")
+    push = main.index("rc = disp_push(disp_inst, plane, desc[slot]);")
+    assert main.index("exp_disp_latest_update();") < gate < push
+    block = main[gate:push]
+    # a dropped frame was never pushed: its surface takes the next field, and drops never run twice in a row
+    assert "pending_slot = slot;" in block and "g_dl_consec++;" in block and "continue;" in block
+    assert "n3_dp_decide(g_dl, depth, newer, now_us() - w0, g_dl_consec)" in block
+    # drop_late= etc. only reach the shm3: line through the %s filled when the experiment is on
+    report = main[main.index("char dl[96] = \"\";"):main.index('"shm3: frames=%u')]
+    assert report.index("if (g_dl.cap)") < report.index("drop_late=%u")
 
 
 def test_push_and_recycle_are_counted() -> None:
     recycle = _function(DISP, "recycle_frame")
     assert "__atomic_exchange_n(&push_us[i], 0," in recycle and "__atomic_fetch_add(&recyc_n, 1u," in recycle
+    # recyc_min_us: a lock-free minimum (DJI's callback thread), taken and reset by the 2 s report
+    assert recycle.index("__atomic_fetch_add(&recyc_n, 1u,") < recycle.index("__atomic_compare_exchange_n(&recyc_min_us,")
+    assert "__atomic_exchange_n(&recyc_min_us, UINT64_MAX, __ATOMIC_RELAXED);" in _function(DISP, "main")
     push = _function(DISP, "disp_push_counted")
     assert push.index("__atomic_store_n(&push_us[i], now_us()") < push.index("real_disp_push(inst, plane, fb)")
     assert "return rc;" in push

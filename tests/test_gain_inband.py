@@ -116,7 +116,7 @@ static void g3_rfic_save_lut_once(void) { g_rfic_lut_saved = 1; }
 static void g3_rfic_scan_templates_once(void) { }
 static uint32_t live21, live25;
 static void g3_rfic_apply_live_spi(uint32_t r21, uint32_t r25, uint32_t mask) { (void)mask; live21 = r21; live25 = r25; writes++; }
-""" + re.sub(r"__asm__ volatile[^;]*;", "", _function(HOOK, "n3_gain_inline")) + r"""
+""" + re.sub(r"__asm__ volatile[^;]*;", "", _function(HOOK, "n3_gain_sweep") + _function(HOOK, "n3_gain_inline")) + r"""
 static void show(void)
 {
     printf("%d %02x %02x %02x %u %d\n", writes, live21, live25, lut[16], g_warm_mean_abs, g_cp_need_reseed);
@@ -125,11 +125,11 @@ static void show(void)
 int main(void)
 {
     g_warm_mean_abs = 500u;
-    n3_gain_inline(0x16u); show();      /* the first request, even at the stock index */
-    n3_gain_inline(0x16u); show();      /* unchanged: no register write, envelope kept */
-    n3_gain_inline(0x12u); show();
+    n3_gain_inline(0x16u, 1); show();   /* the first request, even at the stock index */
+    n3_gain_inline(0x16u, 1); show();   /* unchanged: no register write, envelope kept */
+    n3_gain_inline(0x12u, 0); show();   /* sweep left to the request (s2_bw5_v2.h): the step itself is the same */
     g_rfic_gain_custom = 0;             /* after a restore */
-    n3_gain_inline(0x12u); show();
+    n3_gain_inline(0x12u, 1); show();
     return 0;
 }
 """).splitlines()
@@ -140,7 +140,7 @@ int main(void)
 
 def test_hook_takes_the_gain_before_the_epoch_starts() -> None:
     fn = HOOK[HOOK.rindex("run_iq_field_fm(void *dev"):]
-    take, apply = fn.index("n3_gain_unpack(bw_code)"), fn.index("n3_gain_inline(gain)")
+    take, apply = fn.index("n3_gain_unpack(bw_code)"), fn.index("n3_gain_inline(gain, !v2_req)")
     # A gain must never reach the bandwidth write, and it resets the envelope before the epoch reads it.
     assert take < apply < fn.index("bw_code = 0u;") < fn.index("set_bw_code(bw_code)", take)
     assert apply < fn.index("g_warm_mean_abs")

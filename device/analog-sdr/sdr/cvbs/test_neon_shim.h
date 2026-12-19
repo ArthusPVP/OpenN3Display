@@ -90,6 +90,7 @@ static inline int16x8_t vabsq_s16(int16x8_t a) { int16x8_t r; SHIM_MAP(r, 8, (in
 static inline int16x8_t vminq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; SHIM_MAP(r, 8, a.v[i_] < b.v[i_] ? a.v[i_] : b.v[i_]); return r; }
 static inline int16x8_t vmaxq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; SHIM_MAP(r, 8, a.v[i_] > b.v[i_] ? a.v[i_] : b.v[i_]); return r; }
 static inline int16x8_t vshrq_n_s16(int16x8_t a, int n) { int16x8_t r; SHIM_MAP(r, 8, (int16_t)(a.v[i_] >> n)); return r; }
+static inline int16x8_t vmulq_n_s16(int16x8_t a, int16_t b) { int16x8_t r; SHIM_MAP(r, 8, (int16_t)(uint16_t)(a.v[i_] * b)); return r; }
 static inline int16x8_t vqdmulhq_n_s16(int16x8_t a, int16_t b)
 {
     int16x8_t r;
@@ -100,6 +101,44 @@ static inline int16x8_t vqdmulhq_n_s16(int16x8_t a, int16_t b)
     return r;
 }
 static inline uint8x8_t vqmovun_s16(int16x8_t a) { uint8x8_t r; SHIM_MAP(r, 8, (uint8_t)(a.v[i_] < 0 ? 0 : (a.v[i_] > 255 ? 255 : a.v[i_]))); return r; }
+
+/* chroma_smooth kernels (cs_vert_row_neon, cs_core_row_neon) */
+typedef struct { int16_t v[4]; } int16x4_t;
+typedef struct { int32_t v[4]; } int32x4_t;
+static inline uint8x16_t vabdq_u8(uint8x16_t a, uint8x16_t b)
+{
+    uint8x16_t r;
+    SHIM_MAP(r, 16, (uint8_t)(a.v[i_] > b.v[i_] ? a.v[i_] - b.v[i_] : b.v[i_] - a.v[i_]));
+    return r;
+}
+static inline uint16x8_t vpaddlq_u8(uint8x16_t a) { uint16x8_t r; SHIM_MAP(r, 8, (uint16_t)(a.v[2 * i_] + a.v[2 * i_ + 1])); return r; }
+static inline uint16x8_t vaddl_u8(uint8x8_t a, uint8x8_t b) { uint16x8_t r; SHIM_MAP(r, 8, (uint16_t)(a.v[i_] + b.v[i_])); return r; }
+static inline uint16x8_t vmull_u8(uint8x8_t a, uint8x8_t b) { uint16x8_t r; SHIM_MAP(r, 8, (uint16_t)(a.v[i_] * b.v[i_])); return r; }
+static inline uint16x8_t vmlal_u8(uint16x8_t a, uint8x8_t b, uint8x8_t c) { uint16x8_t r; SHIM_MAP(r, 8, (uint16_t)(a.v[i_] + b.v[i_] * c.v[i_])); return r; }
+static inline uint16x8_t vshrq_n_u16(uint16x8_t a, int n) { uint16x8_t r; SHIM_MAP(r, 8, (uint16_t)(a.v[i_] >> n)); return r; }
+static inline uint16x8_t vbslq_u16(uint16x8_t m, uint16x8_t a, uint16x8_t b)
+{
+    uint16x8_t r;
+    SHIM_MAP(r, 8, (uint16_t)((m.v[i_] & a.v[i_]) | (~m.v[i_] & b.v[i_])));
+    return r;
+}
+static inline void vst1q_u16(uint16_t *p, uint16x8_t a) { for (int i = 0; i < 8; i++) p[i] = a.v[i]; }
+static inline int16x8_t veorq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; SHIM_MAP(r, 8, (int16_t)(a.v[i_] ^ b.v[i_])); return r; }
+/* rounding shift: the sum is formed wider than 16 bits (no overflow), as SRSHR does */
+static inline int16x8_t vrshrq_n_s16(int16x8_t a, int n) { int16x8_t r; SHIM_MAP(r, 8, (int16_t)(((int32_t)a.v[i_] + (1 << (n - 1))) >> n)); return r; }
+static inline int16x4_t vget_low_s16(int16x8_t a) { int16x4_t r; SHIM_MAP(r, 4, a.v[i_]); return r; }
+static inline int16x4_t vget_high_s16(int16x8_t a) { int16x4_t r; SHIM_MAP(r, 4, a.v[i_ + 4]); return r; }
+static inline int16x8_t vcombine_s16(int16x4_t lo, int16x4_t hi)
+{
+    int16x8_t r;
+    for (int i = 0; i < 4; i++) { r.v[i] = lo.v[i]; r.v[i + 4] = hi.v[i]; }
+    return r;
+}
+static inline int32x4_t vmull_s16(int16x4_t a, int16x4_t b) { int32x4_t r; SHIM_MAP(r, 4, (int32_t)a.v[i_] * b.v[i_]); return r; }
+static inline int32x4_t vaddq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; SHIM_MAP(r, 4, (int32_t)((uint32_t)a.v[i_] + (uint32_t)b.v[i_])); return r; }
+static inline int32x4_t vdupq_n_s32(int32_t x) { int32x4_t r; SHIM_MAP(r, 4, x); return r; }
+static inline int32x4_t vshrq_n_s32(int32x4_t a, int n) { int32x4_t r; SHIM_MAP(r, 4, a.v[i_] >> n); return r; }
+static inline int16x4_t vmovn_s32(int32x4_t a) { int16x4_t r; SHIM_MAP(r, 4, (int16_t)(uint16_t)(uint32_t)a.v[i_]); return r; }
 
 #undef SHIM_MAP
 #endif

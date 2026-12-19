@@ -70,10 +70,12 @@ static inline int n3_gain_is_tpl(const volatile uint32_t *w)
            w[2] == 0x780u && w[3] == 0x7c00u && w[4] == 0x2001u && w[5] == 0x217du;
 }
 
-static inline void n3_gain_tpl_sweep(n3_gain_tpl_t *t, volatile uint32_t *mem, uint32_t words, uint32_t code)
+/* One slice of `slice` words from where the last one stopped (s2_bw5_v2.h runs it in 64-word pieces). */
+static inline void n3_gain_tpl_sweep_n(n3_gain_tpl_t *t, volatile uint32_t *mem, uint32_t words, uint32_t code,
+                                       uint32_t slice)
 {
     if (t->pos < 2u || t->pos + 6u > words) t->pos = 2u;
-    uint32_t end = t->pos + N3_GAIN_TPL_SLICE;
+    uint32_t end = t->pos + slice;
     if (end + 5u > words) end = words - 5u;
     for (uint32_t i = t->pos; i < end; i++) {
         const uint32_t w = mem[i];
@@ -90,6 +92,11 @@ static inline void n3_gain_tpl_sweep(n3_gain_tpl_t *t, volatile uint32_t *mem, u
         t->fixes++;
     }
     t->pos = end;
+}
+
+static inline void n3_gain_tpl_sweep(n3_gain_tpl_t *t, volatile uint32_t *mem, uint32_t words, uint32_t code)
+{
+    n3_gain_tpl_sweep_n(t, mem, words, code, N3_GAIN_TPL_SLICE);
 }
 
 /* A new gain for the templates found so far. Memory that L1C has used for something else is left alone. */

@@ -28,10 +28,12 @@ def test_native(tmp_path: Path) -> None:
 
 def test_hook_arms_only_on_the_16_byte_format() -> None:
     hook = (ROOT / "s2_ap_hook.c").read_text(encoding="utf-8")
-    assert hook.count("path_align_arm(") == 1
+    # the shipped arm on the 16-byte format, and the opt-in exp_pa_prearm one (CMD_TUNE_5G a1, tests/test_pa_prearm.py)
+    assert hook.count("path_align_arm(") == 2
     stream = hook[hook.rindex("run_iq_field_fm(void *dev"):]
     probe = stream.index("dup2 = detect_dual_dup2(psrc);")
     assert "if (dup2) path_align_arm(&g_path_align);" in stream[probe:probe + 400]
+    assert hook.count("if (req->a1 & ODJI_TUNE_PA_PREARM) path_align_arm(&g_path_align);") == 1
 
 
 def test_hook_moves_before_the_switch_and_puts_back_before_dji() -> None:

@@ -206,7 +206,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx"])
+@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -216,6 +216,9 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
     if suite == "cvbs":
         sources = [sdr / "cvbs" / f"{name}.c" for name in
                    ("test_cvbs", "cvbs", "cvbs_sync", "cvbs_line", "cvbs_field", "cvbs_yuv")]
+    elif suite == "cvbs_quality":  # default output byte-identical to main (golden hashes); weak_adapt / chroma_smooth
+        sources = [sdr / "cvbs" / f"{name}.c" for name in
+                   ("test_cvbs_quality", "cvbs", "cvbs_sync", "cvbs_line", "cvbs_field", "cvbs_yuv")]
     elif suite == "lk_load":
         sources = [ROOT / "test_n3_lk_load.c"]
     elif suite == "agc":
@@ -242,6 +245,10 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [ROOT / "test_n3_overlay_yuv.c"]
     elif suite == "video0_rx":
         sources = [ROOT.parent / "video0-rx" / "test_video0_rx.c"]
+    elif suite == "lat_stats":  # lat_us= percentiles and the exp_disp_latest queue rule of the renderer
+        sources = [ROOT / "test_n3_lat_stats.c"]
+    elif suite == "bw5_v2":  # opt-in 20 MHz read-loop rules of s2_ap_hook.c (s2_bw5_v2.h)
+        sources = [ROOT / "test_bw5_v2.c"]
     exe = tmp_path / f"test_{suite}.exe"
     # CI sets N3_TEST_CFLAGS (e.g. ASan/UBSan) on top of the default -O3.
     extra = os.environ.get("N3_TEST_CFLAGS", "").split()

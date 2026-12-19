@@ -191,6 +191,8 @@ struct linux_dirent64 {
 #define ODJI_CAP_DCFIT       (1u << 1)    /* ... and the DC tracker that keeps V-sync intact */
 #define ODJI_CAP_GAIN_V2     (1u << 2)    /* ... and a gain in a2 of CMD_IQ_FIELD_FM (sdr/n3_gain_map.h) */
 #define ODJI_CAP_BW5_V2      (1u << 3)    /* ... and the opt-in 20 MHz read-loop rules (s2_bw5_v2.h) */
+#define ODJI_CAP_PA_PREARM   (1u << 4)    /* ... and CMD_TUNE_5G a1 ODJI_TUNE_PA_PREARM (exp_pa_prearm) */
+#define ODJI_TUNE_PA_PREARM  (1u << 0)    /* CMD_TUNE_5G a1: arm the DUAL path alignment before the tune */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
 
 struct __attribute__((packed)) odji_req {
@@ -925,6 +927,9 @@ static u32 first_tune_wait_ms(u32 radio_ms, u32 skip)
 /* 0: an ordinary retune. n > 0: the first tune after radio setup n of this start (the caller
  * sets it around that one n3_tune_and_clock call). */
 static u32 g_first_tune;
+/* 1: this n3_tune_and_clock call sends ODJI_TUNE_PA_PREARM with its tunes (the caller sets it with g_first_tune,
+ * from pa_prearm_on()). */
+static u32 g_tune_prearm;
 
 /* Wait on the radio's own clock until the hold may open (above). Each wait is checked again
  * against a fresh PING, so a late wake-up on Android moves on to the next window. */
@@ -995,7 +1000,9 @@ static int n3_tune_and_clock(int fd, u32 nf)
     int switched = 0;
     int halted = 0;
     const int first = g_first_tune != 0u;
+    const u32 ta1 = g_tune_prearm ? ODJI_TUNE_PA_PREARM : 0u;   /* exp_pa_prearm: 0 unless DUAL at 10 MHz */
     if (first) first_tune_gate(fd);
+    if (ta1) out_str("[sdr] exp_pa_prearm: path alignment armed with the first tune (DUAL, 10 MHz)\n");
     start_trace(fd, "before tune");
     n3_set_slot_hold(fd, 0);
     start_trace(fd, "hold released");
@@ -1016,11 +1023,11 @@ static int n3_tune_and_clock(int fd, u32 nf)
             ((curw >> 16) & 0xffffu) == nf;
         if (hop_aux) {
             tres[0] = 0u; tres[1] = 0u;
-            int arc = s2_cmd(fd, CMD_TUNE_5G, aux, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+            int arc = s2_cmd(fd, CMD_TUNE_5G, aux, ta1, 0, 0, &rsp, tres, sizeof(tres), 3000);
             trace_tune(fd, aux, arc, tres);
         }
         tres[0] = 0u; tres[1] = 0u;
-        trc = s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+        trc = s2_cmd(fd, CMD_TUNE_5G, nf, ta1, 0, 0, &rsp, tres, sizeof(tres), 3000);
         if (trc == 0 && rsp.status == 0u && (tres[0] & 0xffffu) == nf && tres[1] > 0u) {
             switched = 1;
             break;
@@ -3171,6 +3178,17 @@ static int bw5_v2_on(void)
 {
     return g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && g_rf_bw == 5u ? 1 : 0;
 }
+/* Opt-in path-alignment pre-arm (docs/overnight/2026-12-20-analog-limits-report.md 2.2b): the first tune after a radio
+ * setup asks the AP hook to arm n3_path_align.h before it switches, so a DUAL start whose antennas came up in different
+ * path modes (dup=1, 16 B/sample) is aligned by that switch instead of by a heal retune after the first stream. Off by
+ * default; on with the file exp_pa_prearm or set-pa-prearm 1 in analog.cmd. Sent only for DUAL at 10 MHz and only to a
+ * hook that reports ODJI_CAP_PA_PREARM. The first-tune order (single hop, first_tune_gate) is unchanged. */
+#define PATH_EXP_PA_PREARM ODJI_DIR "/exp_pa_prearm"
+static volatile u32 g_pa_prearm = 0u;
+static u32 pa_prearm_on(u32 ant)
+{
+    return g_pa_prearm && (g_hook_caps & ODJI_CAP_PA_PREARM) && g_rf_bw == 4u && ant_in_use(ant) >= ANT_DUAL ? 1u : 0u;
+}
 /* 24 KiB USB TX requests in the hook (ported from djAI): 12x fewer USB transfers. */
 #define FM_FLAG_BIGREQ 4096u
 static volatile u32 g_bigreq = 1u;
@@ -4523,6 +4541,9 @@ int c_main(int argc, char **argv)
     /* Opt-in 20 MHz read-loop rules (s2_bw5_v2.h): off unless the file exists or set-bw5-v2 1. */
     g_bw5_v2 = path_exists(PATH_EXP_BW5_V2) ? 1u : 0u;
     if (g_bw5_v2) out_str("[sdr] " PATH_EXP_BW5_V2 ": 20 MHz read-loop rules v2 requested (used at 20 MHz with a hook that has them)\n");
+    /* Opt-in path-alignment pre-arm: off unless the file exists or set-pa-prearm 1. */
+    g_pa_prearm = path_exists(PATH_EXP_PA_PREARM) ? 1u : 0u;
+    if (g_pa_prearm) out_str("[sdr] " PATH_EXP_PA_PREARM ": path-alignment pre-arm requested (DUAL at 10 MHz, with a hook that has it)\n");
     /* Opt-in decoder experiments: off unless the file exists or set-weak-adapt / set-chroma-smooth 1. */
     g_weak_adapt = path_exists(PATH_EXP_WEAK_ADAPT) ? 1 : 0;
     g_chroma_smooth = path_exists(PATH_EXP_CHROMA_SMOOTH) ? 1 : 0;
@@ -4751,11 +4772,13 @@ int c_main(int argc, char **argv)
                                 if (nf) {
                                     if (fresh || nf != last_tuned_nf) {
                                         if (!fresh) pipe_drain();
+                                        g_tune_prearm = fresh ? pa_prearm_on(cur_ant) : 0u;   /* exp_pa_prearm */
                                         g_start_trace = fresh;  /* the first tune after a setup */
                                         g_first_tune = fresh ? first_tune_no() : 0u;
                                         int trc = n3_tune_and_clock(fd, nf);
                                         g_first_tune = 0u;
                                         g_start_trace = 0;
+                                        g_tune_prearm = 0u;
                                         if (trc == -2) trc = 0; /* hold left released; stream on */
                                         dup_streak = 0u;
                                         dup_fix_tries = 0u;
@@ -5061,6 +5084,8 @@ int c_main(int argc, char **argv)
                             g_dcfit = (parse_dec(line + 10) != 0) ? 1u : 0u;   /* next stream request */
                         } else if (starts_with(line, "set-bw5-v2 ")) {
                             g_bw5_v2 = (parse_dec(line + 11) != 0) ? 1u : 0u;  /* next stream request, 20 MHz only */
+                        } else if (starts_with(line, "set-pa-prearm ")) {
+                            g_pa_prearm = (parse_dec(line + 14) != 0) ? 1u : 0u;  /* next first tune, DUAL 10 MHz only */
                         } else if (starts_with(line, "set-ntsc-vflip ")) {
                             g_ntsc_vflip = parse_dec(line + 15) ? 1 : 0;
                         } else if (starts_with(line, "set-fp16 ")) {
@@ -5636,9 +5661,11 @@ int c_main(int argc, char **argv)
                     start_trace(fd, "first bandwidth sent");
                     u32 nf = last_tuned_nf ? last_tuned_nf
                                            : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
+                    g_tune_prearm = pa_prearm_on(cur_ant);   /* exp_pa_prearm */
                     g_first_tune = first_tune_no();
                     int trc = nf ? n3_tune_and_clock(fd, nf) : 0;
                     g_first_tune = 0u;
+                    g_tune_prearm = 0u;
                     g_start_trace = 0;
                     if (nf) last_tuned_nf = nf;
                     if (trc == -3 || trc == -1) {

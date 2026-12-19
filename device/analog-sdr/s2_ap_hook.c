@@ -362,8 +362,8 @@ static uint32_t hook_caps(void)
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
     const cp_ctrl_t *cp = (const cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
     if (cp->cp_ready == CP_READY_MAGIC && cp->bench[CP_CAPS_WORD] == CP_CAPS_30M)
-        return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2 | ODJI_CAP_BW5 | ODJI_CAP_BW5_V2;
-    return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2;
+        return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2 | ODJI_CAP_BW5 | ODJI_CAP_BW5_V2 | ODJI_CAP_PA_PREARM;
+    return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2 | ODJI_CAP_PA_PREARM;
 #endif
     return 0u;
 }
@@ -3360,6 +3360,10 @@ static void odji_sdr_task(void *arg)
                 break;
             }
             uint32_t ms = 0u;
+#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)   /* the builds that report ODJI_CAP_PA_PREARM */
+            /* exp_pa_prearm (host: DUAL at 10 MHz only): armed here, applied inside the tune like the shipped heal */
+            if (req->a1 & ODJI_TUNE_PA_PREARM) path_align_arm(&g_path_align);
+#endif
             uint32_t cur = tune_5g_sync(nf, &ms);
             uint32_t res[2] = { cur, ms };
             send_rsp(opened, CMD_TUNE_5G, (cur == nf) ? 0u : 0xe0000003u, res, sizeof(res));

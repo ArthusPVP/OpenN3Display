@@ -114,7 +114,8 @@ static int s2_cmd(int fd, u32 cmd, u32 a, u32 b, u32 c, u32 d, struct odji_rsp *
 }
 static int tune_rc, traced_tunes;            /* tune_rc -3: L1C stops in the tune (issues 14-16) */
 static int g_start_trace;
-static u32 g_first_tune;
+static u32 g_first_tune, g_tune_prearm;
+static u32 pa_prearm_on(u32 a) { (void)a; return 0u; }   /* exp_pa_prearm: off */
 static char first_tunes[256];                /* g_first_tune of every tune, e.g. "1 1 2 3 " */
 static void start_trace(int fd, const char *s) { (void)fd; (void)s; }
 static int n3_tune_and_clock(int fd, u32 nf)

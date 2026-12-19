@@ -45,6 +45,10 @@
 #define ODJI_CAP_DCFIT      (1u << 1)     /* FM flag 16384 is the chord fit of s2_dcf.h, which keeps V-sync intact */
 #define ODJI_CAP_GAIN_V2    (1u << 2)     /* CMD_IQ_FIELD_FM takes a gain in a2 (n3_gain_map.h) */
 #define ODJI_CAP_BW5_V2     (1u << 3)     /* FM flag 0x10000: opt-in 20 MHz read-loop rules (s2_bw5_v2.h) */
+#define ODJI_CAP_PA_PREARM  (1u << 4)     /* CMD_TUNE_5G a1 ODJI_TUNE_PA_PREARM: arm the DUAL path alignment first */
+
+/* CMD_TUNE_5G a1 flags (older hooks ignore a1; the host sends a flag only to a hook that reports its cap). */
+#define ODJI_TUNE_PA_PREARM (1u << 0)     /* exp_pa_prearm: path_align_arm() before the tune (DUAL, 10 MHz) */
 
 /* Job flags (bitmask) */
 #define CP_FLG_DUAL_MRC     (1u << 0)  /* 2-antenna instantaneous 360-deg coherent MRC (ANT2+ANT3) */

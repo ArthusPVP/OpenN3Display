@@ -206,7 +206,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx"])
+@pytest.mark.parametrize("suite", ["cvbs", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -242,6 +242,8 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [ROOT / "test_n3_overlay_yuv.c"]
     elif suite == "video0_rx":
         sources = [ROOT.parent / "video0-rx" / "test_video0_rx.c"]
+    elif suite == "lat_stats":  # lat_us= percentiles and the exp_disp_latest queue rule of the renderer
+        sources = [ROOT / "test_n3_lat_stats.c"]
     exe = tmp_path / f"test_{suite}.exe"
     # CI sets N3_TEST_CFLAGS (e.g. ASan/UBSan) on top of the default -O3.
     extra = os.environ.get("N3_TEST_CFLAGS", "").split()

@@ -174,7 +174,25 @@ def test_shm3_line_keeps_its_fields_and_adds_the_timing() -> None:
     fmt = fmt[:fmt.index("\\n\"")]
     keys = re.findall(r"([\w]+)=", fmt)
     assert keys == ["frames", "fps", "freq", "rssi", "hsync", "mode", "blit_us", "fmt", "scale_us", "work_us",
-                    "inflight", "recyc_us", "recyc_n"]
+                    "inflight", "recyc_us", "recyc_n", "lat_us"]
+    assert "lat_us=%u/%u" in fmt  # p50/p95 of push - slot ts_us over the 2 s window
+
+
+def test_latency_is_field_arrival_to_push() -> None:
+    """lat_us= measures from when the field's last samples arrived at the receiver to the VIDEO0 push."""
+    commit = _function(DAEMON, "shm3_commit")
+    assert "n3_lat_capture_us(cap_us, now_us())" in commit
+    assert commit.index("n3_lat_capture_us(") < commit.index("sl->ts_us = t;") < commit.index("g_shm->frame_ts_us  = t;")
+    worker = _function(DAEMON, "demod_worker_main")
+    # the arrival is looked up before the commit and handed to it; arr2buf_us keeps the same origin
+    arr = worker.index("const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;")
+    assert arr < worker.index("++g_shm_seq_counter, 1, NULL, 0u, arr);") < worker.index("p_arr_us += r1 - arr;")
+    assert "shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta, cap_us);" in DAEMON
+    assert "shm3_commit(slot, mode, freq_mhz, sig_db, ant_sel, hsync_score, 0u, 0u, 0ULL);" in DAEMON  # UI screens
+    main = _function(DISP, "main")
+    assert main.index("const uint64_t sts = sl->ts_us;") < main.index("rc = disp_push(disp_inst, plane, desc[slot]);")
+    assert main.index("rc = disp_push(disp_inst, plane, desc[slot]);") < main.index("n3_lat_add(&g_lat, sts, now_us());")
+    assert main.index("n3_lat_add(&g_lat, sts, now_us());") < main.index("n3_lat_report(&g_lat, &lat50, &lat95);")
 
 
 def test_push_and_recycle_are_counted() -> None:

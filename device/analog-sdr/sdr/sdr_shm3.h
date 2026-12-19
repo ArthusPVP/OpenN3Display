@@ -51,7 +51,8 @@ typedef struct {
     unsigned fmt;                   /* SHM3_FMT_* */
     volatile unsigned rows_ready;   /* stored rows [0..rows_ready) are final for this gen */
     unsigned reserved0;
-    unsigned long long ts_us;       /* CLOCK_MONOTONIC when the last rows were published */
+    unsigned long long ts_us;       /* CLOCK_MONOTONIC: staged rows published; at commit, the field's last samples
+                                     * arrived (commit time if unknown). Renderer lat_us= = push - ts_us */
     unsigned reserved[6];
 } sdr_shm3_slot_t;
 
@@ -72,7 +73,7 @@ typedef struct {
                 unsigned present_mode;          /* SHM3_PRESENT_* */
     /* 0x050 */ unsigned scaler_mode;           /* SHM3_SCALER_* */
                 volatile unsigned ovl_gen;      /* bumped whenever ovl[] changes */
-                unsigned long long frame_ts_us; /* CLOCK_MONOTONIC of the last commit */
+                unsigned long long frame_ts_us; /* the last commit's slot ts_us (field arrival, else commit) */
     /* 0x060 */ unsigned reserved[8];
     /* 0x080 */ sdr_shm3_slot_t slot[SHM3_NSLOTS];
     /* 0x140 */ unsigned reserved2[48];

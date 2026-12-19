@@ -42,6 +42,7 @@ static int fast_fault, fast_active;
 #include "n3_rt_budget.h"
 #include "n3_log_ring.h"
 #include "n3_freeze.h"
+#include "n3_lat_stats.h"   /* n3_lat_capture_us: slot.ts_us = field arrival (renderer lat_us=) */
 #include "sdr_shm3.h"
 #include "analg3n_version.h"
 
@@ -1399,11 +1400,13 @@ static void shm3_stage(u32 s, u32 rows)
     shm_wake();
 }
 
+/* cap_us: CLOCK_MONOTONIC arrival of the field's last samples ([perf] arr2buf_us origin), 0 if unknown (UI
+ * screens, static, a field closed late): then the commit time. The renderer's lat_us= is push - this. */
 static void shm3_commit(u32 s, u32 mode, u32 freq_mhz, s32 sig_db, u32 ant_sel,
-                        u32 hsync_score, u32 flags, u32 hud_meta)
+                        u32 hsync_score, u32 flags, u32 hud_meta, u64 cap_us)
 {
     sdr_shm3_slot_t *sl = &g_shm->slot[s];
-    u64 t = now_us();
+    const u64 t = n3_lat_capture_us(cap_us, now_us());
     sl->ts_us = t;
     g_shm->mode         = mode;
     g_shm->freq_mhz     = freq_mhz;
@@ -1439,7 +1442,7 @@ static void shm_commit_draw_buf(u32 slot, u32 mode, u32 freq_mhz, s32 sig_db,
 {
     if (g_shm && slot < SHM3_NSLOTS) {
         for (u32 i = 0u; i < SHM3_OVL_W * SHM3_OVL_H; i++) g_shm->ovl[i] = 0u;
-        shm3_commit(slot, mode, freq_mhz, sig_db, ant_sel, hsync_score, 0u, 0u);
+        shm3_commit(slot, mode, freq_mhz, sig_db, ant_sel, hsync_score, 0u, 0u, 0ULL);
         return;
     }
     g_canvas.hdr.magic       = SDR_CANVAS_MAGIC;
@@ -1813,7 +1816,7 @@ static void dvr_submit_shm_video(const void *src_pixels, u32 rows, u32 src_fmt,
 
 static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_num,
                                    s32 sig_db, u32 ant_sel, u32 hsync_score,
-                                   u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes)
+                                   u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes, u64 cap_us)
 {
     u64 tnow = now_us();
     if (g_fps_win_us == 0ULL) {
@@ -1940,17 +1943,17 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
                          show_banner, rec_pill, dvr_sec);
         }
     }
-    shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta);
+    shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta, cap_us);
     dvr_submit_shm_video(g_shm->pixels[slot], dvr_rows, dvr_fmt, cvbs_ok, band_lbl, ch_num,
                          freq_mhz, sig_db, ant_sel, show_banner, rec_pill, dvr_sec);
 }
 
 static void render_live_video_canvas(u32 freq_mhz, const char *band_lbl, u32 ch_num,
                                      s32 sig_db, u32 ant_sel, u32 hsync_score,
-                                     u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes)
+                                     u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes, u64 cap_us)
 {
     render_live_video_band(freq_mhz, band_lbl, ch_num, sig_db, ant_sel, hsync_score,
-                           seq, cvbs_ok, bb, nbytes);
+                           seq, cvbs_ok, bb, nbytes, cap_us);
 }
 
 static void render_canvas(u32 mode, u32 freq_mhz, const char *band_lbl, u32 ch_num,
@@ -4005,16 +4008,17 @@ static void demod_worker_main(void)
             __atomic_store_n(&g_pipe_click_x1000, clk, __ATOMIC_RELAXED);
             g_on_time_ref = !late;
             const u32 fnum = ++g_pipe_frames;
+            /* field's last samples in: stamped on the slot (lat_us=) and timed below (arr2buf_us=) */
+            const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;
             const u64 r0 = now_us();
             render_live_video_canvas(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant, hs,
-                                     ++g_shm_seq_counter, 1, NULL, 0u);
+                                     ++g_shm_seq_counter, 1, NULL, 0u, arr);
             const u64 r1 = now_us();
             p_ren_us += r1 - r0;
             n3_freeze_max(&fz.file, r1 - r0);
             const n3_freeze was = fz;
             const int frozen = n3_freeze_shown(&fz, r1, 1);
             if (frozen) freeze_report(frozen, &was, &fz, thread_major_faults() - majflt);
-            const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;   /* field's last samples in */
             if (arr && r1 >= arr && r1 - arr < 200000ULL) {
                 p_arr_us += r1 - arr; p_arr_n++;
                 if (wr_at_step > step_need) p_q_us += (wr_at_step - step_need) * 1000000ULL / g_cv_fs;
@@ -4138,7 +4142,7 @@ static void demod_worker_main(void)
                 snow_us = t1;
                 u32 fnum = ++g_pipe_frames;
                 render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant, 0u,
-                                       ++g_shm_seq_counter, 0, (const s8 *)g_bb_ring, BB_RING_SZ);
+                                       ++g_shm_seq_counter, 0, (const s8 *)g_bb_ring, BB_RING_SZ, 0ULL);
                 const n3_freeze was = fz;
                 const int frozen = n3_freeze_shown(&fz, t1, 0);
                 if (frozen) freeze_report(frozen, &was, &fz, thread_major_faults() - majflt);
@@ -5537,7 +5541,7 @@ int c_main(int argc, char **argv)
                 frames++;
                 start_wait = 0;
                 render_live_video_canvas(cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm, cur_ant,
-                                         hsync, frames, 0, (const s8 *)g_iq_buf, rsp.len);
+                                         hsync, frames, 0, (const s8 *)g_iq_buf, rsp.len, 0ULL);
                 if (frames == 1u || (frames & 15u) == 0u) {
                     write_analog_status(cur_dbm > -80 ? 1 : 0, cur_dbm, frames,
                                         (u32)((now_us() - t_start) / 1000000ULL));

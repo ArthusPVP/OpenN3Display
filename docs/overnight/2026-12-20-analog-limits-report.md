@@ -40,6 +40,18 @@
 | G4-6 | CP click blank: the `[1,1]/2` IF filter removes the clicks (0.7 → 0.01 % at 8 dB). The blank shift (0, 4–7) makes no measurable difference at 10–6 dB | [measured-offline] with a modelled CP front end | (C) no change |
 | G4-7 | The DCF_LEAN 19 % figure predates L2 pipelining. With L2 the model gives 1.0 / 0.1 %, and DUAL is likely CP-limited | [modelled] + [from-docs] | (B): measure first (§9) |
 
+**Goal 2 (antenna diversity):**
+
+| # | Finding | Evidence | Verdict |
+|---|---|---|---|
+| G2-1 | No offline evidence that RX0/RX1 carry antennas or signal. The N3 blitz never captures them (`npairs = 1u` since `079d3f2`), so the `-10000` scores in 936 log lines are a code artifact. 4-chain MRC is impossible: no 4-chain format, CP at 28.36 / 40.6 cycles, 8 B ITCM free | [from-docs] §2.2 + [measured-offline] code and logs | (C). Read-only check in §9 |
+| G2-2 | `AUTO` starts on RX1 (`g_auto_ant_idx = 3u`), the idle chain, until a blitz probe succeeds, and the probe can be skipped | [measured-offline] code reading | Proposed in §8, not applied |
+| G2-3 | Coherent MRC at CP size against the shipped differential law: threshold −0.21 to −0.35 dB (static and slow fading), ~0 at Rician fd 580, worse in Rayleigh fd 580. SNRo +0.6 to +1.3 dB | [modelled], 6 seeds × 196,608 samples | (C). Fits ITCM (418 B against 420 B, 25.00 cyc/sample in llvm-mca) but only as a replacement of mode 1, not as an opt-in |
+| G2-4 | The AP 10.24M fallback (`burst_pack_fm_dual`) falls back to one antenna at ≥ 6 dB static imbalance (threshold 6.89 against 6.32 dB for the CP law) | [modelled], rule checked against source | Note only |
+| G2-5 | The field click ratio 0.30 / 0.53 = 0.57 matches the model's 0.58 at ~6 dB branch imbalance, not equal branches (0.05) | [from-docs] + [modelled] | Consistency, not proof |
+| G2-6 | Arming the path alignment before the first tune removes the dup=1 start loss (67.4 → 0 blocks per start, open-hold 895 → 278 ms), with the first-tune window and margin unchanged (519.0 / 54.4 ms) | [modelled] + [measured-offline] logic check of `n3_path_align.h` | (B). Unknown: whether the measured result is valid at the first tune (§9) |
+| G2-7 | Line-level concealment: +2 to +7 dB PSNR on deep fades and half the flicker on still scenes, but motion-edge dashes rise 0.95 → 30.3 and 1.27 → 108 per field | [measured-offline], scratch decoder | (C). No flag added |
+
 
 ---
 
@@ -346,7 +358,191 @@ The bench's CP model:
 - **Verdict (C).** No hook or daemon change, and no flag. Changing the CP shift costs 0 B, but it needs a hook rebuild for an effect inside the noise of this model. The model is Gaussian noise; real impulsive clicks (Wi-Fi, a multipath null) could behave differently. A bench check of `clk=` in `analog.status` at 8 / 6 dB would settle it (§9).
 
 ### 3.4 Goal 2 — Antenna Diversity & Two-Chain Fusion ("Quadrafusion" Audit)
-*(Pending.)*
+
+Offline only. Nothing here touches the hooks, the daemon or the decoder in `device/`. The new files are three models in `tools/overnight/` and one test file, `tests/test_sim_diversity_2rx.py`.
+
+#### 2.1 RX0 / RX1: what the offline evidence shows
+
+**Short answer:** nothing offline shows that RX0 / RX1 (RXDFE0/1) have antennas or carry signal on the N3, and nothing offline proves that they do not. The only direct statement is ANALOG_RESEARCH §2.2: on the N3 only RXDFE2 (ANT2) and RXDFE3 (ANT3) are active, and RXDFE0/1 are idle [from-docs]. A 4-chain combiner is impossible on this radio, and the project rules forbid building one.
+
+What I checked:
+
+| Source | What it says | What it proves |
+|---|---|---|
+| ANALOG_RESEARCH §2.2 | RXDFE0/1 idle on N3. ANT2 / ANT3 are the two antennas | [from-docs]. The only direct statement |
+| `s2_ap_hook.c` `CMD_SCAN_CH` | `npairs = (nf == 0) ? 2 : 1` only under `TARGET_G3_1400`. The N3 build has `npairs = 1u`, and has had it since the first commit `079d3f2`. So the blitz probe never captures mask `0x03` on the N3 | [measured-offline], code reading |
+| 936 `[div] 4ms blitz` lines in 157 local logs under `build/` (untracked) | Every one scores RX0 and RX1 at `-10000` | Only the `npairs = 1` code path. It says nothing about the antennas |
+| Same logs | No log streams RX0 or RX1, and none shows a probe choosing `AUTO:RX0` / `AUTO:RX1` | No signal data exists for these chains |
+| `s2_ap_hook.c:528` comment "CH0 (RX0/RX1), CH1 (ANT2/ANT3)" | Naming inherited from the G3. `g3_rfic_apply_live_spi` writes both RF chips (`rfic_mask 0`), so the gain path cannot tell the chains apart | Unverifiable naming |
+| `ant_sel_to_mask` comment | `0x03` gives the 16 B/sample duplicated format. `0x05` / `0x0a` duplicate 12 % of DMA words. Only `0x0c` is continuous 8 B/sample | A format note marked "G3" for RX0/RX1. No signal level |
+| `n3_path_align.h` | The 5.8 GHz delay table and the measured results have 4 entries (ants 0..3) | The firmware's data layout. It is not evidence of antennas |
+
+**Why 4-chain MRC is impossible** [from-docs + code]:
+
+- The only continuous, non-duplicated two-chain format is `0x0c`. `0x03` is duplicated 16 B/sample, and the mixed masks duplicate part of the words. No 4-chain format exists at all.
+- The CP already runs mode 1 at 28.36 of 40.6 cycles per sample (§34.10), and its ITCM has 8 B free.
+- Project rule §4 and the Goal 2 rules forbid inventing an RX0/RX1 enable sequence.
+
+**A problem in shipped code I found on the way (not changed).** `s2_sdr_daemon_n3.c:1602` sets `g_auto_ant_idx = 3u` ("Start on RX1"). `AUTO` therefore streams RX1, the idle chain (§2.2), until the first blitz probe moves it at line 5318. The probe can be skipped:
+
+- by the gain condition (`g_rf_gain_mode == 0 && g_last_pk_iq >= 750 && g_rf_gain_idx > 0`);
+- by a stale cooldown.
+
+`AUTO` is used at 20 MHz and after a DUAL fallback. §8 proposes starting at index 0 (ANT2) on the N3. §9 has a read-only check.
+
+**Verdict 2.1: (C) for RX0/RX1 fusion.** The morning check in §9 reads the calibration entries and `ant_active`. It does not enable, capture or stream RX0/RX1.
+
+#### 2.2a Two-antenna combining: the shipped law against coherent MRC [modelled]
+
+`tools/overnight/sim_diversity_2rx.py` uses:
+
+- CVBS-like FM codes, in test_cvbs.c units;
+- carrier 1 and complex noise 10^(−CNR/10) per sample at 15.36 MSPS, the test_cvbs.c convention;
+- the CP's `[1,1]/2` IF filter;
+- static, Rician (K = 6 dB) or Rayleigh fading, Jakes model;
+- fd = 580 Hz (5.8 GHz at 30 m/s), job 4,096 samples, or fd = 100 Hz with job 8,192;
+- 196,608 samples × 6 seeds per point.
+
+A click is a phase error above π/2. The threshold is the CNR at 0.1 % clicks. SNRo is the output SNR after a [1 2 1]/4 filter: the grain above the threshold.
+
+The methods:
+
+- `diff` is the shipped CP mode 1: `angle(a·a*prev + b·b*prev)`.
+- `egc_q4` is the AP 10.24M fallback `burst_pack_fm_dual`: quadrant rotation, or selection when one energy is ≥ 2× the other.
+- `mrc` uses a per-job weight from 64 probes.
+- `mrc_q15` is the same weight limited to |w| ≤ 1, which is what fits the CP.
+- `genie` knows the channel.
+
+Threshold, CNR (dB) at 0.1 % clicks (lower is better; ">14" = not reached in 4..14 dB):
+
+| Method | static 0 dB imb. | static 3 | static 6 | static 10 | Rician fd580 0 | Rician fd580 6 | Rician fd100 0 | Rician fd100 6 | Rayleigh fd100 0 |
+|---|---|---|---|---|---|---|---|---|---|
+| single | 6.90 | 6.92 | 6.89 | 6.92 | 11.35 | >14 | 12.27 | 11.34 | >14 |
+| sel | 6.93 | 6.92 | 6.89 | 6.92 | 8.22 | 12.01 | 7.99 | 10.54 | 11.86 |
+| **diff (shipped)** | **4.23** | **5.52** | **6.32** | **6.85** | **6.19** | **9.40** | **6.12** | **9.98** | **10.78** |
+| egc_q4 (AP 10.24M) | 4.26 | 5.63 | 6.89 | 6.92 | 6.67 | 9.70 | 6.38 | 10.06 | 11.09 |
+| mrc | 4.00 | 5.24 | 6.09 | 6.64 | 6.05 | 9.33 | 5.86 | 9.61 | 10.82 |
+| mrc_q15 (CP-sized) | 4.00 | 5.24 | 6.09 | 6.64 | 6.22 | 9.38 | 5.90 | 9.63 | 10.98 |
+| genie | <4 | 5.24 | 6.06 | 6.52 | 5.85 | 9.21 | 5.78 | 9.43 | 10.61 |
+
+What it shows:
+
+- **Coherent at CP size against the shipped law:** −0.21 to −0.35 dB on the threshold for static and slow fading, about 0 for Rician at fd 580, and **worse** for Rayleigh. Rayleigh fd 100: +0.20 dB. Rayleigh fd 580 never reaches 0.1 %; clicks there are 2.33 % against 1.76 % at 4 dB and 0.117 % against 0.059 % at 12 dB. The per-job weight cannot follow a 580 Hz fade, and the differential law needs no weight.
+- **Most of what coherent gains is above the threshold.** SNRo at 6 dB CNR, `diff` against `mrc_q15`:
+  - static 0 dB imbalance: 14.2 → 14.8;
+  - static 6 dB: 11.4 → 12.6;
+  - static 10 dB: 10.6 → 11.8;
+  - Rician fd580: 12.8 → 13.6;
+  - Rician fd100 at 6 dB imbalance: 9.9 → 11.2.
+
+  So +0.6 to +1.3 dB of grain. The Goal 4 decoder flags work on the same grain in userspace.
+- **At 10 dB imbalance and 4 dB CNR the shipped law has less SNRo than one antenna** (7.3 against 8.8 dB), although it still has fewer clicks (0.98 against 1.06 %). The weak branch's |b|² weight includes its noise.
+- **`egc_q4` falls back to one antenna at ≥ 6 dB static imbalance.** Its 2× energy rule always selects A, so it equals `single`: 6.89 against `diff`'s 6.32 dB. This affects only the AP 10.24M fallback path. `tests/test_sim_diversity_2rx.py` checks this against the source rule.
+- **Field click ratio.** analog-n3's two-antenna CP gave 0.30 % specks against 0.53 % (§23.2), a ratio of 0.57 [from-docs]. The model's `diff`/`single` click ratio at 6 dB CNR is:
+  - 0.05 at 0 dB imbalance;
+  - 0.26 at 3 dB;
+  - **0.58 at 6 dB**;
+  - 0.93 at 10 dB.
+
+  The field figure fits a ~6 dB branch imbalance, or fading. It does not fit equal branches. This is consistency, not proof.
+
+**CP cost** [measured-offline toolchain + modelled]. Both bodies were extracted or generated from `s2_cp_hook_n3.c` and checked in a straight-line interpreter. The interpreter agrees bit for bit with `test_batch2_rate30.run_kernel` for modes 0 and 1, and the coherent body with w = 0 is bit-identical to mode 0.
+
+| Body | Insns / 4 samples | llvm-mca cyc/sample | Thumb bytes | Estimate on goggles |
+|---|---|---|---|---|
+| mode 1 (shipped) | 119 | 25.00 | 420 | 28.36 measured (§34.10) |
+| coherent Q15 (`smusd`/`smuadx`/`pkhtb`/`sadd16`) | 117 | 25.00 | 418 (−2 B) | 28.36 |
+| coherent Q14 (allows \|w\| ≤ 2) | 121 | 26.00 | 434 (+14 B) | 29.36. Does not fit the 8 B free |
+
+A scratch CP hook with the Q15 body builds at 6,904 B, the same as the prebuilt. In it the AP writes the weight to `g_st + 0x1c` (`0x611fe01c`) once per job. It lives under `build/overnight/coh/`, is not committed, and is not in `device/prebuilt/`.
+
+The baseline CP rebuild is byte-identical to the prebuilt (`0ca8f3ae…`). But ITCM holds only one mode-1 body, so coherent cannot be an opt-in. It would replace the shipped DUAL demodulator. The AP-side weight estimate (64 uncached probes per job) is not costed.
+
+**Verdict 2.2a: (C).** The threshold gain is ≤ 0.35 dB, against the ~0.75 dB expected in §23.2. It is negative in fast Rayleigh fading. It cannot be flag-gated in 8 B of ITCM. The +0.6 to +1.3 dB grain gain is real but small. Reopen only if a hardware click log shows slow, static-like fading.
+
+#### 2.2b dup=1 starts: arm the path alignment before the first tune — design (B) [modelled + measured-offline logic]
+
+**The problem.** In 6 of 8 DUAL starts the two antennas come up with different path modes (dup=1, 16 B/sample) (§34.10). The shipped order:
+
+1. arms the alignment only after `detect_dual_dup2` sees the first stream;
+2. streams two requests in dup=1, losing 72–98 blocks;
+3. heals with a two-hop retune, ~40 fields (§28).
+
+**The design.**
+
+- **Daemon.** It sets a flag in `CMD_TUNE_5G` a1 only when all of these hold:
+  - the hook reports a new cap bit (e.g. `1<<4`);
+  - the antenna is DUAL;
+  - bw is 10 MHz;
+  - `exp_pa_prearm` / `set-pa-prearm 1` is set.
+- **Hook.** It calls `path_align_arm()` before `tune_5g_sync()`. Nothing else changes:
+  - `path_align_apply()` already runs inside `tune_5g_sync()`, after the hold is released and before the slot words are written;
+  - the first tune keeps its single hop and its `first_tune_gate`, so §20.3 and §35.4 are untouched;
+  - the restore before DJI gets the radio is the shipped one.
+
+**Model** (`tools/overnight/sim_dup1_prearm.py`, 20,000 paired starts):
+
+| | lost blocks / start | hold windows / start | open-hold ms / start | first window max | first-window margin to next phy_arg_1 (min) |
+|---|---|---|---|---|---|
+| shipped | 67.4 | 1.75 | 895 | 519.0 ms | 54.4 ms |
+| pre-arm, result valid at first tune (q = 1) | **0** | 1.00 | 278 | 519.0 ms (+3 µs apply) | 54.4 ms |
+| pre-arm, q = 0.5 | 33.7 | 1.38 | 587 | same | same |
+| pre-arm, q = 0 | 67.4 | 1.75 | 895 | same | same (the shipped heal still runs) |
+| pre-arm, one antenna | 0 writes | | | | |
+
+In the shipped order every heal window contains a phy_arg_1, and the goggles still healed 6/6 times. That supports §35.2: the hazard is the first switch after a bw change, not any open window.
+
+**Logic check** (`tools/overnight/path_prearm_check.c`, the real `n3_path_align.h` over fake SHARERAM): ALL PASS.
+
+- Pre-arm and shipped heal produce identical memory: 8 writes, with the RX0/RX1 entries untouched.
+- Later tunes do not rewrite.
+- Same modes: no writes.
+- Result not yet valid: `PA_BAD_COPY`, still armed, and the heal then moves it.
+- Not armed: 0 writes.
+- Restore and the undo of a failed write both work.
+
+**The one unknown is q**: whether the measured result (valid word at `PA_RESULT + 0x20`) is in place when the first tune runs. §9 has a read-only check.
+
+**Verdict 2.2b: (B).** It needs an AP hook rebuild and a goggles start-up A/B. Nothing is built.
+
+#### 2.2c Line-level concealment — verdict (C) [measured-offline, scratch decoder]
+
+**The idea.** Mark a line bad when its sync probes are wild but sync is not lost. A line is wild when more than T ‰ of the probes, taken every 7 samples, jump more than 1.25·span. Then hand the bad line to the shipped `cvbs_conceal_yuv`, as for a lost line.
+
+**Where it was tried.** Only in a copy of the decoder under `build/overnight/lc/`, which is not committed. Nothing in `device/` changed, and no flag was added.
+
+**Threshold.** Wild ‰ of non-lost lines:
+
+| Signal | p50 | p90 | p99 | p99.9 |
+|---|---|---|---|---|
+| steady 14 dB | | | | 8 |
+| steady 10 dB | | | | 26 |
+| steady 8 dB | | | 52 | 70 |
+| steady 6 dB | 61 | 96 | 130 | 147 |
+| fade lines | ~300–500 | | | |
+
+So T = 250 ‰ separates them. With T = 100 / 40 the rule fired at steady 6 dB: bars streaks 1.11 → 27.44 per field. With T = 250, steady 10 / 8 / 6 dB output is identical to D in all 30 cases (5 scenes × 2 standards × 3 CNRs, 0 rows concealed).
+
+Fades are written base / dip / dip length ms / period ms, e.g. 14 / −2 / 5 / 50 = 14 dB with a 5 ms dip to −2 dB every 50 ms. Bench `test_cvbs_quality` full, 1 s, D → LC at T = 250:
+
+| Fade | Scene | PSNRn (dB) | streaks / field | flicker | rows concealed / field |
+|---|---|---|---|---|---|
+| 14/0/2/50 | NTSC bars | 20.9 → 20.7 (PSNRf 26.0 → **22.9**) | 0.57 → 0.70 | 7.36 → 4.50 | 13.3 |
+| 14/0/2/50 | NTSC motion (11) | 26.0 → 28.2 | **0.95 → 30.30** | | 13.3 |
+| 14/0/2/50 | NTSC sky (12) | 24.7 → 28.6 | 0.92 → 7.03 | 2.81 → 1.29 | 13.1 |
+| 14/0/2/50 | PAL chart (13) | 23.8 → 30.8 | 0.39 → 0.74 | 2.86 → 0.83 | 13.0 |
+| 14/−2/5/50 | NTSC motion (11) | 21.3 → 26.4 | **1.27 → 108.00** | | 32.2 |
+| 14/−2/5/50 | NTSC sky (12) | 19.5 → 25.4 | **0.81 → 18.68** | 7.88 → 2.53 | 32.2 |
+| 14/−2/5/50 | PAL chart (13) | 19.3 → 23.2 | 0.47 → 7.37 | 6.20 → 3.24 | 30.0 |
+| 10/−3/3/40 | NTSC motion (11) | 21.2 → 25.3 | 0.68 → 1.24 | | 23.0 |
+| 14/3/3/50 (shallow) | NTSC bars | 20.7 → 20.5 | 1.30 → 2.73 | 8.48 → 8.48 | 2.0 |
+| 14/3/3/50 (shallow) | PAL chart | 24.7 → 25.9 | 0.50 → 2.05 | 2.50 → 2.01 | 6.8 |
+
+**Why not prototype it.** PSNR rises 2–7 dB on deep fades and flicker halves on still scenes. But the concealed rows show a field-old picture: moving edges become one-line dashes on the motion scene (30–108 per field), and on the textured static scene too (18.7). Shallow fades double the streaks for under 1 dB. The bench has no OSD scene; the frame-row parity / step pattern (9) improves, 22.1 → 29.8 dB.
+
+That fails the rule "clear bench win without smearing motion / OSD".
+
+**Verdict 2.2c: (C).** No `set-line-conceal` flag was added. A version that blends per pixel by motion (as `cvbs_conceal_yuv` does with 4-field history) might fix the dashes. That is a separate decoder project.
 
 ---
 
@@ -371,6 +567,16 @@ The bench's CP model:
 | Quality bench | none (test-only) | `sdr/cvbs/test_cvbs_quality.c` (new), `sdr/cvbs/test_cvbs.c` (3 scenes, CP front-end model, cfg hook) | Suite `cvbs_quality` in `tests/test_analog_native.py` |
 
 Commits: `c58007f` (bench + identity check), `cd73c78` (decoder rules), `caaaf76` (daemon flags + wiring tests).
+
+**Goal 2:** no prototype went into `device/`. The work is models and checks:
+
+| Tool | What it is | Test |
+|---|---|---|
+| `tools/overnight/sim_diversity_2rx.py` | Two-antenna combining model (9 laws), plus the CP cost model: mode 1 extracted from `s2_cp_hook_n3.c`, coherent Q14/Q15 bodies, llvm-mca, Thumb size, a straight-line interpreter | `tests/test_sim_diversity_2rx.py`: interpreter = `run_kernel` for modes 0 and 1, coherent w = 0 = mode 0, rotation sign, ITCM size, CNR convention, `egc_q4` = source rule |
+| `tools/overnight/sim_dup1_prearm.py` | dup=1 start-sequence model, shipped order against pre-arm | Same file: 0 lost blocks at q = 1, first window unchanged, q = 0 = shipped, no single-antenna writes |
+| `tools/overnight/path_prearm_check.c` | The real `n3_path_align.h` over fake SHARERAM | Same file: compiled and run, ALL PASS |
+
+These stay in `build/overnight/` and are not committed: the scratch CP hook with the Q15 body (`coh/`, 6,904 B) and the scratch decoder with line concealment (`lc/`).
 
 Not done: the weak_adapt grain variant (`cvbs_grain_row_t`) is scalar C on AArch64. The compiler vectorises it at -O3, but it has no hand-written NEON. It only runs with the flag on.
 
@@ -399,6 +605,15 @@ Not done: the weak_adapt grain variant (`cvbs_grain_row_t`) is scalar C on AArch
 - Coring K 0.5 / 0.75: saturation −14 % / −33 % at 14 dB (over-corrected) [measured-offline].
 - CP click-blank shift 4 / 6 / 7 against 5: no measurable change at 10–6 dB [measured-offline, modelled CP].
 - DCF_LEAN loads in flight, `ldm` bursts, graded probe counts, a cacheable ring, idle-time probes: (C) [modelled].
+
+**Goal 2:**
+
+- RX0/RX1 as extra diversity branches: no offline signal data exists. The blitz `-10000` scores come from `npairs = 1u` [measured-offline].
+- 4-chain MRC: no 4-chain capture format exists, and the CP has no budget for it [from-docs].
+- Coherent MRC on the CP: ≤ 0.35 dB threshold gain, negative in fast Rayleigh fading, and only room for one mode-1 body [modelled].
+- Coherent Q14 (|w| ≤ 2): +14 B, which does not fit the 8 B free; +1 cycle per sample in llvm-mca [measured-offline toolchain].
+- A C weight load in the CP (`seg->seg_w`): CP ITCM overflows by 8 B. The AP has to write the weight into the CP state instead [measured-offline].
+- Line concealment at T = 100 / 40 ‰: fires on steady 6 dB noise (bars streaks 1.11 → 27.44). At T = 250 ‰: smears motion on fades [measured-offline].
 
 
 ---
@@ -437,6 +652,13 @@ Not done: the weak_adapt grain variant (`cvbs_grain_row_t`) is scalar C on AArch
 - `test_cvbs` (existing suite, with the harness additions): passes.
 - `device/prebuilt/`, `device/analog-sdr/*.sh` and `host/dxgi-nvenc-sender/SHA256SUMS.txt` are untouched. No hook was rebuilt.
 
+**Goal 2 (final)** [measured-offline]:
+
+- `pytest tests/test_analog_native.py tests/test_licenses.py tests/test_phase1b_wiring.py tests/test_sim_diversity_2rx.py tests/test_goal4_exp_flags.py`: **97 passed**. That includes the `cvbs_quality` golden-hash identity check and the rebuild-against-`main` comparison.
+- Full suite `pytest tests`: **1028 passed**. 15 of them are new, in `tests/test_sim_diversity_2rx.py`. The llvm-mca / arm-none-eabi and gcc parts skip when the tools are missing.
+- No file under `device/` changed in Goal 2, so the default decoder, daemon and hook outputs are byte-identical by construction.
+- `device/prebuilt/`, `device/analog-sdr/*.sh` and `host/dxgi-nvenc-sender/SHA256SUMS.txt` are untouched.
+
 
 ---
 
@@ -458,6 +680,22 @@ Not done: the weak_adapt grain variant (`cvbs_grain_row_t`) is scalar C on AArch
 ## 8. Proposed Unapplied Changes
 
 *(Populated if any `.sh` or shipped-default patches are proposed.)*
+
+**Goal 2** (none applied: each changes a shipped behaviour or a hook):
+
+1. **`AUTO` initial chain on the N3:**
+   - **Change:** `s2_sdr_daemon_n3.c:1602` `g_auto_ant_idx = 3u` → `0u` (ANT2) under the N3 build.
+   - **Why:** RX1 is idle per §2.2, and `AUTO` streams it until a blitz probe succeeds.
+   - **Risk:** none known.
+   - **Needs:** the §9 read-only check first, to confirm that `ant_active=RX1` really shows up before the first `[div]` line.
+2. **Path-alignment pre-arm (2.2b):**
+   - **Change:**
+     - a new `ODJI_CAP_*` bit, `1<<4` (the next free one);
+     - a CMD_TUNE_5G a1 flag, sent only to that hook, only for DUAL at 10 MHz, behind `exp_pa_prearm` / `set-pa-prearm`;
+     - `path_align_arm()` before `tune_5g_sync()` in the AP hook.
+   - **What stays:** the first-tune order (§20.3, §35.4).
+   - **Needs:** an AP hook rebuild and a goggles start-up A/B (20 starts each, count lost blocks and `site=5`).
+3. **Coherent mode 1 (2.2a):** not proposed. The model gain does not justify replacing a field-proven default.
 
 ---
 
@@ -518,3 +756,35 @@ Pass for the flags:
 - No false colour on a black-and-white source with either flag.
 - Weak_adapt should show steadier fine detail and less flicker on a still scene at 10–8 dB. Chroma_smooth should show steadier hue.
 - The ratio of `clk=` at 8 dB to 10 dB tells whether real clicks are impulsive enough for the CP shift to matter (4.5). Above 1.5 % at 8 dB would reopen it.
+
+### Goal 2 (RX0/RX1 and dup=1 pre-arm) — read-only, shipped binaries
+
+Nothing here enables, captures or streams RX0/RX1. Never pick RX0 or RX1 in the antenna menu or with `set-antenna`. Every `readmem` address is SHARERAM (`0x73xxxxxx`) or hook `.bss` (`0x611xxxxx`), never the L1C ITCM (`0x710xxxxx`, which the daemon refuses anyway). Use the installed daemon and hooks, and a normal DUAL stream on a known channel.
+
+```powershell
+$adb = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Google.PlatformTools_Microsoft.Winget.Source_8wekyb3d8bbwe\platform-tools\adb.EXE"
+function Send-Cmd($c) { "echo '$c' > /data/local/tmp/odji/analog.cmd" | & $adb shell sh; Start-Sleep -Milliseconds 400 }
+function Get-Mem($a) { & $adb exec-out "cat /data/local/tmp/odji/mem_$a.bin" > "mem_$a.bin"; Format-Hex "mem_$a.bin" }
+# 1. As early as possible after the stream starts (first [perf] line), then again after 60 s:
+Send-Cmd 'readmem 731d1c04 70'   # 5.8 GHz delay table, 4 entries x 0x1c (ants 0..3: RX0, RX1, ANT2, ANT3)
+Send-Cmd 'readmem 73195d60 90'   # measured results, 4 x 0x24; valid word at +0x20 of each
+Send-Cmd 'readmem 61180420 4c'   # g_path_align: report (code | ANT2 mode << 8 | ANT3 mode << 16), armed, ant, old[8], now[8]
+Get-Mem 731d1c04; Get-Mem 73195d60; Get-Mem 61180420
+# 2. Which chain streams, and the dup state, from the status file and the log (read-only)
+"grep -E '^ant_active=' /data/local/tmp/odji/analog.status" | & $adb shell sh
+"grep -E '\[div\]|dup=' /data/local/tmp/odji/sdr_daemon.log | tail -n 20" | & $adb shell sh   # '[sdr] dup=1 detected' marks a dup=1 start
+# 3. Repeat step 1 after two more stops/starts of the analog view (three DUAL starts in all)
+# 4. Clean up and return to STOCK_DIGITAL (project guide section 2.9)
+"rm -f /data/local/tmp/odji/mem_*.bin" | & $adb shell sh
+```
+
+How to read it:
+
+- **RX0/RX1 (2.1):**
+  - entries 0 and 1 of the table and results show what the firmware calibrated for those chains: mode byte, taps, valid word;
+  - a non-zero valid word with plausible taps (sum ≥ 128) is still not proof of an antenna, only that the radio ran its delay calibration there;
+  - zeros or uncalibrated entries add weight to §2.2's "idle".
+- **Pre-arm (2.2b):**
+  - q is high if the ANT2 / ANT3 result valid words (+0x20 of entries 2 and 3) are non-zero and their modes and taps match the table at the earliest read of a dup=1 start;
+  - if they are zero then, q is low and the pre-arm would fall back to the shipped heal.
+- **`AUTO` (§8 item 1):** check only if the session is already in `AUTO`. `ant_active=RX1` before the first `[div]` line confirms the problem.

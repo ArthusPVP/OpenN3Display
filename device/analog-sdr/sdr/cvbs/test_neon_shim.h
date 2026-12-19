@@ -90,6 +90,7 @@ static inline int16x8_t vabsq_s16(int16x8_t a) { int16x8_t r; SHIM_MAP(r, 8, (in
 static inline int16x8_t vminq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; SHIM_MAP(r, 8, a.v[i_] < b.v[i_] ? a.v[i_] : b.v[i_]); return r; }
 static inline int16x8_t vmaxq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; SHIM_MAP(r, 8, a.v[i_] > b.v[i_] ? a.v[i_] : b.v[i_]); return r; }
 static inline int16x8_t vshrq_n_s16(int16x8_t a, int n) { int16x8_t r; SHIM_MAP(r, 8, (int16_t)(a.v[i_] >> n)); return r; }
+static inline int16x8_t vmulq_n_s16(int16x8_t a, int16_t b) { int16x8_t r; SHIM_MAP(r, 8, (int16_t)(uint16_t)(a.v[i_] * b)); return r; }
 static inline int16x8_t vqdmulhq_n_s16(int16x8_t a, int16_t b)
 {
     int16x8_t r;

@@ -679,9 +679,11 @@ static void test_exp_effect(void)
 #endif
 
 #ifdef CVBS_CS_KERNELS
-/* chroma_smooth on the decoder's workers: the slices only read the frame rows, so any split and any order gives the
- * single-thread output. The fake parfor splits like the daemon (first third on the caller, two helpers) and runs the
- * pieces last first. */
+/* chroma_smooth runs in the render slices (cvbs_cs_stage) and finishes the slice edges after them, so any split and
+ * any order must give the single-thread output. parfor_reversed splits like the daemon (first third on the caller,
+ * two helpers) and runs the pieces last first; parfor_tiny cuts slices of 1, 2 and 3 rows (every edge rule: a row
+ * whose two neighbours are in other slices, slices with nothing to smooth inside) and runs them even ones first,
+ * each half backwards. */
 static void parfor_reversed(int n, cvbs_slice_fn fn, void *ctx)
 {
     const int a = n / 3, b = a + (n - a) / 2;
@@ -689,22 +691,33 @@ static void parfor_reversed(int n, cvbs_slice_fn fn, void *ctx)
     fn(a, b, 1, ctx);
     fn(0, a, 0, ctx);
 }
-static int g_cs_mode;   /* 0 off, 1 chroma_smooth, 2 + parfor_reversed, 3 weak_adapt + chroma_smooth, 4 + parfor_reversed */
+static void parfor_tiny(int n, cvbs_slice_fn fn, void *ctx)
+{
+    int cut[CVBS_H_MAX + 1], k = 0;
+    for (int i = 0; i < n; i += 1 + k % 3) cut[k++] = i;
+    cut[k] = n;
+    for (int pass = 0; pass < 2; pass++)
+        for (int s = k - 1; s >= 0; s--)
+            if ((s & 1) == pass) fn(cut[s], cut[s + 1], s % 3, ctx);
+}
+/* 0 off, 1 chroma_smooth, 2 + parfor_reversed, 3 weak_adapt + chroma_smooth, 4 + parfor_reversed,
+ * 5 chroma_smooth + parfor_tiny, 6 weak_adapt + chroma_smooth + parfor_tiny */
+static int g_cs_mode;
 static void cs_cfg(cvbs_cfg_t *c)
 {
     h_cfg(c);
     c->chroma_smooth = (uint8_t)(g_cs_mode >= 1);
-    c->weak_adapt = (uint8_t)(g_cs_mode >= 3);
-    c->parfor = g_cs_mode == 2 || g_cs_mode == 4 ? parfor_reversed : 0;
+    c->weak_adapt = (uint8_t)(g_cs_mode >= 3 && g_cs_mode != 5);
+    c->parfor = g_cs_mode == 2 || g_cs_mode == 4 ? parfor_reversed : g_cs_mode >= 5 ? parfor_tiny : 0;
 }
 static void test_cs_parallel(void)
 {
     int same = 0, moved = 0, n = 0;
     for (int i = 0; i < 4; i++) {                        /* bars and motion at 8 dB, NTSC and PAL */
         const hcase_t *h = &HCASE[i];
-        uint64_t r[5];
-        int nf[5];
-        for (int m = 0; m < 5; m++) {
+        uint64_t r[7];
+        int nf[7];
+        for (int m = 0; m < 7; m++) {
             gen_t g = { q_std(h->pal), 15.36e6, h->cnr ? h->cnr : 8, q_att(h->scene), 0, h->scene };
             g_hc = h;
             g_cs_mode = m;
@@ -715,11 +728,13 @@ static void test_cs_parallel(void)
         }
         g_cfg_fix = 0;
         same += (r[1] == r[2] && nf[1] == nf[2]) + (r[3] == r[4] && nf[3] == nf[4]);
+        same += (r[1] == r[5] && nf[1] == nf[5]) + (r[3] == r[6] && nf[3] == nf[6]);
         moved += (r[1] != r[0]) + (r[3] != r[0]);
         n += 2;
     }
-    printf("chroma_smooth on workers: %d of %d cases identical to one thread, %d of %d changed by the flag\n", same, n, moved, n);
-    CHECK(same == n, "chroma_smooth with parfor differs from one thread in %d of %d cases", n - same, n);
+    printf("chroma_smooth on workers: %d of %d cases identical to one thread, %d of %d changed by the flag\n",
+           same, 2 * n, moved, n);
+    CHECK(same == 2 * n, "chroma_smooth with parfor differs from one thread in %d of %d cases", 2 * n - same, 2 * n);
     CHECK(moved == n, "chroma_smooth left %d of %d cases unchanged (not exercised)", n - moved, n);
 }
 #endif

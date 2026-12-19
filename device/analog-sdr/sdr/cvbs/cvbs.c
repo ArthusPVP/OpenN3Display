@@ -253,7 +253,11 @@ void cvbs_close_field(cvbs_t *d, cvbs_out_t *o)
 
 /* ---------------------------------------------------------------- one strip */
 
-typedef struct { cvbs_t *d; const cvbs_view_t *v; int64_t lam_first; int r0; } strip_job_t;
+typedef struct {
+    cvbs_t *d; const cvbs_view_t *v; int64_t lam_first; int r0;
+    int gqy, gqc;                    /* weak_adapt grain filter scale (cvbs_grain_q), fixed per field: once per strip */
+    const cvbs_cs_job_t *cs;         /* chroma_smooth of this strip, run in the render slices, 0 = off */
+} strip_job_t;
 
 static void load_slice(int i0, int i1, int sl, void *ctx)
 {
@@ -296,9 +300,7 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
             uint8_t *row = (uint8_t *)d->fb + r * CVBS_YUV_ROW;
             cvbs_line_render_yuv(d, lam, &d->rowc[r], &d->scr[sl & (NSL - 1)], row);
             if (d->grain_prev && (d->wa & WA_GRAIN)) {
-                int qy, qc;
-                cvbs_grain_q(d, &qy, &qc);
-                cvbs_grain_row_t(row, d->grain_prev + r * CVBS_YUV_ROW, qy, qc);
+                cvbs_grain_row_t(row, d->grain_prev + r * CVBS_YUV_ROW, j->gqy, j->gqc);
             } else if (d->grain_prev) {
                 cvbs_grain_row(row, d->grain_prev + r * CVBS_YUV_ROW);
             }
@@ -311,7 +313,9 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
         } else {
             d->row_ok[r] = 0;
         }
+        if (j->cs && i > i0) cvbs_cs_stage(d, j->cs, j->r0 + i0, j->r0 + i1, r - 1);   /* row r - 1's neighbours final */
     }
+    if (j->cs && i1 > i0) cvbs_cs_stage(d, j->cs, j->r0 + i0, j->r0 + i1, j->r0 + i1 - 1);
 }
 
 static void run_slices(cvbs_t *d, int n, cvbs_slice_fn fn, void *ctx)
@@ -505,7 +509,8 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     if (hi - d->last_h >= 2000) { drop_lock(d, o); return; }
 
     /* render: load the strip's lines (parallel), burst PLL per row (sequential), rows (parallel) */
-    strip_job_t job = { d, v, row_lam(d, r0) - cd, r0 };
+    strip_job_t job = { d, v, row_lam(d, r0) - cd, r0, 256, 256, 0 };
+    cvbs_cs_job_t csj;
     PROF_T(tl);
     cvbs_line_grid(d);
     run_slices(d, (r1 - r0) + 2 * cd, load_slice, &job);
@@ -535,8 +540,10 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         const uint32_t *f = cvbs_hist_k(d, k, &p);
         if (f && p == d->par) { d->spike_prev = f; break; }
     }
+    if (d->grain_prev && (d->wa & WA_GRAIN)) cvbs_grain_q(d, &job.gqy, &job.gqc);
+    if (d->cs && d->yuv) { cvbs_cs_begin(d, r0, r1, &csj); job.cs = &csj; }   /* chroma_smooth in the render slices */
     run_slices(d, r1 - r0, render_slice, &job);
-    if (d->cs && d->yuv) cvbs_chroma_smooth_rows(d, r0, r1);
+    if (job.cs) cvbs_cs_finish(d, &csj);
     PROF_ADD(4, tr);
     PROF_T(tc);
     hold_lost_lines(d, r0, r1);

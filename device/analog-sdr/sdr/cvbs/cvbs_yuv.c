@@ -144,10 +144,18 @@ void cvbs_grain_row(uint8_t *cur, const uint8_t *prev)   /* bit-identical to cvb
         vst1_u8(cur + W + C2 + i, blend8(vld1_u8(cur + W + C2 + i), vld1_u8(prev + W + C2 + i), w));
     }
 }
+/* weak_adapt: the NEON kernel (cvbs_yuv_neon.h) for q in 0 .. 256 (cvbs_grain_q gives 64 .. 256), bit-identical to
+ * the reference; both 256 is the shipped filter itself */
+void cvbs_grain_row_t(uint8_t *cur, const uint8_t *prev, int qy, int qc)
+{
+    if (qy == 256 && qc == 256) cvbs_grain_row(cur, prev);
+    else if ((unsigned)qy <= 256u && (unsigned)qc <= 256u) grain_row_t_neon(cur, prev, qy, qc);
+    else cvbs_grain_row_t_ref(cur, prev, qy, qc);
+}
 #else
 void cvbs_grain_row(uint8_t *cur, const uint8_t *prev) { cvbs_grain_row_ref(cur, prev); }
-#endif
 void cvbs_grain_row_t(uint8_t *cur, const uint8_t *prev, int qy, int qc) { cvbs_grain_row_t_ref(cur, prev, qy, qc); }
+#endif
 
 /* ---------------------------------------------------------------- weak-signal experiments (cfg.weak_adapt) */
 float cvbs_noise_y(const cvbs_t *d)
@@ -258,68 +266,93 @@ void cvbs_cs_core_row(uint8_t *c, const int16_t *lut) { cvbs_cs_core_row_ref(c, 
 static int cs_agree(const cvbs_rowc_t *a, const cvbs_rowc_t *b) { return a->rre * b->rre + a->rim * b->rim > CS_AGREE; }
 static int cs_row_ok(const cvbs_t *d, int r) { return d->row_ok[r] == 1 && d->rowc[r].color; }
 
-typedef struct {
-    cvbs_t *d;
-    int r0, r1, vert, core;
-    cvbs_cs_gate_t g;
-    const uint8_t *uy, *uc;              /* row r0 - 1 before smoothing (cs_last), 0 = none */
-} cs_job_t;
-
-/* Rows [r0 + i0, r0 + i1): each decoded row in colour into cs_out, from the rows as they were before smoothing (the
- * frame rows are only read here, so the slices are independent), averaged with its neighbours, then cored. */
-static void cs_slice(int i0, int i1, int sl, void *ctx)
+/* Row r of the strip into cs_out, from the rows as they were before smoothing (frame rows only read), averaged with
+ * its neighbours, then cored. A row not decoded in colour has no output. */
+static void cs_row(cvbs_t *d, const cvbs_cs_job_t *j, int r)
 {
-    const cs_job_t *j = (const cs_job_t *)ctx;
-    cvbs_t *d = j->d;
-    (void)sl;
-    for (int r = j->r0 + i0; r < j->r0 + i1; r++) {
-        if (!cs_row_ok(d, r)) continue;
-        const uint8_t *row = crow(d, r);
-        const cvbs_rowc_t *rc = &d->rowc[r];
-        uint8_t *o = d->cs_out[r];
-        m_copy32((uint32_t *)o, (const uint32_t *)(row + W), 2 * C2 / 4);
-        if (j->vert) {
-            const uint8_t *uy = 0, *uc = 0, *dn = 0;
-            if (r > j->r0 ? cs_row_ok(d, r - 1) && cs_agree(&d->rowc[r - 1], rc) : j->uc && cs_agree(&d->rowc[r - 1], rc)) {
-                uy = r > j->r0 ? crow(d, r - 1) : j->uy;
-                uc = r > j->r0 ? uy + W : j->uc;
-            }
-            if (r + 1 < j->r1 && cs_row_ok(d, r + 1) && cs_agree(&d->rowc[r + 1], rc)) dn = crow(d, r + 1);
-            if (uc || dn) cvbs_cs_vert_row(o, row, uy, uc, dn, dn ? dn + W : 0, &j->g);
+    if (!cs_row_ok(d, r)) return;
+    const uint8_t *row = crow(d, r);
+    const cvbs_rowc_t *rc = &d->rowc[r];
+    uint8_t *o = d->cs_out[r];
+    m_copy32((uint32_t *)o, (const uint32_t *)(row + W), 2 * C2 / 4);
+    if (j->vert) {
+        const uint8_t *uy = 0, *uc = 0, *dn = 0;
+        if (r > j->r0 ? cs_row_ok(d, r - 1) && cs_agree(&d->rowc[r - 1], rc) : j->uc && cs_agree(&d->rowc[r - 1], rc)) {
+            uy = r > j->r0 ? crow(d, r - 1) : j->uy;
+            uc = r > j->r0 ? uy + W : j->uc;
         }
-        if (j->core) cvbs_cs_core_row(o, d->cs_glut);
+        if (r + 1 < j->r1 && cs_row_ok(d, r + 1) && cs_agree(&d->rowc[r + 1], rc)) dn = crow(d, r + 1);
+        if (uc || dn) cvbs_cs_vert_row(o, row, uy, uc, dn, dn ? dn + W : 0, &j->g);
     }
+    if (j->core) cvbs_cs_core_row(o, d->cs_glut);
 }
 
-/* Per strip: the rows in parallel on the decoder's workers (cfg.parfor, as run_slices in cvbs.c), then the results
- * copied back in order. Row r1 - 1 before smoothing is kept for the first row of the next strip. */
-void cvbs_chroma_smooth_rows(cvbs_t *d, int r0, int r1)
+static void cs_put(cvbs_t *d, int r)                    /* row r's smoothed Cb / Cr back into the frame */
 {
-    if (r1 <= r0) return;
+    if (cs_row_ok(d, r)) m_copy32((uint32_t *)(crow(d, r) + W), (const uint32_t *)d->cs_out[r], 2 * C2 / 4);
+}
+
+/* Per strip, before its rows are rendered: gates, coring table and the row above the strip (cs_last). The noise
+ * (nz_f, per field) and the rows' burst references (rowc, sequential before the render) are final by then. */
+void cvbs_cs_begin(cvbs_t *d, int r0, int r1, cvbs_cs_job_t *j)
+{
     const float n = cvbs_noise_y(d);
-    cs_job_t j = { d, r0, r1, d->cs & CS_VERT, (d->cs & CS_CORE) && n > 0.0f, { 0, 0, 0, 0 }, 0, 0 };
-    cvbs_cs_gate(n, &j.g);
-    if (j.core) {
+    j->r0 = r0;
+    j->r1 = r1;
+    j->vert = d->cs & CS_VERT;
+    j->core = (d->cs & CS_CORE) && n > 0.0f;
+    j->uy = j->uc = 0;
+    cvbs_cs_gate(n, &j->g);
+    if (j->core) {
         const int key = 1 + clampi((int)(CS_CORE_K * n * 16.0f + 0.5f), 0, 16 * 30);
         if (key != d->cs_gkey) { cvbs_cs_core_lut((float)(key - 1) * (1.0f / 16), d->cs_glut); d->cs_gkey = key; }
     }
     const int64_t lam0 = d->lam0 + d->std->first_active;
-    if (j.vert && r0 > 0 && d->cs_lam == lam0 + r0 - 1 && cs_row_ok(d, r0 - 1)) {
-        j.uy = d->cs_last;
-        j.uc = d->cs_last + W;
+    if (j->vert && r0 > 0 && d->cs_lam == lam0 + r0 - 1 && cs_row_ok(d, r0 - 1)) {
+        j->uy = d->cs_last;
+        j->uc = d->cs_last + W;
     }
-    if (d->cfg.parfor && r1 - r0 >= 8) d->cfg.parfor(r1 - r0, cs_slice, &j);
-    else cs_slice(0, r1 - r0, 0, &j);
-    if (j.vert) {
+    for (int r = r0; r < r1; r++) d->cs_st[r] = 0;
+}
+
+/* In the render slice of rows [lo, hi) (render_slice in cvbs.c), once row q + 1 is final (rendered, grain-filtered,
+ * row_ok set), and with q = hi - 1 after the slice's last row. A row reads its neighbours final and unsmoothed, so the
+ * slice smooths the rows whose neighbours are its own: all but its first row (unless the strip's first, which reads
+ * cs_last) and its last (unless the strip's last, which has no row below). Row q - 1 goes back into the frame as soon
+ * as nothing reads it any more: it and both its neighbours smoothed here, and never the strip's last row (cs_last).
+ * cvbs_cs_finish does the rest after the slices. The same rows from the same inputs as one pass after the render, so
+ * any split and any order of the slices gives the one-thread output; the rows are still in the cache of the core that
+ * rendered them, and the strip needs no second round of the workers (a wake-up and a barrier per strip). */
+void cvbs_cs_stage(cvbs_t *d, const cvbs_cs_job_t *j, int lo, int hi, int q)
+{
+    const int clo = lo > j->r0 ? lo + 1 : lo, chi = hi < j->r1 ? hi - 1 : hi;   /* rows smoothed in this slice */
+    if (q < clo || q >= chi) return;
+    cs_row(d, j, q);
+    d->cs_st[q] = 1;
+    const int p = q - 1;                                 /* back once p - 1, p and q are smoothed here */
+    if (p >= clo && (p == j->r0 || p - 1 >= clo)) {
+        cs_put(d, p);
+        d->cs_st[p] = 2;
+    }
+}
+
+/* After the slices (their writes visible): the rows at the slice edges, cs_last, the rows not yet copied back. */
+void cvbs_cs_finish(cvbs_t *d, const cvbs_cs_job_t *j)
+{
+    const int r0 = j->r0, r1 = j->r1;
+    if (r1 <= r0) return;
+    for (int r = r0; r < r1; r++)
+        if (!d->cs_st[r]) cs_row(d, j, r);
+    if (j->vert) {
         if (d->row_ok[r1 - 1] == 1) {
             m_copy32((uint32_t *)d->cs_last, (const uint32_t *)crow(d, r1 - 1), RB / 4);
-            d->cs_lam = lam0 + r1 - 1;
+            d->cs_lam = d->lam0 + d->std->first_active + r1 - 1;
         } else {
             d->cs_lam = INT64_MIN;
         }
     }
     for (int r = r0; r < r1; r++)
-        if (cs_row_ok(d, r)) m_copy32((uint32_t *)(crow(d, r) + W), (const uint32_t *)d->cs_out[r], 2 * C2 / 4);
+        if (d->cs_st[r] != 2) cs_put(d, r);
 }
 
 /* ---------------------------------------------------------------- concealment

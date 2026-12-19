@@ -124,6 +124,66 @@ static void gamma_row_neon(const uint8_t *lut, uint8_t *y, int n)
     }
 }
 
+/* ---------------------------------------------------------------- weak_adapt grain filter (cvbs_grain_row_t_ref) */
+/* c + ((p - c) * w + 64) >> 7, 8 px (w <= 80: the product fits in 16 bits) */
+static inline uint8x8_t grain_blend8(uint8x8_t c8, uint8x8_t p8, int16x8_t w)
+{
+    const int16x8_t c = vreinterpretq_s16_u16(vmovl_u8(c8)), p = vreinterpretq_s16_u16(vmovl_u8(p8));
+    return vqmovun_s16(vaddq_s16(c, vrshrq_n_s16(vmulq_s16(vsubq_s16(p, c), w), 7)));
+}
+
+/* The reference's (s * q) >> 8 for q < 256 as one SQDMULH by 128 q: (2 s 128 q) >> 16 = floor(s q / 256), the
+ * product never saturates (|s| <= 1275, 128 q <= 32640). q = 256 leaves the sum as it is. */
+static inline int16x8_t grain_q8(int16x8_t s, int q)
+{
+    return q >= 256 ? s : vqdmulhq_n_s16(s, (int16_t)(q * 128));
+}
+
+/* motion sums scaled by qy / qc (0 .. 256), else cvbs_grain_row's arithmetic: weights in 16 bits, 8 px per pass */
+static void grain_row_t_neon(uint8_t *cur, const uint8_t *prev, int qy, int qc)
+{
+    int16_t dd[W + 8], wv[W];
+    for (int x = 0; x < W; x += 16) {
+        const uint8x16_t c = vld1q_u8(cur + x), p = vld1q_u8(prev + x);
+        vst1q_s16(dd + x + 2, vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(c), vget_low_u8(p))));
+        vst1q_s16(dd + x + 10, vreinterpretq_s16_u16(vsubl_high_u8(c, p)));
+    }
+    dd[0] = dd[1] = dd[2];
+    dd[W + 2] = dd[W + 3] = dd[W + 1];
+    const int16x8_t k40 = vdupq_n_s16(40), z = vdupq_n_s16(0), k80 = vdupq_n_s16(80);
+    for (int x = 0; x < W; x += 8) {
+        int16x8_t s = vaddq_s16(vaddq_s16(vld1q_s16(dd + x), vld1q_s16(dd + x + 1)),
+                                vaddq_s16(vaddq_s16(vld1q_s16(dd + x + 2), vld1q_s16(dd + x + 3)), vld1q_s16(dd + x + 4)));
+        int16x8_t w = vshrq_n_s16(vmulq_n_s16(vsubq_s16(k40, vabsq_s16(grain_q8(s, qy))), 13), 2);
+        w = vminq_s16(vmaxq_s16(w, z), k80);
+        vst1q_s16(wv + x, w);
+        vst1_u8(cur + x, grain_blend8(vld1_u8(cur + x), vld1_u8(prev + x), w));
+    }
+    int16_t db[C2 + 8], dr[C2 + 8];
+    for (int i = 0; i < C2; i += 16) {
+        const uint8x16_t cb = vld1q_u8(cur + W + i), pb = vld1q_u8(prev + W + i);
+        const uint8x16_t cr = vld1q_u8(cur + W + C2 + i), pr = vld1q_u8(prev + W + C2 + i);
+        vst1q_s16(db + i + 1, vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(cb), vget_low_u8(pb))));
+        vst1q_s16(db + i + 9, vreinterpretq_s16_u16(vsubl_high_u8(cb, pb)));
+        vst1q_s16(dr + i + 1, vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(cr), vget_low_u8(pr))));
+        vst1q_s16(dr + i + 9, vreinterpretq_s16_u16(vsubl_high_u8(cr, pr)));
+    }
+    db[0] = db[1]; db[C2 + 1] = db[C2];
+    dr[0] = dr[1]; dr[C2 + 1] = dr[C2];
+    const int16x8_t k24 = vdupq_n_s16(24);
+    for (int i = 0; i < C2; i += 8) {
+        const int16x8x2_t pw = vld2q_s16(wv + 2 * i);
+        int16x8_t w = vminq_s16(pw.val[0], pw.val[1]);
+        const int16x8_t sb = grain_q8(vaddq_s16(vaddq_s16(vld1q_s16(db + i), vld1q_s16(db + i + 1)), vld1q_s16(db + i + 2)), qc);
+        const int16x8_t sr = grain_q8(vaddq_s16(vaddq_s16(vld1q_s16(dr + i), vld1q_s16(dr + i + 1)), vld1q_s16(dr + i + 2)), qc);
+        const int16x8_t wb = vminq_s16(vmaxq_s16(vshrq_n_s16(vmulq_n_s16(vsubq_s16(k24, vabsq_s16(sb)), 43), 3), z), k80);
+        const int16x8_t wr = vminq_s16(vmaxq_s16(vshrq_n_s16(vmulq_n_s16(vsubq_s16(k24, vabsq_s16(sr)), 43), 3), z), k80);
+        w = vminq_s16(w, vminq_s16(wb, wr));
+        vst1_u8(cur + W + i, grain_blend8(vld1_u8(cur + W + i), vld1_u8(prev + W + i), w));
+        vst1_u8(cur + W + C2 + i, grain_blend8(vld1_u8(cur + W + C2 + i), vld1_u8(prev + W + C2 + i), w));
+    }
+}
+
 /* ---------------------------------------------------------------- chroma_smooth (cvbs_cs_*_ref in cvbs_yuv.c) */
 /* gate weight 0 .. 64 of differences d (<= 510): (clamp(2t - d, 0, t) * k) >> 8, all in 16 bits (t <= 255) */
 static inline int16x8_t cs_wt8(int16x8_t d, int16x8_t t, int16x8_t t2, int16x8_t k)

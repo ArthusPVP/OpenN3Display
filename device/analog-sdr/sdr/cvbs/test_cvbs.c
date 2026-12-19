@@ -964,6 +964,42 @@ static void test_cs_kernels(void)
 }
 #endif
 
+#ifdef CVBS_EXP_FLAGS
+/* --- weak_adapt grain filter (motion sums scaled by q / 256): the NEON kernel == cvbs_grain_row_t_ref bit for bit,
+ * from still to full-scale motion, for every q the wrapper sends it (0 .. 255; 256 is cvbs_grain_row) */
+static void test_grain_t_kernel(void)
+{
+    static uint8_t prev[YR], cur[YR], ref[YR], out[YR];
+    int bad_k = 0, bad_q = 0, rows = 0;
+    for (int s = -1275; s <= 1275; s++)          /* SQDMULH by 128 q == the reference's (s * q) >> 8 */
+        for (int q = 0; q < 256; q++) bad_q += ((2 * s * (q * 128)) >> 16) != ((s * q) >> 8);
+    static const int Q[] = { 0, 1, 63, 64, 100, 128, 200, 255, 256 };
+    const int nq = (int)(sizeof Q / sizeof *Q);
+    for (int t = 0; t < 360; t++) {
+        const int mode = t % 4, amp = mode == 0 ? 3 : mode == 1 ? 12 : mode == 2 ? 40 : 255;   /* still .. full motion */
+        for (int x = 0; x < YR; x++) {
+            prev[x] = (uint8_t)krand();
+            cur[x] = (uint8_t)clampi(prev[x] + (int)(krand() % (2 * amp + 1)) - amp, 0, 255);
+        }
+        if (mode == 3 && (t & 4)) for (int x = 0; x < YR; x++) { prev[x] = x & 1 ? 255 : 0; cur[x] = 255 - prev[x]; }
+        const int qy = Q[t % nq], qc = Q[(t / nq + t) % nq];
+        memcpy(ref, cur, YR); cvbs_grain_row_t_ref(ref, prev, qy, qc);
+        memcpy(out, cur, YR); cvbs_grain_row_t(out, prev, qy, qc);
+        bad_k += memcmp(ref, out, YR) != 0;
+#ifdef HAVE_NEON_MODEL
+        if (qy < 256 || qc < 256) {
+            memcpy(out, cur, YR); grain_row_t_neon(out, prev, qy, qc);
+            bad_k += memcmp(ref, out, YR) != 0;
+        }
+#endif
+        rows++;
+    }
+    printf("weak_adapt grain kernel: %d rows, %d differ; q scaling identity %d off\n", rows, bad_k, bad_q);
+    CHECK(!bad_k, "weak_adapt grain row: vector differs from the scalar reference in %d rows", bad_k);
+    CHECK(!bad_q, "weak_adapt grain q scaling: SQDMULH form off the reference %d times", bad_q);
+}
+#endif
+
 /* --- cored peaking on one chunk: +-3 code grain untouched, real edges peaked, overshoot bounded */
 static void test_sharpen_unit(void)
 {
@@ -1291,6 +1327,9 @@ static void test_phase1a(void)
     test_gamma_lut();
 #ifdef CVBS_CS_KERNELS
     test_cs_kernels();
+#endif
+#ifdef CVBS_EXP_FLAGS
+    test_grain_t_kernel();
 #endif
     test_sharpen_unit();
     test_default_off();

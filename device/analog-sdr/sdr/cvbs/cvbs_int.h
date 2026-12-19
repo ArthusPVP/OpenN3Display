@@ -140,6 +140,7 @@ struct cvbs {
     int      cs_gkey;                    /* chroma_smooth CS_CORE: 1 + coring strength in 1/16 codes of cs_glut, 0 = none */
     int16_t  cs_glut[2017];              /* ... Q14 gain per cvbs_cs_gidx(|c|^2) (CS_GLUT entries) */
     uint8_t  cs_out[CVBS_H_MAX][CVBS_W] __attribute__((aligned(16)));   /* chroma_smooth: rows' Cb/Cr, then copied back */
+    uint8_t  cs_st[CVBS_H_MAX];          /* ... per row of the strip: 0 pending, 1 in cs_out, 2 copied back (cvbs_cs_stage) */
 
     int8_t   acq[ACQ_MAX];
     cvbs_stats_t st;
@@ -213,7 +214,6 @@ void   cvbs_adaptive_row_t_ref(const uint8_t *A, const uint8_t *B, const uint8_t
                                const uint8_t *pr, uint8_t *o, int thr);
 int    cvbs_adaptive_thr(const cvbs_t *d);
 float  cvbs_noise_y(const cvbs_t *d);                                     /* nz_f in BT.709 Y codes */
-void   cvbs_chroma_smooth_rows(cvbs_t *d, int r0, int r1);                /* HYBRID, decoded rows of one strip */
 /* chroma_smooth row kernels, integer only; the NEON versions (cvbs_yuv_neon.h) are bit-identical to the _ref ones.
  * c = the row's chroma (Cb[320], Cr[320]), in place. */
 #define CVBS_CS_KERNELS 1
@@ -229,6 +229,16 @@ void   cvbs_cs_vert_row_ref(uint8_t *c, const uint8_t *y, const uint8_t *uy, con
                             const uint8_t *dc, const cvbs_cs_gate_t *g);
 void   cvbs_cs_core_row(uint8_t *c, const int16_t *lut);
 void   cvbs_cs_core_row_ref(uint8_t *c, const int16_t *lut);
+/* chroma_smooth per strip, fused into the render slices (cvbs.c strip): cvbs_cs_begin before the render, cvbs_cs_stage
+ * in each slice as its rows become final, cvbs_cs_finish after the slices (HYBRID, decoded rows of one strip) */
+typedef struct {
+    int r0, r1, vert, core;
+    cvbs_cs_gate_t g;
+    const uint8_t *uy, *uc;              /* row r0 - 1 before smoothing (cs_last), 0 = none */
+} cvbs_cs_job_t;
+void   cvbs_cs_begin(cvbs_t *d, int r0, int r1, cvbs_cs_job_t *j);
+void   cvbs_cs_stage(cvbs_t *d, const cvbs_cs_job_t *j, int lo, int hi, int q);
+void   cvbs_cs_finish(cvbs_t *d, const cvbs_cs_job_t *j);
 _Static_assert(sizeof ((cvbs_t *)0)->cs_glut == CS_GLUT * sizeof(int16_t), "cs_glut holds CS_GLUT gains");
 /* weak_adapt: the grain filter with its motion sums scaled by qy / qc (256 = cvbs_grain_row) */
 void   cvbs_grain_row_t(uint8_t *cur, const uint8_t *prev, int qy, int qc);

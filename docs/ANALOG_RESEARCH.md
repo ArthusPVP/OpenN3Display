@@ -2380,4 +2380,35 @@ All runs on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`), VTX on **B2 (`5752 MH
    | `0x0a` (`RX1+ANT3`) | `i16x2` | `rms=12.5` (noise, no NTSC) | `rms=880` (NTSC) | — | — |
    | **`0x0f` (all 4)** | **`i8x4`** | **`zero=1.00`, `rms=0.0`, no signal** | **`zero=1.00`, `rms=0.0`, no signal** | **`rms=67.8`, NTSC `15737.7 Hz` (`r=1.00`)** | **`rms=55.7`, NTSC `15737.7 Hz` (`r=1.00`, `\|ρ\|=0.999`)** |
 
-   - **Hardware verdict (settled):** Sparrow2 on N3 *does* support `i8x4` 4-chain DMA (`mask 0x0f`), but **Lanes 0 and 1 (`RX0` and `RX1`) carry no RF signal (100% zeros / −28 dB uncorrelated noise)** while Lanes 2 and 3 (`ANT2` and `ANT3`) carry full-strength NTSC. Four-antenna QuadFusion is physically impossible on N3; `DUAL` (`ANT2 + ANT3`) already uses 100% of the N3's physical antennas.
+   - **Hardware verdict (superseded by §37.5):** Under stock `za530_lite` 2R bring-up, Sparrow2 on N3 left `RXDFE0/1` and RFIC CH0 powered down on 5.8 GHz, so Lanes 0 and 1 output zeros/noise. §37.5 proves all 4 physical antennas are wired and active once `za530_lite` is instructed to bring up 4R on 5.8 GHz.
+
+### 37.5 Live 4-antenna simultaneous activation (`RX0+RX1+ANT2+ANT3`, `mask 0x0f`) and QuadFusion pipeline (2026-12-19, B2 5752 MHz)
+
+1. **Why stock `za530_lite` left `RX0`/`RX1` dark on 5.8 GHz:**
+   - Disassembly of `l1c_bllk` (`0x71047330` `RX_PATH_MAP`, `0x71047470` `RX_ANT_TBL`) showed DJI's N3 hardware routing table defines **all 4 physical antennas (`p0=RXDFE0/RX0`, `p1=RXDFE1/RX1`, `p2=RXDFE2/ANT2`, `p3=RXDFE3/ANT3`)** for both 2.4 GHz and 5.8 GHz, but `za530_lite` only passes `num_rx_ant=2` (`phy_ant={2,3}`) to `map_rx_ant_to_rxdfe` (`0x710264fd`) on 5.8 GHz.
+   - Installing a **48-byte volatile-RAM stub at `0x73068040..0x7306806f`** hooked via the shared `L1C2` trampoline at **`0x7305b41e`** (`0x7305b41e -> 0x73068041`, kill switch `/data/local/tmp/odji/no_quad4r`) sets `num_rx_ant=4` and `phy_ant={0,1,2,3}` whenever `mode==2` (RX) and `nf >= 0x0800` (5.8 GHz). Stock `map_rx_ant_to_rxdfe` then maps `{0,1,2,3} -> rxdfe_id={2,3,0,1}` (`mask 0x0f`) and powers up both RFIC CH0 (`0x52008800`) and CH1 (`0x52009000`) natively (`lock_ms = 12 ms`).
+2. **Live simultaneous 4-antenna hardware proof (`B2 5752 MHz`, `mask 0x0f`, `i8x4` 8 B/sample):**
+   - All 4 `RXDFE` counters ticked simultaneously at ~1600 Hz over 250 ms (`RXDFE0 +399`, `RXDFE1 +406`, `RXDFE2 +405`, `RXDFE3 +403`).
+   - Steady-state `i8x4` capture (`45,056` samples @ 15.36 MSPS):
+
+   | Lane | Chain | `AC_rms` (`int8`) | Zero % | `amp_cv` | NTSC H-Sync `r(976)` | `meanI / meanQ` (`int8`) |
+   |---|---|---:|---:|---:|---:|---|
+   | Lane 0 | `RX0` (`RXDFE0`) | `117.33` | `0.0%` | `0.149` | `+0.9336` | `-3.29 / +2.90` |
+   | Lane 1 | `RX1` (`RXDFE1`) | `89.72` | `0.0%` | `0.346` | `+0.3456` | `+2.05 / -73.01` |
+   | Lane 2 | `ANT2` (`RXDFE2`) | `115.23` | `0.0%` | `0.214` | `+0.8201` | `+1.73 / +4.32` |
+   | Lane 3 | `ANT3` (`RXDFE3`) | `121.23` | `0.0%` | `0.111` | `+0.9418` | `-0.61 / -4.08` |
+
+   - Pairwise carrier correlations `|ρ|` ranged from `0.035` (`RX0` vs `ANT3`) and `0.078` (`ANT2` vs `ANT3`) to `0.797` (`RX0` vs `ANT2`), confirming genuine 4-antenna spatial diversity.
+   - `int8` amplitude scales by exactly `1/16` relative to `i16x2` (`0x0c`), so reporting `ma_i8 << 4` keeps the existing `P1-3` RFIC gain AGC (`CH0+CH1` SPI + `0x73002e34` SHARERAM LUT) targeting optimal `int8` headroom automatically.
+3. **QuadFusion CP/AP/daemon/OSD implementation:**
+   - **LK stage (`n3_lk_load.h`, `s2_rf_switch.sh`):** installs the 48-byte `0x73068040` stub + `0x7305b41e` trampoline with pre-checks and readback (opt-out: `/data/local/tmp/odji/no_quad4r`).
+   - **16-bit 4-chain ring format discovery (`cfg=0x00103100`):** While `s2_usb3_ctl streamraw` uses `cfg=0x00130101` (`i8x4`, 8 B/sample), the streaming hook's `cfg=0x00103100` delivers **full 16-bit 4-antenna I/Q (`[z_rx0, z_rx1, z_ant2, z_ant3]`, 16 B/sample = `245.76 MB/s` at 15.36 MSPS, 3.40 ms ring depth)** with standard `(I,Q)` ordering on all 4 chains.
+   - **CP hook (`s2_cp_hook_n3.c`, `6,880 / 6,912 B` ITCM, 32 B free):** adds `CP_OP_DEMOD_QUAD` (Mode 7, 10 MHz full 16-bit 4-antenna `16 B/sample`) using `pld [r0, #256]` + `ldmia r0!, {r3, r4, r9, r10}` + 4× `shsub16` DC removal + 4-chain `smuad`/`smusdx`/`smlad`/`smlsdx` differential MRC + 11-inst `g_lut64` atan2 + click blanking; verified bit-for-bit against Python reference in `tests/test_batch2_rate30.py`. Advertised via `CP_CAPS2_WORD = CP_CAPS_QUAD` (`'QUAD'`) and `ODJI_CAP_QUAD` (`1u << 5`).
+   - **AP hook (`s2_ap_hook.c`, `24,489 / 24,576 B` ITCM, 87 B free):** computes 4-chain 16-bit DC (`qdc[0..3]`) + `qma` via `quad_dc_probe()`, sets `dup2=1` (16 B/sample), and uses the cycle-accurate `rate_ring_lapped()` warm-resume check (`(bw5 || quad_mrc)`) so the 3.40 ms ring never false-laps across epoch boundaries.
+   - **Daemon & OSD (`s2_sdr_daemon_n3.c`, `n3_menu.h`, `n3_analog_disp.c`):** adds `QUAD` (`set-antenna quad`, HUD `QUAD4R`, default remains `DUAL`), with graceful fallback (`QUAD -> DUAL` without `ODJI_CAP_QUAD`, `QUAD -> AUTO` at 20 MHz `bw=5` since `16 B/sample × 30.72 MSPS = 491.52 MB/s` exceeds the bw5 ring/DMA budget and fails with `0xe0000006`).
+4. **Live goggles verification (2026-12-19, B2 5752 MHz, `exp_pa_prearm`, `weak_adapt=1`, `chroma_smooth=1`, 4R stub active):**
+   - **10 MHz `DUAL` (`ANT2+ANT3`):** `59.9–60.0 fps`, `hsync=100%`, `clr=1`, `burst%=45–46%`, `rssi=-29..-32 dB`, `dec_us=9.36–9.49 ms`, `slips=0`, `holes=0` (steady state), `ovr=0`, `lat_us=4.6–4.9 / 6.7–7.8 ms`.
+   - **10 MHz `QUAD4R` (all 4 antennas, full 16-bit MRC):** **`59.9–60.0 fps`**, **`hsync=100%`**, **`err=640,0,0,0,0,0,0,0`** (0 timing errors), **`clr=1`**, **`burst%=29%`**, **`rssi=-20 dB`** (+9 to +12 dB combined power over `DUAL`), **`dec_us=9.37 ms`**, **`slips=0`**, **`holes=0` (0 new holes)**, **`ovr=0`**, **`clk=0`**, **`lat_us=4.9 / 8.4 ms`**.
+   - **10 MHz `ANT2` (single antenna):** `59.9 fps`, `hsync=100%`, `rssi=-32..-33 dB`, `dec_us=9.1 ms`, `lat_us=4.7 / 7.0–7.5 ms`.
+   - **20 MHz `bw5_v2` `ANT2` (with 4R stub active):** `60.0 fps`, `hsync=100%`, `holes=0`, `ovr=0`, `rtdrop=0`, `dec_us=8.6 ms`, `lat_us=4.6 / 6.4 ms`.
+   - **20 MHz `QUAD4R` (`bw=5` + `0x0f`):** confirmed not decodable (`0xe0000006` at 491.52 MB/s); daemon automatically falls back to single-antenna at 20 MHz while keeping full 4-antenna `QUAD4R` at 10 MHz.

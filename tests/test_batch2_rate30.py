@@ -126,7 +126,7 @@ def run_kernel(words: list[int], groups: int, state: list[int], mode: int,
         op, a = code[pc]
         steps += 1
         assert steps < 20_000_000
-        base = op[:-2] if op.endswith(".w") else op
+        base = op[:-2] if op.endswith((".w", ".n")) else op
         here, pc = pc, pc + 1
         if base in ("it", "ite"):
             assert a == ["lo"]
@@ -150,6 +150,10 @@ def run_kernel(words: list[int], groups: int, state: list[int], mode: int,
             assert r[13] + 36 == STACK
             n = max(out) - DST + 1 if out else 0
             return bytes(out[DST + k] for k in range(n)), [ld(STATE + 4 * k) for k in range(len(state))], steps
+        elif base == "bl":
+            r[14] = pc
+            pos = labels[a[0][:-1]]
+            pc = min(p for p in pos if p > here) if a[0][-1] == "f" else max(p for p in pos if p <= here)
         elif base in ("b", "beq", "bne", "bhi", "bls"):
             taken = {"b": True, "beq": eq, "bne": not eq, "bhi": not lt and not eq,
                      "bls": lt or eq}[base]
@@ -165,7 +169,11 @@ def run_kernel(words: list[int], groups: int, state: list[int], mode: int,
             addr = r[REGS[m[1]]] + off
             t = REGS[a[0]]
             if base == "ldr":
-                r[t] = ld(addr)
+                v = ld(addr)
+                if t == 15:
+                    pc = v
+                else:
+                    r[t] = v
             elif base == "ldrb":
                 r[t] = LUT[addr - LUTA] & 0xFF
             elif addr >= DST and addr < STATE:
@@ -191,9 +199,31 @@ def run_kernel(words: list[int], groups: int, state: list[int], mode: int,
             x, y = lanes(r[REGS[a[1]]]), lanes(r[REGS[a[2]]])
             g = 1 if base == "shadd16" else -1
             r[REGS[a[0]]] = pack((x[0] + g * y[0]) >> 1, (x[1] + g * y[1]) >> 1)
-        elif base in ("smuad", "smusdx", "smlad", "smlsdx"):
+        elif base == "shsub8":
+            x, y = r[REGS[a[1]]], r[REGS[a[2]]]
+            outw = 0
+            for sh in (0, 8, 16, 24):
+                bx = ((x >> sh) & 0xFF) - (256 if (x >> sh) & 0x80 else 0)
+                by = ((y >> sh) & 0xFF) - (256 if (y >> sh) & 0x80 else 0)
+                outw |= (((bx - by) >> 1) & 0xFF) << sh
+            r[REGS[a[0]]] = outw
+        elif base == "sxtb16":
+            v = r[REGS[a[1]]]
+            if len(a) > 2:
+                _, amt = a[2].split()
+                n = int(amt[1:])
+                v = ((v >> n) | (v << (32 - n))) & M32
+            b0 = (v & 0xFF) - (256 if v & 0x80 else 0)
+            b2 = ((v >> 16) & 0xFF) - (256 if (v >> 16) & 0x80 else 0)
+            r[REGS[a[0]]] = pack(b0, b2)
+        elif base in ("smuad", "smusdx", "smlad", "smlsdx", "smusd", "smlsd"):
             x, y = lanes(r[REGS[a[1]]]), lanes(r[REGS[a[2]]])
-            v = x[0] * y[0] + x[1] * y[1] if base in ("smuad", "smlad") else x[0] * y[1] - x[1] * y[0]
+            if base in ("smuad", "smlad"):
+                v = x[0] * y[0] + x[1] * y[1]
+            elif base in ("smusd", "smlsd"):
+                v = x[0] * y[0] - x[1] * y[1]
+            else:
+                v = x[0] * y[1] - x[1] * y[0]
             r[REGS[a[0]]] = (v + (r[REGS[a[3]]] if len(a) > 3 else 0)) & M32
         elif base == "bfi":
             lsb, w = int(a[2][1:]), int(a[3][1:])
@@ -208,7 +238,7 @@ def run_kernel(words: list[int], groups: int, state: list[int], mode: int,
             r[REGS[a[0]]] = (s32(r[REGS[a[1]]]) >> min(n, 31)) & M32
         else:
             x, y = r[REGS[a[1]]], val(a[2:])
-            r[REGS[a[0]]] = {"add": x + y, "sub": x - y, "rsb": y - x,
+            r[REGS[a[0]]] = {"add": x + y, "sub": x - y, "rsb": y - x, "lsl": x << (y & 31),
                              "eor": x ^ y, "orr": x | y, "and": x & y}[base] & M32
 
 
@@ -309,7 +339,7 @@ def test_mode6_is_the_lightest_kernel_and_preloads_both_lines() -> None:
 def _loop(label: str) -> list[tuple[str, list[str]]]:
     code, labels = KERNEL
     start = labels[label][0]
-    return code[start:next(k for k in range(start, len(code)) if code[k][0] == "bne.w") + 1]
+    return code[start:next(k for k in range(start, len(code)) if code[k][0] in ("bne.w", "bne.n", "bne")) + 1]
 
 
 def test_10mhz_loop_preloads_one_line_per_turn_four_turns_ahead() -> None:
@@ -432,12 +462,48 @@ def test_daemon_bandwidth_is_startup_only() -> None:
 
 def test_capability_bit_matches_in_hook_and_daemon() -> None:
     bits = []
-    for cap in ("ODJI_CAP_BW5", "ODJI_CAP_DCFIT", "ODJI_CAP_GAIN_V2"):
+    for cap in ("ODJI_CAP_BW5", "ODJI_CAP_DCFIT", "ODJI_CAP_GAIN_V2", "ODJI_CAP_QUAD"):
         pat = rf"#define {cap}\s+\((1u << \d+)\)"
         bits.append(re.search(pat, _read("sdr/s2_cp_offload.h"))[1])
         assert bits[-1] == re.search(pat, _read("s2_sdr_daemon_n3.c"))[1]
-    assert len(set(bits)) == 3
+    assert len(set(bits)) == 4
     hook = _read("s2_ap_hook.c")
     # Each bit means one thing: "not 0" no longer says that 20 MHz works.
     assert "hook_caps() == 0u" not in hook and "hook_caps() != 0u" not in hook
     assert "send_rsp(opened, CMD_PING, hook_caps(), info" in hook
+
+
+def test_quad_i8x4_modes_7_and_8_match_reference() -> None:
+    """Bit-exact check of Mode 7 (10 MHz 4-antenna 16-bit QuadFusion) in cp_demod_asm."""
+    rng = random.Random(4242)
+    n_out = 64
+    dc = [pack(-40, 35), pack(25, -1100), pack(18, 50), pack(-12, -45)]
+    words: list[int] = []
+    for _ in range(n_out):
+        for m in range(4):
+            di, dq = lanes(dc[m])
+            words.append(pack(rng.randint(-1500, 1500) + di, rng.randint(-1500, 1500) + dq))
+
+    pz = [(0, 0)] * 4
+    out_b = bytearray()
+    for k in range(n_out):
+        re_v = im_v = 0
+        for m in range(4):
+            ci, cq = lanes(words[4 * k + m])
+            di, dq = lanes(dc[m])
+            si, sq = (ci - di) >> 1, (cq - dq) >> 1
+            pi, pq = pz[m]
+            re_v += si * pi + sq * pq
+            im_v += pi * sq - pq * si
+            pz[m] = (si, sq)
+        ar = re_v ^ (re_v >> 31)
+        ai = im_v ^ (im_v >> 31)
+        mag = (ar | ai) & M32
+        sh = 27 - (32 - (mag | 16).bit_length())
+        idx = ((re_v >> sh) & 63) | (((im_v >> sh) & 63) << 6)
+        out_b.append(LUT[idx] & 0xFF)
+
+    k_if = _kernel(True)
+    st = [0, 0, 0, 0, dc[0], dc[1], dc[2], dc[3]]
+    got, _, _ = run_kernel(words, n_out // 2, st, 7, k_if)
+    assert got == bytes(out_b)

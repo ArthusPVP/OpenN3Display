@@ -720,8 +720,8 @@ static void render_synth_frame(uint32_t *canvas, uint32_t frame)
     }
 }
 
-static const char *k_ant_names[ANT_MODES] = { "AUTO", "ANT2", "ANT3", "DUAL" };
-static const char *k_ant_cmds[ANT_MODES]  = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n", "set-antenna dual\n" };
+static const char *k_ant_names[ANT_MODES] = { "AUTO", "ANT2", "ANT3", "DUAL", "QUAD" };
+static const char *k_ant_cmds[ANT_MODES]  = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n", "set-antenna dual\n", "set-antenna quad\n" };
 
 /* 5D Joystick / Back button control via /dev/input/event0..3 */
 typedef struct {
@@ -1351,7 +1351,7 @@ static void input_poll(input_ctl_t *ic)
 /* What to draw now. frame_age: how long ago the last picture came. */
 static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age, uint64_t now)
 {
-    static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const ant[ANT_MODES] = { "Auto", "2", "3", "Dual" };
+    static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const ant[ANT_MODES] = { "Auto", "2", "3", "Dual", "Quad" };
     static const char *const fmt[3] = { "MP4 clean", "AVI", "MP4 + HUD" };
     static const char *const sharp[SHARPNESS_MAX + 1] = { "Off", "Low", "Medium", "High" };
     static hud_view hud;

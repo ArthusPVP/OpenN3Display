@@ -249,27 +249,23 @@ static __attribute__((noinline)) void cp_dcache_invalidate(uintptr_t addr, uint3
 
 static __attribute__((noinline)) void cp_mpu_r10_set(int enable)
 {
+    volatile uint32_t *mpu = (volatile uint32_t *)MPU_RNR;
     if (enable) {
         /* N3 SHARERAM I/Q ring is 0x731d8000..0x733bffff:
          * - R10: 0x73200000 (2 MiB, SRD=0x80) -> caches 0x73200000..0x733bffff
          * - R11: 0x731c0000 (256 KiB, SRD=0x07) -> caches 0x731d8000..0x731fffff (exact!) */
-        REG32(MPU_RNR)  = 10u;
-        REG32(MPU_RBAR) = 0x73200000u | 0x10u | 10u;
-        REG32(MPU_RASR) = 0x13028029u;
-        REG32(MPU_RNR)  = 11u;
-        REG32(MPU_RBAR) = 0x731c0000u | 0x10u | 11u;
-        REG32(MPU_RASR) = 0x13020723u;
+        mpu[0] = 10u; mpu[1] = 0x73200000u | 0x10u | 10u; mpu[2] = 0x13028029u;
+        mpu[0] = 11u; mpu[1] = 0x731c0000u | 0x10u | 11u; mpu[2] = 0x13020723u;
     } else {
-        REG32(MPU_RNR)  = 10u;
-        REG32(MPU_RASR) = 0u;
-        REG32(MPU_RNR)  = 11u;
-        REG32(MPU_RASR) = 0u;
+        mpu[0] = 10u; mpu[2] = 0u;
+        mpu[0] = 11u; mpu[2] = 0u;
     }
     __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
 }
 
-static __attribute__((noinline)) void cp_init_mpu_dwt(void)
+static void cp_init_mpu_dwt(void)
 {
+    volatile uint32_t *mpu = (volatile uint32_t *)MPU_RNR;
     cp_dcache_invalidate(CP_CTRL_ADDR, 4096u);
 
     /* Keep R10 OFF during boot & idle so stock CP<->L1C SHARERAM IPC is 100% untouched! */
@@ -277,14 +273,10 @@ static __attribute__((noinline)) void cp_init_mpu_dwt(void)
 
     /* R12 (overrides R4): 0x61180000..0x611fffff (512 KiB: AP g_fm_field + CP .text @ 0x611f0000 + CP .bss @ 0x611fe000)
      * XN=0 (EXECUTABLE!), AP=3 (Full RW), TEX=0 S=0 C=1 B=0 -> L1 I-Cached + L1 D-Cached WT! */
-    REG32(MPU_RNR)  = 12u;
-    REG32(MPU_RBAR) = 0x61180000u | 0x10u | 12u;
-    REG32(MPU_RASR) = 0x03020025u;
+    mpu[0] = 12u; mpu[1] = 0x61180000u | 0x10u | 12u; mpu[2] = 0x03020025u;
 
     /* R13 (overrides R12!): 0x611ff000..0x611fffff (4 KiB cp_ctrl_t) -> Strictly Non-Cacheable! */
-    REG32(MPU_RNR)  = 13u;
-    REG32(MPU_RBAR) = (CP_CTRL_ADDR & ~0xfffu) | 0x10u | 13u;
-    REG32(MPU_RASR) = 0x13080017u;
+    mpu[0] = 13u; mpu[1] = (CP_CTRL_ADDR & ~0xfffu) | 0x10u | 13u; mpu[2] = 0x13080017u;
 
     __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
 
@@ -293,7 +285,7 @@ static __attribute__((noinline)) void cp_init_mpu_dwt(void)
     REG32(DWT_CTRL)      |= 1u;
 }
 
-static __attribute__((noinline)) void cp_reset_state(void)
+static void cp_reset_state(void)
 {
     uint32_t *p = (uint32_t *)&g_st;
     for (uint32_t i = 0u; i < sizeof(g_st) / 4u; i++) p[i] = 0u;
@@ -310,32 +302,23 @@ static __attribute__((noinline)) uint32_t cp_update_dc(
     uint32_t step = cnt ? ((n_samps / cnt) * word_stride) : 0u;
     if (step == 0u) step = word_stride;
     int32_t si = 0, sq = 0;
-    int32_t dci = *io_dci >> 10, dcq = *io_dcq >> 10;
-    uint32_t es = 0u;
     for (uint32_t k = 0u; k < cnt; k++) {
         uint32_t w = src[k * step];
-        int32_t vi = (int16_t)(w & 0xffffu), vq = (int16_t)(w >> 16);
-        si += vi; sq += vq;
-        int32_t di = vi - dci; if (di < 0) di = -di;
-        int32_t dq = vq - dcq; if (dq < 0) dq = -dq;
-        es += (uint32_t)(di + dq);
+        si += (int16_t)(w & 0xffffu);
+        sq += (int16_t)(w >> 16);
     }
+    int32_t dci = *io_dci >> 10, dcq = *io_dcq >> 10;
     if (cnt > 0u) {
         int32_t mi = si / (int32_t)cnt, mq = sq / (int32_t)cnt;
-        if (cold_seed) {
-            *io_dci = mi << 10; *io_dcq = mq << 10;
-            dci = mi; dcq = mq;
-            es = 0u;
-            for (uint32_t k = 0u; k < cnt; k++) {
-                uint32_t w = src[k * step];
-                int32_t di = (int16_t)(w & 0xffffu) - dci; if (di < 0) di = -di;
-                int32_t dq = (int16_t)(w >> 16)     - dcq; if (dq < 0) dq = -dq;
-                es += (uint32_t)(di + dq);
-            }
-        } else {
-            *io_dci += ((mi << 10) - *io_dci) >> 5;
-            *io_dcq += ((mq << 10) - *io_dcq) >> 5;
-            dci = *io_dci >> 10; dcq = *io_dcq >> 10;
+        if (cold_seed) { *io_dci = mi << 10; *io_dcq = mq << 10; }
+        else { *io_dci += ((mi << 10) - *io_dci) >> 5; *io_dcq += ((mq << 10) - *io_dcq) >> 5; }
+        dci = *io_dci >> 10; dcq = *io_dcq >> 10;
+        uint32_t es = 0u;
+        for (uint32_t k = 0u; k < cnt; k++) {
+            uint32_t w = src[k * step];
+            int32_t di = (int16_t)(w & 0xffffu) - dci; if (di < 0) di = -di;
+            int32_t dq = (int16_t)(w >> 16)     - dcq; if (dq < 0) dq = -dq;
+            es += (uint32_t)(di + dq);
         }
         uint32_t ma = es / (cnt << 1);
         *io_ma = (cold_seed || *io_ma == 0u) ? ma : ((*io_ma * 7u + ma) >> 3);
@@ -423,9 +406,10 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "addhs.w r2, r1, r2, lsl #1\n\t"
         "str     r2, [sp, #36]\n\t"
 
-        "cmp     r4, #1\n\t" "bls.w 20f\n\t" /* 1-ant has HW B=0 & dc_b=0 -> identical to Mode 1! */
+        "cmp     r4, #1\n\t" "bls.n 20f\n\t" /* 1-ant has HW B=0 & dc_b=0 -> identical to Mode 1! */
         "cmp     r4, #2\n\t" "beq.w 30f\n\t"
-        "cmp     r4, #5\n\t" "beq.w 50f\n\t" "bhi.w 60f\n\t"
+        "cmp     r4, #5\n\t" "beq.w 50f\n\t"
+        "cmp     r4, #6\n\t" "beq.w 60f\n\t" "bhi.w 70f\n\t"
         "b.w     40f\n\t"
 
         /* ==== MODE 0/1: 1-ANT & 2-ANT 360-DEG COHERENT MRC (dup=0, 8B/s) @ 15.36 MSPS (outw in r4!) ====
@@ -498,11 +482,13 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "smuad   r2,  r3,  r14\n\t" "smusdx r12, r14, r3\n\t"
         "ldr     r14, [sp, #4]\n\t"
         "smlad   r2,  r6,  r14, r2\n\t" "smlsdx r12, r14, r6, r12\n\t"
-        CP_STEP64("r4")
+        "mov     r8,  r3\n\t"
+        "bl      80f\n\t"
+        "mov     r3,  r8\n\t"
         "mov     r5,  r2\n\t"
         "smuad   r2,  r7,  r3\n\t"  "smusdx r12, r3, r7\n\t"
         "smlad   r2,  r10, r6, r2\n\t" "smlsdx r12, r6, r10, r12\n\t"
-        CP_STEP64("r4")
+        "bl      80f\n\t"
         "orr.w   r5,  r5,  r2, lsl #8\n\t"
         "strh    r5,  [r1], #2\n\t"
         "str     r7,  [sp, #0]\n\t" "str r10, [sp, #4]\n\t"
@@ -524,17 +510,17 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "ldr     r14, [sp, #4]\n\t"
         "smlad   r2,  r4,  r14, r2\n\t" "smlsdx r12, r14, r4, r12\n\t"
         "smlad   r2,  r6,  r4, r2\n\t" "smlsdx r12, r4, r6, r12\n\t"
-        CP_STEP64("r3")
+        "bl      80f\n\t"
         "mov     r4,  r2\n\t"
         "smuad   r2,  r7,  r5\n\t" "smusdx r12, r5, r7\n\t"
         "smlad   r2,  r9,  r7, r2\n\t" "smlsdx r12, r7, r9, r12\n\t"
         "smlad   r2,  r8,  r6, r2\n\t" "smlsdx r12, r6, r8, r12\n\t"
         "smlad   r2,  r10, r8, r2\n\t" "smlsdx r12, r8, r10, r12\n\t"
-        CP_STEP64("r3")
+        "bl      80f\n\t"
         "orr.w   r4,  r4,  r2, lsl #8\n\t"
         "strh    r4,  [r1], #2\n\t"
         "str     r9,  [sp, #0]\n\t" "str r10, [sp, #4]\n\t"
-        "ldr     r2,  [sp, #36]\n\t" "cmp r1, r2\n\t" "bne.w 40b\n\t"
+        "ldr     r2,  [sp, #36]\n\t" "cmp r1, r2\n\t" "bne.n 40b\n\t"
         "b.w     90f\n\t"
 
         /* ==== MODE 5: 7.68 MSPS B/W 2-ant 360-MRC dup=1 (16B/s, 1B/STRB!) ==== */
@@ -548,11 +534,17 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "ldr     r14, [sp, #4]\n\t"
         "smlad   r2,  r6,  r14, r2\n\t" "smlsdx r12, r14, r6, r12\n\t"
         "smlad   r2,  r10, r6, r2\n\t" "smlsdx r12, r6, r10, r12\n\t"
-        CP_STEP64("r4")
+        "bl      80f\n\t"
         "strb    r2,  [r1], #1\n\t"
         "str     r7,  [sp, #0]\n\t" "str r10, [sp, #4]\n\t"
-        "ldr     r2,  [sp, #36]\n\t" "cmp r1, r2\n\t" "bne.w 50b\n\t"
+        "ldr     r2,  [sp, #36]\n\t" "cmp r1, r2\n\t" "bne.n 50b\n\t"
         "b.w     90f\n\t"
+
+        /* Shared CP_STEP64 helper for cold B/W modes 3/4/5 (r3 is dead at all 3 call sites) */
+        "80:\n\t"
+        "str     lr,  [sp, #32]\n\t"
+        CP_STEP64("r3")
+        "ldr     pc,  [sp, #32]\n\t"
 
         /* ==== MODE 6: 1-ANT LAG-2 30.72 -> 15.36 MSPS (4 outputs per 64 B, no stack stores) ====
          * The ring is L1-cached here, so a strided LDR costs one cycle once its line is in. The fetch of the
@@ -589,6 +581,49 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "mov     r7,  r6\n\t"
         "ldr     r2,  [sp, #36]\n\t" "cmp r1, r2\n\t" "bne.w 61b\n\t"
         "str     r7,  [sp, #0]\n\t" "str r8, [sp, #8]\n\t"
+        "b.n     90f\n\t"
+
+        /* ==== MODE 7: 4-ANT 16-BIT QUADFUSION (RX0+RX1+ANT2+ANT3, 16 B/sample = 4 x int16 I/Q!) ==== */
+        "70:\n\t"
+        /* Entry ldmia already loaded prev_z0..z3 into r5..r8 and dc0..dc3 into [sp,#16..#28]! */
+        "71:\n\t"
+        "pld     [r0, #256]\n\t"
+        "ldmia   r0!, {r3, r4, r9, r10}\n\t"
+        "ldr     r14, [sp, #16]\n\t"
+        "shsub16 r3,  r3,  r14\n\t"
+        "ldr     r14, [sp, #20]\n\t"
+        "shsub16 r4,  r4,  r14\n\t"
+        "ldr     r14, [sp, #24]\n\t"
+        "shsub16 r9,  r9,  r14\n\t"
+        "ldr     r14, [sp, #28]\n\t"
+        "shsub16 r10, r10, r14\n\t"
+        "smuad   r2,  r3,  r5\n\t"  "smusdx r12, r5,  r3\n\t"
+        "smlad   r2,  r4,  r6,  r2\n\t" "smlsdx r12, r6,  r4,  r12\n\t"
+        "smlad   r2,  r9,  r7,  r2\n\t" "smlsdx r12, r7,  r9,  r12\n\t"
+        "smlad   r2,  r10, r8,  r2\n\t" "smlsdx r12, r8,  r10, r12\n\t"
+        "mov     r5,  r3\n\t"
+        "mov     r6,  r4\n\t"
+        "mov     r7,  r9\n\t"
+        "mov     r8,  r10\n\t"
+        "eor.w   r14, r2,  r2,  asr #31\n\t"
+        "eor.w   r3,  r12, r12, asr #31\n\t"
+        "orr.w   r14, r14, r3\n\t"
+        "orr.w   r14, r14, #16\n\t"
+        "clz     r14, r14\n\t"
+        "rsb.w   r14, r14, #27\n\t"
+        "asr.w   r2,  r2,  r14\n\t"
+        "asr.w   r12, r12, r14\n\t"
+        "and.w   r2,  r2,  #63\n\t"
+        "bfi     r2,  r12, #6, #6\n\t"
+        "ldrb.w  r2,  [r11, r2]\n\t"
+        "strb    r2,  [r1], #1\n\t"
+        "ldr     r2,  [sp, #36]\n\t"
+        "cmp     r1,  r2\n\t"
+        "bne.n   71b\n\t"
+        "str     r5,  [sp, #0]\n\t"
+        "str     r6,  [sp, #4]\n\t"
+        "str     r7,  [sp, #8]\n\t"
+        "str     r8,  [sp, #12]\n\t"
 
         "90:\n\t"
         "ldr     r3, [sp, #40]\n\t"
@@ -605,29 +640,42 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
     const cp_ctrl_t *seg)   /* != NULL with n_seg: DC per segment from the AP's circle fit */
 {
     const int bw_decim2 = (op == CP_OP_DEMOD_7M_BW) ? 1 : 0;
-    const int in30      = (op == CP_OP_DEMOD_30M) ? 1 : 0;   /* 1 antenna, 2 ring samples per output */
-    const int dual_mrc  = (!in30 && (flags & CP_FLG_DUAL_MRC)) ? 1 : 0;
-    const int dup2      = (dual_mrc && (flags & CP_FLG_DUP2)) ? 1 : 0;
+    const int is_quad   = (op == CP_OP_DEMOD_QUAD || op == CP_OP_DEMOD_30M_QUAD) ? 1 : 0;
+    const int in30      = (op == CP_OP_DEMOD_30M || op == CP_OP_DEMOD_30M_QUAD) ? 1 : 0;
+    const int dual_mrc  = (!in30 && !is_quad && (flags & CP_FLG_DUAL_MRC)) ? 1 : 0;
+    const int dup2      = ((dual_mrc || is_quad) && (flags & CP_FLG_DUP2)) ? 1 : 0;
     const int do_click  = (flags & CP_FLG_CLICK_BLANK) ? 1 : 0;
     const int cold_seed = ((flags & CP_FLG_SEED_DC) || !g_st.seeded) ? 1 : 0;
 
     n_samps &= ~3u;
     if (n_samps == 0u) return 0u;
 
-    const uint32_t word_stride = (dup2 | in30) ? 4u : 2u;
-    const uint32_t grp_shift   = in30 ? 1u : 2u;
-    const uint32_t mode        = in30 ? 6u : ((!dual_mrc ? 0u : (dup2 ? 2u : 1u)) + (bw_decim2 ? 3u : 0u));
+    const uint32_t word_stride = (dup2 | in30 | is_quad) ? 4u : 2u;
+    const uint32_t grp_shift   = (in30 | is_quad) ? 1u : 2u;
+    const uint32_t mode        = is_quad ? 7u
+                                         : (in30 ? 6u : ((!dual_mrc ? 0u : (dup2 ? 2u : 1u)) + (bw_decim2 ? 3u : 0u)));
     const uint32_t b_off       = dup2 ? 3u : 1u;
 
     cp_mpu_r10_set(1);
     cp_dcache_invalidate((uintptr_t)src, n_samps * (word_stride * 4u));
 
-    const uint32_t n_seg = seg ? seg->n_seg : 0u;
-    if (n_seg) {
+    const uint32_t n_seg = !is_quad ? seg->n_seg : 0u;
+    uint32_t ma_c;
+    if (is_quad) {
+        g_st.dc_b       = seg->param0;    /* [sp,#16] = dc0 (RX0) */
+        g_st.click_thr  = seg->param1;    /* [sp,#20] = dc1 (RX1) */
+        g_st.raw_prev_a = seg->seg[0][0]; /* [sp,#24] = dc2 (ANT2) */
+        g_st.raw_prev_b = seg->seg[0][1]; /* [sp,#28] = dc3 (ANT3) */
+        ma_c            = seg->seg_ma;
+        g_st.ma_a       = ma_c;
+        g_st.ma_b       = ma_c;
+        g_st.seeded     = 1;
+    } else if (n_seg) {
         const uint32_t ma = seg->seg_ma;
         g_st.ma_a   = ma >> 16;
         g_st.ma_b   = dual_mrc ? (ma & 0xffffu) : 0u;
         g_st.seeded = 0;   /* the mean tracker is stale: set-dcfit 0 must cold-seed it */
+        ma_c = (g_st.ma_a >= g_st.ma_b) ? g_st.ma_a : g_st.ma_b;
     } else {
         g_st.dc_a = cp_update_dc(src, word_stride, n_samps,
                                  &g_st.dc_ai_q10, &g_st.dc_aq_q10, &g_st.ma_a, cold_seed);
@@ -639,10 +687,10 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
             g_st.ma_b = 0u;
         }
         g_st.seeded = 1;
+        ma_c = (g_st.ma_a >= g_st.ma_b) ? g_st.ma_a : g_st.ma_b;
     }
-    uint32_t ma_c = (g_st.ma_a >= g_st.ma_b) ? g_st.ma_a : g_st.ma_b;
     if (ma_c > 2048u) ma_c = 2048u;
-    g_st.click_thr = (do_click && ma_c >= 24u) ? ((ma_c * ma_c) >> 5) : 0u;
+    if (!is_quad) g_st.click_thr = (do_click && ma_c >= 24u) ? ((ma_c * ma_c) >> 5) : 0u;
 
     /* One pass with the DC from above, or one per DC segment (an empty one is a no-op). */
     uint8_t *d = (uint8_t *)dst;
@@ -700,13 +748,11 @@ void cp_hook_idle(void)
     c->cp_cacr         = REG32(SCB_CACR);
     c->cp_cpacr        = REG32(SCB_CPACR);
     c->cp_systick_load = REG32(SYST_RVR);
-    c->done_seq        = 0u;
-    c->last_cycles     = 0u;
-    c->out_nbytes      = 0u;
-    c->out_mean_abs    = 0u;
-    c->out_mrc_diag    = 0u;
+    volatile uint32_t *z = &c->done_seq;
+    for (uint32_t i = 0u; i < 5u; i++) z[i] = 0u;
     for (uint32_t i = 0u; i < 8u; i++) c->bench[i] = 0u;
     c->bench[CP_CAPS_WORD] = CP_CAPS_30M;
+    c->bench[CP_CAPS2_WORD] = CP_CAPS_QUAD;
     c->cp_heartbeat    = 1u;
     __asm__ volatile("dsb sy" ::: "memory");
     c->cp_ready        = CP_READY_MAGIC;
@@ -727,7 +773,7 @@ void cp_hook_idle(void)
 #endif
                 if (op == CP_OP_RESET_STATE) {
                     cp_reset_state();
-                } else if (op == CP_OP_DEMOD_15M || op == CP_OP_DEMOD_7M_BW || op == CP_OP_DEMOD_30M) {
+                } else if (op >= CP_OP_DEMOD_15M && op <= CP_OP_DEMOD_30M_QUAD && op != CP_OP_RESET_STATE) {
                     const uint32_t *src = (const uint32_t *)(uintptr_t)c->src_addr;
                     void           *dst = (void *)(uintptr_t)c->dst_addr;
                     uint32_t        ns  = c->n_samps;

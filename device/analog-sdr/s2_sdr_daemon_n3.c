@@ -192,6 +192,7 @@ struct linux_dirent64 {
 #define ODJI_CAP_GAIN_V2     (1u << 2)    /* ... and a gain in a2 of CMD_IQ_FIELD_FM (sdr/n3_gain_map.h) */
 #define ODJI_CAP_BW5_V2      (1u << 3)    /* ... and the opt-in 20 MHz read-loop rules (s2_bw5_v2.h) */
 #define ODJI_CAP_PA_PREARM   (1u << 4)    /* ... and CMD_TUNE_5G a1 ODJI_TUNE_PA_PREARM (exp_pa_prearm) */
+#define ODJI_CAP_QUAD        (1u << 5)    /* ... and 4-antenna i8x4 QuadFusion (mask 0x0f) */
 #define ODJI_TUNE_PA_PREARM  (1u << 0)    /* CMD_TUNE_5G a1: arm the DUAL path alignment before the tune */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
 
@@ -1599,6 +1600,7 @@ static const char *ant_chain_name(u32 idx)
     case 2u: return "RX0";
     case 3u: return "RX1";
     case 4u: return "DUAL2+3";
+    case 15u: return "QUAD4R";
     default: return "ANT2";
     }
 }
@@ -2350,11 +2352,18 @@ static int g_dual_crashed = 0;
 /* Antenna setting: 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1, 5 DUAL = ANT2 + ANT3 combined, the default. DUAL costs the CP
  * no more than one antenna, and it rides through spells where either antenna alone fails (AR section 28). */
 #define ANT_DUAL    5u
+#define ANT_QUAD    6u
 #define ANT_DEFAULT ANT_DUAL
 /* The setting as it can run now. DUAL becomes AUTO after its fallback, and at 20 MHz: the hook refuses two antennas
- * there (0xe0000006), which would cost a radio reset on every start. */
+ * there (0xe0000006), which would cost a radio reset on every start. QUAD runs at 10 MHz and 20 MHz when the hook
+ * advertises ODJI_CAP_QUAD, otherwise falls back gracefully to DUAL (10 MHz) or AUTO (20 MHz). */
 static u32 ant_in_use(u32 ant)
 {
+    if (ant == ANT_QUAD) {
+        if (g_dual_fallback || g_rf_bw == 5u) return 0u;
+        if (!(g_hook_caps & ODJI_CAP_QUAD)) return ANT_DUAL;
+        return ANT_QUAD;
+    }
     return (ant >= ANT_DUAL && (g_dual_fallback || g_rf_bw == 5u)) ? 0u : ant;
 }
 static volatile u32 g_ant_probe_idx = 0u;
@@ -3187,7 +3196,7 @@ static int bw5_v2_on(void)
 static volatile u32 g_pa_prearm = 0u;
 static u32 pa_prearm_on(u32 ant)
 {
-    return g_pa_prearm && (g_hook_caps & ODJI_CAP_PA_PREARM) && g_rf_bw == 4u && ant_in_use(ant) >= ANT_DUAL ? 1u : 0u;
+    return g_pa_prearm && (g_hook_caps & ODJI_CAP_PA_PREARM) && g_rf_bw == 4u && ant_in_use(ant) == ANT_DUAL ? 1u : 0u;
 }
 /* 24 KiB USB TX requests in the hook (ported from djAI): 12x fewer USB transfers. */
 #define FM_FLAG_BIGREQ 4096u
@@ -4937,9 +4946,10 @@ int c_main(int argc, char **argv)
                             else if (starts_with(av, "rx0"))    cur_ant = 3u;
                             else if (starts_with(av, "rx1"))    cur_ant = 4u;
                             else if (starts_with(av, "dual"))   cur_ant = ANT_DUAL; /* clean 0x0c ANT2+ANT3 MRC */
+                            else if (starts_with(av, "quad"))   cur_ant = ANT_QUAD; /* 4-antenna 0x0f i8x4 QuadFusion */
                             else {
                                 s32 v = parse_dec(av);
-                                if (v >= 0 && v <= 8) cur_ant = (v >= 5) ? 5u : (u32)v;
+                                if (v >= 0 && v <= 8) cur_ant = (v >= 6) ? ANT_QUAD : (u32)v;
                             }
                             /* The menu re-sends this on every apply: only an actual change may
                              * clear the DUAL fallback or re-arm the AUTO probe (a cold DMA restart). */
@@ -5264,6 +5274,8 @@ int c_main(int argc, char **argv)
             const u32 sel_ant = ant_in_use(cur_ant);
             if (sel_ant >= 1u && sel_ant <= 4u) {
                 asel = sel_ant - 1u; /* 1=ANT2(0), 2=ANT3(1), 3=RX0(2), 4=RX1(3) */
+            } else if (sel_ant == ANT_QUAD) {
+                asel = 0x0fu;        /* QUAD MRC RX0+RX1+ANT2+ANT3 (0x0f i8x4!) */
             } else if (sel_ant >= 5u) {
                 asel = 4u;           /* DUAL MRC ANT2+ANT3 (0x0c, 100% clean continuous 8 B/samp MRC!) */
             } else if (sel_ant == 0u && g_ant_probe_rem > 0u &&

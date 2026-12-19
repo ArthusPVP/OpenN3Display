@@ -361,9 +361,11 @@ static uint32_t hook_caps(void)
 {
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
     const cp_ctrl_t *cp = (const cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
+    const uint32_t quad = (cp->cp_ready == CP_READY_MAGIC && cp->bench[CP_CAPS2_WORD] == CP_CAPS_QUAD)
+                        ? ODJI_CAP_QUAD : 0u;
     if (cp->cp_ready == CP_READY_MAGIC && cp->bench[CP_CAPS_WORD] == CP_CAPS_30M)
-        return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2 | ODJI_CAP_BW5 | ODJI_CAP_BW5_V2 | ODJI_CAP_PA_PREARM;
-    return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2 | ODJI_CAP_PA_PREARM;
+        return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2 | ODJI_CAP_BW5 | ODJI_CAP_BW5_V2 | ODJI_CAP_PA_PREARM | quad;
+    return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2 | ODJI_CAP_PA_PREARM | quad;
 #endif
     return 0u;
 }
@@ -2100,6 +2102,50 @@ static __attribute__((noinline)) uint32_t iq_probe_rate(uint32_t base, uint32_t 
     return rate_meas_q20(bytes, c_last - c_first, RATE_CYC_PER_MS);
 }
 #endif
+#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
+static int32_t  g_quad_dc_q10[8];
+static uint32_t g_quad_ma_i8;
+
+static __attribute__((noinline, minsize)) void quad_dc_probe(const uint32_t *src, uint32_t word_stride, uint32_t n_samps,
+                          int cold_seed, uint32_t out_dc[4], uint32_t *out_ma)
+{
+    uint32_t step = (n_samps >> 4) * word_stride;
+    if (step == 0u) step = word_stride;
+    uint32_t buf[64];
+    int32_t sum[8];
+    for (uint32_t c = 0u; c < 8u; c++) sum[c] = 0;
+    for (uint32_t k = 0u; k < 16u; k++) {
+        for (uint32_t a = 0u; a < 4u; a++) {
+            uint32_t w = src[k * step + a];
+            buf[4u * k + a] = w;
+            sum[2u * a]      += (int16_t)(w & 0xffffu);
+            sum[2u * a + 1u] += (int16_t)(w >> 16);
+        }
+    }
+    int32_t dc[8];
+    for (uint32_t c = 0u; c < 8u; c++) {
+        int32_t m = sum[c] >> 4;
+        if (cold_seed) g_quad_dc_q10[c] = m << 10;
+        else           g_quad_dc_q10[c] += ((m << 10) - g_quad_dc_q10[c]) >> 4;
+        dc[c] = g_quad_dc_q10[c] >> 10;
+    }
+    for (uint32_t a = 0u; a < 4u; a++)
+        out_dc[a] = ((uint32_t)(uint16_t)(int16_t)dc[2u * a]) | ((uint32_t)(uint16_t)(int16_t)dc[2u * a + 1u] << 16);
+    uint32_t es = 0u;
+    for (uint32_t k = 0u; k < 16u; k++) {
+        for (uint32_t a = 0u; a < 4u; a++) {
+            uint32_t w = buf[4u * k + a];
+            int32_t di = (int16_t)(w & 0xffffu) - dc[2u * a];
+            int32_t dq = (int16_t)(w >> 16)     - dc[2u * a + 1u];
+            es += (uint32_t)(di < 0 ? -di : di) + (uint32_t)(dq < 0 ? -dq : dq);
+        }
+    }
+    uint32_t ma = es >> 7;
+    g_quad_ma_i8 = (cold_seed || g_quad_ma_i8 == 0u) ? ma : ((g_quad_ma_i8 * 7u + ma) >> 3);
+    *out_ma = g_quad_ma_i8;
+}
+#endif
+
 static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_sel,
                             uint32_t bw_code, uint32_t flags)
 {
@@ -2148,6 +2194,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const uint32_t ring_len  = iq_ring_max();
     uint32_t ant_mask = ant_sel_to_mask(ant_sel);
     const int      dual_mrc       = (popcount4(ant_mask) == 2u) ? 1 : 0;
+    const int      quad_mrc       = (popcount4(ant_mask) == 4u) ? 1 : 0;
     const uint32_t expected_ctl   = 1u | (1u << 8) | (ant_mask << 16);
     const uint32_t warm_key       = expected_ctl | ((uint32_t)decim2_bw << 31) |
                                     ((uint32_t)decim32_clr << 30) | ((uint32_t)use_cp << 29) |
@@ -2205,9 +2252,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             start_lag_b = lag;
             rd_off    = g_warm_rd_off;
             dma_total = lag;
-            /* The 20 MHz ring holds 2.3 ms at 16 B/sample, less than the +2 ticks above, so that
-             * bound would always fire. Time the gap with the cycle counter there. */
-            const int lapped = (el > 31u) || (bw5
+            /* The 20 MHz ring (2.3 ms) and 10 MHz QUAD4R ring (3.4 ms at 16 B/sample) are shorter than
+             * the +2-tick coarse bound above, so time the gap with the cycle counter for both. */
+            const int lapped = (el > 31u) || ((bw5 || quad_mrc)
                 ? rate_ring_lapped(end_lag, rate_bytes(DWT_CYCCNT_REG - g_warm_gf[4], g_warm_gf[6]), ring_len)
                 : (end_lag + el * (122880u << dup2) >= ring_len));
             if (lapped) {
@@ -2251,20 +2298,20 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
 #ifndef TARGET_G3_1400
         n3_set_seize_suppress(1);
 #endif
-        /* Wait 2 ms on dual_mrc cold start so L1C's 1 ms ISR latches the 0x0c mux into HW
-         * before probing dup2 (otherwise ring[0..64K] can still contain a 0x04 subframe!). */
-        if (dual_mrc) {
+        /* Wait 2 ms on dual_mrc / quad_mrc cold start so L1C's 1 ms ISR latches the 0x0c/0x0f mux into HW
+         * before probing dup2 or reading i8x4 (otherwise ring[0..64K] can still contain a 0x04 subframe!). */
+        if (dual_mrc || quad_mrc) {
             VTASK_DELAY(2);
             uint32_t wr2 = REG32(base + 0x5cu);
             if (wr2 >= ring_base && wr2 < ring_base + ring_len) start_wr = wr2;
         }
         prev_wr   = (start_wr - ring_base) & ~31u;
-        rd_off    = dual_mrc ? ((prev_wr >= 4096u) ? ((prev_wr - 4096u) & ~255u) : 0u) : 0u;
+        rd_off    = (dual_mrc || quad_mrc) ? ((prev_wr >= 4096u) ? ((prev_wr - 4096u) & ~255u) : 0u) : 0u;
         dma_total = (prev_wr >= rd_off) ? (prev_wr - rd_off) : 0u;
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
         if (bw5) {
             /* Only a rate this code can decode may start: 15.36 MSPS as at 10 MHz, or 30.72 MSPS on
-             * one antenna through a CP hook that has the 2:1 kernel. Otherwise say so (0xe0000006)
+             * one antenna (or QUAD i8x4) through a CP hook that has the 2:1 kernel. Otherwise say so (0xe0000006)
              * and stream nothing; the daemon goes back to 10 MHz. */
             uint32_t meas = iq_probe_rate(base, ring_base, ring_len, &prev_wr);
             uint32_t cls = rate_class(meas);
@@ -2288,6 +2335,12 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000006u, NULL, 0u);
                 return;
             }
+        }
+        if (quad_mrc && (!use_cp || decim2_bw || !(hook_caps() & ODJI_CAP_QUAD))) {
+            rxdfe_stop_dma(base);
+            n3_set_seize_suppress(0);
+            send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000006u, NULL, 0u);
+            return;
         }
 #endif
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
@@ -2344,7 +2397,14 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             if (init_avail >= seed_bytes) {
                 uint32_t probe_off = (prev_wr >= seed_bytes) ? ((prev_wr - seed_bytes) & ~31u) : 0u;
                 const uint32_t *psrc = (const uint32_t *)(uintptr_t)(ring_base + probe_off);
-                if (dual_mrc) {
+                if (quad_mrc) {
+#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
+                    dup2 = 1; /* 0x00103100 + 0x0f packs 4 x int16 I/Q = 16 B/sample (245.76 MB/s) */
+                    uint32_t qdc[4], qma;
+                    quad_dc_probe(psrc, 4u, 256u, 1, qdc, &qma);
+                    init_mean_abs = qma;
+#endif
+                } else if (dual_mrc) {
                     dup2 = detect_dual_dup2(psrc);
 #ifndef TARGET_G3_1400
                     if (dup2) path_align_arm(&g_path_align); /* the daemon's retune then fixes it */
@@ -2399,8 +2459,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const int      wide           = dup2 | x2;          /* 16 ring bytes per output sample */
     const uint32_t samp_shift     = wide ? 4u : 3u;
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
-    const uint32_t cp_op          = decim2_bw ? CP_OP_DEMOD_7M_BW : (x2 ? CP_OP_DEMOD_30M : CP_OP_DEMOD_15M);
-    if (x2) dc_fit = 0;   /* the fit's segments are per raw sample */
+    const uint32_t cp_op          = quad_mrc ? (x2 ? CP_OP_DEMOD_30M_QUAD : CP_OP_DEMOD_QUAD)
+                                             : (decim2_bw ? CP_OP_DEMOD_7M_BW : (x2 ? CP_OP_DEMOD_30M : CP_OP_DEMOD_15M));
+    if (x2 || quad_mrc) dc_fit = 0;   /* the fit's segments are per 16-bit raw sample */
 #endif
     const uint32_t need_dma_bytes = need_samps << samp_shift;
     g_diag[3] = t_field0;
@@ -2658,6 +2719,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         if (use_cp) {
             uint32_t cpf = CP_FLG_CLICK_BLANK |
                            (dual_mrc ? CP_FLG_DUAL_MRC : 0u) |
+                           (quad_mrc ? CP_FLG_QUAD_MRC : 0u) |
                            (dup2 ? CP_FLG_DUP2 : 0u) |
                            (g_cp_need_reseed ? CP_FLG_SEED_DC : 0u);
             if (dc_fit) {
@@ -2706,7 +2768,18 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 g_cp_need_reseed = 0u;
             } else {
                 uint32_t cp_ma = live_mean_abs;
-                cpc->n_seg = 0u;   /* CP's own mean-based DC tracker, synchronous as before */
+                cpc->n_seg = 0u;   /* CP's own mean-based DC tracker, or AP quad_dc_probe */
+#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
+                if (quad_mrc && (g_cp_need_reseed || (produced & 0xffffu) == 0u)) {
+                    uint32_t qdc[4], qma;
+                    quad_dc_probe(chunk_src, 4u, take, (int)g_cp_need_reseed, qdc, &qma);
+                    cpc->param0    = qdc[0];
+                    cpc->param1    = qdc[1];
+                    cpc->seg[0][0] = qdc[2];
+                    cpc->seg[0][1] = qdc[3];
+                    cpc->seg_ma    = qma;
+                }
+#endif
                 if (!cp_exec_job(cp_op,
                                  cpf, (uint32_t)(uintptr_t)chunk_src,
                                  (uint32_t)(uintptr_t)out_ptr32, take, 1u, &cp_ma)) {

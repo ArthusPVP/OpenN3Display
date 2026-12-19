@@ -146,8 +146,9 @@ def test_loader_carries_the_same_words_as_the_shell_path() -> None:
     writes = _shell_writes()
     assert len(writes) >= 28
     stub = 0x73068000
+    qstub = 0x73068040
     for addr, value in writes:
-        if stub <= addr < stub + 48:
+        if stub <= addr < stub + 48 or qstub <= addr < qstub + 48:
             assert value in words, hex(addr)      # body table, addresses are computed
         else:
             assert addr in words and (value in words or value == 0), hex(addr)
@@ -155,6 +156,10 @@ def test_loader_carries_the_same_words_as_the_shell_path() -> None:
     assert body
     assert [int(w, 16) for w in re.findall(r"0x([0-9a-f]{8})u", body[1])] == \
         [v for a, v in writes if stub <= a < stub + 48]
+    qbody = re.search(r"LK_QUAD_BODY\[12\] = \{(.*?)\}", header, re.S)
+    assert qbody
+    assert [int(w, 16) for w in re.findall(r"0x([0-9a-f]{8})u", qbody[1])] == \
+        [v for a, v in writes if qstub <= a < qstub + 48]
 
 
 def test_loader_stages_the_same_images_in_the_same_order() -> None:

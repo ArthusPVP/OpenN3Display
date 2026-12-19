@@ -35,10 +35,14 @@
 #define CP_OP_RESET_STATE   4u  /* Reset CP continuous discriminator / IF / DC state               */
 #define CP_OP_DEMOD_30M     5u  /* 30.72 MSPS 1-antenna ring, lag-2 discriminator to 15.36 MSPS.
                                  * n_samps counts 15.36 MSPS outputs (16 ring bytes each)          */
+#define CP_OP_DEMOD_QUAD    6u  /* 15.36 MSPS 4-antenna i8x4 (8 B/sample) differential MRC         */
+#define CP_OP_DEMOD_30M_QUAD 7u /* 30.72 MSPS 4-antenna i8x4 lag-2 to 15.36 MSPS (16 B/output)     */
 
-/* Feature word: the CP hook sets bench[CP_CAPS_WORD] before cp_ready (older hooks leave 0). */
+/* Feature words: the CP hook sets bench[CP_CAPS_WORD] and bench[CP_CAPS2_WORD] before cp_ready. */
 #define CP_CAPS_WORD        7u
 #define CP_CAPS_30M         0x4d303343u   /* 'C30M' - CP_OP_DEMOD_30M present */
+#define CP_CAPS2_WORD       6u
+#define CP_CAPS_QUAD        0x44415551u   /* 'QUAD' - CP_OP_DEMOD_QUAD + CP_OP_DEMOD_30M_QUAD present */
 
 /* CMD_PING status bits from the AP hook (older hooks answer 0). */
 #define ODJI_CAP_BW5        (1u << 0)     /* 20 MHz: separate ring, rate check, 30.72 -> 15.36 MSPS */
@@ -46,6 +50,7 @@
 #define ODJI_CAP_GAIN_V2    (1u << 2)     /* CMD_IQ_FIELD_FM takes a gain in a2 (n3_gain_map.h) */
 #define ODJI_CAP_BW5_V2     (1u << 3)     /* FM flag 0x10000: opt-in 20 MHz read-loop rules (s2_bw5_v2.h) */
 #define ODJI_CAP_PA_PREARM  (1u << 4)     /* CMD_TUNE_5G a1 ODJI_TUNE_PA_PREARM: arm the DUAL path alignment first */
+#define ODJI_CAP_QUAD       (1u << 5)     /* 4-antenna i8x4 QuadFusion (mask 0x0f, CP_OP_DEMOD_QUAD) */
 
 /* CMD_TUNE_5G a1 flags (older hooks ignore a1; the host sends a flag only to a hook that reports its cap). */
 #define ODJI_TUNE_PA_PREARM (1u << 0)     /* exp_pa_prearm: path_align_arm() before the tune (DUAL, 10 MHz) */
@@ -58,6 +63,7 @@
 #define CP_FLG_CLICK_BLANK  (1u << 4)  /* Envelope-gated FM click blanker                          */
 #define CP_FLG_GAIN_2X      (1u << 5)  /* Reserved                                                 */
 #define CP_FLG_SEED_DC      (1u << 6)  /* Cold-seed I/Q DC + envelope from first 128 samples       */
+#define CP_FLG_QUAD_MRC     (1u << 7)  /* 4-antenna i8x4 differential MRC (RX0+RX1+ANT2+ANT3)      */
 
 #define CP_MAX_SEG          40u        /* DC segments per job: 8192 samples / 512 + step cuts       */
 

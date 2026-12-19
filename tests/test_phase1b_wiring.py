@@ -255,11 +255,11 @@ static int test_rename(const char *from, const char *to) { remove(to); return (r
 #define ANALOG_CONF_PATH "analog.conf"
 #define ANALOG_CONF_VERSION 2
 @DEFINES@
-enum { ANT_MODES = 4, ANT_DUAL = 3 };
+enum { ANT_MODES = 5, ANT_DUAL = 3, ANT_QUAD = 4 };
 static const char k_band_names[5] = { 'R', 'F', 'E', 'B', 'A' };
-static const char *k_ant_names[ANT_MODES] = { "AUTO", "ANT2", "ANT3", "DUAL" };
+static const char *k_ant_names[ANT_MODES] = { "AUTO", "ANT2", "ANT3", "DUAL", "QUAD" };
 static const char *k_ant_cmds[ANT_MODES] = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n",
-                                             "set-antenna dual\n" };
+                                             "set-antenna dual\n", "set-antenna quad\n" };
 static int dvr_mode;
 typedef struct {
     int band_idx, ch_idx, std_mode, fast_bw, preset, auto_level, ant_mode, vsign_pos, aspect_16_9, show_osd;

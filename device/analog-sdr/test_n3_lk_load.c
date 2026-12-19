@@ -187,6 +187,7 @@ static void reset(void)
     *cell(LK_BAND_CHECK) = LK_BAND_STOCK;
     *cell(0x73029d94u) = 0x09122217u; *cell(0x73029db0u) = 0x7320d040u;
     *cell(LK_SEIZE) = LK_SEIZE_STOCK; *cell(LK_SEIZE + 4u) = 0x0fc5f0b5u;
+    *cell(LK_QUAD_TRAMP) = LK_QUAD_STOCK; *cell(LK_QUAD_TRAMP + 4u) = 0xf2c04cfdu; *cell(LK_QUAD_TRAMP + 8u) = 0x47600c02u;
     *cell(0x70003bc4u) = 0xbf30ff2bu; *cell(0x70003bc8u) = 0x0000e7fdu;
     *cell(0x6110bcc8u) = 0x01010101u; *cell(0x6110bcccu) = 0x44010101u; *cell(0x6110bcd0u) = 0x55550101u;
     memset(&J, 0, sizeof(J));
@@ -217,6 +218,8 @@ static void check_patched(void)
     CHECK(rd(0x73029d94u) == 0x22022217u && rd(0x73029db0u) == 0x7320e040u);
     CHECK(rd(0x73068000u) == 0xc024f8dfu && rd(0x7306802cu) == 0x73200000u);
     CHECK(rd(0x73052e1cu) == 0xf0154620u && rd(0x73052e20u) == 0xb015f8efu);
+    CHECK(rd(0x73068040u) == 0xd1102b02u && rd(0x7306806cu) == 0x47600c02u);
+    CHECK(rd(0x7305b41cu) == 0xf2484760u && rd(0x7305b420u) == 0xf2c70c41u && rd(0x7305b424u) == 0x47603c06u);
     CHECK(rd(0x70003bc4u) == 0xf06aff2bu && rd(0x70003bc8u) == 0x0000bc9bu);
     /* Only the seven table bytes changed; their neighbours kept their value. */
     CHECK(rd(0x6110bcc8u) == 0x06065701u && rd(0x6110bcccu) == 0x44060606u && rd(0x6110bcd0u) == 0x55550606u);
@@ -230,8 +233,9 @@ static void test_clean_run(void)
     CHECK(D.n_staged == 13);
     for (int i = 0; i < LK_STAGES; i++) CHECK(!strcmp(D.staged[i], LK_IMAGE[i].part));
     CHECK(!strcmp(D.staged[12], "modem-sparrow-dsp"));
-    CHECK(L.uart_retries == 0 && D.cmds < 90);
-    CHECK(strstr(D.log, "Mute-Lock applied and read back") && strstr(D.log, "zero-seize") && strstr(D.log, "DSP hook staged"));
+    CHECK(L.uart_retries == 0 && D.cmds < 115);
+    CHECK(strstr(D.log, "Mute-Lock applied and read back") && strstr(D.log, "zero-seize") &&
+          strstr(D.log, "4R 5.8 GHz wakeup stub") && strstr(D.log, "DSP hook staged"));
     printf("clean run: %d console commands, model time %llu ms\n", D.cmds, (unsigned long long)D.now);
 
     /* The AP drops fastboot before answering the last flash: still a success. */
@@ -289,6 +293,10 @@ static void test_prechecks(void)
     CHECK(run() == LK_OK && rd(0x73029d94u) == 0x09122217u && rd(0x73029db0u) == 7u);
     reset(); *cell(0x73068000u) = 5u;
     CHECK(run() == LK_OK && rd(LK_SEIZE) == LK_SEIZE_STOCK && rd(0x73068000u) == 5u);
+    reset(); *cell(0x73068040u) = 5u;
+    CHECK(run() == LK_OK && rd(LK_QUAD_TRAMP) == LK_QUAD_STOCK && rd(0x73068040u) == 5u);
+    reset(); J.no_quad4r = 1;
+    CHECK(run() == LK_OK && rd(LK_QUAD_TRAMP) == LK_QUAD_STOCK && rd(0x73068040u) == 0u);
     reset(); *cell(0x70003bc8u) = 5u;
     CHECK(run() == LK_OK && rd(0x70003bc4u) == 0xbf30ff2bu && rd(0x7006e500u) == 0u && strstr(D.log, "AP fallback"));
     reset(); J.cp_hook.len = 0;
@@ -305,7 +313,7 @@ static void test_readbacks(void)
 {
     static const uint32_t bad[] = {
         0x890u, 0x51000u, 0x51000u + 4u * ((20915u / 4u / 2u) & ~3u), 0x71047e40u, 0x7104b068u, 0x73068014u,
-        0x73052e1cu, 0x73052e20u, 0x7006e500u, 0x70003bc4u, 0x70003bc8u,
+        0x73052e1cu, 0x73052e20u, 0x73068054u, 0x7305b41cu, 0x7305b424u, 0x7006e500u, 0x70003bc4u, 0x70003bc8u,
     };
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         for (int flip = 0; flip < 2; flip++) {

@@ -48,7 +48,7 @@ int main(void)
     for (int m = ANT_DEFAULT, i = 0; i < ANT_MODES; i++, m = (m + ANT_MODES + 1) % ANT_MODES) printf("%s ", k_ant_names[m]);
     return 0;
 }''')
-    assert out.splitlines() == ["DUAL=set-antenna dual", "DUAL AUTO ANT2 ANT3 "]
+    assert out.splitlines() == ["DUAL=set-antenna dual", "DUAL QUAD AUTO ANT2 ANT3 "]
     init = _between(DISP, "static void input_init(", "\n}\n")
     assert re.search(r"ic->ant_mode = ANT_DEFAULT;", init)
     # Chosen for one session: neither saved nor read back.
@@ -59,7 +59,7 @@ int main(void)
 
 def test_daemon_knows_every_command_the_menu_sends() -> None:
     parse = _between(DAEMON, 'starts_with(line, "set-antenna ")', "g_ant_probe_rem = 1u;")
-    for mode, number in (("auto", "0u"), ("ant2", "1u"), ("ant3", "2u"), ("dual", "ANT_DUAL")):
+    for mode, number in (("auto", "0u"), ("ant2", "1u"), ("ant3", "2u"), ("dual", "ANT_DUAL"), ("quad", "ANT_QUAD")):
         assert re.search(rf'starts_with\(av, "{mode}"\)\)\s+cur_ant = {number};', parse), mode
 
 
@@ -67,8 +67,9 @@ STATE = r'''
 #include <stdio.h>
 #include <stdint.h>
 typedef uint32_t u32; typedef uint64_t u64;
+#define ODJI_CAP_QUAD (1u << 5)
 static int g_dual_fallback, g_dual_crashed, g_spec_pending, g_rf_gain_idx = 12;
-static u32 g_rf_bw = 4u, g_ant_probe_idx, g_ant_probe_rem, g_bb_tx_diag, g_stream_err_site, g_auto_ant_idx;
+static u32 g_rf_bw = 4u, g_hook_caps = ODJI_CAP_QUAD, g_ant_probe_idx, g_ant_probe_rem, g_bb_tx_diag, g_stream_err_site, g_auto_ant_idx;
 static u64 clock_us = 10000000ULL;
 static int tunes, dup_after_tune, dup;          /* the radio: the format it delivers for two antennas */
 static u64 now_us(void) { return clock_us; }

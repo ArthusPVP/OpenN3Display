@@ -106,6 +106,29 @@ static void test_templates(void)
     for (uint32_t i = 2u; i < WORDS; i += 8u) if (mem[i] != 0x2526u || mem[i + 1u] != 0x2d47u) { CHECK(0, "lost at %u", i); break; }
 }
 
+/* s2_bw5_v2.h sweeps in 64-word pieces inside a request: eight pieces must do exactly what one 512-word slice
+ * does, over the wrap of the region too. */
+static uint32_t mem2[WORDS];
+static void test_sweep_pieces(void)
+{
+    static n3_gain_tpl_t a, b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    srand(21);
+    for (uint32_t i = 0u; i < WORDS; i++) mem[i] = (rand() & 7) ? (uint32_t)rand() : 0x2500u | ((uint32_t)rand() & 0xffu);
+    for (uint32_t i = 0u; i + 8u <= WORDS; i += 8u * 37u) put(i, 0x26u, 0x47u);
+    put(N3_GAIN_TPL_SLICE - 4u, 0x48u, 0x47u);
+    put(WORDS - 8u, 0x16u, 0x15u);
+    memcpy(mem2, mem, sizeof(mem));
+    for (uint32_t e = 0u; e < 3u * (WORDS / N3_GAIN_TPL_SLICE + 1u); e++) {
+        n3_gain_tpl_sweep(&a, mem, WORDS, 0x0eu);
+        for (uint32_t k = 0u; k < N3_GAIN_TPL_SLICE / 64u; k++) n3_gain_tpl_sweep_n(&b, mem2, WORDS, 0x0eu, 64u);
+        CHECK(a.pos == b.pos && a.n == b.n && a.fixes == b.fixes, "epoch %u: pos %u/%u n %u/%u", e, a.pos, b.pos, a.n, b.n);
+    }
+    CHECK(memcmp(mem, mem2, sizeof(mem)) == 0 && memcmp(&a, &b, sizeof(a)) == 0, "pieces differ from slices");
+    CHECK(a.n > 10u, "%u templates", a.n);
+}
+
 /* An in-band step reaches the radio with the request after the queued one: two levels still belong to the old
  * gain. Replays a near VTX on a model with that delay. */
 static int settle(int inband, int extra_stale, int *steps)
@@ -141,6 +164,7 @@ int main(void)
     test_steps();
     test_word();
     test_templates();
+    test_sweep_pieces();
     test_agc_delay();
     printf(fails ? "%d FAILED\n" : "test_n3_gain_map: OK\n", fails);
     return fails != 0;

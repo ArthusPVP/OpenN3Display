@@ -196,9 +196,11 @@ def test_signature_refused_for_changed_data_or_another_key(trusted: dict[str, tu
 
 
 def test_no_release_keys_means_nothing_is_trusted(keys: dict[str, tuple[int, int]]) -> None:
-    assert update.PUBLIC_KEYS == ()  # until the release keys are made (tools/sign_release.ps1)
+    assert len(update.PUBLIC_KEYS) == 2
+    assert all(k.bit_length() >= update.MIN_KEY_BITS for k in update.PUBLIC_KEYS)
     data = b"# OpenN3Display 9.0.0\n"
-    assert not update.signed_by_us(data, _sign(keys["primary"], data))
+    assert not update.signed_by_us(data, _sign(keys["primary"], data), keys=())
+    assert not update.signed_by_us(data, _sign(keys["primary"], data))  # test key != shipped release keys
 
 
 def test_keys_shorter_than_3072_bits_are_refused() -> None:
@@ -579,7 +581,10 @@ def test_a_list_signed_by_someone_else_changes_nothing(gh: GitHub, trusted: dict
     assert not any(DL + update.ASSET_PORTABLE == url for url, _h in gh.calls)  # the ZIP was never fetched
 
 
-def test_without_release_keys_the_app_only_points_to_the_releases_page(gh: GitHub, tmp_path: Path) -> None:
+def test_without_release_keys_the_app_only_points_to_the_releases_page(
+    gh: GitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(update, "PUBLIC_KEYS", ())
     lay = portable(tmp_path / "apps")
     rel = update.Release(NEW, TAG, assets={n: (DL + n, 1) for n in (update.ASSET_PORTABLE, update.SUMS_NAME,
                                                                       update.SIG_NAME)})

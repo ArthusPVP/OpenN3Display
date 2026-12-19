@@ -1169,6 +1169,14 @@ static int g_contrast   = 0;          /* analog.cmd set-contrast -20..20 (percen
 static int g_brightness = 0;          /* analog.cmd set-brightness -20..20 (video-range codes) */
 static int g_gamma      = 0;          /* analog.cmd set-gamma -20..20 (HYBRID native rows) */
 static int g_sharpness  = 0;          /* analog.cmd set-sharpness 0..3: 0 = [1 4 1] / 6 soften, 1..3 = peaking */
+/* Weak-signal experiments (overnight Goal 4, offline bench only, not tested on the goggles): off by default; on with the
+ * file or with analog.cmd for this session. weak_adapt: ADAPTIVE motion test, grain filter and comb match follow the
+ * measured picture noise. chroma_smooth: vertical chroma average and noise-power coring on weak colour (HYBRID).
+ * Off: the decoder output is byte-identical (test_cvbs_quality.c). */
+#define PATH_EXP_WEAK_ADAPT    ODJI_DIR "/exp_weak_adapt"
+#define PATH_EXP_CHROMA_SMOOTH ODJI_DIR "/exp_chroma_smooth"
+static int g_weak_adapt    = 0;       /* analog.cmd set-weak-adapt 0|1 */
+static int g_chroma_smooth = 0;       /* analog.cmd set-chroma-smooth 0|1 */
 /* L2 epoch pipelining on the sync N3 path: on by default (section 36, m7lag_us 1250-2000 -> 250-1000). Off for
  * this session: set-pipe-epoch 0; off for good: the file no_pipe_epoch. A failed read turns it off until the
  * link reopens (pipe_epoch_fallback). */
@@ -3775,6 +3783,8 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.gamma      = (s8)clamp_int(g_gamma, -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
     c.sharpness  = (u8)clamp_int(g_sharpness, 0, CVBS_SHARP_MAX);
     c.n_strips   = CVBS_STRIPS;   /* 6 and 8 strips were measured and rejected (section 36: RT throttle) */
+    c.weak_adapt    = (u8)(g_weak_adapt ? 1 : 0);
+    c.chroma_smooth = (u8)(g_chroma_smooth ? 1 : 0);
     if (reset_demod || !g_cv_inited || g_cv_fs != want_fs) {
         cvbs_init(g_cv, &c);
         g_cv_inited = 1;
@@ -4513,6 +4523,11 @@ int c_main(int argc, char **argv)
     /* Opt-in 20 MHz read-loop rules (s2_bw5_v2.h): off unless the file exists or set-bw5-v2 1. */
     g_bw5_v2 = path_exists(PATH_EXP_BW5_V2) ? 1u : 0u;
     if (g_bw5_v2) out_str("[sdr] " PATH_EXP_BW5_V2 ": 20 MHz read-loop rules v2 requested (used at 20 MHz with a hook that has them)\n");
+    /* Opt-in decoder experiments: off unless the file exists or set-weak-adapt / set-chroma-smooth 1. */
+    g_weak_adapt = path_exists(PATH_EXP_WEAK_ADAPT) ? 1 : 0;
+    g_chroma_smooth = path_exists(PATH_EXP_CHROMA_SMOOTH) ? 1 : 0;
+    if (g_weak_adapt) out_str("[sdr] " PATH_EXP_WEAK_ADAPT ": noise-adaptive deinterlace / grain / comb thresholds on\n");
+    if (g_chroma_smooth) out_str("[sdr] " PATH_EXP_CHROMA_SMOOTH ": vertical chroma smoothing and coring on\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
     sdr_cmd_cursor cmd_cur = { 0, 0 };
@@ -5063,6 +5078,10 @@ int c_main(int argc, char **argv)
                             g_despike = parse_dec(line + 12) ? 1 : 0;
                         } else if (starts_with(line, "set-mono-comb ")) {
                             g_mono_comb = parse_dec(line + 14) ? 1 : 0;
+                        } else if (starts_with(line, "set-weak-adapt ")) {
+                            g_weak_adapt = parse_dec(line + 15) ? 1 : 0;
+                        } else if (starts_with(line, "set-chroma-smooth ")) {
+                            g_chroma_smooth = parse_dec(line + 18) ? 1 : 0;
                         } else if (starts_with(line, "set-contrast ")) {
                             g_contrast = clamp_int(parse_dec(line + 13), -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
                         } else if (starts_with(line, "set-brightness ")) {

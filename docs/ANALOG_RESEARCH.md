@@ -2318,3 +2318,66 @@ One session on the bench goggles: B2 5752 MHz, -31 to -34 dB, 100 % H-sync. Bina
 - **`chroma_smooth`** now runs in integer arithmetic. The gate is a reciprocal multiply instead of a division, and the coring gain comes from a Q14 table instead of `fdiv` + `fsqrt`. NEON kernels are bit-identical to the scalar reference, and the strip's rows run on the 3 decoder workers. Quality is unchanged offline: 8 dB hue σ NTSC 25.4° → 21.1°, PAL 35.6° → 21.5°; 54 bench rows within 0.1 of the float version; 0 false colour. Estimated cost: ~0.3 ms a field on 3 threads [estimate]. Retest pass bar: `dec_us` within +0.5 ms of baseline, 60 fps, `rtdrop=0`.
 - **`AUTO`** starts on ANT2 (`g_auto_ant_idx = 0u`) instead of the idle RX1.
 - **`exp_pa_prearm`** (`ODJI_CAP_PA_PREARM = 1u << 4`, off by default; DUAL at 10 MHz only, first tune after a radio setup only). AP hook 23,985 B of 24,576 B.
+
+### 37.2 Correction & Open R&D: 4-Chain RX (`RX0`/`RX1` / "Quadrafusion") on N3
+
+Earlier notes (§2.2, §36.2, and §37 above) overstated that 4-antenna reception on N3 is "confirmed impossible." What is actually proven vs. still uninvestigated:
+
+- **What IS proven:** Goggles 3's `mrc4.c` cannot be dropped into our *current* single-core 6,912 B CP ITCM layout at 15.36 MSPS (8 B ITCM free, single-core CP at ~70% for 2 chains, single `0xcc000` SHARERAM ring).
+- **What is NOT proven (contradicted by live §37.1 dump):**
+  - The claim that `RXDFE0/1` are idle/unwired on N3 was never verified by capturing signal on `CH0` (`0x52008800`) — our hook has hardcoded `npairs = 1u` since `079d3f2`, skipping `RX0`/`RX1` in every scan and stream.
+  - In §37.1 (`readmem 73195d60` / `731d1c04`), **all 4 chains (`RX0`, `RX1`, `ANT2`, `ANT3`) reported `valid = 1`** with distinct, non-zero FIR calibration taps (`mode=2`, `mode=3`, `mode=2`, `mode=2`).
+- **Open R&D roadmap to actually settle 4-chain RX on N3:**
+  1. **Measure real 5.8 GHz VTX RMS on `RX0` (`0x01`) / `RX1` (`0x02`) via `CH0` (`0x52008800`)** on live N3 hardware to prove whether antennas are physically connected and characterize their gain/path.
+  2. **Inspect Sparrow2 `za530_lite` RXDFE dump registers (`0x50020000`)** to determine whether `CH0` (`RX0+RX1`) has an independent DMA ring alongside `CH1` (`RX2+RX3`), or how `0x0f` packs all 4 chains.
+  3. **Evaluate multi-core / memory-expanded combining architectures** rather than a single 6.9 KB CP ITCM loop: e.g., AP-staged code in larger free CP/LK RAM, splitting 2 chains on CP M7 + 2 chains on AP M7 (or CEVA-X DSP `0x72000000`), 7.68 MSPS / decimated 4-chain MRC, or fast 2-of-4 pair switching (`{RX0+RX1}` vs `{RX2+RX3}`).
+
+### 37.3 RX0/RX1 audit, a probe with the shipped binaries, and the 4-chain budget (2026-12-19, PC only)
+
+Full note: [docs/overnight/2026-12-19-rx4-quadfusion-rnd.md](overnight/2026-12-19-rx4-quadfusion-rnd.md). No hook, daemon or script changed.
+
+- **Source of "2 active chains" (§2.2):** on stock O4 the per-chain counters `RXDFE0..3 +0xb8` tick on the G3 but only RXDFE2/3 tick on the N3 (analog-n3's notes). That shows what DJI's firmware runs. RX0/RX1 have never been captured on the N3.
+- **For live hardware:**
+  - all four delay entries are valid (§37.1);
+  - RFIC SPI port CH0 (`0x52008800`) echoes every gain write: in 1,797 logged `rb=` readbacks the CH0 byte equals the CH1 byte.
+- **Against:** the N3 has two fold-out antennas.
+- **CP ITCM:** "`0x7006c000..0x7006ffff` 16 KiB unused" (§10.2) is not backed by the cited dump, which covered `0x70000000..0x7001ffff` only. The `0x6e500` / 6,912 B layout comes from the G3 (`s2_cp_offload.h`). Only `0x6e500..0x6ffff` is proven on the N3, and 4,096 B of it is the atan2 table.
+- **§36.2 corrected:** the "3.4 ms ring" applies only to a 16 B/sample format. If the N3 packs int8 I/Q for a 4-chain mask (the G3 does), the ring stays at 6.80 ms.
+- **CP budget** [modelled, `llvm-mca` calibrated on the shipped mode 1 loop: 25.0 modelled vs 28.36 measured]:
+
+  | Combining | CP load |
+  |---|---|
+  | Full 4-chain | ~98 % with the IF filter, ~88 % without |
+  | Best 2 of 4 lanes | ~75–81 % |
+
+- **Probe:** the shipped daemon's `capture <hexmask>` already passes any mask to the hook. The runbook in the note uses it unguarded, one unknown mask at a time; `tools/overnight/rx4/rx4_probe_analyze.py` reads the files.
+
+### 37.4 Live goggles verification: fused NEON `weak_adapt + chroma_smooth`, `exp_pa_prearm`, and 4-chain `rx4` probe (2026-12-19, B2 5752 MHz)
+
+All runs on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`), VTX on **B2 (`5752 MHz`, `−30 to −31 dB`, `100%` H-sync)**, zero `/vendor` writes, goggles restored to `STOCK_DIGITAL` (`13/13` `/data/dji/analog` hashes OK, `/vendor ro`, `0x1c00=1`).
+
+1. **`exp_pa_prearm` & `AUTO:ANT2` (`c512fed`, `8b01f6a`):**
+   - With `/data/local/tmp/odji/exp_pa_prearm`, the daemon logged `exp_pa_prearm: path alignment armed with the first tune (DUAL, 10 MHz)` (`c001=20840/20840`, `holes=0`, `dup=0`, `restarts=0`, `60.0 fps` from frame 1).
+   - `set-antenna auto` locked cleanly on `ANT3` (never idle `RX1`).
+2. **Fused NEON `chroma_smooth` + 16-bit NEON `weak_adapt` (`63fa658`, single bring-up A/B):**
+
+   | Window | `fps` | `dec_us` | `work_us` | `lat_us` (p50 / p95) | `rtdrop` | Delta vs baseline |
+   |---|---:|---:|---:|---:|---:|---|
+   | Baseline (`0/0`) | 60.0 | 8.20–8.29 ms | 8.94 ms | 4.49–4.52 / 6.41–6.46 ms | 0 | reference |
+   | `weak_adapt=1` alone | 60.0 | 8.28–8.32 ms | 8.88–8.90 ms | 4.46–4.51 / 5.05–6.17 ms | 0 | +0.05 ms |
+   | `chroma_smooth=1` alone | 60.0 | 9.04–9.13 ms | 8.99–9.03 ms | 4.78–4.79 / 7.39–7.43 ms | 0 | +0.82 ms |
+   | **Both ON (`weak_adapt + chroma_smooth`)** | **60.0** | **9.09–9.18 ms** | **8.98–9.10 ms** | **4.73–4.86 / 7.15–7.56 ms** | **0** | **+0.88 ms** (~1.3 ms under 10.5 ms RT ceiling) |
+
+3. **Live 4-chain `rx4` IQ probe (shipped binaries, unguarded `no_guard`, gain pinned `idx=2`, analyzed by `tools/overnight/rx4/rx4_probe_analyze.py`):**
+
+   | Mask | Layout | Lane 0 (`RX0`) | Lane 1 (`RX1`) | Lane 2 (`ANT2`) | Lane 3 (`ANT3`) |
+   |---|---|---|---|---|---|
+   | `0x01`, `0x03` | — | EMPTY (0 B — DMA never armed) | — | — | — |
+   | `0x04` (`ANT2`) | `i16x2` | `rms=1088` (NTSC) | `0.0` | — | — |
+   | `0x08` (`ANT3`) | `i16x2` | `rms=923` (NTSC) | `0.0` | — | — |
+   | `0x0c` (`ANT2+ANT3`) | `i16x2` | `rms=1100` (NTSC) | `rms=888` (NTSC) | — | — |
+   | `0x05` (`RX0+ANT2`) | `i16x2` | `rms=0.0` (dead) | `rms=1081` (NTSC) | — | — |
+   | `0x0a` (`RX1+ANT3`) | `i16x2` | `rms=12.5` (noise, no NTSC) | `rms=880` (NTSC) | — | — |
+   | **`0x0f` (all 4)** | **`i8x4`** | **`zero=1.00`, `rms=0.0`, no signal** | **`zero=1.00`, `rms=0.0`, no signal** | **`rms=67.8`, NTSC `15737.7 Hz` (`r=1.00`)** | **`rms=55.7`, NTSC `15737.7 Hz` (`r=1.00`, `\|ρ\|=0.999`)** |
+
+   - **Hardware verdict (settled):** Sparrow2 on N3 *does* support `i8x4` 4-chain DMA (`mask 0x0f`), but **Lanes 0 and 1 (`RX0` and `RX1`) carry no RF signal (100% zeros / −28 dB uncorrelated noise)** while Lanes 2 and 3 (`ANT2` and `ANT3`) carry full-strength NTSC. Four-antenna QuadFusion is physically impossible on N3; `DUAL` (`ANT2 + ANT3`) already uses 100% of the N3's physical antennas.

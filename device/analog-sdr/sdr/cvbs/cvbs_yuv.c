@@ -177,84 +177,149 @@ void cvbs_grain_q(const cvbs_t *d, int *qy, int *qc)
  *  - both neighbours are decoded rows in colour whose burst references agree within ~20 deg (no burst step between);
  *  - the luma of the pixel pair and the chroma match (no edge): full weight below a threshold, none above twice it,
  *    thresholds raised with the measured picture noise.
- * The last row of a strip has no row below yet (rows are final when staged): it averages with the row above only. */
-static inline int cs_w(int d, int t) { return d <= t ? 64 : d >= 2 * t ? 0 : ((2 * t - d) * 64) / t; }
+ * The last row of a strip has no row below yet (rows are final when staged): it averages with the row above only.
+ * Integer only (the first version took ~13 ms of a field on the A55 with a division per gate and a float square root
+ * per pixel): the gate ramp is a multiply by the reciprocal of its threshold, the coring gain a table per noise. */
+void cvbs_cs_gate(float n, cvbs_cs_gate_t *g)
+{
+    const int ty = clampi(CS_TY + (int)(CS_TY_K * n), 1, 255), tc = clampi(CS_TC + (int)(CS_TC_K * n), 1, 255);
+    g->ty = (int16_t)ty;
+    g->tc = (int16_t)tc;
+    g->ky = (int16_t)((16384 + ty - 1) / ty);
+    g->kc = (int16_t)((16384 + tc - 1) / tc);
+}
+
+/* weight 0 .. 64 for a difference d: 64 up to t, 0 from 2t, between (2t - d) * 64 / t as (2t - d) * ceil(16384 / t) >> 8
+ * (never below the division, at most 1 above it). r * k <= t * k < 16384 + t: 16 bits, and at most 64, for t <= 255. */
+static inline int cs_wt(int d, int t, int k)
+{
+    int r = 2 * t - d;
+    r = r < 0 ? 0 : r > t ? t : r;
+    return (r * k) >> 8;
+}
+
+static inline int cs_round8(int a) { return a >= 0 ? (a + 128) >> 8 : -((-a + 128) >> 8); }   /* half away from 0 */
+
+void cvbs_cs_vert_row_ref(uint8_t *c, const uint8_t *y, const uint8_t *uy, const uint8_t *uc, const uint8_t *dy,
+                          const uint8_t *dc, const cvbs_cs_gate_t *g)
+{
+    const int one = !uc || !dc;                          /* one neighbour: [1 1] / 2, the weight doubled */
+    for (int i = 0; i < C2; i++) {
+        const int cb = c[i], cr = c[C2 + i], y0 = y[2 * i], y1 = y[2 * i + 1];
+        int ab = 0, ar = 0;
+        for (int s = 0; s < 2; s++) {
+            const uint8_t *ny = s ? dy : uy, *nc = s ? dc : uc;
+            if (!nc) continue;
+            const int wy = cs_wt(__builtin_abs(ny[2 * i] - y0) + __builtin_abs(ny[2 * i + 1] - y1), g->ty, g->ky);
+            const int wc = cs_wt(__builtin_abs(nc[i] - cb) + __builtin_abs(nc[C2 + i] - cr), g->tc, g->kc);
+            const int w = (wy < wc ? wy : wc) << one;        /* 0 .. 128: |sum| <= 128 x 255, 16 bits */
+            ab += w * (nc[i] - cb);
+            ar += w * (nc[C2 + i] - cr);
+        }
+        c[i] = (uint8_t)clampi(cb + cs_round8(ab), 0, 255);
+        c[C2 + i] = (uint8_t)clampi(cr + cs_round8(ar), 0, 255);
+    }
+}
 
 /* CS_CORE: noise adds power to the chroma, so weak colour reads too saturated. |c| -> sqrt(|c|^2 - s^2), s from the
- * measured picture noise. */
-static void chroma_core_row(uint8_t *row, float s)
+ * measured picture noise: c x g(|c|^2), g = sqrt(1 - s^2 / |c|^2) (0 below s) from a table. Exact |c|^2 below 1024,
+ * then steps of 32 (gain at the step's centre: < 0.1 code off for s <= 30). */
+void cvbs_cs_core_lut(float s, int16_t *lut)
 {
     const float s2 = s * s;
-    for (int i = 0; i < C2; i++) {
-        const int u = row[W + i] - 128, v = row[W + C2 + i] - 128, m2 = u * u + v * v;
-        if (!m2) continue;
-        const float g = (float)m2 > s2 ? m_sqrtf(((float)m2 - s2) / (float)m2) : 0.0f;
-        row[W + i] = (uint8_t)(128 + (int)((float)u * g + (u < 0 ? -0.5f : 0.5f)));
-        row[W + C2 + i] = (uint8_t)(128 + (int)((float)v * g + (v < 0 ? -0.5f : 0.5f)));
+    for (int i = 0; i < CS_GLUT; i++) {
+        const float m2 = i < 1024 ? (float)i : (float)((i - 992) << 5) + 15.5f;
+        const float g = m2 > s2 ? m_sqrtf((m2 - s2) / m2) : 0.0f;
+        lut[i] = (int16_t)clampi((int)(g * 16384.0f + 0.5f), 0, 16384);
     }
 }
 
-static void smooth_vert(cvbs_t *d, int r0, int r1, float n)
+static inline int cs_round14(int p) { return (p + 8192 - (p < 0)) >> 14; }   /* half away from 0 */
+
+void cvbs_cs_core_row_ref(uint8_t *c, const int16_t *lut)
 {
-    const int ty = CS_TY + (int)(CS_TY_K * n), tc = CS_TC + (int)(CS_TC_K * n);
-    uint8_t up[RB], cur[RB];
-    int up_ok = 0;
-    float ur = 0.0f, ui = 0.0f;
-    const int64_t lam0 = d->lam0 + d->std->first_active;
-    if (r0 > 0 && d->cs_lam == lam0 + r0 - 1 && d->row_ok[r0 - 1] == 1 && d->rowc[r0 - 1].color) {
-        m_copy32((uint32_t *)up, (const uint32_t *)d->cs_last, RB / 4);
-        ur = d->rowc[r0 - 1].rre; ui = d->rowc[r0 - 1].rim;
-        up_ok = 1;
-    }
-    for (int r = r0; r < r1; r++) {
-        uint8_t *row = crow(d, r);
-        const int ok = d->row_ok[r] == 1 && d->rowc[r].color;
-        m_copy32((uint32_t *)cur, (const uint32_t *)row, RB / 4);             /* unsmoothed, for the row below */
-        if (ok) {
-            const float rr = d->rowc[r].rre, ri = d->rowc[r].rim;
-            const int use_u = up_ok && ur * rr + ui * ri > CS_AGREE;
-            const uint8_t *dn = r + 1 < r1 ? crow(d, r + 1) : 0;
-            const int use_d = dn && d->row_ok[r + 1] == 1 && d->rowc[r + 1].color &&
-                              d->rowc[r + 1].rre * rr + d->rowc[r + 1].rim * ri > CS_AGREE;
-            if (use_u || use_d) {
-                for (int i = 0; i < C2; i++) {
-                    const int cb = cur[W + i], cr = cur[W + C2 + i], y0 = cur[2 * i], y1 = cur[2 * i + 1];
-                    int acc_b = 0, acc_r = 0;
-                    for (int s = 0; s < 2; s++) {
-                        const uint8_t *nb = s ? dn : up;
-                        if (!(s ? use_d : use_u)) continue;
-                        const int wy = cs_w(__builtin_abs(nb[2 * i] - y0) + __builtin_abs(nb[2 * i + 1] - y1), ty);
-                        const int wc = cs_w(__builtin_abs(nb[W + i] - cb) + __builtin_abs(nb[W + C2 + i] - cr), tc);
-                        const int w = wy < wc ? wy : wc;                  /* 0 .. 64 */
-                        acc_b += w * (nb[W + i] - cb);
-                        acc_r += w * (nb[W + C2 + i] - cr);
-                    }
-                    if (!use_d || !use_u) { acc_b *= 2; acc_r *= 2; }      /* one neighbour: [1 1] / 2 */
-                    row[W + i] = (uint8_t)clampi(cb + (acc_b >= 0 ? (acc_b + 128) >> 8 : -((-acc_b + 128) >> 8)), 0, 255);
-                    row[W + C2 + i] = (uint8_t)clampi(cr + (acc_r >= 0 ? (acc_r + 128) >> 8 : -((-acc_r + 128) >> 8)), 0, 255);
-                }
-            }
-            ur = rr; ui = ri;
-        }
-        m_copy32((uint32_t *)up, (const uint32_t *)cur, RB / 4);
-        up_ok = ok;
-    }
-    if (d->row_ok[r1 - 1] == 1) {
-        m_copy32((uint32_t *)d->cs_last, (const uint32_t *)up, RB / 4);
-        d->cs_lam = lam0 + r1 - 1;
-    } else {
-        d->cs_lam = INT64_MIN;
+    for (int i = 0; i < C2; i++) {
+        const int u = c[i] - 128, v = c[C2 + i] - 128, g = lut[cvbs_cs_gidx(u * u + v * v)];
+        c[i] = (uint8_t)(128 + cs_round14(u * g));
+        c[C2 + i] = (uint8_t)(128 + cs_round14(v * g));
     }
 }
 
+#if defined(__aarch64__)
+void cvbs_cs_vert_row(uint8_t *c, const uint8_t *y, const uint8_t *uy, const uint8_t *uc, const uint8_t *dy,
+                      const uint8_t *dc, const cvbs_cs_gate_t *g) { cs_vert_row_neon(c, y, uy, uc, dy, dc, g); }
+void cvbs_cs_core_row(uint8_t *c, const int16_t *lut) { cs_core_row_neon(c, lut); }
+#else
+void cvbs_cs_vert_row(uint8_t *c, const uint8_t *y, const uint8_t *uy, const uint8_t *uc, const uint8_t *dy,
+                      const uint8_t *dc, const cvbs_cs_gate_t *g) { cvbs_cs_vert_row_ref(c, y, uy, uc, dy, dc, g); }
+void cvbs_cs_core_row(uint8_t *c, const int16_t *lut) { cvbs_cs_core_row_ref(c, lut); }
+#endif
+
+static int cs_agree(const cvbs_rowc_t *a, const cvbs_rowc_t *b) { return a->rre * b->rre + a->rim * b->rim > CS_AGREE; }
+static int cs_row_ok(const cvbs_t *d, int r) { return d->row_ok[r] == 1 && d->rowc[r].color; }
+
+typedef struct {
+    cvbs_t *d;
+    int r0, r1, vert, core;
+    cvbs_cs_gate_t g;
+    const uint8_t *uy, *uc;              /* row r0 - 1 before smoothing (cs_last), 0 = none */
+} cs_job_t;
+
+/* Rows [r0 + i0, r0 + i1): each decoded row in colour into cs_out, from the rows as they were before smoothing (the
+ * frame rows are only read here, so the slices are independent), averaged with its neighbours, then cored. */
+static void cs_slice(int i0, int i1, int sl, void *ctx)
+{
+    const cs_job_t *j = (const cs_job_t *)ctx;
+    cvbs_t *d = j->d;
+    (void)sl;
+    for (int r = j->r0 + i0; r < j->r0 + i1; r++) {
+        if (!cs_row_ok(d, r)) continue;
+        const uint8_t *row = crow(d, r);
+        const cvbs_rowc_t *rc = &d->rowc[r];
+        uint8_t *o = d->cs_out[r];
+        m_copy32((uint32_t *)o, (const uint32_t *)(row + W), 2 * C2 / 4);
+        if (j->vert) {
+            const uint8_t *uy = 0, *uc = 0, *dn = 0;
+            if (r > j->r0 ? cs_row_ok(d, r - 1) && cs_agree(&d->rowc[r - 1], rc) : j->uc && cs_agree(&d->rowc[r - 1], rc)) {
+                uy = r > j->r0 ? crow(d, r - 1) : j->uy;
+                uc = r > j->r0 ? uy + W : j->uc;
+            }
+            if (r + 1 < j->r1 && cs_row_ok(d, r + 1) && cs_agree(&d->rowc[r + 1], rc)) dn = crow(d, r + 1);
+            if (uc || dn) cvbs_cs_vert_row(o, row, uy, uc, dn, dn ? dn + W : 0, &j->g);
+        }
+        if (j->core) cvbs_cs_core_row(o, d->cs_glut);
+    }
+}
+
+/* Per strip: the rows in parallel on the decoder's workers (cfg.parfor, as run_slices in cvbs.c), then the results
+ * copied back in order. Row r1 - 1 before smoothing is kept for the first row of the next strip. */
 void cvbs_chroma_smooth_rows(cvbs_t *d, int r0, int r1)
 {
     if (r1 <= r0) return;
     const float n = cvbs_noise_y(d);
-    if (d->cs & CS_VERT) smooth_vert(d, r0, r1, n);
-    if ((d->cs & CS_CORE) && n > 0.0f)
-        for (int r = r0; r < r1; r++)
-            if (d->row_ok[r] == 1 && d->rowc[r].color) chroma_core_row(crow(d, r), CS_CORE_K * n);
+    cs_job_t j = { d, r0, r1, d->cs & CS_VERT, (d->cs & CS_CORE) && n > 0.0f, { 0, 0, 0, 0 }, 0, 0 };
+    cvbs_cs_gate(n, &j.g);
+    if (j.core) {
+        const int key = 1 + clampi((int)(CS_CORE_K * n * 16.0f + 0.5f), 0, 16 * 30);
+        if (key != d->cs_gkey) { cvbs_cs_core_lut((float)(key - 1) * (1.0f / 16), d->cs_glut); d->cs_gkey = key; }
+    }
+    const int64_t lam0 = d->lam0 + d->std->first_active;
+    if (j.vert && r0 > 0 && d->cs_lam == lam0 + r0 - 1 && cs_row_ok(d, r0 - 1)) {
+        j.uy = d->cs_last;
+        j.uc = d->cs_last + W;
+    }
+    if (d->cfg.parfor && r1 - r0 >= 8) d->cfg.parfor(r1 - r0, cs_slice, &j);
+    else cs_slice(0, r1 - r0, 0, &j);
+    if (j.vert) {
+        if (d->row_ok[r1 - 1] == 1) {
+            m_copy32((uint32_t *)d->cs_last, (const uint32_t *)crow(d, r1 - 1), RB / 4);
+            d->cs_lam = lam0 + r1 - 1;
+        } else {
+            d->cs_lam = INT64_MIN;
+        }
+    }
+    for (int r = r0; r < r1; r++)
+        if (cs_row_ok(d, r)) m_copy32((uint32_t *)(crow(d, r) + W), (const uint32_t *)d->cs_out[r], 2 * C2 / 4);
 }
 
 /* ---------------------------------------------------------------- concealment

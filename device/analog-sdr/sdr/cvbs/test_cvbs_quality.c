@@ -678,6 +678,52 @@ static void test_exp_effect(void)
 }
 #endif
 
+#ifdef CVBS_CS_KERNELS
+/* chroma_smooth on the decoder's workers: the slices only read the frame rows, so any split and any order gives the
+ * single-thread output. The fake parfor splits like the daemon (first third on the caller, two helpers) and runs the
+ * pieces last first. */
+static void parfor_reversed(int n, cvbs_slice_fn fn, void *ctx)
+{
+    const int a = n / 3, b = a + (n - a) / 2;
+    fn(b, n, 2, ctx);
+    fn(a, b, 1, ctx);
+    fn(0, a, 0, ctx);
+}
+static int g_cs_mode;   /* 0 off, 1 chroma_smooth, 2 + parfor_reversed, 3 weak_adapt + chroma_smooth, 4 + parfor_reversed */
+static void cs_cfg(cvbs_cfg_t *c)
+{
+    h_cfg(c);
+    c->chroma_smooth = (uint8_t)(g_cs_mode >= 1);
+    c->weak_adapt = (uint8_t)(g_cs_mode >= 3);
+    c->parfor = g_cs_mode == 2 || g_cs_mode == 4 ? parfor_reversed : 0;
+}
+static void test_cs_parallel(void)
+{
+    int same = 0, moved = 0, n = 0;
+    for (int i = 0; i < 4; i++) {                        /* bars and motion at 8 dB, NTSC and PAL */
+        const hcase_t *h = &HCASE[i];
+        uint64_t r[5];
+        int nf[5];
+        for (int m = 0; m < 5; m++) {
+            gen_t g = { q_std(h->pal), 15.36e6, h->cnr ? h->cnr : 8, q_att(h->scene), 0, h->scene };
+            g_hc = h;
+            g_cs_mode = m;
+            g_cfg_fix = cs_cfg;
+            bars = BARS_LOW;
+            g_seed = 4242u + (unsigned)h->scene;
+            r[m] = hash_run(&g, (long)(0.3 * g.fs), &nf[m]);
+        }
+        g_cfg_fix = 0;
+        same += (r[1] == r[2] && nf[1] == nf[2]) + (r[3] == r[4] && nf[3] == nf[4]);
+        moved += (r[1] != r[0]) + (r[3] != r[0]);
+        n += 2;
+    }
+    printf("chroma_smooth on workers: %d of %d cases identical to one thread, %d of %d changed by the flag\n", same, n, moved, n);
+    CHECK(same == n, "chroma_smooth with parfor differs from one thread in %d of %d cases", n - same, n);
+    CHECK(moved == n, "chroma_smooth left %d of %d cases unchanged (not exercised)", n - moved, n);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, 0, _IONBF, 0);
@@ -688,6 +734,9 @@ int main(int argc, char **argv)
 #ifdef CVBS_EXP_FLAGS
     test_exp_kernels();
     test_exp_effect();
+#endif
+#ifdef CVBS_CS_KERNELS
+    test_cs_parallel();
 #endif
     printf(fails ? "cvbs quality: %d FAILED\n" : "cvbs quality: ALL PASS\n", fails);
     return fails != 0;

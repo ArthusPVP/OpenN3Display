@@ -869,6 +869,101 @@ static void test_gamma_lut(void)
     }
 }
 
+#ifdef CVBS_CS_KERNELS
+/* --- chroma_smooth kernels: vector == scalar reference bit for bit; the integer arithmetic against the first
+ * (float, divide) version: gate weight at most 1 above the division, coring within 1 code of the square root */
+static void cs_fill(int mode, uint8_t *row)
+{
+    for (int x = 0; x < YR; x++) {
+        int v;
+        if (mode == 0) v = krand();                                           /* anything */
+        else if (mode == 1) v = (x < CVBS_W ? 110 : 140) + krand() % 9 - 4;  /* weak colour, grain */
+        else if (mode == 2) v = (x < CVBS_W ? 60 : 128) + krand() % 41 - 20; /* around the gates */
+        else v = krand() & 1 ? 0 : 255;                                       /* extremes */
+        row[x] = (uint8_t)v;
+    }
+}
+
+static void test_cs_kernels(void)
+{
+    static uint8_t y[YR], up[YR], dn[YR], ref[YR], out[YR];
+    static const float NZ[] = { 0.0f, 1.5f, 4.0f, 10.0f, 40.0f, 120.0f };
+    int bad_v = 0, bad_c = 0, bad_w = 0, bad_g = 0, worst_g = 0;
+    for (int t = 0; t < 720; t++) {
+        cvbs_cs_gate_t g;
+        cvbs_cs_gate(NZ[t % 6], &g);
+        cs_fill((t / 6) % 4, y);
+        cs_fill((t / 24) % 4, up);
+        cs_fill((t / 3) % 4, dn);
+        if (t % 5 == 0) memcpy(up, y, YR);                                    /* full weight */
+        const int which = t % 3;                                              /* 0 both, 1 up only, 2 down only */
+        const uint8_t *uy = which != 2 ? up : 0, *uc = which != 2 ? up + CVBS_W : 0;
+        const uint8_t *dy = which != 1 ? dn : 0, *dc = which != 1 ? dn + CVBS_W : 0;
+        memcpy(ref, y, YR);
+        cvbs_cs_vert_row_ref(ref + CVBS_W, ref, uy, uc, dy, dc, &g);
+        memcpy(out, y, YR);
+        cvbs_cs_vert_row(out + CVBS_W, out, uy, uc, dy, dc, &g);
+        bad_v += memcmp(ref, out, YR) != 0;
+#ifdef HAVE_NEON_MODEL
+        memcpy(out, y, YR);
+        cs_vert_row_neon(out + CVBS_W, out, uy, uc, dy, dc, &g);
+        bad_v += memcmp(ref, out, YR) != 0;
+#endif
+    }
+    /* coring: every (Cb, Cr) pair, strengths up to the table's 30 codes */
+    static const float S[] = { 0.0625f, 0.5f, 1.0f, 2.5f, 5.0f, 10.0f, 30.0f };
+    static int16_t lut[CS_GLUT];
+    for (int k = 0; k < (int)(sizeof S / sizeof *S); k++) {
+        cvbs_cs_core_lut(S[k], lut);
+        for (int b0 = 0; b0 < 256; b0 += CVBS_W / 2 / 256 + 1) {
+            uint8_t c0[CVBS_W], c1[CVBS_W], c2[CVBS_W];
+            for (int i = 0; i < CVBS_W / 2; i++) {             /* Cb = b0 + i / 256 .., Cr = all values */
+                c0[i] = (uint8_t)((b0 + i / 256) & 255);
+                c0[CVBS_W / 2 + i] = (uint8_t)((i * 37 + b0) & 255);
+            }
+            memcpy(c1, c0, sizeof c0); cvbs_cs_core_row_ref(c1, lut);
+            memcpy(c2, c0, sizeof c0); cvbs_cs_core_row(c2, lut);
+            bad_c += memcmp(c1, c2, sizeof c1) != 0;
+#ifdef HAVE_NEON_MODEL
+            memcpy(c2, c0, sizeof c0); cs_core_row_neon(c2, lut);
+            bad_c += memcmp(c1, c2, sizeof c1) != 0;
+#endif
+            for (int i = 0; i < CVBS_W / 2; i++) {             /* the float rule of the first version */
+                const int u = c0[i] - 128, v = c0[CVBS_W / 2 + i] - 128, m2 = u * u + v * v;
+                const double s2 = (double)S[k] * S[k], gf = m2 > s2 ? sqrt((m2 - s2) / m2) : 0.0;
+                const int eu = abs(c1[i] - (128 + (int)lround(u * gf))), ev = abs(c1[CVBS_W / 2 + i] - (128 + (int)lround(v * gf)));
+                const int e = eu > ev ? eu : ev;
+                worst_g = e > worst_g ? e : worst_g;
+                bad_g += e > 1;
+            }
+        }
+    }
+    /* gate: the multiply by ceil(16384 / t) against the division of the first version */
+    for (int n10 = 0; n10 <= 1200; n10 += 7) {
+        cvbs_cs_gate_t g;
+        cvbs_cs_gate(n10 / 10.0f, &g);
+        const int T[2] = { g.ty, g.tc }, K[2] = { g.ky, g.kc };
+        for (int j = 0; j < 2; j++)
+            for (int dd = 0; dd <= 510; dd++) {
+                const int t = T[j];
+                const int wd = dd <= t ? 64 : dd >= 2 * t ? 0 : ((2 * t - dd) * 64) / t;
+                int r = 2 * t - dd;
+                r = r < 0 ? 0 : r > t ? t : r;
+                bad_w += r * K[j] > 32767;
+                r = (r * K[j]) >> 8;
+                bad_w += r > 64;
+                bad_w += r < wd || r > wd + 1;
+            }
+    }
+    printf("chroma_smooth kernels: vertical %d / coring %d rows differ; gate %d off; coring %d pairs > 1 code (worst %d)\n",
+           bad_v, bad_c, bad_w, bad_g, worst_g);
+    CHECK(!bad_v, "chroma_smooth vertical row: vector differs from the scalar reference in %d rows", bad_v);
+    CHECK(!bad_c, "chroma_smooth coring row: vector differs from the scalar reference in %d rows", bad_c);
+    CHECK(!bad_w, "chroma_smooth gate weight off the division by more than +1 (or 16-bit overflow) %d times", bad_w);
+    CHECK(!bad_g, "chroma_smooth coring more than 1 code off the square root in %d pairs", bad_g);
+}
+#endif
+
 /* --- cored peaking on one chunk: +-3 code grain untouched, real edges peaked, overshoot bounded */
 static void test_sharpen_unit(void)
 {
@@ -1194,6 +1289,9 @@ static void test_phase1a(void)
     test_cfg_sanitize();
     test_deint_kernels();
     test_gamma_lut();
+#ifdef CVBS_CS_KERNELS
+    test_cs_kernels();
+#endif
     test_sharpen_unit();
     test_default_off();
     test_despike_dash();

@@ -103,6 +103,11 @@ def test_opt_in_wiring() -> None:
     assert 'PATH_EXP_BW5_V2 ODJI_DIR "/exp_bw5_v2"' in daemon and 'starts_with(line, "set-bw5-v2 ")' in daemon
     # shipped yield path unchanged for everything else
     assert "} else if (XTASK_GET_TICK() - last_yield_tick >= 25u) {" in hook
+    # rule 5: a wait for a TX slot sends the v2 loop back to the poll and snap before it reads
+    wait = hook[hook.index("while ((tx_slot_seq - g_tx_rd) >= TX_RING_SLOTS) {"):]
+    wait = wait[:wait.index("uint32_t slot = tx_slot_seq & TX_RING_MASK;")]
+    assert "if (bw5v2 && tw != 0u) continue;" in wait
+    assert wait.index("if (g_tx_err || tw > 1500u) break;") < wait.index("if (bw5v2 && tw != 0u) continue;")
 
 
 def test_ap_linker_guard() -> None:

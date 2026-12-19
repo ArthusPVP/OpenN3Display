@@ -24,6 +24,8 @@
  *     BW5V2_PROBES probes of 3 ms before 0xe0000006.
  *  4. The 512-word gain template sweep runs in BW5V2_SWEEP_STEP-word pieces inside the request, each on a low
  *     backlog, instead of in one piece before the warm resume, where it added to the start lag.
+ *  5. After a wait for a free TX slot (whole ticks), poll and snap again before reading: the ring holds 2.30 ms,
+ *     so one tick on top of a backlog at the threshold is within ~30 us of a lap and two ticks lap silently.
  */
 #ifndef S2_BW5_V2_H
 #define S2_BW5_V2_H

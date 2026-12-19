@@ -2637,6 +2637,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 VTASK_DELAY(1);
             }
             if (g_tx_err || tw > 1500u) break;
+            /* v2: one tick here plus a backlog at the snap point is within ~30 us of a lap at 20 MHz,
+             * two ticks lap silently. Poll and snap again before reading. */
+            if (bw5v2 && tw != 0u) continue;
         }
         uint32_t slot = tx_slot_seq & TX_RING_MASK;
         uint32_t *out_ptr32 = (uint32_t *)(g_fm_field + (slot * TX_SLOT_BYTES) + tx_fill);

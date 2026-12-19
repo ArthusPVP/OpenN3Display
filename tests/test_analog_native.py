@@ -247,7 +247,9 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
     extra = os.environ.get("N3_TEST_CFLAGS", "").split()
     shim = ["-I", ROOT / "test_shim"] if suite == "n3_dvr" else []  # <sys/file.h> for MinGW
     subprocess.run([compiler, "-O3", *extra, *shim, "-I", ROOT.parent / "pc-display" / "include", *sources, "-lm", "-o", exe], check=True, timeout=90)
-    subprocess.run([exe], cwd=tmp_path, check=True, timeout=90)
+    # ASan + UBSan instrumentation (N3_TEST_CFLAGS) adds ~3-4x overhead to the
+    # full CVBS synthetic replay suite (~29s native -> ~100-120s instrumented).
+    subprocess.run([exe], cwd=tmp_path, check=True, timeout=300 if extra else 120)
 
 
 def test_guard_requires_matching_ack_and_releases(tmp_path: Path) -> None:

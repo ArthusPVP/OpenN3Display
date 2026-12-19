@@ -8,13 +8,41 @@
 
 ## 1. TL;DR
 
-*(Running report — to be finalised after all four goals, overnight builds, and final test suite complete.)*
+- **Ready to test (5 opt-in prototypes, all off by default, byte-identical to `main` when off):**
+  1. **Latency logging (`lat_us=p50/p95`, `recyc_min_us=`, on by default)** + **`exp_disp_latest`** (`2d76a7c`, `ea137f2`, `01aae49`): `recyc_min_us` settles whether VOP is FIFO (`≥ 17.2 ms` → `exp_disp_latest` saves **−2.18 ms [modelled]**) or latest-wins (`~12.1 ms` → leave off); `LATE_LATCH_UNCAPPED` saves **−1.4 ms [modelled]** regardless.
+  2. **20 MHz continuous feed (`ODJI_CAP_BW5_V2`, `exp_bw5_v2` / `set-bw5-v2 1`)** (`f1bb662`, `cba9ef6`, `0bd5b6c`): found the intra-request loss cause (the 25-tick yield lands ~9 µs short of the 1.033 ms snap); v2 drops modelled pipelined losses at ×1/×2/×4/×8 from `7.15/5.10/4.50/4.35` to **`0/0/0/0` losses/s [modelled]** and adds 3×3 ms antenna-change rate re-probing.
+  3. **Weak-signal quality (`exp_weak_adapt`, `exp_chroma_smooth`)** (`cd73c78`, `caaaf76`): shipped `ADAPTIVE` misclassifies FM noise as motion on 45–85% of still NTSC at 10–6 dB (PAL 68–91%); `weak_adapt` cuts false motion to ≤1.4% (+4 to +16 dB synthetic PSNR, −7 to −28% real flicker); `chroma_smooth` cuts 8 dB hue σ `26.0° → 21.0°` NTSC / `36.9° → 23.5°` PAL with 0 false-colour fields **[measured-offline]**.
+- **Impossible on N3:** **"Quadrafusion" / 4-antenna MRC** is confirmed impossible — N3's `za530_lite` has only 2 active chains (`RXDFE2/3`), no 4-chain capture format, CP at 28.36/40.6 cycles, and 8 B CP ITCM free (**[from-docs] + [measured-offline]**).
+- **Shipped-code risks found:** (1) `s2_ap_hook.elf` `.bss` (`0x611f9e20`) sits only **16,864 B** below CP `.bss` (`0x611fe000`) with no linker guard — **guard added** (`39a2586`); (2) at 20 MHz, a TX-full wait can silently lap the ring (fixed in `exp_bw5_v2`, `0bd5b6c`, untouched in shipped path); (3) `AUTO` starts on idle `RX1` (`g_auto_ant_idx = 3u`) until a blitz succeeds (proposed in §8, not applied).
+- **Safety & verification:** **Zero `adb` or hardware commands run tonight**; `device/prebuilt/`, `device/analog-sdr/*.sh`, and `host/dxgi-nvenc-sender/SHA256SUMS.txt` are untouched; **1,028/1,028** tests pass (baseline **979**) and **11/11** default-OFF decoder hashes match `main` byte-for-byte.
 
 ---
 
 ## 2. Ranked Findings Table
 
-*(Populated as each goal completes.)*
+**Top-level priority ranking (by expected gain × confidence ÷ risk):**
+
+| Rank | Goal | Finding | Expected gain (labelled) | Confidence | Goggles risk | Effort to ship | State | Commit(s) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | G1 | AP `.bss` linker guard (`__bss_end <= 0x611fe000`) | Prevents silent CP `.bss` corruption (16.5 KiB margin) **[measured-offline]** | High | None | Trivial | (A) | `39a2586` |
+| 2 | G3 | SHM3 `lat_us=p50/p95` & `recyc_min_us=` logging | Unlocks real latency & VOP queue proof (`~4.1/4.6 ms` capture→push) **[modelled]** | High | None | Ready | (A) | `2d76a7c`, `01aae49` |
+| 3 | G4 | `exp_chroma_smooth` (burst-gated vertical chroma avg + coring) | 8 dB hue σ `26.0→21.0°` NTSC / `36.9→23.5°` PAL; `+1.5–1.7 dB` real chroma; 0 false colour **[measured-offline]** | High | Low (userspace) | Low | (A) | `cd73c78`, `caaaf76` |
+| 4 | G1 | `ODJI_CAP_BW5_V2` (`exp_bw5_v2`): later snap + 64-word sweep + 3×3 ms re-probe + TX-wait re-poll | Pipelined 20 MHz losses `7.15/5.10/4.50/4.35 → 0/0/0/0 /s` **[modelled]**; fixes 6/12 antenna-change drops **[from-docs]** | Medium-High | Medium (AP hook) | Medium | (A) | `cba9ef6`, `f1bb662`, `0bd5b6c` |
+| 5 | G4 | `exp_weak_adapt` (noise-following ADAPTIVE / grain / comb) | Cuts false motion `45–91% → ≤1.4%`; `+4–16 dB` synth still PSNR; `−7–28%` real flicker (mixed real luma, needs A/B) **[measured-offline]** | Medium | Low (userspace) | Low-Med | (A) | `cd73c78`, `caaaf76` |
+| 6 | G3 | `exp_disp_latest` (bounded VOP queue, cap 2) | `−2.18 ms` if VOP is FIFO; `+0.79 ms` if latest-wins (`recyc_min_us` decides) **[modelled]** | Medium | Low (renderer) | Low | (A) | `ea137f2` |
+| 7 | G3 | `LATE_LATCH_UNCAPPED` (scale past `PRESTAGE_ROWS`) | `−1.4 ms` capture→scanout under either VOP model, 0% tear **[modelled]** | Medium-High | Low | Low | (B) | `fa72c41` |
+| 8 | G2 | `dup=1` path-alignment pre-arm (`exp_pa_prearm`) | `67.4 → 0` lost blocks per start; open-hold `895 → 278 ms` **[modelled]** | Medium | Medium (first tune) | Medium | (B) | `ed3ecf5` |
+| 9 | G1 | Mode 6 pair-averaging (`shadd16`, mode 7 candidate) | 6 dB clicks `1,694 → 319`, 3 dB `10,669 → 4,425` at `+1.25` cyc/out (~58% CP) **[measured-offline]** | High | High (8 B CP ITCM free) | High | (B) | `81883d4` |
+| 10 | G2 | 4-chain MRC ("Quadrafusion") on N3 | Impossible: 2 active chains (`RXDFE2/3`), no 4-chain format, CP 70%, 8 B ITCM free **[from-docs]** | High | N/A | N/A | (C) | `ed3ecf5` |
+
+**Goal 3 (glass-to-glass latency):**
+
+| # | Finding | Evidence | Verdict |
+|---|---|---|---|
+| G3-1 | SHM3 `ts_us` / `frame_ts_us` now stamped with field arrival time (`arr2buf_us` origin); renderer logs `lat_us=p50/p95` and `recyc_min_us=` on `shm3:` | [measured-offline] unit + wiring tests | (A) default-on logging (`2d76a7c`, `01aae49`) |
+| G3-2 | W0 `inflight=2.00–2.38`, `recyc_us=21–33 ms` is compatible with both FIFO VOP (38% stacked → `exp_disp_latest` saves `−2.18 ms`) and latest-wins VOP (`recyc_min_us ≈ 12.1 ms` → `exp_disp_latest` costs `+0.79 ms`) | [modelled] `sim_display_latency.py` + `libduml_hal.so` disassembly | (A) opt-in `exp_disp_latest` (`ea137f2`); `recyc_min_us < 16,900` decides on bench |
+| G3-3 | `SHM3_PRESENT_STRIP` yields 22.91 ms mean but **71.6% tear rate** without scanout phase; `LATE_LATCH_UNCAPPED` saves `−1.4 ms` with 0% tear under both VOP models | [modelled] 8 seeds × 3,600 fields | STRIP = (C); `LATE_LATCH_UNCAPPED` = (B) |
+| G3-4 | Decode affinity `0x6` (leaving core 0 to USB FIFO 45) serializes 2 of 3 fixed slices on 2 FIFO cores (`7.5 → 45.5 ms` in `ANALOG_RESEARCH.md:309`) | [from-docs] + [modelled] | (C) dead end; keep `7u` |
 
 **Goal 1 (20 MHz feed):**
 
@@ -58,7 +86,38 @@
 ## 3. Per-Goal Investigations
 
 ### 3.1 Goal 3 — Glass-to-Glass Latency
-*(In progress.)*
+
+Commits on this branch: `2d76a7c` (`lat_us=p50/p95` instrumentation), `ea137f2` (`exp_disp_latest` prototype), `01aae49` (`recyc_min_us=` logging), `fa72c41` (`sim_display_latency.py` + tests).
+
+#### 3.1.1 Instrumentation (Verdict A — default-on logging)
+- **Daemon (`s2_sdr_daemon_n3.c`):** looks up the field's last-sample arrival timestamp (`arr2buf_us` `CLOCK_MONOTONIC` origin) before commit (`:4012`) and stamps `g_shm->slot[idx].ts_us` and `g_shm->frame_ts_us` (`:1409`), falling back to commit time for UI/static/late fields or stamps older than 200 ms.
+- **Renderer (`n3_analog_disp.c`, clean-room `n3_lat_stats.h`):** zero AnalG3N includes; reads `sl->ts_us` on commit (`:1753`), records `push_us - ts_us` right after `duss_hal_display_push_frame` (`:1828`), and reports `lat_us=<p50>/<p95>` plus `recyc_min_us=<min>` on each 2 s `shm3:` line (`:1858`). Expected `lat_us` today: ~`4062/4587 µs` **[modelled]**.
+- **Tests:** `device/analog-sdr/test_n3_lat_stats.c` (suite `lat_stats` in `test_analog_native.py`) verifies nearest-rank p50/p95 against `qsort` over 400 random windows **[measured-offline]**. Note: MP4 DVR timestamps shift ~8–10 ms earlier (still monotonic) because `avc_render` reads the same `ts_us`.
+
+#### 3.1.2 Display queue depth & `exp_disp_latest` (Verdict A — opt-in flag)
+- **Offline `libduml_hal.so` disassembly (`build/n3inspect/libduml_hal.so`):** `display_push_frame` (`0xc3ca0`) sets `iq_mode=3` and calls `ioctl(fd, 0xc4204462, &req)` (`DISP_VOP_PUSH_FRAME`). The HAL also exports `duss_hal_display_register_vsync_callback` (`0xc40b0`), `duss_hal_display_wait_sync_signal` (`0x64990`), `duss_hal_display_plane_peek_displaying_frame` (`0xcbd00`, ioctl `0xc4204465`), and `duss_hal_display_plane_pop_frame` (`0x65340`) **[measured-offline]**.
+- **Two competing readings of W0 (`inflight=2.00–2.38`, `recyc_us=21026–33094` [from-docs §36.3]):**
+  - **FIFO VOP:** 38% of pushes queue behind an already-queued frame (+16.7 ms each). `exp_disp_latest` (cap 2, wait up to 2 ms for a late recycle, drop if still full, never drop 2 in a row) saves **−2.18 ms [modelled]**.
+  - **Latest-wins VOP:** VOP keeps only the newest pending frame (matches W0 slightly better: `inflight 1.99–2.33`, `recyc 18.9–32.2 ms`, and `recycle_frame`'s existing comment). Under latest-wins, `exp_disp_latest` adds **+0.79 ms [modelled]** and should stay off.
+- **How `recyc_min_us=` settles it on the morning bench:** FIFO never recycles below `~17,174 µs`; latest-wins recycles down to `~12,100 µs` **[modelled]**. Any `recyc_min_us < 16,900` proves latest-wins.
+- **Flag:** `/data/local/tmp/odji/exp_disp_latest` (optional contents `[cap [wait_us]]`, `cap` clamped to 2–3, checked at start and every 2 s). Pure policy logic in `device/analog-sdr/n3_disp_policy.h`, tested in `test_n3_lat_stats.c`.
+
+#### 3.1.3 Early presentation timing simulator (`tools/overnight/sim_display_latency.py`)
+8 seeds × 60 s (3,600 NTSC 59.94 Hz fields against drifting 60.00 Hz VSYNC, 4-strip `dec_us=8.4 ms`, `PRESTAGE_ROWS=1010`, ~1.2 ms post-commit) **[modelled]**:
+
+| Policy | mean (ms) | p50 (ms) | p95 (ms) | max (ms) | tear % | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `FIELD_UNBOUNDED` (FIFO) | 33.28 | 33.12 | 41.02 | 43.11 | 0.0 | Shipped path if VOP is FIFO |
+| `FIELD_UNBOUNDED` (latest-wins) | 30.31 | 30.38 | 37.69 | 43.11 | 0.0 | Shipped path if VOP is latest-wins |
+| `DISP_LATEST` (either model) | 31.10 | 31.11 | 38.56 | 58.02 | 0.0 | 0.32% fields dropped |
+| `SHM3_PRESENT_STRIP` | 22.91 | 22.91 | 25.06 | 29.06 | **71.6** | Dead end without scanout-phase lock |
+| `LATE_LATCH` (capped) | 29.62 | 29.73 | 36.94 | 57.67 | 0.0 | 0.40% fields dropped |
+| `LATE_LATCH_UNCAPPED` (FIFO / LW) | 31.89 / 28.86 | — | 39.57 / 36.15 | 41.58 | 0.0 | **−1.4 ms** under either VOP model (Verdict B) |
+
+#### 3.1.4 CPU / scheduling items (Verdict C — no prototype)
+- **Decode affinity `0x6` vs `7u` (`s2_sdr_daemon_n3.c:3600, :3883`):** 3 fixed slices on 2 `SCHED_FIFO` cores serialize two slices back to back (`T2 = T3 + P/3`, already measured `7.5 → 45.5 ms` in `ANALOG_RESEARCH.md:309` **[from-docs]**); USB FIFO 45 on core 0 already preempts decode. Dead end.
+- **`bb_wait_for_wr` (`:3681`):** 16 KiB read granularity = ≤1.07 ms (0.53 ms avg **[modelled]**); 8 KiB reads already rejected in W5.
+- **`FIELD_LATE_US 2500` (`:3828`):** stall path only; zero steady-state latency impact.
 
 ### 3.2 Goal 1 — Continuous 20 MHz (30.72 MSPS) Feed
 
@@ -620,7 +679,49 @@ Not done: the weak_adapt grain variant (`cvbs_grain_row_t`) is scalar C on AArch
 
 ## 6. Test Results (Baseline vs Final)
 
-*(Baseline running on `2fa8927`.)*
+**Baseline (`origin/main` `2fa8927`) [measured-offline]:**
+- Full suite `.\.venv\Scripts\python.exe -m pytest -q tests`: **979 passed, 0 failed, 0 skipped** in 329.44 s.
+- Note on sanitizers: WinLibs MinGW64 `gcc` on Windows does not bundle `-lasan` / `-lubsan`; UBSan trap mode passes locally on `test_cvbs_quality`, and Linux GitHub Actions CI runs full ASan + UBSan on push.
+
+**Final Combined Overnight Binaries (`build/overnight/`, untracked, `build/overnight/SHA256SUMS.txt`) [measured-offline]:**
+
+| File | Size | SHA-256 | Notes |
+|---|---:|---|---|
+| `analog/s2_sdr_daemon` | 434,320 B | `5dcc87e5c6b5584fa5cab57dd0be57cbc8343bcb346529609136c11945f56562` | Stripped ARM64 static (NDK clang, 0 warnings); includes G3 + G1 + G4 flags |
+| `analog/n3_analog_disp` | 306,640 B | `bc1b677b3ae9677b21a305cbdd48181a157683adee40578f22378d7f5a92b50d` | Stripped ARM64 Bionic (NDK clang, 0 warnings); includes `lat_us=`, `recyc_min_us=`, `exp_disp_latest` |
+| `hooks/s2_ap_hook.bin` | 23,965 B | `6ba3ebc0e9df9ea770bb2888297977370f7a6bc5d3203d18dede4d9eef354630` | 611 B ITCM free; `.bss` 499,232 B (`__bss_end=0x611f9e20 <= 0x611fe000`); entry `0x51001`; 0 `__aeabi_` |
+| `hooks/s2_cp_hook_n3.bin` | 6,904 B | `0ca8f3aef1867a720270cd57bf2a804213a0a8c419e8167133aa7c734aa4e36f` | Byte-identical to shipped `device/prebuilt/analog/s2_cp_hook_n3.bin` |
+
+**Hard-rule verification (`git diff origin/main --name-only`) [measured-offline]:**
+- `device/prebuilt/*`: **0 changes**
+- `host/dxgi-nvenc-sender/SHA256SUMS.txt`: **0 changes**
+- `device/analog-sdr/*.sh`: **0 changes**
+- `OVERNIGHT_PROMPT.md`: **not committed**
+- `adb` / device commands run tonight: **0**
+
+**Branch commits (`git log --oneline origin/main..HEAD` before final docs commit):**
+```text
+4da04b2 docs: overnight report, Goal 2 (antenna diversity)
+ed3ecf5 tools: Goal 2 two-antenna combining and dup=1 pre-arm models, with tests
+61acbff docs: overnight report, Goal 4 (clarity, colour, weak signal)
+caaaf76 analog: daemon flags set-weak-adapt / set-chroma-smooth, off by default
+cd73c78 analog: opt-in weak_adapt and chroma_smooth decoder rules
+c58007f analog: CVBS quality bench and default-output identity check
+80b1673 docs: overnight report, full test suite result for Goal 1
+a38d671 tests: [perf] field list includes the opt-in bw5v2 field
+0bf8e48 docs: overnight report, Goal 1 (20 MHz feed) findings and morning plan
+0bd5b6c analog: 20 MHz v2 rules poll again after a TX-full wait
+c993686 analog: s2_rate.h says how the hook settles rate class 2
+81883d4 tools: 20 MHz pair-average CP kernel prototype (mode 7, not in the hook)
+bd70bb7 tools: 20 MHz ring read-loop model (sim_bw5_ring.py)
+f1bb662 analog: opt-in 20 MHz read-loop rules (ODJI_CAP_BW5_V2), off by default
+cba9ef6 analog: gain template sweep can run in smaller pieces
+39a2586 analog: linker guard keeps the AP hook .bss below the CP hook .bss
+fa72c41 tools: analog capture-to-scanout timing model (sim_display_latency.py)
+01aae49 analog: log the shortest push-to-recycle time (recyc_min_us=) on shm3:
+ea137f2 analog: opt-in bounded VIDEO0 queue (exp_disp_latest), off by default
+2d76a7c analog: log capture-to-push latency (lat_us=p50/p95) on the shm3: line
+```
 
 **Goal 1 (final)** [measured-offline]:
 
@@ -701,7 +802,62 @@ Not done: the weak_adapt grain variant (`cvbs_grain_row_t`) is scalar C on AArch
 
 ## 9. Morning Goggles Test Plan (Windows PowerShell 5.1)
 
-*(Populated after all prototypes and binaries are built.)*
+Run in order: **Preflight → Staging → Goal 3 (latency + 240 fps) → Goal 4 (weak-signal flags) → Goal 2 (read-only RX0/RX1 & pre-arm checks) → Goal 1 (SHARERAM scans + 20 MHz v2 hook) → Clean-up & `STOCK_DIGITAL`**. Never write `/vendor`. Always A/B inside one radio bring-up.
+
+### 9.0 Preflight & Staging (never touches `/vendor`)
+
+```powershell
+$adb = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Google.PlatformTools_Microsoft.Winget.Source_8wekyb3d8bbwe\platform-tools\adb.EXE"
+# 1. Preflight: battery, /vendor ro, stock UI healthy, 0x1c00 = 1
+@'
+cat /sys/class/power_supply/battery/capacity 2>/dev/null
+grep ' /vendor ' /proc/mounts
+echo "svc=$(getprop init.svc.dji_glasses) prop=$(getprop dji.glasses_service) sock=$(grep -c 0x1c00 /proc/net/unix)"
+'@ -replace "`r`n", "`n" | & $adb shell sh
+
+# 2. Back up /data/dji/analog/ on device before staging overnight binaries
+@'
+rm -rf /data/local/tmp/odji/analog_bak
+cp -a /data/dji/analog /data/local/tmp/odji/analog_bak
+ls -la /data/local/tmp/odji/analog_bak
+'@ -replace "`r`n", "`n" | & $adb shell sh
+
+# 3. Stage userspace overnight binaries (keep shipped hooks until Goal 1 step)
+& $adb push build/overnight/analog/s2_sdr_daemon /data/dji/analog/s2_sdr_daemon
+& $adb push build/overnight/analog/n3_analog_disp /data/dji/analog/n3_analog_disp
+@'
+chmod 755 /data/dji/analog/s2_sdr_daemon /data/dji/analog/n3_analog_disp
+sha256sum /data/dji/analog/s2_sdr_daemon /data/dji/analog/n3_analog_disp
+'@ -replace "`r`n", "`n" | & $adb shell sh
+# Verify hashes match §6:
+#   s2_sdr_daemon  : 5dcc87e5c6b5584fa5cab57dd0be57cbc8343bcb346529609136c11945f56562
+#   n3_analog_disp : bc1b677b3ae9677b21a305cbdd48181a157683adee40578f22378d7f5a92b50d
+```
+
+### 9.1 Goal 3 — Latency Instrumentation, VOP Queue Proof & 240 fps Glass-to-Glass
+
+```powershell
+# 1. Start tethered Analog on known VTX channel (strong signal) and read shm3: for 30 s
+@'
+grep 'shm3:' /data/local/tmp/odji/analog_disp.log | tail -n 15
+'@ -replace "`r`n", "`n" | & $adb shell sh
+# Record lat_us=p50/p95 (expect ~4062/4587 us), inflight=, recyc_us=, recyc_min_us=
+# Decision rule:
+#   recyc_min_us < 16900 -> VOP is latest-wins (leave exp_disp_latest OFF)
+#   recyc_min_us >= 17100 -> VOP is FIFO (test exp_disp_latest ON below)
+
+# 2. If recyc_min_us >= 17100, toggle exp_disp_latest live inside the same bring-up:
+"touch /data/local/tmp/odji/exp_disp_latest" | & $adb shell sh
+Start-Sleep -Seconds 30
+"grep 'shm3:' /data/local/tmp/odji/analog_disp.log | tail -n 15" | & $adb shell sh
+# Pass: inflight -> ~2.00, recyc_us drops ~2 ms, drop_late < 1%. Then turn back off:
+"rm -f /data/local/tmp/odji/exp_disp_latest" | & $adb shell sh
+```
+
+**240 fps glass-to-glass measurement:**
+1. Point the VTX camera at a 1 ms stopwatch / LED blinker.
+2. Film the timer and the N3 eyepiece in the same 240 fps phone clip; capture ≥20 samples per setting (default, and `exp_disp_latest` if VOP is FIFO).
+3. Record median/p95 `T_timer − T_eyepiece` (ms) and compare with `lat_us=` to separate capture+pipeline from VOP+LCD scanout.
 
 ### Goal 1 (20 MHz) — all read-only except the opt-in flag
 
@@ -788,3 +944,36 @@ How to read it:
   - q is high if the ANT2 / ANT3 result valid words (+0x20 of entries 2 and 3) are non-zero and their modes and taps match the table at the earliest read of a dup=1 start;
   - if they are zero then, q is low and the pre-arm would fall back to the shipped heal.
 - **`AUTO` (§8 item 1):** check only if the session is already in `AUTO`. `ant_active=RX1` before the first `[div]` line confirms the problem.
+
+### 9.5 Clean-Up & Return to `STOCK_DIGITAL` (`CLAUDE.md` §2.9)
+
+```powershell
+$adb = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Google.PlatformTools_Microsoft.Winget.Source_8wekyb3d8bbwe\platform-tools\adb.EXE"
+@'
+# Stop Analog cleanly, restore backed-up /data/dji/analog/, remove flags & test clips
+sh /data/dji/analog/n3_analog_launcher.sh stop
+if [ -d /data/local/tmp/odji/analog_bak ]; then
+  cp -a /data/local/tmp/odji/analog_bak/. /data/dji/analog/
+  rm -rf /data/local/tmp/odji/analog_bak
+fi
+rm -f /data/local/tmp/odji/exp_* /data/local/tmp/odji/bw5_experimental /data/local/tmp/odji/mem_*.bin
+rm -f /data/local/tmp/odji/dvr/*
+# Verify STOCK_DIGITAL checklist
+grep ' /vendor ' /proc/mounts
+echo "dji_glasses=$(getprop init.svc.dji_glasses)/$(getprop dji.glasses_service) 0x1c00=$(grep -c 0x1c00 /proc/net/unix)"
+echo "gfsk=$(getprop init.svc.dji_gfsk_agent) perf=$(getprop init.svc.sys_perf_log) media=$(getprop init.svc.dji_media_server)"
+'@ -replace "`r`n", "`n" | & $adb shell sh
+```
+
+### 9.6 Morning Results Table Template
+
+| Test | Setting / Flag | Metric(s) Observed | Expected / Pass Bar | Pass? |
+|---|---|---|---|---|
+| G3 Baseline | default | `lat_us=`, `recyc_min_us=`, `inflight=`, `recyc_us=` | `lat_us` ~4.1/4.6 ms; `recyc_min_us` settles FIFO vs LW | |
+| G3 240 fps | default / `exp_disp_latest` | Glass-to-glass median / p95 (ms, ≥20 samples) | — | |
+| G4 Weak | `set-weak-adapt 1` @ 10/8 dB | `dec_us`, `late`, visual flicker/trails | `dec_us` < +10%, `late=0`, no trails | |
+| G4 Chroma | `set-chroma-smooth 1` @ 8 dB | hue stability, B&W false colour | 0 false colour, steadier hue | |
+| G4 DC fit | DUAL + L2 `readmem 611ff06c 8` | overruns, `DCF_LEAN` count | `DCF_LEAN` ~1% | |
+| G2 RX0/RX1 | `readmem 731d1c04` / `73195d60` | entries 0–1 vs 2–3 valid/taps | confirms RX0/1 state & pre-arm `q` | |
+| G1 20 MHz | `exp_bw5_v2` (x1, x8, ant swap) | lost blocks/s, `g_bw5v2_diag`, `site=5` | <0.5/s at x8, 0 `site=5` | |
+| Clean-up | `STOCK_DIGITAL` | `/vendor ro`, `0x1c00=1`, services up | All green | |

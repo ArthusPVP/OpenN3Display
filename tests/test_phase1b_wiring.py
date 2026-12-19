@@ -195,6 +195,28 @@ def test_latency_is_field_arrival_to_push() -> None:
     assert main.index("n3_lat_add(&g_lat, sts, now_us());") < main.index("n3_lat_report(&g_lat, &lat50, &lat95);")
 
 
+def test_exp_disp_latest_is_opt_in_and_leaves_the_default_untouched() -> None:
+    """The bounded VOP queue runs only with /data/local/tmp/odji/exp_disp_latest; without it nothing changes."""
+    policy = _source("n3_disp_policy.h")
+    assert '#define N3_DP_FLAG_PATH        "/data/local/tmp/odji/exp_disp_latest"' in policy
+    assert "if (!present) return c;" in _function(policy, "n3_dp_parse")          # no file: cap 0
+    assert _function(policy, "n3_dp_decide").index("if (c.cap == 0u) return N3_DP_PUSH;") < \
+        _function(policy, "n3_dp_decide").index("N3_DP_DROP")
+    read = _function(DISP, "exp_disp_latest_read")
+    assert "if (fd < 0) return n3_dp_parse(0, NULL, 0);" in read
+    main = _function(DISP, "main")
+    gate = main.index("if (g_dl.cap) {")
+    push = main.index("rc = disp_push(disp_inst, plane, desc[slot]);")
+    assert main.index("exp_disp_latest_update();") < gate < push
+    block = main[gate:push]
+    # a dropped frame was never pushed: its surface takes the next field, and drops never run twice in a row
+    assert "pending_slot = slot;" in block and "g_dl_consec++;" in block and "continue;" in block
+    assert "n3_dp_decide(g_dl, depth, newer, now_us() - w0, g_dl_consec)" in block
+    # drop_late= etc. only reach the shm3: line through the %s filled when the experiment is on
+    report = main[main.index("char dl[96] = \"\";"):main.index('"shm3: frames=%u')]
+    assert report.index("if (g_dl.cap)") < report.index("drop_late=%u")
+
+
 def test_push_and_recycle_are_counted() -> None:
     recycle = _function(DISP, "recycle_frame")
     assert "__atomic_exchange_n(&push_us[i], 0," in recycle and "__atomic_fetch_add(&recyc_n, 1u," in recycle

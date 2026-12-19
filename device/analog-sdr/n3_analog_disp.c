@@ -250,6 +250,7 @@ static inline uint8x16_t matrix_row(uint8x16_t a, uint8x16_t b, uint8x16_t c,
 #include "n3_ui_draw.h"
 #include "n3_channel.h"
 #include "n3_lat_stats.h"
+#include "n3_disp_policy.h"
 
 typedef struct {
     uint8_t y[DISP_W], uv[DISP_W];
@@ -602,6 +603,31 @@ static uint32_t inflight_n;          /* main thread */
 static fn_disp_push_t real_disp_push;
 /* lat_us= on the shm3: line: push - slot ts_us (the field's last samples in at the receiver), main thread */
 static n3_lat_stats g_lat;
+
+/* exp_disp_latest (n3_disp_policy.h): bounded VOP queue, latest field only. Off (cap 0) unless the flag file
+ * exists; read at start and at every 2 s report, so a bench can switch it without a restart. Main thread. */
+static n3_dp_cfg g_dl;
+static uint32_t g_dl_drops, g_dl_consec;
+static uint64_t g_dl_wait_us;
+
+static n3_dp_cfg exp_disp_latest_read(void)
+{
+    char buf[64];
+    const int fd = open(N3_DP_FLAG_PATH, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return n3_dp_parse(0, NULL, 0);
+    const ssize_t n = read(fd, buf, sizeof buf);
+    close(fd);
+    return n3_dp_parse(1, buf, n > 0 ? (size_t)n : 0);
+}
+
+static void exp_disp_latest_update(void)
+{
+    const n3_dp_cfg c = exp_disp_latest_read();
+    if (c.cap != g_dl.cap || c.wait_us != g_dl.wait_us)
+        fprintf(stderr, "n3_analog_disp: exp_disp_latest %s cap=%u wait_us=%u\n", c.cap ? "on" : "off",
+                (unsigned)c.cap, (unsigned)c.wait_us);
+    g_dl = c;
+}
 
 /* VIDEO0 may discard queued frames. A returned descriptor also retires
  * earlier submissions. Never overwrite an ION surface still in scanout. */
@@ -1636,6 +1662,7 @@ int main(int argc, char **argv)
     int ui_rows = PRESTAGE_ROWS; /* display rows above the menu and HUD of the last frame */
     channel_set_grid(&ic, ic.band_idx, ic.ch_idx, now_us());
     ic.live = 1;
+    exp_disp_latest_update();
     while (!g_stop) {
         avi_active = !!(shm->hud_meta & (1u << 10));
         avi_error = !!(shm->hud_meta & (1u << 28));
@@ -1766,6 +1793,26 @@ int main(int argc, char **argv)
         }
         staged.gen = 0; staged.done_y = 0;
         blit_us += now_us() - start_blit;
+        if (g_dl.cap) {
+            /* exp_disp_latest: never stack a frame behind one already queued in VOP (n3_disp_policy.h) */
+            const uint64_t w0 = now_us();
+            n3_dp_action act;
+            for (;;) {
+                const int32_t depth = (int32_t)(pushed_seq - __atomic_load_n(&recycled, __ATOMIC_ACQUIRE));
+                const int newer = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE) != last_commit;
+                act = n3_dp_decide(g_dl, depth, newer, now_us() - w0, g_dl_consec);
+                if (act != N3_DP_WAIT || g_stop) break;
+                usleep(200);
+            }
+            g_dl_wait_us += now_us() - w0;
+            if (act == N3_DP_DROP) {
+                g_dl_drops++;
+                g_dl_consec++;
+                pending_slot = slot;   /* never pushed: the next field is drawn into the same surface */
+                continue;
+            }
+            g_dl_consec = 0;
+        }
         rc = disp_push(disp_inst, plane, desc[slot]);
         if (rc) {
             fprintf(stderr, "VIDEO0 NV12 push failed ret=%d\n", rc);
@@ -1792,10 +1839,18 @@ int main(int argc, char **argv)
             inflight_n = 0;
             uint32_t lat50 = 0, lat95 = 0;
             n3_lat_report(&g_lat, &lat50, &lat95);   /* capture (field arrival) to push, this window */
+            char dl[96] = "";   /* only with exp_disp_latest on: the default line is unchanged */
+            if (g_dl.cap)
+                snprintf(dl, sizeof dl, " exp_dl=%u/%u drop_late=%u dl_wait_us=%u", (unsigned)g_dl.cap,
+                         (unsigned)g_dl.wait_us, (unsigned)g_dl_drops,
+                         (unsigned)(g_dl_wait_us / (nrep + g_dl_drops)));
+            g_dl_drops = 0;
+            g_dl_wait_us = 0;
             fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u"
-                            " inflight=%.2f recyc_us=%u recyc_n=%u lat_us=%u/%u\n",
+                            " inflight=%.2f recyc_us=%u recyc_n=%u lat_us=%u/%u%s\n",
                     frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work,
-                    inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec, (unsigned)lat50, (unsigned)lat95);
+                    inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec, (unsigned)lat50, (unsigned)lat95, dl);
+            exp_disp_latest_update();
             t_report = now;
         }
     }

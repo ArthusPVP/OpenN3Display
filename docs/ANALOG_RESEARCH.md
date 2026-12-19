@@ -2297,3 +2297,24 @@ Offline investigation on branch `overnight/analog-limits-2026-12-20` (from `orig
 **Tested offline:** full `pytest` suite (**1,028 passed**, baseline **979**), `test_licenses.py`, `test_cvbs_quality` (11/11 default-OFF hashes match `main`), `test_cvbs_weak` (0 false colour), `arm-none-eabi-gcc` + NDK builds into `build/overnight/`.
 
 **Not tested on the goggles:** all five opt-in prototypes (`exp_disp_latest`, `exp_bw5_v2`, `exp_weak_adapt`, `exp_chroma_smooth`, plus `lat_us=`/`recyc_min_us=`), 240 fps glass-to-glass latency, real-capture CPU cost of scalar `weak_adapt`, the read-only SHARERAM/LK-SRAM scans, and the read-only RX0/RX1 & `dup=1` pre-arm delay-table checks.
+
+### 37.1 Live goggles bench verification (2026-12-19, B2 5752 MHz)
+
+One session on the bench goggles: B2 5752 MHz, -31 to -34 dB, 100 % H-sync. Binaries from `build/overnight/` (`s2_sdr_daemon` `5dcc87e5...`, `n3_analog_disp` `bc1b677b...`, the v2 AP hook for Goal 1), staged in `/data/dji/analog/` only. Results table: [report §9.6](overnight/2026-12-20-analog-limits-report.md).
+
+| Goal | Setting | Observed | Verdict |
+|---|---|---|---|
+| G3 latency | default | `lat_us` p50 **4.48–4.55 ms**, p95 **4.83–6.97 ms**; `recyc_min_us` **12,735 / 14,944 / 14,972 / 15,230 µs** | Every `recyc_min_us` is below 16,900 µs: the VOP is **latest-wins**. `exp_disp_latest` stays **OFF** [measured] |
+| G1 20 MHz | 30.72 MSPS, `rate=0x64b15` (412,437), `burst%` 81–87 | v1 (`bw5v2=0`): holes 123 → 133 → 143 → 151 → 161, **~9.5 holes/s**. v2 (`bw5v2=1`, same bring-up): holes **179 → 179, 0 new in 36+ s**, 60.0 fps, `dec_us` 8.1–8.2 ms, `m7lag_us` 0–250 µs, `rtdrop=0`, `ovr=0` | `exp_bw5_v2` stops the intra-request losses the §37 model predicted [measured] |
+| G1 antenna swaps | v2, 20 MHz | **4/4** ANT3 ↔ ANT2 swaps: 0 `site=5`, 0 `0xe0000006`, 0 new holes | pass [measured] |
+| G1 SHARERAM | `readmem 7330a000` / `7330c000` / `7330d000` | identical 20 s apart while streaming | candidates only, not a proof (§37 rule) [measured] |
+| G4 `weak_adapt` | `set-weak-adapt 1` | 60.0 fps, `dec_us` **8.46–8.53 ms** vs **8.27–8.34 ms** (+0.20 ms), `rtdrop=0`, `late=0` | pass on CPU [measured] |
+| G4 `chroma_smooth` | `set-chroma-smooth 1` | `dec_us` **21.5–21.7 ms** → `rtdrop=1`, **42–43 fps**, `lat_us` **34–35 ms** | **fail on CPU**: the scalar pass took ~13 ms a field. Rewritten after this session (below) [measured] |
+| G4 DC fit | DUAL, `DCF_LEAN` | **0 overruns**; AP fit **208,644 cyc** vs CP **232,375 cyc**; `0x3ae79` still active in DUAL | pass [measured] |
+| G2 delay tables | `readmem 73195d60`, `731d1c04` | all **4** entries `valid=1`, equal to `731d1c04` right after boot | pre-arm `q = 1`: `exp_pa_prearm` is viable [measured] |
+
+**Changed offline after this session** (report §10, commits `af59ea1`, `c512fed`, `8b01f6a`; not yet run on the goggles):
+
+- **`chroma_smooth`** now runs in integer arithmetic. The gate is a reciprocal multiply instead of a division, and the coring gain comes from a Q14 table instead of `fdiv` + `fsqrt`. NEON kernels are bit-identical to the scalar reference, and the strip's rows run on the 3 decoder workers. Quality is unchanged offline: 8 dB hue σ NTSC 25.4° → 21.1°, PAL 35.6° → 21.5°; 54 bench rows within 0.1 of the float version; 0 false colour. Estimated cost: ~0.3 ms a field on 3 threads [estimate]. Retest pass bar: `dec_us` within +0.5 ms of baseline, 60 fps, `rtdrop=0`.
+- **`AUTO`** starts on ANT2 (`g_auto_ant_idx = 0u`) instead of the idle RX1.
+- **`exp_pa_prearm`** (`ODJI_CAP_PA_PREARM = 1u << 4`, off by default; DUAL at 10 MHz only, first tune after a radio setup only). AP hook 23,985 B of 24,576 B.

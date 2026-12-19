@@ -965,15 +965,78 @@ echo "gfsk=$(getprop init.svc.dji_gfsk_agent) perf=$(getprop init.svc.sys_perf_l
 '@ -replace "`r`n", "`n" | & $adb shell sh
 ```
 
-### 9.6 Morning Results Table Template
+### 9.6 Morning Results Table (live N3, 2026-12-19, B2 5752 MHz)
+
+Measured on the bench goggles at B2 5752 MHz, -31 to -34 dB, 100 % H-sync. Blank cells were not measured in this session.
 
 | Test | Setting / Flag | Metric(s) Observed | Expected / Pass Bar | Pass? |
 |---|---|---|---|---|
-| G3 Baseline | default | `lat_us=`, `recyc_min_us=`, `inflight=`, `recyc_us=` | `lat_us` ~4.1/4.6 ms; `recyc_min_us` settles FIFO vs LW | |
-| G3 240 fps | default / `exp_disp_latest` | Glass-to-glass median / p95 (ms, ≥20 samples) | — | |
-| G4 Weak | `set-weak-adapt 1` @ 10/8 dB | `dec_us`, `late`, visual flicker/trails | `dec_us` < +10%, `late=0`, no trails | |
-| G4 Chroma | `set-chroma-smooth 1` @ 8 dB | hue stability, B&W false colour | 0 false colour, steadier hue | |
-| G4 DC fit | DUAL + L2 `readmem 611ff06c 8` | overruns, `DCF_LEAN` count | `DCF_LEAN` ~1% | |
-| G2 RX0/RX1 | `readmem 731d1c04` / `73195d60` | entries 0–1 vs 2–3 valid/taps | confirms RX0/1 state & pre-arm `q` | |
-| G1 20 MHz | `exp_bw5_v2` (x1, x8, ant swap) | lost blocks/s, `g_bw5v2_diag`, `site=5` | <0.5/s at x8, 0 `site=5` | |
-| Clean-up | `STOCK_DIGITAL` | `/vendor ro`, `0x1c00=1`, services up | All green | |
+| G3 Baseline | default | `lat_us` p50 **4.48–4.55 ms**, p95 **4.83–6.97 ms**; `recyc_min_us` **12,735 / 14,944 / 14,972 / 15,230 µs** | `lat_us` ~4.1/4.6 ms; `recyc_min_us` settles FIFO (≥ 17.1 ms) vs latest-wins | **PASS.** Every `recyc_min_us` is below 16,900 µs, so the VOP is **latest-wins**: `exp_disp_latest` stays OFF (it would cost ~+0.79 ms, §2.3) |
+| G3 240 fps | default / `exp_disp_latest` | — | — | not run |
+| G4 Weak | `set-weak-adapt 1` | 60.0 fps; `dec_us` **8.46–8.53 ms** vs **8.27–8.34 ms** baseline (+0.20 ms, +2.4 %); `rtdrop=0`, `late=0` | `dec_us` < +10 %, `late=0`, no trails | **PASS** on CPU (flicker / trails not scored at this signal level) |
+| G4 Chroma | `set-chroma-smooth 1` | `dec_us` **21.5–21.7 ms** → `rtdrop=1`, **42–43 fps**, `lat_us` **34–35 ms** | 0 false colour, steadier hue, no frame drops | **FAIL** (CPU): the scalar kernel cost ~13 ms per field on the A55. Rewritten integer + NEON after this run (§10.1); retest |
+| G4 DC fit | DUAL + L2 `readmem 611ff06c 8` | `DCF_LEAN`: **0 overruns**; AP fit **208,644 cyc** vs CP **232,375 cyc**; `0x3ae79` still active in DUAL | `DCF_LEAN` ~1 % | **PASS** |
+| G2 RX0/RX1 | `readmem 73195d60` / `731d1c04` | all **4** entries `valid=1` and match `731d1c04` right after boot | confirms RX0/1 state & pre-arm `q` | **PASS**: `q = 1` at the first tune, so `exp_pa_prearm` is viable (prototype in §10.3) |
+| G1 20 MHz | 30.72 MSPS, `rate=0x64b15` (412,437), `burst%` 81–87 | v1 (`bw5v2=0`): holes 123→133→143→151→161 (**~9.5/s**). v2 (`bw5v2=1`, same bring-up): holes **179→179, 0 new in 36+ s**, 60.0 fps, `dec_us` 8.1–8.2 ms, `m7lag_us` 0–250 µs, `rtdrop=0`, `ovr=0`. **4/4** ANT3↔ANT2 swaps: 0 `site=5`, 0 `0xe0000006`, 0 new holes. SHARERAM `7330a000`/`c000`/`d000` identical 20 s apart | < 0.5 lost blocks/s, 0 `site=5` | **PASS** (`exp_bw5_v2`) |
+| Clean-up | `STOCK_DIGITAL` | — | `/vendor ro`, `0x1c00=1`, services up | not recorded here |
+
+## 10. After the live bench (2026-12-19): follow-up changes (offline)
+
+Made offline after the §9.6 run, with **no `adb` or hardware commands**. `device/prebuilt/`, `device/analog-sdr/*.sh` and `host/dxgi-nvenc-sender/SHA256SUMS.txt` are untouched. Every new behaviour is off by default. The 11/11 default-OFF decoder hashes still match `main`. Full `pytest` suite: **1,035 passed** (was 1,028).
+
+| Commit | Change |
+|---|---|
+| `af59ea1` | `chroma_smooth`: integer row kernels, NEON, on the decoder workers (§10.1) |
+| `c512fed` | opt-in path-alignment pre-arm, `ODJI_CAP_PA_PREARM` (§10.3) |
+| `8b01f6a` | `AUTO` starts on ANT2 on the N3 (§10.2) |
+
+### 10.1 `chroma_smooth`: integer, NEON, parallel [measured-offline]
+
+**Why it failed on the goggles.** The first version ran on the main decoder thread after the parallel render, once per strip. For each chroma pair it did four integer divisions with data-dependent branches (the luma and chroma gates), plus `fdiv` + `fsqrt` + `fdiv` for the coring. The in-order A55 spent about 13 ms per field on it.
+
+**Change** (`sdr/cvbs/cvbs_yuv.c`, `cvbs_yuv_neon.h`):
+
+- Gate ramp `(2t − d) · 64 / t` → `(2t − d) · ⌈16384 / t⌉ >> 8`. It is never below the division, at most 1 above it, and fits 16 bits for `t ≤ 255`.
+- Coring gain `√(1 − s² / |c|²)` → a Q14 table indexed by `|c|²`, exact below 1024 and in steps of 32 above. The table is rebuilt only when `s` changes (in 1/16-code steps, at most once a field). The result is within 1 code of the float rule for every (Cb, Cr) pair.
+- `cs_vert_row_neon` and `cs_core_row_neon` are bit-identical to the scalar `_ref` kernels on `test_neon_shim.h`. The NDK build has no division, square root or call in either row kernel.
+- The strip's rows run on `cfg.parfor`, the same 3 threads as the render. Each row is computed into `cs_out` from the rows as they were before smoothing, then copied back in order.
+
+**Offline results:**
+
+| Check | Result |
+|---|---|
+| Row kernels: NEON model / dispatch / reference | 0 rows differ (720 vertical rows; coring over every (Cb, Cr) pair at 7 strengths) |
+| 8 dB bars, hue σ (default → CS) | NTSC 25.4° → **21.1°**, PAL 35.6° → **21.5°**, the same as the float version |
+| 8 dB bars, saturation bias (default → CS) | NTSC +9.7 % → **+2.8 %**, PAL +15.0 % → **+3.0 %**, the same as the float version |
+| Full bench (NTSC/PAL × scenes 0/11/13 × 14/8/6 dB × D/CS/WA+CS, 54 rows) | every column within 0.1 of the float version, chroma PSNR identical |
+| Black-and-white chart with WA+CS | 0 tinted fields; `test_cvbs_weak` ALL PASS |
+| Reversed 3-slice `parfor` against one thread | 8/8 cases byte-identical |
+| Default-OFF identity | 11/11 hashes = `main` |
+
+**Cost on the goggles [estimate, not measured].** From the NDK code, a 288-row field takes about 1.5 M instructions on one thread: ~0.8 ms at 1.8 GHz, or ~0.3 ms split over the 3 workers plus the dispatch. The first version took ~13 ms. **Pass bar for the retest:** with `set-chroma-smooth 1`, `dec_us` within +0.5 ms of the 8.27–8.34 ms baseline, 60.0 fps, `rtdrop=0`, `late=0`.
+
+### 10.2 `AUTO` starts on ANT2 [measured-offline]
+
+`g_auto_ant_idx` changed from `3u` (RX1, idle on the N3) to `0u` (ANT2). The site=5 re-arm swap (`idx ^ 1`) now stays on ANT2 ↔ ANT3, as its comment says. On the goggles, `set-antenna auto` should show `AUTO:ANT2` on the HUD from the first field.
+
+### 10.3 `exp_pa_prearm` prototype [measured-offline]
+
+This is the 2.2b design. The goggles showed `q = 1` (all 4 delay entries valid right after boot, §9.6).
+
+- **Hook.** `ODJI_CAP_PA_PREARM = 1u << 4` is reported by N3 offload builds. `CMD_TUNE_5G` with `a1 & ODJI_TUNE_PA_PREARM` calls `path_align_arm()` before `tune_5g_sync()`, which already applies it after the slot hold opens. The first-tune order and the restore before DJI are unchanged.
+- **Daemon.** It sends the flag only on the first tune after a radio setup, only for DUAL at 10 MHz, and only with the cap, behind `exp_pa_prearm` or `set-pa-prearm 1`. The log shows `[sdr] exp_pa_prearm: path alignment armed with the first tune (DUAL, 10 MHz)`.
+- **Size.** `s2_ap_hook.bin` is 23,985 B of 24,576 B (+20 B, 591 B free). `.bss` ends at `0x611f9e20` (≤ `0x611fe000`). Entry `0x51001`.
+- **Tests** (`tests/test_pa_prearm.py`). The hook's own lines, run over a fake calibration memory, write 8 words to the mode-3 antenna only: RX0/RX1 are untouched, nothing is written without the flag, and nothing at a later tune. The daemon rule is on in 1 of 96 input combinations.
+
+**Pass bar for the retest:** 20 DUAL starts with and 20 without, inside the same session. Count the starts that need the dup=1 heal retune, the lost blocks per start, and `site=5` (must stay 0).
+
+### 10.4 Binaries for the retest (`build/overnight/`, gitignored)
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `analog/s2_sdr_daemon` | 439,248 B | `c3ecdaf564aad5af6a0b825c2a5e02de40cfcd98592d8f71438017facc9caee4` |
+| `analog/n3_analog_disp` | 306,640 B | `bc1b677b3ae9677b21a305cbdd48181a157683adee40578f22378d7f5a92b50d` (unchanged) |
+| `hooks/s2_ap_hook.bin` | 23,985 B | `dff9ba6502ac24a4a2aeb3ad41dc1b066867cb4e007c360fa6a797c94908ce8b` |
+| `hooks/s2_cp_hook_n3.bin` | 6,904 B | `0ca8f3aef1867a720270cd57bf2a804213a0a8c419e8167133aa7c734aa4e36f` (unchanged) |
+
+Stage the daemon as in §9.0. Stage the AP hook in `/data/dji/analog/`, the same way the bw5_v2 hook was run on 2026-12-19: it loads RAM-only at the next radio setup, after the backup step of §9.0. Never put it in `/vendor` or `device/prebuilt/`. The new daemon also works with the old hook: without the cap it never sends the flag. End in `STOCK_DIGITAL` (§9.5).

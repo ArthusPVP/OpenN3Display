@@ -199,6 +199,8 @@ static void menu_back_and_rows(void)
     /* Picture tuning: Brightness, Contrast, Sharpness after Colour; Gamma, Streak and Mono comb filter under Advanced. */
     CHECK(k_menu_picture[2] == SET_BRIGHTNESS && k_menu_picture[3] == SET_CONTRAST && k_menu_picture[4] == SET_SHARPNESS);
     CHECK(k_menu_advanced[2] == SET_GAMMA && k_menu_advanced[3] == SET_DESPIKE && k_menu_advanced[4] == SET_MONO_COMB);
+    /* Both filters start on (live A/B bench, ANALOG_RESEARCH.md section 36); the receiver's defaults match. */
+    CHECK(MENU_DESPIKE_DEFAULT == 1 && MENU_MONO_COMB_DEFAULT == 1);
     CHECK(k_menu_advanced[menu_row_count(MP_ADVANCED) - 1] == ROW_RADIO_WIDTH);
     /* Left and right do nothing on the main page: no row there has a value to change. */
     n3_menu m = at_page(MP_MAIN);

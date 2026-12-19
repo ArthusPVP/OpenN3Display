@@ -1158,25 +1158,23 @@ static int g_cv_inited;
 static u32 g_cv_fs;
 static int g_sat_pct = 60;            /* analog.cmd set-sat: colour saturation, % of the standard level */
 static int g_auto_level = 0;          /* analog.cmd set-auto-level 0|1: OpenGoggles 32-bin p2/p98 stretch */
-/* Picture tuning (cvbs.h, Phase 1A). Every default is off / neutral: the decoder output is the same as without
- * these fields until a command changes one. Clamped here to the ranges cvbs.h documents (it clamps again). */
-static int g_despike    = 0;          /* analog.cmd set-despike 0|1: remove one-line FM streaks */
-static int g_mono_comb  = 0;          /* analog.cmd set-mono-comb 0|1: adaptive luma line comb when colour is off */
+/* Picture tuning (cvbs.h, Phase 1A). The streak filter and the mono comb are on by default (live A/B bench,
+ * ANALOG_RESEARCH.md section 36: 60 fps, rtdrop=0, dec_us <= 8.5 ms with every option on, about 2 ms under the
+ * 10.5 ms RT ceiling); the four levels stay neutral. Clamped here to the ranges cvbs.h documents (it clamps again). */
+static int g_despike    = 1;          /* analog.cmd set-despike 0|1: remove one-line FM streaks */
+static int g_mono_comb  = 1;          /* analog.cmd set-mono-comb 0|1: adaptive luma line comb when colour is off */
 static int g_contrast   = 0;          /* analog.cmd set-contrast -20..20 (percent about mid grey) */
 static int g_brightness = 0;          /* analog.cmd set-brightness -20..20 (video-range codes) */
 static int g_gamma      = 0;          /* analog.cmd set-gamma -20..20 (HYBRID native rows) */
 static int g_sharpness  = 0;          /* analog.cmd set-sharpness 0..3: 0 = [1 4 1] / 6 soften, 1..3 = peaking */
-static int g_n_strips   = CVBS_STRIPS; /* analog.cmd set-strips 4|6|8: strips per field (4 = today's grid) */
-/* Latency options for the Phase 2 bench, both off by default (analog.cmd, or a flag file read at start). */
-#define PATH_PIPE_EPOCH ODJI_DIR "/n3_pipe_epoch"   /* L2: queue the next epoch request on the sync N3 path */
-#define PATH_READ_8K    ODJI_DIR "/n3_read_8k"      /* L3: 8 KiB sync stream reads instead of 16 KiB */
-static int g_pipe_epoch = 0;          /* analog.cmd set-pipe-epoch 0|1 */
-static int g_read_8k    = 0;          /* analog.cmd set-read-8k 0|1 */
+/* L2 epoch pipelining on the sync N3 path: on by default (section 36, m7lag_us 1250-2000 -> 250-1000). Off for
+ * this session: set-pipe-epoch 0; off for good: the file no_pipe_epoch. A failed read turns it off until the
+ * link reopens (pipe_epoch_fallback). */
+#define PATH_NO_PIPE_EPOCH ODJI_DIR "/no_pipe_epoch"
+static int g_pipe_epoch = 1;          /* analog.cmd set-pipe-epoch 0|1 */
 static u64 g_di_us_acc  = 0ULL;       /* decode worker only: cvbs_render_native_rows time since the last [perf] */
 
 static int clamp_int(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
-/* set-strips: 4, 6 or 8; anything else keeps the default grid. */
-static int strips_arg(int v) { return (v == 6 || v == 8) ? v : CVBS_STRIPS; }
 /* Legacy renderers use ARGB. The YUV-capable renderer advertises support. */
 static int g_renderer_yuv;
 static int g_cvbs_preset = CVBS_PRESET_HYBRID; /* matches the renderer default (audit P1-2) */
@@ -1192,7 +1190,9 @@ static volatile int g_hud_color   = 0; /* 0 = AUTO SIGNAL, 1..7 = fixed color pa
 static int g_invert_fm    = 0;        /* 0 = standard FPV FM polarity, 1 = inverted */
 static int g_std_override = 0;        /* 0 = AUTO, 1 = NTSC, 2 = PAL */
 static volatile int g_video_mode  = 0; /* 0 = COLOR, 1 = B/W long range (7.68 MSPS); v9 RAW CLR (2) maps to 0 */
-static volatile int g_deinterlace = 2; /* 0 = BOB (Fast), 1 = ELA (Sharp), 2 = WEAVE (640x480@60, N3 default), 3 = ADAPTIVE */
+/* 0 = BOB (Fast), 1 = ELA (Sharp), 2 = WEAVE (640x480@60), 3 = ADAPTIVE (NEON motion-adaptive, N3 default:
+ * no 16.7 ms WEAVE staleness on motion at a solid 60 fps, ANALOG_RESEARCH.md section 36) */
+static volatile int g_deinterlace = 3;
 static int g_rf_hooked    = 0;        /* 0 = stock O4 digital, 1 = volatile analog RX hook active */
 static u32 g_nf_override  = 0;        /* optional explicit NF hex override */
 static u32 g_psd_db[256];             /* latest 256-bin FFT PSD (0..100 dB) */
@@ -3465,14 +3465,14 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const str
             if (got == total) return 0;
         }
     }
-    /* Fallback for non-2048 B USB framing (e.g. N3): 16 KiB (1.07 ms) live streaming reads,
-     * 8 KiB (0.53 ms at 15.36 MSPS) with L3 (g_read_8k): each chunk reaches the ring sooner. */
+    /* Fallback for non-2048 B USB framing (e.g. N3): 16 KiB (1.07 ms) live streaming reads. 8 KiB reads were
+     * measured and rejected (section 36: +0.5 ms decode CPU, no m7lag gain). */
     static u8 s_fb_chunk[16384u] __attribute__((aligned(64)));
-    const u32 fb_max = g_read_8k ? 8192u : (u32)sizeof(s_fb_chunk);
-    /* L2 (g_pipe_epoch): queue the next request before the epoch's last read, as the 2 KiB path does once
-     * its last URB is in flight, so the M7 starts the next epoch without waiting for the host's turnaround.
-     * spec_submit is a no-op once a request is queued (or pipelining was turned off); spec_read_hdr resends
-     * a request that never left the host and turns pipelining off; a failed read turns it off too. */
+    const u32 fb_max = (u32)sizeof(s_fb_chunk);
+    /* L2 (g_pipe_epoch, on by default): queue the next request before the epoch's last read, as the 2 KiB
+     * path does once its last URB is in flight, so the M7 starts the next epoch without waiting for the host's
+     * turnaround. spec_submit is a no-op once a request is queued (or pipelining was turned off); spec_read_hdr
+     * resends a request that never left the host and turns pipelining off; a failed read turns it off too. */
     const int pipe = g_pipe_epoch && next;
     u32 zlp_n = 0u, halt_clears = 0u;
     while (got < total) {
@@ -3759,7 +3759,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.brightness = (s8)clamp_int(g_brightness, -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
     c.gamma      = (s8)clamp_int(g_gamma, -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
     c.sharpness  = (u8)clamp_int(g_sharpness, 0, CVBS_SHARP_MAX);
-    c.n_strips   = (u8)strips_arg(g_n_strips);
+    c.n_strips   = CVBS_STRIPS;   /* 6 and 8 strips were measured and rejected (section 36: RT throttle) */
     if (reset_demod || !g_cv_inited || g_cv_fs != want_fs) {
         cvbs_init(g_cv, &c);
         g_cv_inited = 1;
@@ -4094,10 +4094,9 @@ static void demod_worker_main(void)
                 const u64 mf = thread_major_faults();
                 pp = buf_str(pp, " majflt="); pp = buf_u64(pp, mf - majflt);
                 majflt = mf;
-                /* Phase 1B options in effect (all 0 / 4 by default): L2 pipelining, L3 8 KiB reads, strips per field */
+                /* L2 epoch pipelining in effect (on by default; 0 after set-pipe-epoch 0, no_pipe_epoch or a
+                 * failed read) */
                 pp = buf_str(pp, " l2="); pp = buf_u64(pp, (u64)(g_pipe_epoch && !g_spec_disabled));
-                pp = buf_str(pp, " l3="); pp = buf_u64(pp, (u64)g_read_8k);
-                pp = buf_str(pp, " strips="); pp = buf_u64(pp, (u64)strips_arg(g_n_strips));
                 *pp++ = '\n';
                 log_write(1, pb, (size_t)(pp - pb));
                 p_fields = p_steps = p_late = p_conc = 0u;
@@ -4491,11 +4490,9 @@ int c_main(int argc, char **argv)
         }
     }
     out_str("[sdr] AnalG3N v" ANALG3N_VERSION " s2_sdr_daemon\n");
-    /* Phase 2 bench flags (off unless the file exists; analog.cmd can change them later). */
-    g_pipe_epoch = path_exists(PATH_PIPE_EPOCH) ? 1 : 0;
-    g_read_8k    = path_exists(PATH_READ_8K) ? 1 : 0;
-    if (g_pipe_epoch) out_str("[sdr] " PATH_PIPE_EPOCH ": L2 epoch pipelining on\n");
-    if (g_read_8k)    out_str("[sdr] " PATH_READ_8K ": L3 8 KiB stream reads\n");
+    /* L2 epoch pipelining: on unless the opt-out file exists (analog.cmd set-pipe-epoch can change it later). */
+    g_pipe_epoch = path_exists(PATH_NO_PIPE_EPOCH) ? 0 : 1;
+    if (!g_pipe_epoch) out_str("[sdr] " PATH_NO_PIPE_EPOCH ": L2 epoch pipelining off\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
     sdr_cmd_cursor cmd_cur = { 0, 0 };
@@ -5052,16 +5049,10 @@ int c_main(int argc, char **argv)
                             g_gamma = clamp_int(parse_dec(line + 10), -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
                         } else if (starts_with(line, "set-sharpness ")) {
                             g_sharpness = clamp_int(parse_dec(line + 14), 0, CVBS_SHARP_MAX);
-                        } else if (starts_with(line, "set-strips ")) {
-                            g_n_strips = strips_arg(parse_dec(line + 11));   /* the decoder switches at the next field */
                         } else if (starts_with(line, "set-pipe-epoch ")) {
                             g_pipe_epoch = parse_dec(line + 15) ? 1 : 0;     /* next stream read */
                             out_str(g_pipe_epoch ? "[sdr] set-pipe-epoch: L2 epoch pipelining on\n"
                                                  : "[sdr] set-pipe-epoch: L2 epoch pipelining off\n");
-                        } else if (starts_with(line, "set-read-8k ")) {
-                            g_read_8k = parse_dec(line + 12) ? 1 : 0;        /* next stream read */
-                            out_str(g_read_8k ? "[sdr] set-read-8k: L3 8 KiB stream reads\n"
-                                              : "[sdr] set-read-8k: L3 off, 16 KiB stream reads\n");
                         } else if (starts_with(line, "set-bw ")) {
                             /* Startup only: a live bw change stalls the L1C 0xc001 consumer about once
                              * in 3-5 switches (AR section 20.3). This picks the next Analog start. */

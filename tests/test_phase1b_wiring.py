@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Phase 1B: the Phase 1A decoder options reach the receiver, the latency options (L2, L3) and the timing
-fields exist, and every one of them is off / neutral until it is asked for. Offline checks only."""
+"""Phase 1B / Phase 2: the Phase 1A decoder options reach the receiver, the timing fields exist, and the
+defaults are the ones the live A/B bench promoted (ANALOG_RESEARCH.md section 36): ADAPTIVE deinterlacing, L2
+epoch pipelining, Streak filter and Mono comb on, the four picture levels neutral. The rejected L3 (8 KiB reads)
+and L4 (6 / 8 strips) options are gone. Offline checks only."""
 
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ def _function(src: str, name: str) -> str:
 
 DAEMON = _source("s2_sdr_daemon_n3.c")
 DISP = _source("n3_analog_disp.c")
+MENU = _source("n3_menu.h")
 
 
 # ---------------------------------------------------------------- receiver (s2_sdr_daemon_n3.c)
@@ -35,26 +38,42 @@ def test_decoder_config_carries_the_tuning_fields_with_the_magic() -> None:
     cfg = _function(DAEMON, "demod_ensure_config")
     assert "c.ext_magic  = CVBS_CFG_EXT_MAGIC;" in cfg
     for field, source in (("despike", "g_despike"), ("mono_comb", "g_mono_comb"), ("contrast", "g_contrast"),
-                          ("brightness", "g_brightness"), ("gamma", "g_gamma"), ("sharpness", "g_sharpness"),
-                          ("n_strips", "g_n_strips")):
+                          ("brightness", "g_brightness"), ("gamma", "g_gamma"), ("sharpness", "g_sharpness")):
         assert re.search(rf"c\.{field}\s*= .*{source}", cfg), field
+    # L4 was rejected: always the decoder's default 4-strip grid
+    assert re.search(r"c\.n_strips\s*= CVBS_STRIPS;", cfg)
     # The magic and the fields are set before either decoder call reads c.
     assert cfg.index("c.ext_magic") < cfg.index("cvbs_init(g_cv, &c)") < cfg.index("cvbs_config(g_cv, &c)")
 
 
-def test_every_new_option_is_off_by_default() -> None:
-    for name, value in (("g_despike", "0"), ("g_mono_comb", "0"), ("g_contrast", "0"), ("g_brightness", "0"),
-                        ("g_gamma", "0"), ("g_sharpness", "0"), ("g_n_strips", "CVBS_STRIPS"),
-                        ("g_pipe_epoch", "0"), ("g_read_8k", "0")):
+def test_promoted_defaults() -> None:
+    """The live A/B bench winners are on; the picture levels stay neutral."""
+    for name, value in (("g_despike", "1"), ("g_mono_comb", "1"), ("g_contrast", "0"), ("g_brightness", "0"),
+                        ("g_gamma", "0"), ("g_sharpness", "0"), ("g_pipe_epoch", "1")):
         assert re.search(rf"^static int {name}\s*= {value};", DAEMON, re.M), name
-    # set-strips accepts 4, 6 or 8 only; anything else is today's 4-strip grid
-    assert "return (v == 6 || v == 8) ? v : CVBS_STRIPS;" in _function(DAEMON, "strips_arg")
+    assert re.search(r"^static volatile int g_deinterlace = 3;", DAEMON, re.M)   # ADAPTIVE, not WEAVE (2)
+
+
+def test_receiver_and_menu_filter_defaults_agree() -> None:
+    """The renderer sends only what differs from the receiver's defaults, so the two must match."""
+    for menu, daemon in (("MENU_DESPIKE_DEFAULT", "g_despike"), ("MENU_MONO_COMB_DEFAULT", "g_mono_comb")):
+        m = re.search(rf"^#define {menu} (\d+)$", MENU, re.M)
+        d = re.search(rf"^static int {daemon}\s*= (\d+);", DAEMON, re.M)
+        assert m and d and m[1] == d[1] == "1", menu
+
+
+@pytest.mark.parametrize("gone", ["g_read_8k", "set-read-8k", "n3_read_8k", "PATH_READ_8K", " l3=",
+                                  "g_n_strips", "set-strips", "strips_arg", " strips=",
+                                  "n3_pipe_epoch", "PATH_PIPE_EPOCH "])
+def test_rejected_bench_options_are_removed(gone: str) -> None:
+    """L3 (8 KiB reads) and L4 (6 / 8 strips) lost the bench; L2's opt-in flag became the opt-out no_pipe_epoch."""
+    assert gone not in DAEMON, gone
 
 
 COMMANDS = {
     "set-despike ": "g_despike", "set-mono-comb ": "g_mono_comb", "set-contrast ": "g_contrast",
     "set-brightness ": "g_brightness", "set-gamma ": "g_gamma", "set-sharpness ": "g_sharpness",
-    "set-strips ": "g_n_strips", "set-pipe-epoch ": "g_pipe_epoch", "set-read-8k ": "g_read_8k",
+    "set-pipe-epoch ": "g_pipe_epoch",
 }
 
 
@@ -78,14 +97,14 @@ def test_tuning_commands_are_clamped_to_the_decoder_ranges() -> None:
                      DAEMON)
 
 
-def test_bench_flag_files_are_read_at_start() -> None:
-    assert '#define PATH_PIPE_EPOCH ODJI_DIR "/n3_pipe_epoch"' in DAEMON
-    assert '#define PATH_READ_8K    ODJI_DIR "/n3_read_8k"' in DAEMON
+def test_pipe_epoch_opt_out_file_is_read_at_start() -> None:
+    """Like no_dcfit / no_gain_v2: on unless ODJI_DIR/no_pipe_epoch exists."""
+    assert '#define PATH_NO_PIPE_EPOCH ODJI_DIR "/no_pipe_epoch"' in DAEMON
     main = _function(DAEMON, "c_main")
-    assert "g_pipe_epoch = path_exists(PATH_PIPE_EPOCH) ? 1 : 0;" in main
-    assert "g_read_8k    = path_exists(PATH_READ_8K) ? 1 : 0;" in main
-    # before the radio is opened, so the first stream read already has them
-    assert main.index("path_exists(PATH_PIPE_EPOCH)") < main.index("probe_hook_live(&fd)")
+    assert "g_pipe_epoch = path_exists(PATH_NO_PIPE_EPOCH) ? 0 : 1;" in main
+    assert main.count("g_pipe_epoch = path_exists(") == 1
+    # before the radio is opened, so the first stream read already has it
+    assert main.index("path_exists(PATH_NO_PIPE_EPOCH)") < main.index("probe_hook_live(&fd)")
 
 
 def _sync_path() -> str:
@@ -93,15 +112,16 @@ def _sync_path() -> str:
     return read[read.index("Fallback for non-2048 B USB framing"):]
 
 
-def test_l3_reads_8k_only_when_asked() -> None:
+def test_sync_path_always_reads_16k() -> None:
     sync = _sync_path()
-    assert "static u8 s_fb_chunk[16384u]" in sync                 # the buffer keeps its size
-    assert "const u32 fb_max = g_read_8k ? 8192u : (u32)sizeof(s_fb_chunk);" in sync
+    assert "static u8 s_fb_chunk[16384u]" in sync
+    assert "const u32 fb_max = (u32)sizeof(s_fb_chunk);" in sync
+    assert "8192u" not in sync
     assert "u32 chunk = rem > fb_max ? fb_max : rem;" in sync
     assert "bulk_xfer(fd, EP_IN, s_fb_chunk, chunk, timeout_ms)" in sync
 
 
-def test_l2_pipelines_the_sync_path_only_when_asked_and_falls_back() -> None:
+def test_l2_pipelines_the_sync_path_and_falls_back() -> None:
     sync = _sync_path()
     assert "const int pipe = g_pipe_epoch && next;" in sync
     # queued before the epoch's last read, through the existing machinery (one request at most: spec_submit)
@@ -120,7 +140,7 @@ def test_l2_pipelines_the_sync_path_only_when_asked_and_falls_back() -> None:
 PERF_FIELDS = ["mode", "fp16", "std", "il", "clr", "di", "ant", "fps", "dec_us", "steps", "par", "ren_us", "di_us",
                "arr2buf_us", "q_us", "late", "conc%", "err", "clk", "burst%", "L", "reacq", "slips", "holes", "ovr",
                "dup", "txw", "m7lag_us", "pf", "cp", "dcfit", "usb_ms", "rtdrop", "freezes", "freeze_max_ms",
-               "restarts", "poll_ms", "majflt", "l2", "l3", "strips"]
+               "restarts", "poll_ms", "majflt", "l2"]
 
 
 def test_perf_line_keeps_its_fields_and_adds_di_us() -> None:
@@ -168,12 +188,15 @@ def test_push_and_recycle_are_counted() -> None:
     assert main.index("disp_push = disp_push_counted;") < main.index("reg_cb(disp_inst, plane, (void *)recycle_frame")
 
 
-def test_new_settings_start_neutral_and_conf_version_stays() -> None:
+def test_new_settings_defaults_and_conf_version_stays() -> None:
     assert "#define ANALOG_CONF_VERSION 2" in DISP
     init = _function(DISP, "input_init")
-    assert "ic->brightness = ic->contrast = ic->gamma = 0;" in init
-    assert "ic->sharpness = 0;" in init and "ic->despike = ic->mono_comb = 0;" in init
+    assert "ic->brightness = ic->contrast = ic->gamma = 0;" in init and "ic->sharpness = 0;" in init
+    assert "ic->despike = MENU_DESPIKE_DEFAULT;" in init and "ic->mono_comb = MENU_MONO_COMB_DEFAULT;" in init
     assert "send_picture_tuning(ic);" in _function(DISP, "load_and_apply_analog_conf")
+    tuning = _function(DISP, "send_picture_tuning")
+    assert "if (ic->despike != MENU_DESPIKE_DEFAULT)" in tuning
+    assert "if (ic->mono_comb != MENU_MONO_COMB_DEFAULT)" in tuning
 
 
 # A host build of the renderer's own conf code (copied out of n3_analog_disp.c, unchanged), with doubles for
@@ -212,7 +235,8 @@ static int failures;
 static input_ctl_t fresh(void)
 {
     input_ctl_t ic = { .ch_idx = 0, .preset = 1, .ant_mode = ANT_DUAL, .vsign_pos = 1, .aspect_16_9 = 1,
-                       .saturation = 60, .cmd_path = "analog.cmd" };
+                       .saturation = 60, .despike = MENU_DESPIKE_DEFAULT, .mono_comb = MENU_MONO_COMB_DEFAULT,
+                       .cmd_path = "analog.cmd" };
     sent[0] = 0;
     return ic;
 }
@@ -224,9 +248,11 @@ static void put(const char *text)
     fputs(text, f);
     fclose(f);
 }
+/* The receiver's defaults: levels neutral, both filters on. */
 static int neutral(const input_ctl_t *ic)
 {
-    return !ic->brightness && !ic->contrast && !ic->gamma && !ic->sharpness && !ic->despike && !ic->mono_comb;
+    return !ic->brightness && !ic->contrast && !ic->gamma && !ic->sharpness && ic->despike == 1 &&
+           ic->mono_comb == 1;
 }
 static int sent_tuning(void)
 {
@@ -237,7 +263,7 @@ static int sent_tuning(void)
 }
 int main(void)
 {
-    /* A conf saved before Phase 1B: everything new stays neutral and nothing new is sent. */
+    /* A conf saved before Phase 1B: levels neutral, both filters on, and nothing new is sent. */
     input_ctl_t ic = fresh();
     put("conf_v=2\nband=F\nch=4\nstd=1\nfast_bw=0\npreset=1\nauto_level=1\nvsign=1\naspect169=0\nosd=1\n"
         "saturation=90\ndvr_mode=2\n");
@@ -254,19 +280,21 @@ int main(void)
     put(NULL);
     load_and_apply_analog_conf(&ic, 0, 0);
     CHECK(neutral(&ic) && !sent_tuning() && strstr(sent, "set-sat 60\n"));
-    /* Saved choices are loaded and sent. */
+    /* Saved choices are loaded and sent; a saved filter off is a choice too. */
     ic = fresh();
-    put("conf_v=2\nbrightness=5\ncontrast=-10\ngamma=20\nsharpness=2\ndespike=1\nmono_comb=1\n");
+    put("conf_v=2\nbrightness=5\ncontrast=-10\ngamma=20\nsharpness=2\ndespike=0\nmono_comb=0\n");
     load_and_apply_analog_conf(&ic, 0, 0);
     CHECK(ic.brightness == 5 && ic.contrast == -10 && ic.gamma == 20 && ic.sharpness == 2);
-    CHECK(ic.despike == 1 && ic.mono_comb == 1);
-    CHECK(strstr(sent, "set-brightness 5\nset-contrast -10\nset-gamma 20\nset-sharpness 2\nset-despike 1\n"
-                       "set-mono-comb 1\n") != NULL);
-    /* Neutral ones are not sent, others are. */
+    CHECK(ic.despike == 0 && ic.mono_comb == 0);
+    CHECK(strstr(sent, "set-brightness 5\nset-contrast -10\nset-gamma 20\nset-sharpness 2\nset-despike 0\n"
+                       "set-mono-comb 0\n") != NULL);
+    /* Defaults are not sent, others are: one filter left on, the other off. */
     ic = fresh();
-    put("conf_v=2\nbrightness=0\ncontrast=15\ngamma=0\nsharpness=0\ndespike=0\nmono_comb=0\n");
+    put("conf_v=2\nbrightness=0\ncontrast=15\ngamma=0\nsharpness=0\ndespike=1\nmono_comb=0\n");
     load_and_apply_analog_conf(&ic, 0, 0);
+    CHECK(ic.despike == 1 && ic.mono_comb == 0);
     CHECK(strstr(sent, "set-contrast 15\n") && !strstr(sent, "set-brightness") && !strstr(sent, "set-despike"));
+    CHECK(strstr(sent, "set-mono-comb 0\n") != NULL);
     /* Values off the menu's grid or out of range are ignored. */
     ic = fresh();
     put("conf_v=2\nbrightness=25\ncontrast=3\ngamma=-25\nsharpness=7\n");
@@ -274,12 +302,12 @@ int main(void)
     CHECK(neutral(&ic) && !sent_tuning());
     /* Saved and read back. */
     ic = fresh();
-    ic.brightness = -20; ic.contrast = 20; ic.gamma = -5; ic.sharpness = 3; ic.despike = 1; ic.mono_comb = 0;
+    ic.brightness = -20; ic.contrast = 20; ic.gamma = -5; ic.sharpness = 3; ic.despike = 0; ic.mono_comb = 0;
     save_analog_conf(&ic);
     input_ctl_t back = fresh();
     load_and_apply_analog_conf(&back, 0, 0);
     CHECK(back.brightness == -20 && back.contrast == 20 && back.gamma == -5 && back.sharpness == 3);
-    CHECK(back.despike == 1 && back.mono_comb == 0);
+    CHECK(back.despike == 0 && back.mono_comb == 0);
     FILE *f = fopen(ANALOG_CONF_PATH, "r");
     char text[1024] = { 0 };
     CHECK(f && fread(text, 1, sizeof text - 1, f) > 0);
@@ -307,6 +335,8 @@ def conf_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
     names = ("PICTURE_ADJ_MAX", "PICTURE_ADJ_STEP", "SHARPNESS_MAX", "SATURATION_MIN", "SATURATION_MAX",
              "SATURATION_STEP")
     defines = "\n".join(re.search(rf"^#define {n} .*$", DISP, re.M)[0] for n in names)
+    defines += "\n" + "\n".join(re.search(rf"^#define {n} .*$", MENU, re.M)[0]
+                                for n in ("MENU_DESPIKE_DEFAULT", "MENU_MONO_COMB_DEFAULT"))
     functions = "\n\n".join(_function(DISP, n) for n in (
         "picture_adj_load", "picture_adj_step", "picture_adj_text", "send_picture_tuning", "save_analog_conf",
         "load_and_apply_analog_conf"))

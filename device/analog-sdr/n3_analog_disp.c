@@ -169,7 +169,8 @@ static int dvr_mode; /* 0: MP4, 1: AVI, 2: MP4 + HUD */
 #define SATURATION_STEP 10
 /* Picture tuning sent to the receiver (analog.cmd set-brightness / set-contrast / set-gamma / set-sharpness /
  * set-despike / set-mono-comb). The receiver documents and clamps the ranges; its headers are not included here
- * (linking permission, THIRD_PARTY_NOTICES.md 1.1), so they are repeated. 0 is neutral / off for every one. */
+ * (linking permission, THIRD_PARTY_NOTICES.md 1.1), so they are repeated. 0 is neutral for the four levels; the
+ * Streak and Mono comb filters start on (MENU_DESPIKE_DEFAULT, MENU_MONO_COMB_DEFAULT in n3_menu.h). */
 #define PICTURE_ADJ_MAX 20   /* brightness, contrast, gamma: -20..20 */
 #define PICTURE_ADJ_STEP 5
 #define SHARPNESS_MAX 3      /* 0 = the receiver's soft filter, 1..3 = sharper */
@@ -888,9 +889,10 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->aspect_16_9 = 1;  /* 16:9 FULL */
     ic->show_osd = show_osd;
     ic->saturation = 60;
-    ic->brightness = ic->contrast = ic->gamma = 0;   /* picture tuning: neutral / off */
+    ic->brightness = ic->contrast = ic->gamma = 0;   /* picture tuning: levels neutral */
     ic->sharpness = 0;
-    ic->despike = ic->mono_comb = 0;
+    ic->despike = MENU_DESPIKE_DEFAULT;               /* the two filters on, as in the receiver */
+    ic->mono_comb = MENU_MONO_COMB_DEFAULT;
     ic->back_down_us = 0;
     ic->cmd_path = cmd_path;
     for (int i = 0; i < 4; i++)
@@ -1003,8 +1005,9 @@ static void picture_adj_text(char *out, size_t n, int value)
     snprintf(out, n, value ? "%+d" : "%d", value);
 }
 
-/* At the start, only what differs from the receiver's own defaults (all off / neutral): with an old conf, or
- * none, nothing more is sent than before, and a value a bench script gave the receiver is not undone. */
+/* At the start, only what differs from the receiver's own defaults (levels 0, the two filters on): with an old
+ * conf, or none, nothing more is sent than before, and a value a bench script gave the receiver is not undone.
+ * A saved despike=0 or mono_comb=0 is a choice and is sent. */
 static void send_picture_tuning(const input_ctl_t *ic)
 {
     char cmd[192], *p = cmd;
@@ -1013,8 +1016,10 @@ static void send_picture_tuning(const input_ctl_t *ic)
     if (ic->contrast)   p += snprintf(p, (size_t)(end - p), "set-contrast %d\n", ic->contrast);
     if (ic->gamma)      p += snprintf(p, (size_t)(end - p), "set-gamma %d\n", ic->gamma);
     if (ic->sharpness)  p += snprintf(p, (size_t)(end - p), "set-sharpness %d\n", ic->sharpness);
-    if (ic->despike)    p += snprintf(p, (size_t)(end - p), "set-despike 1\n");
-    if (ic->mono_comb)  p += snprintf(p, (size_t)(end - p), "set-mono-comb 1\n");
+    if (ic->despike != MENU_DESPIKE_DEFAULT)
+        p += snprintf(p, (size_t)(end - p), "set-despike %d\n", ic->despike);
+    if (ic->mono_comb != MENU_MONO_COMB_DEFAULT)
+        p += snprintf(p, (size_t)(end - p), "set-mono-comb %d\n", ic->mono_comb);
     if (p != cmd) send_analog_cmd(ic->cmd_path, cmd);
 }
 

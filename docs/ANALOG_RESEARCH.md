@@ -2214,3 +2214,71 @@ Installed via sanctioned `analog-update` (`0.4.1 -> 0.4.2` + §35.4 build; `/ven
 
 1. Confirm on the affected reporters' units (#14, #15, #16) — including starting immediately after an actively linked digital O4 Air Unit session — once released.
 2. If any failing report still comes in, its start trace (`[sdr] start ...`) and `goggles/sdruart.log` will show the exact step and `phy_arg_1` phase.
+
+## 36. Phase 1 & Phase 2: Latency Reduction and Picture Quality — Live Goggles A/B Bench (2026-12-18)
+
+Phase 1 added picture options to the decoder (`sdr/cvbs`) and wired them to the receiver, all off by default (Phase 1A: decoder, Phase 1B: receiver, renderer and menu). Phase 2 measured each one on the goggles, one at a time, so that only measured winners become defaults. This section records the measurements and what changed in the code as a result.
+
+### 36.1 Where the ~60 ms came from
+
+Before Phase 1, Analog felt about 60 ms behind. The receiver's own work is much smaller than that, so most of the delay comes from how fields and the panel line up. The table is an estimate built from the `[perf]` and `shm3:` timings and the video timing, not a glass-to-glass measurement (none has been made yet, §36.5).
+
+| Stage | Time | What sets it |
+|---|---|---|
+| Field capture | up to 16.7 ms | A field (NTSC, 60 fields/s) can only be finished after its last line has arrived. Structural: no decoder can avoid it. |
+| `WEAVE` staleness | +16.7 ms on motion | `WEAVE` builds each frame from the new field and the one before it. On motion, half the lines are a field old: moving edges show where they were 16.7 ms earlier. This is the part Phase 2 removes. |
+| Our pipeline (radio → ring → decode → `VIDEO0`) | ~6–7 ms | `m7lag_us` 1.25–2 ms, `dec_us` ~6.7 ms, `work_us` ~9 ms (render, overlapped with the next field's decode). |
+| Panel wait and scanout | ~8 ms wait + up to 16.7 ms scan | The N3 has a 60 Hz LCD (no `pace.h`-style beam racing as on the G3's 100 Hz OLED, §15). A frame waits for the next refresh, then is drawn top to bottom. Structural. |
+
+The transmitter's camera and encoder add their own delay before any of this; it is not ours to change.
+
+So of the ~60 ms, about 17 ms was `WEAVE`'s stale field and only ~6–7 ms is our own pipeline. The rest is field and panel timing.
+
+### 36.2 #5 "QuadFusion" (4-antenna MRC) ruled out on N3
+
+The G3's `mrc4.c` combines four antennas. It cannot be carried over to the N3:
+
+- **Only 2 active RX chains.** The N3's `za530_lite` Sparrow2 runs `RXDFE2` and `RXDFE3`; `RXDFE0/1` are idle (§2). There are no third and fourth antennas to combine. The existing `DUAL` mode (§28) already combines the two that exist.
+- **Ring wrap 3.4 ms.** With the extra I/Q traffic the sample ring would wrap every 3.4 ms, too short for the host to drain it reliably.
+- **CP M7 at 100–113 %.** The radio's CP core would need more than all of its time.
+- **20 B of CP ITCM free.** There is no room left in the CP hook (`s2_cp_hook_n3.ld`, 6912 B) for more code.
+
+### 36.3 Live A/B bench (W0–W6)
+
+**Setup:** DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`), VTX on **B1 (5733 MHz)**, `-30` to `-38 dB`, 100 % H-sync, one radio bring-up for all runs. Each run changed only the options listed and was read from the receiver's `[perf]` line and the renderer's `shm3:` line. The RT ceiling is the decode thread's real-time budget, 10.5 ms per field: above it the thread drops to normal scheduling and `rtdrop` counts up.
+
+| Run | Options | fps | `dec_us` | `di_us` | `work_us` | `m7lag_us` | `rtdrop` | Result |
+|---|---|---|---|---|---|---|---|---|
+| **W0** | Baseline: `WEAVE` (`di=2`), all off | 59.9–60.0 | 6713–6881 | 428–448 | 8933–8969 | 1250–2000 | 0 | reference (`holes=0`, `inflight=2.00–2.38`, `recyc_us=21026–33094`) |
+| **W1** | NEON `ADAPTIVE` (`di=3`; L1 + #3) | 59.9–60.0 | 6789–6901 | 2770–3265 | 8968–9275 | 1250–2000 | 0 | **winner**: no `WEAVE` staleness, 60 fps held (`holes=0`) |
+| **W2** | Every quality option: `di=3`, `despike=1`, `mono_comb=1`, `sharpness=2`, `gamma=10`, `contrast=5` | 59.9–60.0 | 8332–8488 | 3858–3900 | 9196–9403 | 1000–2000 | 0 | **winner**: `dec_us` peak 8.49 ms, about 2 ms under the 10.5 ms RT ceiling (`holes=0`) |
+| **W3** | L4: 6 strips per field | 55.9–58.9 | 12653–13438 | 4119–4203 | 9994–12782 | — | 1 | **rejected**: RT throttle |
+| **W4** | L4: 8 strips per field | 55.6–57.3 | 12948–13632 | 4045–4181 | 9969–10755 | — | 1 | **rejected**: RT throttle |
+| **W5** | L3: 8 KiB reads (4 strips) | 59.5–59.8 | 8717–8974 | — | 9217–9979 | 1500–2000 | — | **rejected**: more CPU, no `m7lag` gain |
+| **W6** | L2: N3 epoch pipelining (4 strips, every quality option on) | 59.9–60.0 | 8344–8608 | 3868–3978 | 9070–9347 | **250–1000** | 0 new | **winner**: `m7lag_us` cut in half (`holes=0`, `freezes=0`) |
+
+"—" means the value was not recorded for that run.
+
+### 36.4 What changed in the code
+
+**Promoted to default on** (`s2_sdr_daemon_n3.c`):
+
+- **`ADAPTIVE` deinterlacing** (`g_deinterlace = 3`, was `2` `WEAVE`). Removes the 16.7 ms stale field on motion (§36.1) at a solid 60 fps. `di_us` rises from ~0.44 ms to ~3 ms but `dec_us` and `work_us` barely move (W1 vs W0). `set-deinterlace` still selects another mode for testing.
+- **L2 epoch pipelining** (`g_pipe_epoch = 1`). The next epoch request is queued before the epoch's last 16 KiB read, so the M7 starts the next epoch without waiting for the host. `m7lag_us` fell from 1250–2000 to 250–1000 µs with no new `rtdrop`, `holes` or `freezes` (W6). It still turns itself off after a failed read until the link reopens. To turn it off: `set-pipe-epoch 0` for one session, or the file `/data/local/tmp/odji/no_pipe_epoch` for good (the old opt-in file `n3_pipe_epoch` is no longer read). This matches `no_dcfit` and `no_gain_v2`.
+- **Streak filter** (`g_despike = 1`) and **Mono comb** (`g_mono_comb = 1`). With every quality option on (W2), the decoder still has about 2 ms of headroom. `set-despike 0|1` and `set-mono-comb 0|1` still work.
+- **Kept neutral:** contrast, brightness, gamma and sharpness stay `0`. They change the look of the picture, not its quality or delay; W2 only showed that they fit in the budget.
+
+**Renderer and menu** (`n3_analog_disp.c`, `n3_menu.h`): `MENU_DESPIKE_DEFAULT` and `MENU_MONO_COMB_DEFAULT` (both `1`) set the menu's starting values. An `analog.conf` without `despike` / `mono_comb` (every `conf_v=2` file written before Phase 1B) starts with both filters on. At start the renderer sends only values that differ from the receiver's defaults, so a saved `despike=0` or `mono_comb=0` is sent (`set-despike 0`, `set-mono-comb 0`), and a file with both on sends nothing extra. `conf_v` stays `2`. `tests/test_phase1b_wiring.py` checks that the receiver's and menu's defaults stay equal.
+
+**Removed** (rejected by the bench):
+
+- **L3, 8 KiB sync reads** (`g_read_8k`, `set-read-8k`, the flag file `n3_read_8k`, `l3=` in `[perf]`). W5: `dec_us` 8717–8974 against 8332–8488 in W2 (about +0.5 ms), `work_us` up to 9979 and fps 59.5–59.8, with `m7lag_us` no better (1500–2000). The likely reason: twice the reads cost more in per-call overhead, and when the samples arrive is set by the M7's epochs, not by the host's read size. The N3 path always reads 16 KiB.
+- **L4, 6 or 8 strips per field** (`g_n_strips`, `set-strips`, `strips=` in `[perf]`). W3/W4: `dec_us` ~13 ms, above the 10.5 ms RT ceiling, so the thread was throttled (`rtdrop=1`) and fps fell to 55–58. The likely reason is per-strip overhead paid on every field, for rows that would reach the display only a few ms sooner. The receiver always passes `c.n_strips = CVBS_STRIPS` (4). The decoder (`sdr/cvbs`) keeps its `n_strips` support and its tests unchanged.
+
+`[perf]` keeps `di_us=` and `l2=` (`l2=1` while pipelining is active). `shm3:` keeps `inflight=`, `recyc_us=` and `recyc_n=`.
+
+### 36.5 Not tested yet
+
+- **Weak signal at flight range.** Every run was at `-30` to `-38 dB` with 100 % H-sync on the bench. `ADAPTIVE`'s motion detection, the streak filter and the mono comb have not been checked on a weak, noisy picture.
+- **PAL on the goggles.** All runs were NTSC. PAL has 50 fields/s (20 ms each) and more lines per field. Only the offline decoder tests (`test_cvbs.c`) cover PAL.
+- **Glass-to-glass latency.** The 16.7 ms `WEAVE` saving and the L2 gain are derived from the timings above. No 240 fps camera measurement of an LED on the VTX side against the goggles screen has been made (CONTRIBUTING.md asks for one before any latency claim is final).

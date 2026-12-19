@@ -9,7 +9,7 @@ typedef enum { MP_CLOSED, MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_PICTUR
                MP_RECORDINGS, MP_ADVANCED, MP_ASK_SCAN, MP_ASK_LEAVE } menu_page_t;
 typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE,
                SET_FORMAT, SET_DECODER, SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN,
-               /* picture tuning: off / neutral by default */
+               /* picture tuning: levels neutral, the two filters on by default (MENU_*_DEFAULT) */
                SET_BRIGHTNESS, SET_CONTRAST, SET_SHARPNESS, SET_GAMMA, SET_DESPIKE, SET_MONO_COMB,
                SET_COUNT } menu_setting_t;
 typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
@@ -30,6 +30,10 @@ typedef struct {
 #define MENU_QUICK_US 5000000ULL
 #define MENU_BANDS 5
 #define MENU_CHANNELS 8
+/* Streak filter and Mono comb filter start on, as the receiver's own g_despike / g_mono_comb do
+ * (ANALOG_RESEARCH.md section 36). Brightness, contrast, gamma and sharpness start at 0. */
+#define MENU_DESPIKE_DEFAULT 1
+#define MENU_MONO_COMB_DEFAULT 1
 
 /* What each row of a settings page changes; the main page's rows are MAIN_*. */
 enum { ROW_CLIPS = SET_COUNT, ROW_RADIO_WIDTH };

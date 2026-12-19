@@ -1,12 +1,17 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # DJI Goggles N3 pre-log head tracking
 
+**Status — research paused, 2026-12-19.** The [harness](#harness) decodes
+copies of six-byte messages supplied by the caller. Live capture and Fast
+integration remain open. See [where testing stopped](#where-testing-stopped).
+
 ## Evidence
 
 | Path | Rate | Evidence |
 | --- | --- | --- |
 | GFLY flight log to PC via ADB | ~13 Hz (median gap ~78 ms) | **PROVEN** with stock firmware 01.00.0900. Timed runs with the preview off measured 12.79–12.90 fresh poses/s. |
 | Consecutive pose records inside GFLY | 199.28 records/s | **PROVEN** on this run. Two size snapshots of the same active file spanned 10.101 s on the host monotonic clock. Parsing the appended byte range yielded 2,013 complete quaternion records with distinct device timestamps. |
+| M7 to recorder | 184.1 diagnostic events/s | **OBSERVED** in flight 0265. Pose count and freshness per event are unknown. |
 | Live pre-log source | Unknown | **OPEN**. A passive capture is needed to measure the fresh sample rate on the PC. |
 
 The device timestamps describe the spacing of records inside GFLY. The ADB
@@ -34,37 +39,32 @@ probe for that subscription returned `03`.
 
 ## Upstream research
 
-**PROVEN on the stock N3.** In `/system/etc/dji_bb_dls.json`, input
-`gls_fly_rtos` is an RTOS RPC endpoint (host type 25, index 2). Channel
-`gls_flyctrl_rpc` routes it to file output `gls_fly_ctrl`, with directory
-`gls_flyctrl`, prefix `GFLY` and extension `DAT`. The stock system log
-records `dji_blackbox` opening this channel and creating the matching file.
-The channel lists only the file output. Its numeric `latency` setting has
-unverified units. The cadence of RPC deliveries and the availability of a
-passive PC-facing copy remain **OPEN**. The six-byte harness below targets
-a separate interface whose relationship to these quaternion records is unknown.
+### M7 outbound traffic
 
-**Passive RPC timing probe (OPEN).** No matching receive events appeared in
-the latest 4 MiB of the system log. Neither standard ftrace path exposed a
-current tracer to the ADB shell, and access to the collector's proc status was
-denied. A 1 MiB tail of the active diagnostic log contained 22,776 candidate
-record starts (`ae ae 55`), mostly spaced 46 bytes apart, and zero literal
-copies of the six-byte GFLY record header. The diagnostic record format and
-its mapping to individual RPC deliveries remain unverified. These results
-do not distinguish 5 ms RPC arrivals from batched RPC arrivals.
+The stock profile in `/system/etc/dji.json` routes `gls_fly_rtos` (RTOS RPC,
+host type 25, index 2) through `gls_flyctrl_rpc` to a single file output,
+`gls_fly_ctrl`. The stock logs confirm that the recorder opens this channel.
+The framework registers command set 3, ID 0xd7 in its MCU RPC setup.
 
-**Candidate diagnostic traffic (OPEN).** In flight 0252, filter records with
-prefix `ae ae 55 1e 00 eb 06 00`. Relative to the `55`, offsets 16 and 24
-both contained `02 1d` (collector address in little-endian form), offset 20
-contained `02 19` (RTOS address), and offset 30 contained `03 00 3d 01`.
-The little-endian 64-bit field at offset 6 increased across all 107,305
-matching records. Assuming nanoseconds, the span was 588.30 s, median gap
-6.15 ms and p95 10.22 ms. Of 107,304 gaps, 18,188 were below 1 ms and
-1,138 fell between 4 and 6 ms. A separate 12.125 s host interval saw the
-latest file-visible counter advance by 16.044 nominal seconds, so that short
-comparison does not calibrate the clock. Endpoint matches alone cannot
-identify the RPC operation or timestamp stage. No quaternion payload or
-one-to-one mapping to GFLY records was established.
+**OBSERVED** in five diagnostic files from flight 0265. The scan matched
+512,350 candidate M7 records over 2,554.7 s. For each destination, command
+and reported length, we kept the observer with the most records to reduce
+double counting across hops. This can miss partial observations and retain
+retries. Diagnostics may omit other transports.
+
+| Destination | Command | Reported bytes | Events/s |
+| --- | --- | ---: | ---: |
+| Recorder `0x1d02` | `0x0300d7` | 3–317 | 184.095 |
+| `0x1c01` | `0x00004b` | 0 | 4.991 |
+| `0x1c01` | `0x150034` | 1 or 3 | 1.993 |
+| UI `0x1c00` | `0x0d0002` | 34 | 0.999 |
+| `0x0200` | `0x06001e` | 48 | 0.998 |
+
+The recorder path accounted for 470,307 events, including 466,820 reporting
+317 bytes. The median gap was 6.16 ms, p95 10.21 ms and maximum 59.77 ms.
+Only 0.43% of gaps were between 4 and 6 ms. No other destination/command
+pair exceeded 15 events in any rolling second. These are internal timestamps.
+The metadata cannot establish how many new orientations reached the PC.
 
 **Shared memory census (PROVEN for this session).** The ADB shell could read
 `/proc/sysvipc/shm`. It listed keys `0xda000000` (4,208,640 bytes, 15
@@ -74,14 +74,7 @@ processes. The collector PID's maps and fd directory were inaccessible.
 The DLS channel configuration lists only the file output. Neither segment
 has been linked to GFLY or tested for pose cadence.
 
-**Recorder timing controls (static evidence).** The stock framework
-`libduml_frwk.so` contains a channel flush monitor, a channel configuration
-summary with `flush_interval`, and validation diagnostics reporting fallback
-intervals in milliseconds. It also reports a 4 KB default output burst and
-4K alignment in a sub-flight mode. The GFLY profile specifies `latency: 200`
-and an output burst of 128. Whether that latency field populates the flush
-timer, which bounds apply, and whether the timer controls this RPC path
-are **OPEN**. No write trial was performed.
+### Recorder timing
 
 **PROVEN in the stock binary (follow-up).** In libduml_frwk.so (SHA-256
 `9196f88c36aadaa71cfd94afe58d70a3efb4fd8cea0b4cf44d36c1445da56db5`),
@@ -114,18 +107,53 @@ port 2000. We found no active mirror for this channel. The two SysV keys
 are consistent with the range used by `mb_diag_shm_create`. Their contents
 and producers remain unverified.
 
-**Stock profile and 50 ms trial.** The normal `/system/etc/dji.json` sets
-`burst_size: 4` for GFLY. The debug profile sets 128. Whether the normal
-value accounts for the observed 4,096-byte growth steps remains **OPEN**.
+**PROVEN in offline branch replay.** The normal profile sets GFLY
+`burst_size` to 4 KiB. The debug profile specifies 128 KiB. The writer
+compares accumulated bytes to the burst threshold (0x26121c). Separately,
+with the normal 2 MiB cache and the special flush flag clear, the writer
+rounds available bytes down to a multiple of 4,096 for nonzero bursts
+(0x25d878–0x25d8c0). With 2,048 bytes available, bursts of 1, 2 and 4 KiB
+all selected zero bytes. A zero burst selected all 2,048. The replay covers
+byte selection only. Scheduling, storage cost and live delivery remain open.
+
+### Temporary 50 ms trial
+
 The temporary bind mount was denied. On a separate attempt, the official
 recorder was stopped and a single manual instance was launched with a copy
 of the normal JSON whose only edit was the channel latency (200 to 50).
-The instance exited during initialization with missing-symbol diagnostics.
+The retained exit trace shows that event-client creation failed with
+`-1001` in `bb_start_event`. Two shared-memory permission errors preceded
+the failure. Their causal role is unknown. The video symbol warnings came
+from other processes.
 Profile selection was not confirmed. The original JSON was verified byte
 for byte, the temporary copy removed, and the restored service wrote
 `GFLY-0252-04.DAT`. The stock runs before and after measured 12.70 and
 13.99 updates/s respectively. Neither is a 50 ms measurement. The stock init
 service declares no profile environment override.
+
+### Standalone AR angles
+
+**PROVEN** in the UI code and logs. The local AR service `dji_arhome`
+owns endpoint `0x1c06`. Its marker type 11 delivers horizontal and vertical
+angles to the UI. The standalone subscription returned `0x03` when the
+transform-tree readiness flag was clear. A local switch can also suppress
+tree processing. The response alone does not establish a drone requirement.
+
+**OPEN.** No tree traffic was identified in the same five diagnostic files.
+A separate fallback builds a transform from the gimbal quaternion. We have
+no evidence that it represents the headset or that the UI angle messages
+match the six-byte input below.
+
+## Where testing stopped
+
+The existing menu customizes `dji_glasses` at startup. We considered a
+similar startup change for the separate recorder, `dji_blackbox`, and
+paused before implementation. No recorder extension was built or loaded.
+No zero-burst profile was tested on hardware.
+
+Resume only with a reversible, supported profile selection method. Verify
+the active settings, compare fresh pose intervals on the PC with Fast
+running against the 16 ms target, and verify stock recording after the trial.
 
 ## Harness
 

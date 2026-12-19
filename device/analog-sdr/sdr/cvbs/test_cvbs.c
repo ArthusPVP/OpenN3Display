@@ -77,6 +77,39 @@ static void picture(const gen_t *g, int fr, int x, int f, float *y, float *u, fl
         return;
     }
     if (g->picture == 10) { *y = (x < 320) ? 0.10f : 0.90f; return; }
+    /* quality bench scenes (test_cvbs_quality.c), frame row fr of rows2 */
+    if (g->picture == 11) {                                 /* motion: panning bars above, a moving block on static lines below */
+        if (fr < rows2 / 2) { *y = (((x - 4 * f) % 64 + 64) % 64) < 32 ? 0.8f : 0.2f; return; }
+        const int bx = 40 + (f * 6) % 480, by = rows2 / 2 + 60;
+        *y = (fr % 6 == 0) ? 0.62f : 0.40f;                 /* one-frame-row lines: static vertical detail */
+        if (x >= bx && x < bx + 80 && fr >= by && fr < by + 120) *y = 0.88f;
+        return;
+    }
+    if (g->picture == 12) {                                 /* bright sky over dark ground, static */
+        if (fr < rows2 * 45 / 100) { *y = 0.86f - 0.10f * fr / rows2; *u = 0.05f; *v = -0.04f; return; }
+        *y = 0.17f + (((x / 16) + (fr / 8)) & 1) * 0.07f;   /* textured ground */
+        if (fr % 24 == 0) *y = 0.50f;                       /* thin field-boundary lines */
+        if (x % 97 < 3) *y = 0.55f;                         /* poles */
+        *u = -0.03f; *v = 0.04f;
+        return;
+    }
+    if (g->picture == 13) {                                 /* black-and-white resolution chart, static (run with no burst) */
+        if (x < 213) {
+            if (fr >= 40 && fr < 160) { *y = (fr & 1) ? 0.85f : 0.15f; return; }      /* one-frame-row pairs */
+            if (fr >= 200 && fr < 320) { *y = (fr & 2) ? 0.85f : 0.15f; return; }     /* two-row pairs */
+            *y = 0.5f;
+            return;
+        }
+        if (x < 426) {                                      /* horizontal frequency sweep */
+            const double xx = x - 213, ph = 2.0 * M_PI * xx * xx / 1400.0;
+            *y = sin(ph) > 0 ? 0.8f : 0.2f;
+            return;
+        }
+        const int dx = x - 533, dy = fr - rows2 / 2;        /* disc and a diagonal line */
+        *y = dx * dx + 4 * dy * dy < 80 * 80 ? 0.75f : 0.25f;
+        if (abs((x - 426) - fr) < 2) *y = 0.95f;
+        return;
+    }
     if (fr < rows2 / 3) {
         const float *c = bars[x * 8 / 640];
         *y = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
@@ -170,13 +203,54 @@ static double g_gap;                     /* lines missing from the stream after 
 /* decoder settings on top of run()'s own (g_tune_on): preset, deint, mode, auto_level, no_tnr and the picture tuning */
 static int g_tune_on;
 static cvbs_cfg_t g_tune;
+/* last word on the decoder settings, after g_tune (test_cvbs_quality.c: saturation, channel filter, experiments) */
+static void (*g_cfg_fix)(cvbs_cfg_t *);
+/* Radio front end of the CP hook (s2_cp_hook_n3.c) in front of the discriminator, off = the plain generator:
+ * I/Q at amplitude 1024 halved by the DC subtraction (shsub16), the [1,1]/2 IF pre-filter (shadd16), dot / cross
+ * of consecutive samples, and the click blank: |dot| | |cross| < click_thr holds the previous output. click_thr =
+ * (ma * ma) >> click_shift, ma = mean (|I| + |Q|) / 2 of the raw samples per 4096-sample block (16 probes, as
+ * cp_update_dc), 0 below ma 24. click_shift 0: no blank. */
+static struct { int on, if_lpf, click_shift; } g_cpm;
 /* strip bookkeeping of the last run: rows of each cvbs_step in order, contiguous from 0 to the field's end */
 static struct { int field, next, fbad, steps, bad, smin, smax, max_rows; } g_cov;
 
 /* The same signal is generated once for back-to-back runs that differ only in the decoder settings. The key is
  * everything the generator reads (a time-varying CNR, g_cnr_at, may depend on more: never cached). */
 static struct { const cvbs_std_t *S; double fs, cnr, att, tilt, detune, gap; int picture; long n; unsigned seed;
-                const float (*bars)[3]; int ok; } g_sig_key;
+                const float (*bars)[3]; int ok, cpm_on, cpm_lpf, cpm_shift; } g_sig_key;
+
+/* g_cpm: one sample through the CP front end, i / q at unit carrier amplitude; returns the output code */
+static struct { int zr, zi, fr, fi, out, ma, es, cnt; long k; } g_cps;
+static double cpm_step(double i, double q)
+{
+    const int vi = (int)lround(fmax(-32768.0, fmin(32767.0, 1024.0 * i)));
+    const int vq = (int)lround(fmax(-32768.0, fmin(32767.0, 1024.0 * q)));
+    if (g_cps.k % 256 == 0) {                               /* 16 probes per 4096-sample block, as cp_update_dc */
+        g_cps.es += abs(vi) + abs(vq);
+        if (++g_cps.cnt == 16) {
+            const int ma = g_cps.es / (16 << 1);
+            g_cps.ma = g_cps.ma ? (g_cps.ma * 7 + ma) >> 3 : ma;
+            g_cps.es = g_cps.cnt = 0;
+        }
+    }
+    g_cps.k++;
+    int zr = vi >> 1, zi = vq >> 1;                         /* shsub16 against a zero DC */
+    if (g_cpm.if_lpf) {                                     /* shadd16 with the previous halved sample */
+        const int r = (zr + g_cps.zr) >> 1, m = (zi + g_cps.zi) >> 1;
+        g_cps.zr = zr; g_cps.zi = zi;
+        zr = r; zi = m;
+    }
+    const long long dot = (long long)zr * g_cps.fr + (long long)zi * g_cps.fi;
+    const long long crs = (long long)g_cps.fr * zi - (long long)g_cps.fi * zr;
+    g_cps.fr = zr; g_cps.fi = zi;
+    const int ma = g_cps.ma > 2048 ? 2048 : g_cps.ma;
+    const uint32_t thr = (g_cpm.click_shift && ma >= 24) ? (uint32_t)((ma * ma) >> g_cpm.click_shift) : 0u;
+    const uint32_t ad = (uint32_t)(dot ^ (dot >> 63)), ac = (uint32_t)(crs ^ (crs >> 63));
+    if ((ad | ac) < thr) return g_cps.out;                  /* click blank: hold the previous output */
+    long c = lround(atan2((double)crs, (double)dot) * 127.0 / M_PI);
+    g_cps.out = (int)(c < -127 ? -127 : (c > 127 ? 127 : c));
+    return g_cps.out;
+}
 
 static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *), void *ctx)
 {
@@ -187,8 +261,10 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
     const int cached = g_sig_key.ok && !g_cnr_at && g_sig_key.S == g->S && g_sig_key.fs == g->fs &&
                        g_sig_key.cnr == g->cnr_db && g_sig_key.att == g->chroma_att && g_sig_key.picture == g->picture &&
                        g_sig_key.n == n && g_sig_key.seed == g_seed && g_sig_key.bars == bars && g_sig_key.tilt == g_tilt &&
-                       g_sig_key.detune == g_detune && g_sig_key.gap == g_gap;
+                       g_sig_key.detune == g_detune && g_sig_key.gap == g_gap && g_sig_key.cpm_on == g_cpm.on &&
+                       g_sig_key.cpm_lpf == g_cpm.if_lpf && g_sig_key.cpm_shift == g_cpm.click_shift;
     g_sig_key.ok = 0;
+    memset(&g_cps, 0, sizeof g_cps);
     for (long k = 0; k < n && !cached; k++) {
         double code = blank + gain * level(g, 3e-3 + k / g->fs + (k >= (long)(0.15 * g->fs) ? g_gap / g->S->fh : 0.0));
         code += g_tilt * sin(2 * M_PI * g->S->fh * 2.0 / (g->S->id == CVBS_PAL ? 625 : 525) * k / g->fs);
@@ -200,7 +276,8 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
             seed = seed * 1103515245u + 12345u; double r2 = ((seed >> 8) & 0xffffff) / 16777216.0;
             gn1 = sqrt(-2 * log(r1)) * cos(2 * M_PI * r2); gn2 = sqrt(-2 * log(r1)) * sin(2 * M_PI * r2);
             double i = cos(phase) + sig_n * gn1, q = sin(phase) + sig_n * gn2;
-            code = atan2(q * pi_ - i * pq_, i * pi_ + q * pq_) * 127.0 / M_PI;
+            if (g_cpm.on) code = cpm_step(i, q);
+            else code = atan2(q * pi_ - i * pq_, i * pi_ + q * pq_) * 127.0 / M_PI;
             pi_ = i; pq_ = q;
         }
         long c = lround(code);
@@ -210,6 +287,7 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
         g_sig_key.S = g->S; g_sig_key.fs = g->fs; g_sig_key.cnr = g->cnr_db; g_sig_key.att = g->chroma_att;
         g_sig_key.picture = g->picture; g_sig_key.n = n; g_sig_key.seed = g_seed; g_sig_key.bars = bars;
         g_sig_key.tilt = g_tilt; g_sig_key.detune = g_detune; g_sig_key.gap = g_gap; g_sig_key.ok = 1;
+        g_sig_key.cpm_on = g_cpm.on; g_sig_key.cpm_lpf = g_cpm.if_lpf; g_sig_key.cpm_shift = g_cpm.click_shift;
     }
     cvbs_t *d = calloc(1, cvbs_sizeof());
     cvbs_cfg_t cfg = { (uint32_t)g->fs, CVBS_AUTO, CVBS_MODE_COLOR, CVBS_DEINT_BOB, 0, 1, 0 };
@@ -227,6 +305,7 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
         cfg.contrast = g_tune.contrast; cfg.brightness = g_tune.brightness; cfg.gamma = g_tune.gamma;
         cfg.sharpness = g_tune.sharpness; cfg.n_strips = g_tune.n_strips;
     }
+    if (g_cfg_fix) g_cfg_fix(&cfg);
     cvbs_init(d, &cfg);
     memset(&g_cov, 0, sizeof g_cov);
     g_cov.smin = 1 << 30;

@@ -28,6 +28,18 @@
 | G1-6 | DUAL at 20 MHz: clean format fits the CP budget, duplicated format cannot fit the ring | [modelled] | (B) / (C) |
 | G1-7 | No proven-free memory for a bigger 20 MHz ring | [from-docs] | (C) until the read-only scans in §9 |
 
+**Goal 4 (clarity, colour, weak signal):**
+
+| # | Finding | Evidence | Verdict |
+|---|---|---|---|
+| G4-1 | The ADAPTIVE motion test reads FM noise as motion: 45 / 69 / 85 % of a still NTSC picture at 10 / 8 / 6 dB (PAL 68 / 83 / 91 %), halving vertical detail and adding flicker | [measured-offline] synthetic | Fixed by the opt-in `weak_adapt` (mflag ≤ 1.4 %) |
+| G4-2 | `weak_adapt` (noise-following ADAPTIVE threshold, grain filter and comb match): +4 to +16 dB luma PSNR on still scenes at 10–6 dB (+1.6 to +9.4 at 14 dB), +0.1 to +2.7 dB on motion; streaks at 8–6 dB down in every case except PAL bars at 6 dB (0.58 → 0.83 /f) | [measured-offline] synthetic | (A) as an opt-in flag, off by default |
+| G4-3 | On real captures `weak_adapt` is mixed: luma −0.5 to −0.7 dB against a noisy reference, streaks −41 to −47 % at 10–8 dB but +40 % at 6 dB, flicker −7 to −28 % | [measured-offline] `build/bench-041` | Needs the goggles A/B in §9 before any default change |
+| G4-4 | `chroma_smooth` (burst-gated vertical chroma average + noise-power coring): hue sd at 8 dB 26.0 → 21.0° NTSC, 36.9 → 23.5° PAL; saturation bias +10 / +16 % → +3 / +3 %; zero false colour in all `test_cvbs_weak.c` cases | [measured-offline] synthetic + real (chroma +1.5 to +1.7 dB) | (A) as an opt-in flag, off by default |
+| G4-5 | The despiker never fires at 10–6 dB (bit-identical output with it off), and a noise-scaled despiker does not either | [measured-offline] | Keep it for clean-signal OSD dashes. No change |
+| G4-6 | CP click blank: the `[1,1]/2` IF filter removes the clicks (0.7 → 0.01 % at 8 dB). The blank shift (0, 4–7) makes no measurable difference at 10–6 dB | [measured-offline] with a modelled CP front end | (C) no change |
+| G4-7 | The DCF_LEAN 19 % figure predates L2 pipelining. With L2 the model gives 1.0 / 0.1 %, and DUAL is likely CP-limited | [modelled] + [from-docs] | (B): measure first (§9) |
+
 
 ---
 
@@ -139,7 +151,199 @@ This is rule 3 of v2. §34.7 found no rate in the first 3 ms in 6 of 12 tries af
 - The shipped (v1) loop has the same TX-full-wait exposure that v2 rule 5 closes. A host that stops reading for ≥ 2 ticks at 20 MHz can make it read lapped data without a snap.
 
 ### 3.3 Goal 4 — Clarity, Colour Stability & Weak-Signal Quality
-*(Pending.)*
+
+All of Goal 4 is offline. The bench is `device/analog-sdr/sdr/cvbs/test_cvbs_quality.c`. It uses the `test_cvbs.c` generator, with libm swapped for the decoder's `cvbs_math.h`, so the input bytes are the same on every platform. Each run decodes 0.5 s and is scored against the clean decode of the shipped settings: HYBRID, ADAPTIVE, despike, mono comb, saturation 60 %, called **D**. Scenes:
+
+- 0: colour bars over one-row stripes
+- 11: motion (panning bars, a moving block over still lines)
+- 12: bright sky over dark textured ground
+- 13: a black-and-white chart with no burst
+- 9: the OSD picture, used for 4.5 only
+
+The bench generator has no CP front end: raw atan2 and no IF filter. The absolute D numbers are therefore 0.3–1.6 dB below a receiver with the shipped `[1,1]/2` IF filter (4.5). The deltas between settings hold either way: with the CP model on, NTSC bars at 8 dB are D 16.97 dB against WA 32.56 dB.
+
+Metric definitions:
+
+- **PSNRn**: luma PSNR of the 640-wide native rows.
+- **hue sd**: per-bar hue error, in degrees.
+- **sat**: saturation bias against clean.
+- **vdet**: one-row stripe contrast kept.
+- **mflag**: share of a still picture that ADAPTIVE treats as moving.
+- **streaks**: runs of 6 px or more with |error| > 40, per field.
+- **flicker**: 8×8 block-mean change from frame to frame.
+
+Real captures from `build/bench-041/` are reported separately (4.1b). They are not committed.
+
+#### 4.1 Baseline: the shipped defaults (D) from 20 to 4 dB [measured-offline]
+
+| Std / scene | CNR (dB) | PSNRn | hue sd | sat | H-sync % | colour % | streaks/f | flicker | vdet % | mflag % |
+|---|---|---|---|---|---|---|---|---|---|---|
+| NTSC bars | 20 / 14 / 10 / 8 / 6 | 42.7 / 32.0 / 19.6 / 16.5 / 14.7 | 5.0 / 11.7 / 19.5 / 26.0 / 36.6 | +0.4 / +0.1 / +7.1 / +10.4 / +13.4 | 100 … 99.84 | 100 | 0 / 0 / 0 / 0.63 / 1.11 | 0.1 / 1.0 / 13.3 / 24.4 / 33.7 | 99.9 / 98.2 / 71.7 / 48.1 / 30.0 | 0 / 5 / 45 / 69 / 85 |
+| PAL bars | 20 / 14 / 10 / 8 / 6 | 42.3 / 27.4 / 16.8 / 15.0 / 14.0 | 6.8 / 16.5 / 26.6 / 36.9 / 47.9 | +1.2 / −0.3 / +15.0 / +16.0 / +13.4 | 100 … 99.71 | 100 | 0 / 0 / 0.07 / 0.33 / 0.58 | 0.1 / 2.9 / 23.0 / 32.2 / 37.9 | 99.4 / 93.8 / 51.3 / 33.0 / 23.1 | 0 / 15 / 68 / 83 / 91 |
+| NTSC motion | 20 / 14 / 10 / 8 / 6 | 40.4 / 33.9 / 27.5 / 24.7 / 22.2 | — | — | 100 … 99.78 | 100 | 0 / 0 / 0 / 0.37 / 1.35 | — | — | — |
+| PAL motion | same | 38.3 / 32.0 / 25.9 / 23.6 / 21.5 | — | — | 100 … 99.80 | 100 … 78.6 | 0 / 0 / 0 / 0.40 / 1.14 | — | — | — |
+| NTSC B&W chart | same | 41.9 / 34.1 / 24.0 / 20.2 / 17.8 | — | — | 100 … 99.83 | **0** (0 false-colour fields) | 0 / 0 / 0 / 0.58 / 1.40 | 0.1 / 0.4 / 3.5 / 7.4 / 11.7 | 98.6 / 97.9 / 81.4 / 57.2 / 34.0 | 0 / 4 / 36 / 61 / 80 |
+| PAL B&W chart | same | 41.5 / 33.0 / 21.7 / 18.8 / 17.2 | — | — | 100 … 99.86 | **0** | 0 / 0 / 0 / 0.13 / 1.00 | 0.1 / 0.5 / 5.9 / 10.0 / 13.2 | 99.4 / 97.9 / 66.3 / 41.8 / 26.2 | 0 / 5 / 51 / 74 / 87 |
+
+- **At 4 dB most 0.5 s runs never lock.** The only scenes that did: NTSC sky, 2 fields; PAL chart, 13 fields at 97 % H-sync. Values at 4 dB are lock lottery, not picture quality.
+- **The ADAPTIVE motion test reads noise as motion.** It treats 45 / 69 / 85 % of a still NTSC picture as moving at 10 / 8 / 6 dB, and 68 / 83 / 91 % in PAL. Those pixels get ELA, which halves the vertical detail (vdet 72 → 30 %) and produces the flicker. WEAVE keeps vdet at 95–99 % on still scenes but loses 3–7 dB on the motion scene, so the shipped ADAPTIVE choice is right. Its threshold is what fails on noise.
+- **The despiker does nothing at weak CNR.** D-ds (despike off) is bit-identical to D at 10 / 8 / 6 dB, while there are still 0.3–1.4 streaks per field. FM noise streaks are not the isolated dashes it matches (DSP_MIN 0.25, DSP_AGREE 0.06).
+- **The mono comb earns its place.** It adds +2.7 to +4.1 dB field PSNR on the B&W chart at 10 / 8 dB, and +2.4 to +3.0 dB at 6 dB.
+- **No false colour on the B&W chart at any CNR.**
+- **Clicks stay below the channel-filter rule.** The click rate is 0.28 / 0.70 / 1.12 % at 10 / 8 / 6 dB without the CP model and ≤ 0.10 % with it. Both are below the daemon's 1.5 % auto-on rule, so `channel_filter` never turns on in these runs.
+
+**Byte identity** [measured-offline]:
+
+- `test_cvbs_quality` hashes every output (field rows, native rows and the 640×360 canvas) with FNV-1a over 11 cases:
+  - NTSC/PAL;
+  - scenes 0 / 11 / 12 / 13 at CNR clean / 6 / 8 / 10;
+  - HYBRID ADAPTIVE, plus the channel filter on scene 12;
+  - QUALITY ADAPTIVE / ELA;
+  - a no-magic WEAVE case.
+- With both new flags off, all 11 hashes and field counts equal `main`'s golden values (`2fa8927`, gcc -O3 and -O0 give the same).
+- Each case runs a second time with garbage (`0xa5`) in the new fields and no magic. Those hashes are equal too.
+- `tests/test_goal4_exp_flags.py::test_default_output_hashes_match_main` rebuilds the bench against `git show main:` decoder sources and compares the `hash` output. It passes.
+
+#### 4.1b Real captures (`build/bench-041`, not committed) [measured-offline]
+
+`onch.bin` is a clean on-channel capture. `n_14 … n_6` are the same capture with receiver noise added offline, so they share its timeline. The reference is the D decode of `onch.bin`. The reference is not ground truth: in that decode ADAPTIVE already sends 36 % of pixels to ELA, from real camera motion and noise.
+
+| File | Setting | PSNRn | PSNRc | streaks/f | flicker | mflag % |
+|---|---|---|---|---|---|---|
+| n_14 | D / WA / CS / WA+CS | 35.6 / 34.9 / 35.6 / 34.9 | 36.4 / 37.2 / 37.9 / 38.9 | 1.05 / 1.02 / 1.05 / 1.02 | 2.99 / 2.79 | 36 / 30 |
+| n_10 | same | 29.8 / 29.1 / 29.8 / 29.1 | 31.8 / 32.8 / 33.4 / 34.7 | 46.0 / 27.3 / 46.0 / 27.3 | 3.53 / 2.98 | 42 / 26 |
+| n_8 | same | 25.6 / 25.1 / 25.6 / 25.1 | 30.1 / 31.1 / 31.7 / 33.1 | 43.8 / 23.1 / 43.8 / 23.1 | 4.51 / 3.48 | 51 / 27 |
+| n_6 | same | 21.9 / 21.9 / 21.9 / 21.9 | 27.6 / 28.1 / 29.3 / 30.1 | 8.2 / 11.4 / 8.2 / 11.4 | 5.84 / 4.20 | 65 / 26 |
+
+What each weak_adapt rule does on real data, from the self-referenced runs:
+
+- **Grain rule alone** (`wa=130`): luma equal to D (29.7 / 25.6 / 22.1 against 29.8 / 25.6 / 21.9), chroma +1.4 to +1.7 dB, but streaks rise (47.9 / 54.9 / 15.8 against 46.0 / 43.8 / 8.2). The stronger temporal blend carries a dash into the next field.
+- **ADAPT + COMB** (`wa=133`): streaks 26.6 / 19.5 / 6.3, chroma −0.3 dB.
+- **Grain floor raised from 64 to 128**: streaks at 6 dB fall to 7.8, below D, but on synthetic scenes it costs 0.4–2.9 dB PSNR. The floor stays at 64.
+
+So on real data weak_adapt is mixed. Luma is 0.5–0.7 dB lower against a reference that is itself temporally noisy. Streaks fall 41–47 % at 10–8 dB and rise 40 % at 6 dB. Flicker falls 7–28 %, and chroma gains +0.5 to +1 dB. chroma_smooth wins on every row: chroma +1.5 to +1.7 dB, luma untouched.
+
+#### 4.2 Weak-signal behaviour and `weak_adapt` (`set-weak-adapt 0|1`, `exp_weak_adapt`) [measured-offline]
+
+Noise is measured per line in `cvbs_line_load`, only while a flag is on. It is the mean |px − pedestal| over the back porch, run through an outlier-clipped EMA (1/32), frozen per field and scaled to Y codes (`cvbs_noise_y`). Typical values: 0.8 at clean, 7 at 20 dB, 14 at 14 dB, 21 at 10 dB, 27 at 8 dB, 34 at 6 dB. Three rules follow it:
+
+| Rule | Shipped | weak_adapt |
+|---|---|---|
+| ADAPTIVE motion threshold (HYBRID native rows and QUALITY) | 6 | clamp(6 + round(0.7 · noise), 6, 40) |
+| Grain filter (TNR) motion sums | ×1 | ×clamp(4 / noise, 0.25, 1) when noise > 4 |
+| Comb match threshold T | 0.05 · span | max(0.05 · span, 1.5 · noise) |
+
+Synthetic results, D → weak_adapt:
+
+| Std / scene | CNR (dB) | PSNRn D → WA | streaks/f | flicker | vdet % | mflag % |
+|---|---|---|---|---|---|---|
+| NTSC bars | 14 / 10 / 8 / 6 | 32.0→37.3 / 19.6→33.2 / 16.5→30.8 / 14.7→26.6 | 0.63→0.05 (8 dB), 1.11→0.22 (6 dB) | 24.4→0.6 (8 dB) | 48→99 (8 dB), 30→97 (6 dB) | 69→0.1 (8 dB), 85→1.0 (6 dB) |
+| PAL bars | same | 27.4→36.8 / 16.8→32.6 / 15.0→29.9 / 14.0→25.6 | 0.33→0.07, 0.58→0.83 | 32.2→0.7 | 33→99, 23→97 | 83→0.1, 91→1.4 |
+| NTSC motion | same | 33.9→34.0 / 27.5→29.3 / 24.7→27.2 / 22.2→24.8 | 0.37→0, 1.35→0.06 | — | — | — |
+| PAL motion | same | 32.0→32.7 / 25.9→28.3 / 23.6→26.3 / 21.5→24.1 | 0.40→0, 1.14→0.07 | — | — | — |
+| NTSC sky/ground | same | 34.9→36.5 / 27.9→32.6 / 25.1→30.2 / 22.5→26.8 | 0.47→0.10, 1.17→0.33 | — | — | — |
+| NTSC B&W chart | same | 34.1→36.0 / 24.0→32.1 / 20.2→30.1 / 17.8→26.4 | 0.58→0, 1.40→0.20 | — | — | — |
+| PAL B&W chart | same | 33.0→35.9 / 21.7→32.0 / 18.8→29.8 / 17.2→26.6 | 0.13→0.07, 1.00→0.33 | — | — | — |
+
+- **Does noise falsely trigger ADAPTIVE?** Yes, badly: see mflag in 4.1. With weak_adapt, mflag on still scenes is 0 % down to 10 dB and about 1 % at 6 dB. The motion scene still gains, so real motion is still detected.
+- **On clean signals** the output differs only in the noise floor: motion-scene native PSNR is 73.8 dB against D-clean, the other scenes 99 (identical).
+- **Constants swept:**
+  - ADAPT K 0.35 / 0.5 / 0.7: 0.7 is best on still scenes, motion is the same within 0.1 dB.
+  - COMB K 1.0 / 1.5 / 2.0 / 2.5: 1.0 is +0.5 dB on motion but leaves 0.1–0.5 streaks/f at 8–6 dB; 2.0 and up loses 0.5–2 dB on motion and the chart.
+  - Grain N0 4, floor 64 against 128: see 4.1b.
+- **Known cost: saturation.**
+  - The shipped comb mutes chroma where noise breaks the match, as a side effect. weak_adapt keeps the match, so noise power stays in the chroma.
+  - Saturation bias with weak_adapt alone is +14 % (NTSC, 8 dB) and +25 % (PAL, 8 dB), against D's +10 / +16 %.
+  - chroma_smooth's coring brings it back (4.3), which is why the two flags are meant to be used together.
+- **Despiker sub-rule** (agree / min thresholds raised to 2× / 4× noise): bit-identical to weak_adapt without it at every CNR. Removed (§5).
+
+#### 4.3 Chroma stability at 8 dB and `chroma_smooth` (`set-chroma-smooth 0|1`, `exp_chroma_smooth`) [measured-offline]
+
+Candidates evaluated:
+
+- **Burst-PLL gain floor** 0.03 → 0.012 on noisy bursts: hue sd changed by under 0.2° at every CNR. Removed (§5).
+- **Temporal chroma averaging:** the grain filter already does it, gated by chroma change. weak_adapt makes it apply at low CNR (chroma PSNR +0.6 to +3.4 dB at 14–10 dB).
+- **Comb:** see the saturation note in 4.2.
+- **Vertical chroma average** (the winner):
+  - [1 2 1]/4 on Cb/Cr of decoded field rows.
+  - A neighbour row counts only if it is decoded and in colour, and its burst reference agrees with this row's (cos > 0.94, about 20°).
+  - Per sample, the weight is 64 → 0 between t and 2t of the luma-pair difference (t = 12 + 2·noise) and of |dCb| + |dCr| (t = 16 + 3·noise).
+  - The last row of a strip averages with the row above only. Rows are final when they are staged.
+- **Noise-power coring** (added after the first sweep): |c| → sqrt(|c|² − (0.25·noise)²).
+  - K 0.5 and 0.75 over-corrected, to −14 % and −33 % at 14 dB.
+  - K 0.25 is the shipped value.
+
+Hue and saturation, bars scene, D → CS (chroma_smooth alone) → WA+CS (both flags):
+
+| Std | CNR (dB) | hue sd (°) D / CS / WA+CS | Δ hue sd CS, WA+CS | sat bias (%) D / CS / WA+CS | chroma PSNR D / CS / WA+CS |
+|---|---|---|---|---|---|
+| NTSC | 10 | 19.5 / 16.3 / 12.8 | −3.2 / −6.7 | +7.1 / +2.5 / +1.7 | 25.8 / 27.6 / 29.8 |
+| NTSC | 8 | 26.0 / 21.0 / 18.4 | −5.0 / −7.6 | +10.4 / +3.4 / +6.4 | 23.4 / 25.3 / 26.1 |
+| NTSC | 6 | 36.6 / 29.9 / 27.9 | −6.7 / −8.7 | +13.4 / +3.4 / +15.0 | 21.2 / 23.3 / 22.8 |
+| PAL | 10 | 26.6 / 17.3 / 15.3 | −9.3 / −11.3 | +15.0 / +7.1 / +9.8 | 22.5 / 26.0 / 27.1 |
+| PAL | 8 | 36.9 / 23.5 / 21.9 | −13.4 / −15.0 | +16.0 / +3.4 / +12.6 | 20.4 / 23.9 / 24.1 |
+| PAL | 6 | 47.9 / 32.6 / 30.2 | −15.3 / −17.7 | +13.4 / −5.1 / +16.3 | 18.8 / 22.3 / 21.4 |
+
+- Final rules: the vertical average plus coring at K 0.25, for CS alone and for WA+CS.
+- CS on its own gives the best saturation: within ±7 % everywhere.
+- With both flags, weak_adapt's extra chroma power is only partly cored: at 6 dB the bias equals D's (+15 / +16 %).
+- A noise-squared coring law would fit better (the bias grows faster than the noise). It is left for a bench session.
+- CS leaves luma untouched (identical PSNRn).
+- At clean input CS changes chroma only at the noise floor (chroma PSNR 66 / 55 dB NTSC / PAL against D-clean).
+
+`test_cvbs_weak.c`, all cases, flags forced on through `g_cfg_fix`. Line-to-line hue (its own metric), two runs each:
+
+| Flags | NTSC 10 dB | NTSC 8 dB | PAL 10 dB | PAL 8 dB | False colour | Result |
+|---|---|---|---|---|---|---|
+| off (shipped) | 8.3 / 7.2° | 9.8 / 8.7° | 14.8 / 10.1° | 19.0 / 15.8° | 0 fields | ALL PASS |
+| weak_adapt | 7.9 / 6.9 | 9.3 / 8.4 | 14.6 / 9.9 | 18.4 / 14.6 | 0 | ALL PASS |
+| chroma_smooth | 7.3 / 6.3 | 8.3 / 7.4 | 12.8 / 6.6 | 15.1 / 10.0 | 0 | ALL PASS |
+| both | 6.9 / 5.9 | 8.0 / 7.2 | 12.7 / 6.3 | 15.0 / 10.9 | 0 | ALL PASS |
+
+Zero false-colour regressions with any flag combination: interferer, B&W source, signal drop and fades all pass, and the colour gain stays 0.90–1.03.
+
+#### 4.4 DCF_LEAN cycle model — verdict (B), no hook change [modelled unless marked]
+
+- **Cycle counts.** DUAL LONG runs 27.2 cycles/sample, LEAN 15.0. Probes per segment: 79 and 40 (counted from the code).
+- **The headline figure is out of date.** The 19 % LEAN overrun figure (ANALOG_RESEARCH §33.4, 2026-12-16) was measured before L2 epoch pipelining shipped (§36, 2026-12-18). The queue model says L2 alone brings LEAN to 1.0 % / 0.1 % (x1 / x8), and that DUAL is now more likely limited by the CP than by the DC fit.
+- **Candidates:**
+
+| Candidate | Effect | Cost | Verdict |
+|---|---|---|---|
+| More loads in flight | none (load-use already hidden) | — | (C) |
+| `ldm` burst probes | small | +106 B | (C) |
+| `DCF_LEAN_LAG` at 2.5 ms | LEAN 0.3–2.6 % | 0 B | (B) |
+| Graded probe counts | within noise | — | (C) |
+| Cacheable ring | — | Cortex-M7 erratum 1259864 | (C) |
+| Probes in idle time | no idle window at x8 | — | (C) |
+| dup2 with one `ldrd` per probe | small | — | (B), low priority |
+| Evenly spaced 13/13 LEAN pattern | spikes 0.45 → 0.33 %, DC error 1.5 / 3.8 → 1.2 / 3.1, V-sync off-level 0.19 → 0.00 % [measured-offline on 98 captures]; mixed on synthetic | +14 B ITCM | (B) |
+
+- **First step is a measurement, not a hook change.** Read `readmem 611ff06c 8`, `611ff074 8` and `611ff020 4` during DUAL to see whether the DC fit is still the limit after L2 (§9).
+
+#### 4.5 Click handling — verdict (C), no flag [measured-offline, CP front end modelled]
+
+The bench's CP model:
+
+- I/Q halved (`shsub16`), then the `[1,1]/2` IF filter (`shadd16`).
+- Blank when |dot| or |cross| < ma² >> shift, holding the last output.
+- ma = mean(|I| + |Q|)/2 over 16 probes per block, EMA 7/8.
+- Swept over click shift 0 (no blank), 4, 5 (shipped), 6 and 7, against the old model (raw atan2, no filter). 2 seeds × 0.5 s, scenes 0 (bars) and 9 (OSD).
+
+| NTSC bars, D | 10 dB | 8 dB | 6 dB |
+|---|---|---|---|
+| no CP model: PSNRn / clicks % / streaks | 19.56 / 0.28 / 0 | 16.48 / 0.70 / 0.63 | 14.71 / 1.12 / 1.14 |
+| IF filter, no blank (shift 0) | 20.31 / 0.00 / 0 | 16.97 / 0.01 / 0 | 14.96 / 0.08 / 0.11 |
+| shift 4 / 5 / 6 / 7 | 20.31 (all) | 16.96 – 16.97 | 14.93 / 14.96 / 14.96 / 14.96 |
+
+- **The IF filter does the work.** It gives +0.25 to +1.6 dB, takes clicks from 0.7 % to 0.01 % at 8 dB, and removes most streaks. Scene 9 and PAL show the same pattern (OSD NTSC 8 dB: 26.21 → 27.77 dB with the filter, 27.77 at every shift).
+- **The blank shift makes no measurable difference** at 10–6 dB: within ±0.1 dB PSNR with D (shift 4 with WA up to −0.35 dB at 6 dB), ±0.2 streaks/f with no consistent sign, and the same click rate.
+- **At 4 dB the runs are lock lottery.** Half the seeds never lock in 0.5 s, so no conclusion is possible there.
+- **Userspace never acts at these CNRs.**
+  - `repair_phase` and `channel_filter` stay off: the click rate with the IF filter is ≤ 0.1 % at 6 dB against the 1.5 % rule.
+  - The despiker never fires (4.1).
+  - Lowering the 1.5 % rule would turn on a filter with nothing to remove.
+- **Verdict (C).** No hook or daemon change, and no flag. Changing the CP shift costs 0 B, but it needs a hook rebuild for an effect inside the noise of this model. The model is Gaussian noise; real impulsive clicks (Wi-Fi, a multipath null) could behave differently. A bench check of `clk=` in `analog.status` at 8 / 6 dB would settle it (§9).
 
 ### 3.4 Goal 2 — Antenna Diversity & Two-Chain Fusion ("Quadrafusion" Audit)
 *(Pending.)*
@@ -158,6 +362,18 @@ This is rule 3 of v2. §34.7 found no rate in the first 3 ms in 6 of 12 tries af
 | Gain sweep in pieces | used only by v2 | `sdr/n3_gain_map.h`, `sdr/test_n3_gain_map.c` | Same |
 | Pair-average CP kernel (mode 7) | none, not in the hook | `tools/overnight/cp_mode7_avg.inc`, `tests/test_bw5_avg7_prototype.py` | Interpreter only. Does not fit CP ITCM |
 
+**Goal 4:** both are userspace decoder rules. Off by default, and with both off the decoder output is byte-identical to `main` (golden FNV-1a hashes in `test_cvbs_quality.c`, plus a rebuild-and-compare against `git show main:` in `tests/test_goal4_exp_flags.py`). The fields are ignored without `CVBS_CFG_EXT_MAGIC`.
+
+| Prototype | Gate | Files | State |
+|---|---|---|---|
+| `weak_adapt`: ADAPTIVE motion threshold 6 + 0.7·noise (≤ 40), grain filter motion sums × 4/noise (≥ 0.25), comb match T ≥ 1.5·noise | `cvbs_cfg_t.weak_adapt` ← `exp_weak_adapt` at start or `set-weak-adapt 0\|1` (live) | `cvbs.h`, `cvbs_int.h`, `cvbs.c`, `cvbs_line.c`, `cvbs_render.inc`, `cvbs_yuv.c`, `cvbs_yuv_neon.h`, `cvbs_field.c`, `s2_sdr_daemon_n3.c` | Source only. NDK daemon, stripped, in `build/g4/s2_sdr_daemon_g4` (434,320 B, `5dcc87e5c6b5584fa5cab57dd0be57cbc8343bcb346529609136c11945f56562`, no warnings, no undefined symbols). Not in `device/prebuilt/` |
+| `chroma_smooth`: [1 2 1]/4 vertical Cb/Cr average on burst-agreeing colour rows, luma- and chroma-gated, then coring \|c\| → sqrt(\|c\|² − (0.25·noise)²) | `cvbs_cfg_t.chroma_smooth` ← `exp_chroma_smooth` or `set-chroma-smooth 0\|1` | `cvbs_yuv.c`, `cvbs.c`, `cvbs_int.h`, `s2_sdr_daemon_n3.c` | Same |
+| Quality bench | none (test-only) | `sdr/cvbs/test_cvbs_quality.c` (new), `sdr/cvbs/test_cvbs.c` (3 scenes, CP front-end model, cfg hook) | Suite `cvbs_quality` in `tests/test_analog_native.py` |
+
+Commits: `c58007f` (bench + identity check), `cd73c78` (decoder rules), `caaaf76` (daemon flags + wiring tests).
+
+Not done: the weak_adapt grain variant (`cvbs_grain_row_t`) is scalar C on AArch64. The compiler vectorises it at -O3, but it has no hand-written NEON. It only runs with the flag on.
+
 
 ---
 
@@ -172,6 +388,17 @@ This is rule 3 of v2. §34.7 found no rate in the first 3 ms in 6 of 12 tries af
 - A 2 KiB folded atan2 LUT: worst error 6.288 codes, and only 370 of 1,984 cells are antisymmetric [measured-offline].
 - A bigger 20 MHz ring in SHARERAM or LK-SRAM: no proven-free 12 KiB granule [from-docs].
 - DUAL at 20 MHz in the duplicated 16 B format: the ring wraps in 1.150 ms, less than a yield plus two chunks [modelled].
+
+**Goal 4:**
+
+- Despiker thresholds scaled by noise (agree 2×, min 4×): output bit-identical to weak_adapt without it at every CNR. Removed [measured-offline].
+- Burst-PLL gain floor 0.03 → 0.012 on noisy bursts: hue sd changed by under 0.2° at 14–6 dB. Removed [measured-offline].
+- Comb match K = 1.0: +0.5 dB on motion but 0.1–0.5 streaks/f at 8–6 dB. K = 2.0 / 2.5: −0.5 to −2 dB on motion and the chart [measured-offline].
+- ADAPTIVE K = 0.35: 1.2–1.8 dB worse than 0.7 on still scenes [measured-offline].
+- Grain floor 128 instead of 64: fewer real-capture streaks at 6 dB (7.8 against 11.4), but −0.4 to −2.9 dB on synthetic scenes and −0.6 to −1.2 dB real chroma [measured-offline].
+- Coring K 0.5 / 0.75: saturation −14 % / −33 % at 14 dB (over-corrected) [measured-offline].
+- CP click-blank shift 4 / 6 / 7 against 5: no measurable change at 10–6 dB [measured-offline, modelled CP].
+- DCF_LEAN loads in flight, `ldm` bursts, graded probe counts, a cacheable ring, idle-time probes: (C) [modelled].
 
 
 ---
@@ -195,6 +422,20 @@ This is rule 3 of v2. §34.7 found no rate in the first 3 ms in 6 of 12 tries af
 - `g_path_align` `0x61180420`, `g_gain_tpl` `0x6118096c` and `g_gain_steps` `0x61180d90` did not move. `g_rate_q20` moved `0x61180df4 → 0x61180e04`, and the new `g_bw5v2_diag` is at `0x61180dec`.
 - Daemon (NDK, `build/overnight/userspace/s2_sdr_daemon`, not stripped into `device/prebuilt/`): 422,656 B, `412bb8b834e000e4852bcda044f5e25759a6139f04d1921a65acb2b11aa8015a`, no warnings.
 - `device/prebuilt/`, `device/analog-sdr/*.sh` and `host/dxgi-nvenc-sender/SHA256SUMS.txt` are untouched.
+
+**Goal 4 (final)** [measured-offline]:
+
+- `pytest tests/test_analog_native.py tests/test_licenses.py tests/test_phase1b_wiring.py tests/test_weak_lock_rt.py tests/test_goal4_exp_flags.py`: **86 passed**.
+- Full suite `pytest tests`: **1013 passed**. The 7 new tests are suite `cvbs_quality` plus the 6 in `test_goal4_exp_flags.py`, including the rebuild-against-`main` hash comparison.
+- `test_cvbs_quality` quick mode: ALL PASS. It checks:
+  - 11/11 golden hashes equal `main`'s, and garbage in the new fields without the magic is ignored;
+  - the ADAPTIVE threshold kernel against the scalar reference (also through the NEON shim) for thresholds 6 / 7 / 12 / 25 / 40;
+  - the grain filter at q = 256 equals the shipped filter;
+  - the 8 dB effect checks, and no colour on the B&W chart with both flags.
+  It also passes under UBSan (trap mode, MinGW). ASan runs only on the CI ubuntu job.
+- `test_cvbs_weak` with each flag combination forced on: ALL PASS, 0 false-colour fields (4.3).
+- `test_cvbs` (existing suite, with the harness additions): passes.
+- `device/prebuilt/`, `device/analog-sdr/*.sh` and `host/dxgi-nvenc-sender/SHA256SUMS.txt` are untouched. No hook was rebuilt.
 
 
 ---
@@ -249,3 +490,31 @@ Send-Cmd 'readmem 61180dec 10'       # g_bw5v2_diag: extra probes, probes that g
 ```
 
 Pass for v2: at x8 under 0.5 lost blocks/s (v1 about 4/s), 0 new `site=5`, forced yields about 40/s, guard snaps near 0. If forced yields or guard snaps show up often, the wake latency is higher than the model's 12 µs. Pass for the memory scans: a block that is identical in all three dumps of one stream and across two channels is a candidate only. It is never a proof.
+
+### Goal 4 (weak-signal decoder flags) — userspace only, no hook change
+
+The flags live in the daemon only. Run a daemon built from this branch tethered from `/data/dji/analog/`, after backing up the installed one, as for any userspace test binary. Nothing goes to `/vendor` or `device/prebuilt/`. Use one fixed source: a camera on a 25 mW VTX, its antenna removed or attenuated until `[perf]` shows `clk=` rising, at about 10 and 8 dB.
+
+```powershell
+$adb = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Google.PlatformTools_Microsoft.Winget.Source_8wekyb3d8bbwe\platform-tools\adb.EXE"
+function Send-Cmd($c) { "echo '$c' > /data/local/tmp/odji/analog.cmd" | & $adb shell sh; Start-Sleep -Milliseconds 400 }
+# 1. Baseline, 60 s: note clk=, burst%=, dec_us= and late= from the [perf] lines; record 20 s of DVR
+# 2. weak_adapt on, live (applies on the next strip), 60 s, same notes and DVR. Watch for motion trails on pans.
+Send-Cmd 'set-weak-adapt 1'
+# 3. chroma_smooth on as well, 60 s: colour should stop crawling from line to line on flat areas, with no colour smear at edges
+Send-Cmd 'set-chroma-smooth 1'
+# 4. Both off again: the picture must match step 1 (the off path is byte-identical offline)
+Send-Cmd 'set-weak-adapt 0'; Send-Cmd 'set-chroma-smooth 0'
+# 5. DC fit headroom after L2 (4.4), during a DUAL stream: overruns, half-probe jobs, fit cycles
+Send-Cmd 'readmem 611ff06c 8'; Send-Cmd 'readmem 611ff074 8'; Send-Cmd 'readmem 611ff020 4'
+# 6. Clean up: restore the installed daemon, remove test clips, return to STOCK_DIGITAL (project guide section 2.9)
+"rm -f /data/local/tmp/odji/exp_weak_adapt /data/local/tmp/odji/exp_chroma_smooth" | & $adb shell sh
+```
+
+Pass for the flags:
+
+- `dec_us=` rises by less than 10 % and `late=` does not rise. The grain variant is scalar C, so this is the CPU check.
+- No visible trails on a pan with weak_adapt.
+- No false colour on a black-and-white source with either flag.
+- Weak_adapt should show steadier fine detail and less flicker on a still scene at 10–8 dB. Chroma_smooth should show steadier hue.
+- The ratio of `clk=` at 8 dB to 10 dB tells whether real clicks are impulsive enough for the CP shift to matter (4.5). Above 1.5 % at 8 dB would reopen it.

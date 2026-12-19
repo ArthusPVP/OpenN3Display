@@ -597,6 +597,10 @@ static uint32_t submitted[NBUFS], recycled;
 static uint64_t push_us[NBUFS];
 static uint64_t recyc_us_sum;
 static uint32_t recyc_n;
+/* Shortest push-to-recycle of the window (recyc_min_us=). A FIFO VOP recycles a frame only after it has been
+ * scanned out for a whole refresh (>= ~16.9 ms); a shorter one means VOP dropped a queued frame for a newer one
+ * (latest-wins), which decides whether exp_disp_latest can help (tools/overnight/sim_display_latency.py). */
+static uint64_t recyc_min_us = UINT64_MAX;
 static uint32_t pushed_seq;          /* main thread: newest submitted[] sequence pushed */
 static uint64_t inflight_sum;        /* main thread */
 static uint32_t inflight_n;          /* main thread */
@@ -643,8 +647,11 @@ static int recycle_frame(void *inst, int8_t plane, void *fb, void *user)
         const uint64_t pushed = __atomic_exchange_n(&push_us[i], 0, __ATOMIC_RELAXED);
         if (pushed) {
             const uint64_t now = now_us();
-            __atomic_fetch_add(&recyc_us_sum, now > pushed ? now - pushed : 0, __ATOMIC_RELAXED);
+            const uint64_t d = now > pushed ? now - pushed : 0;
+            __atomic_fetch_add(&recyc_us_sum, d, __ATOMIC_RELAXED);
             __atomic_fetch_add(&recyc_n, 1u, __ATOMIC_RELAXED);
+            uint64_t m = __atomic_load_n(&recyc_min_us, __ATOMIC_RELAXED);
+            while (d < m && !__atomic_compare_exchange_n(&recyc_min_us, &m, d, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
         }
         break;
     }
@@ -1834,6 +1841,7 @@ int main(int argc, char **argv)
             /* Phase 0: frames VIDEO0 held after each push (mean), and push-to-recycle time (mean) */
             const uint32_t n_rec = __atomic_exchange_n(&recyc_n, 0u, __ATOMIC_RELAXED);
             const uint64_t rec_sum = __atomic_exchange_n(&recyc_us_sum, 0, __ATOMIC_RELAXED);
+            const uint64_t rec_min = __atomic_exchange_n(&recyc_min_us, UINT64_MAX, __ATOMIC_RELAXED);
             const double inflight = inflight_n ? (double)inflight_sum / (double)inflight_n : 0.0;
             inflight_sum = 0;
             inflight_n = 0;
@@ -1847,9 +1855,10 @@ int main(int argc, char **argv)
             g_dl_drops = 0;
             g_dl_wait_us = 0;
             fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u"
-                            " inflight=%.2f recyc_us=%u recyc_n=%u lat_us=%u/%u%s\n",
+                            " inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u%s\n",
                     frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work,
-                    inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec, (unsigned)lat50, (unsigned)lat95, dl);
+                    inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec,
+                    rec_min == UINT64_MAX ? 0u : (unsigned)rec_min, (unsigned)lat50, (unsigned)lat95, dl);
             exp_disp_latest_update();
             t_report = now;
         }

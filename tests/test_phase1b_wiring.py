@@ -174,7 +174,7 @@ def test_shm3_line_keeps_its_fields_and_adds_the_timing() -> None:
     fmt = fmt[:fmt.index("\\n\"")]
     keys = re.findall(r"([\w]+)=", fmt)
     assert keys == ["frames", "fps", "freq", "rssi", "hsync", "mode", "blit_us", "fmt", "scale_us", "work_us",
-                    "inflight", "recyc_us", "recyc_n", "lat_us"]
+                    "inflight", "recyc_us", "recyc_n", "recyc_min_us", "lat_us"]
     assert "lat_us=%u/%u" in fmt  # p50/p95 of push - slot ts_us over the 2 s window
 
 
@@ -220,6 +220,9 @@ def test_exp_disp_latest_is_opt_in_and_leaves_the_default_untouched() -> None:
 def test_push_and_recycle_are_counted() -> None:
     recycle = _function(DISP, "recycle_frame")
     assert "__atomic_exchange_n(&push_us[i], 0," in recycle and "__atomic_fetch_add(&recyc_n, 1u," in recycle
+    # recyc_min_us: a lock-free minimum (DJI's callback thread), taken and reset by the 2 s report
+    assert recycle.index("__atomic_fetch_add(&recyc_n, 1u,") < recycle.index("__atomic_compare_exchange_n(&recyc_min_us,")
+    assert "__atomic_exchange_n(&recyc_min_us, UINT64_MAX, __ATOMIC_RELAXED);" in _function(DISP, "main")
     push = _function(DISP, "disp_push_counted")
     assert push.index("__atomic_store_n(&push_us[i], now_us()") < push.index("real_disp_push(inst, plane, fb)")
     assert "return rc;" in push

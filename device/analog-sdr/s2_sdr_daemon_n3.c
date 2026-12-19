@@ -190,6 +190,7 @@ struct linux_dirent64 {
 #define ODJI_CAP_BW5         (1u << 0)    /* CMD_PING status: the hooks support 20 MHz (s2_cp_offload.h) */
 #define ODJI_CAP_DCFIT       (1u << 1)    /* ... and the DC tracker that keeps V-sync intact */
 #define ODJI_CAP_GAIN_V2     (1u << 2)    /* ... and a gain in a2 of CMD_IQ_FIELD_FM (sdr/n3_gain_map.h) */
+#define ODJI_CAP_BW5_V2      (1u << 3)    /* ... and the opt-in 20 MHz read-loop rules (s2_bw5_v2.h) */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
 
 struct __attribute__((packed)) odji_req {
@@ -3151,6 +3152,17 @@ static int dcfit_on(void)
 {
     return g_dcfit && (g_hook_caps & ODJI_CAP_DCFIT) ? 1 : 0;
 }
+/* Opt-in 20 MHz read-loop rules in the AP hook (s2_bw5_v2.h): yield only on a low backlog, a later snap, up to
+ * three rate probes after a cold arm, the gain template sweep in pieces. Off by default; on with the file
+ * exp_bw5_v2 or set-bw5-v2 1 in analog.cmd. Sent only at 20 MHz and only to a hook that reports ODJI_CAP_BW5_V2,
+ * so no older hook ever sees the bit. Not tested on the goggles yet. */
+#define FM_FLAG_BW5_V2 0x10000u
+#define PATH_EXP_BW5_V2 ODJI_DIR "/exp_bw5_v2"
+static volatile u32 g_bw5_v2 = 0u;
+static int bw5_v2_on(void)
+{
+    return g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && g_rf_bw == 5u ? 1 : 0;
+}
 /* 24 KiB USB TX requests in the hook (ported from djAI): 12x fewer USB transfers. */
 #define FM_FLAG_BIGREQ 4096u
 static volatile u32 g_bigreq = 1u;
@@ -4089,6 +4101,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " pf="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_cp_ready, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " dcfit="); pp = buf_u64(pp, (u64)dcfit_on());
+                if (bw5_v2_on()) pp = buf_str(pp, " bw5v2=1");   /* only while the opt-in 20 MHz rules are sent */
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " rtdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_rt_drops, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " freezes="); pp = buf_u64(pp, (u64)fz.count);
@@ -4497,6 +4510,9 @@ int c_main(int argc, char **argv)
     /* L2 epoch pipelining: on unless the opt-out file exists (analog.cmd set-pipe-epoch can change it later). */
     g_pipe_epoch = path_exists(PATH_NO_PIPE_EPOCH) ? 0 : 1;
     if (!g_pipe_epoch) out_str("[sdr] " PATH_NO_PIPE_EPOCH ": L2 epoch pipelining off\n");
+    /* Opt-in 20 MHz read-loop rules (s2_bw5_v2.h): off unless the file exists or set-bw5-v2 1. */
+    g_bw5_v2 = path_exists(PATH_EXP_BW5_V2) ? 1u : 0u;
+    if (g_bw5_v2) out_str("[sdr] " PATH_EXP_BW5_V2 ": 20 MHz read-loop rules v2 requested (used at 20 MHz with a hook that has them)\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
     sdr_cmd_cursor cmd_cur = { 0, 0 };
@@ -5028,6 +5044,8 @@ int c_main(int argc, char **argv)
                             g_filter_override = *mode == '1' ? 1 : *mode == '0' ? 0 : -1;
                         } else if (starts_with(line, "set-dcfit ")) {
                             g_dcfit = (parse_dec(line + 10) != 0) ? 1u : 0u;   /* next stream request */
+                        } else if (starts_with(line, "set-bw5-v2 ")) {
+                            g_bw5_v2 = (parse_dec(line + 11) != 0) ? 1u : 0u;  /* next stream request, 20 MHz only */
                         } else if (starts_with(line, "set-ntsc-vflip ")) {
                             g_ntsc_vflip = parse_dec(line + 15) ? 1 : 0;
                         } else if (starts_with(line, "set-fp16 ")) {
@@ -5235,6 +5253,7 @@ int c_main(int argc, char **argv)
             if (!is_probe && g_gapfill) fm_flags |= FM_FLAG_GAP_FILL;
             if (!is_probe && cp_on && dcfit_on()) fm_flags |= FM_FLAG_DC_FIT;
             if (g_bigreq)               fm_flags |= FM_FLAG_BIGREQ;
+            if (cp_on && bw5_v2_on())   fm_flags |= FM_FLAG_BW5_V2;
             if (is_probe && now_us() < g_div_stale_until_us) {
                 g_ant_probe_rem = 0u; /* frozen-scan cooldown: don't burn worker on stale probes */
             } else if (worker_ok && is_probe) {

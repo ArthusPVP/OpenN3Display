@@ -44,6 +44,7 @@
 #define ODJI_CAP_BW5        (1u << 0)     /* 20 MHz: separate ring, rate check, 30.72 -> 15.36 MSPS */
 #define ODJI_CAP_DCFIT      (1u << 1)     /* FM flag 16384 is the chord fit of s2_dcf.h, which keeps V-sync intact */
 #define ODJI_CAP_GAIN_V2    (1u << 2)     /* CMD_IQ_FIELD_FM takes a gain in a2 (n3_gain_map.h) */
+#define ODJI_CAP_BW5_V2     (1u << 3)     /* FM flag 0x10000: opt-in 20 MHz read-loop rules (s2_bw5_v2.h) */
 
 /* Job flags (bitmask) */
 #define CP_FLG_DUAL_MRC     (1u << 0)  /* 2-antenna instantaneous 360-deg coherent MRC (ANT2+ANT3) */

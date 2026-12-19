@@ -103,7 +103,9 @@ def test_hook_overrun_snap_uses_ring_helper() -> None:
     hook = _read("s2_ap_hook.c")
     assert '#include "s2_ring_snap.h"' in hook
     assert "rd_off += 737280u" not in hook.split("run_iq_field_fm(void *dev")[-1]
-    assert "ring_snap_skip(avail, 4096u << samp_shift)" in hook
+    # a snap keeps 4096 samples unread; only the opt-in 20 MHz forced yield (s2_bw5_v2.h) keeps BW5V2_YIELD_LOW
+    assert "uint32_t snap_lim = snap_at, snap_keep = 4096u << samp_shift;" in hook
+    assert "ring_snap_skip(avail, snap_keep)" in hook
     assert "ring_snap_threshold(ring_len, samp_shift)" in hook
 
 

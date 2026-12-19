@@ -3,7 +3,9 @@
 
 **Status — research paused, 2026-12-19.** The [harness](#harness) decodes
 copies of six-byte messages supplied by the caller. Live capture and Fast
-integration remain open. See [where testing stopped](#where-testing-stopped).
+integration remain open. See the
+[`dji_blackbox` proposal for `burst_size: 0`](#gfly-burst-size-zero)
+and [where testing stopped](#where-testing-stopped).
 
 ## Evidence
 
@@ -107,14 +109,45 @@ port 2000. We found no active mirror for this channel. The two SysV keys
 are consistent with the range used by `mb_diag_shm_create`. Their contents
 and producers remain unverified.
 
-**PROVEN in offline branch replay.** The normal profile sets GFLY
-`burst_size` to 4 KiB. The debug profile specifies 128 KiB. The writer
-compares accumulated bytes to the burst threshold (0x26121c). Separately,
-with the normal 2 MiB cache and the special flush flag clear, the writer
-rounds available bytes down to a multiple of 4,096 for nonzero bursts
-(0x25d878–0x25d8c0). With 2,048 bytes available, bursts of 1, 2 and 4 KiB
-all selected zero bytes. A zero burst selected all 2,048. The replay covers
-byte selection only. Scheduling, storage cost and live delivery remain open.
+### GFLY burst size zero
+
+**Proposed change to `dji_blackbox` — `burst_size: 0` (OPEN on hardware).**
+The goal is to make a partial block visible sooner so the PC can read a
+newer pose. The stock GFLY file grew in median steps of 4,096 bytes.
+The proposed comparison changes one field in the `file` object of output
+`gls_fly_ctrl` (prefix `GFLY`) in a temporary copy of the normal
+`/system/etc/dji.json` profile. The following is an excerpt only.
+
+```diff
+  "cache_size": 2048,
+- "burst_size": 4
++ "burst_size": 0
+```
+
+Keep the 2 MiB cache, the `gls_flyctrl_rpc` channel's `latency: 200` and
+all other outputs unchanged. The debug profile uses 128 KiB and is not
+the baseline. Stock GFSK and CRASH set both cache and burst to zero, so
+they do not validate the proposed combination.
+
+**PROVEN in offline branch replay.** The writer checks the burst threshold
+when deciding whether to signal a write (0x26121c). A separate decision
+selects how many bytes to write (0x25d878–0x25d8c0). With the stock cache
+and the special flush flag clear, every positive burst tested rounds down
+to whole 4 KiB blocks. Zero selects all available bytes.
+
+| Bytes available | Selected with burst 4, 2 or 1 KiB | Selected with burst 0 |
+| ---: | ---: | ---: |
+| 256 | 0 | 256 |
+| 1,024 | 0 | 1,024 |
+| 2,048 | 0 | 2,048 |
+| 4,095 | 0 | 4,095 |
+| 4,096 | 4,096 | 4,096 |
+| 5,120 | 4,096 | 5,120 |
+
+**OPEN.** The replay covered byte selection only. It did not measure when
+the writer runs or when the PC can read a complete pose. Smaller writes
+could increase CPU and storage activity. The 184 RPC events/s and 200
+recorded pose changes/s do not predict the live rate with this setting.
 
 ### Temporary 50 ms trial
 
@@ -149,7 +182,14 @@ match the six-byte input below.
 The existing menu customizes `dji_glasses` at startup. We considered a
 similar startup change for the separate recorder, `dji_blackbox`, and
 paused before implementation. No recorder extension was built or loaded.
-No zero-burst profile was tested on hardware.
+The [`burst_size: 0` experiment](#gfly-burst-size-zero) was never run on
+the goggles. The earlier 50 ms trial changed only the timer.
+
+The unresolved startup dependency is getting the official recorder to
+select a temporary profile while retaining its event client. `BLACKBOX_JSON`
+selects the daemon configuration. The GFLY output belongs to the separate
+framework profile. The stock service exposes no confirmed override for
+that profile. A successful menu launch does not validate recorder startup.
 
 Resume only with a reversible, supported profile selection method. Verify
 the active settings, compare fresh pose intervals on the PC with Fast

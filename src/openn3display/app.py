@@ -21,12 +21,12 @@ from tkinter import messagebox
 import traceback
 from typing import Any, Callable
 
-from . import __app_name__, __version__
+from . import __app_name__, __version__, update
 from .analog import AnalogController
 from .config import StreamConfig, load_settings, save_settings
 from .device import DeviceController
 from .diagnostics import RotatingLogWriter, export_support_bundle, log_file_path
-from .flow import Live, Model, Strip, device_rows, last_line, side
+from .flow import Live, Model, Strip, app_update_notice, device_rows, last_line, side
 from .gpu_probe import detect_best_encoder
 from .hotkey import GlobalHotkey
 from .install import MIN_BATTERY, Goggles, Installer, Outcome, steps
@@ -119,6 +119,10 @@ class OpenN3DisplayApp(tk.Tk):
         self._resize_hidden = False
         self._resize_restore_id: str | None = None
 
+        self._app_layout = update.detect_layout()
+        self._app_release: update.Release | None = None
+        self._app_prepared: update.Prepared | None = None
+
         self._build_ui()
         self._render_now()
         self._register_global_hotkey()
@@ -128,6 +132,8 @@ class OpenN3DisplayApp(tk.Tk):
         self.after(100, self._drain_queues)
         self.after(200, self._watch)
         self.after(700, self._probe_gpu_async)
+        self.after(500, self._app_update_startup)  # runs once the main loop has drawn the window
+        self.after(update.FIRST_CHECK_MS, self._app_update_tick)
 
     # ------------------------------------------------------------ Window --
 
@@ -352,6 +358,11 @@ class OpenN3DisplayApp(tk.Tk):
             "open_logs": lambda: self._open_folder(log_file_path().parent),
             "clear_logs": self._logs.clear,
             "notice_close": self._on_close_notice,
+            "app_update_check": self._on_app_update_check,
+            "app_update": self._on_app_update,
+            "app_update_later": self._on_close_notice,
+            "open_releases": self._on_open_releases,
+            "app_recover": self._on_app_recover,
         }[action]()
 
     def _set(self, **changes: Any) -> None:
@@ -1022,6 +1033,194 @@ class OpenN3DisplayApp(tk.Tk):
             self._safe_after(0, lambda: self._set(encoders=res.available_modes))
 
         self._tasks.submit_background("gpu_probe", work)
+
+    # ------------------------------------------------------------ This app's updates --
+    # update.py downloads and checks; update_swap.ps1 swaps after the window has closed.
+    # None of this talks to the goggles: they are updated afterwards with Update now.
+
+    def _app_update_startup(self) -> None:
+        """The window is drawn: tell a waiting swap helper so, and show what the last update did."""
+        try:
+            updated = update.mark_healthy()
+            result = update.take_result() or {}
+        except OSError as exc:
+            self._log(f"App update: couldn't read its state ({exc}).")
+            return
+        status, msg = result.get("status"), str(result.get("message") or "")
+        if updated:
+            self._log(f"App update: now running {__version__}.")
+            self._notify(f"App updated to {__version__}", "Your settings were kept. If the goggles need new files, "
+                         "the Analog page offers Update now.")
+        elif status == "rolled_back":
+            self._log(f"App update: went back to {__version__}. {msg}")
+            self._notify("The app update was undone", f"{last_line(msg)} This is still version {__version__}.",
+                         ("Open releases", "open_releases"))
+        elif status == "failed":
+            self._log(f"App update: didn't finish. {msg}")
+            self._notify("The app update didn't finish", f"{last_line(msg)} This is still version {__version__}.")
+        elif status == "recovered":
+            self._notify("The app is back in its folder", last_line(msg))
+        usual = self._app_layout.recovery_target()
+        if usual is not None:
+            self._notify("This is the previous version of the app",
+                         f"It runs from {self._app_layout.target.name}, and {usual.name} is missing. Move it back?",
+                         ("Move back", "app_recover"))
+
+    def _app_update_tick(self) -> None:
+        """Look for a new version now and then. Never while the goggles are busy."""
+        delay = update.CHECK_EVERY_MS
+        if self.cfg.update_checks:
+            if self._fsm.is_idle and not self.m.working:
+                self._check_app_update(manual=False)
+            else:
+                delay = 60_000
+        self._safe_after(delay, self._app_update_tick)
+
+    def _on_app_update_check(self) -> None:
+        self._check_app_update(manual=True)
+
+    def _check_app_update(self, *, manual: bool) -> None:
+        if self.m.app_update in ("downloading", "ready"):
+            return
+        channel = self.cfg.update_channel
+        if manual:
+            self.m.notices.pop(self._page, None)
+            self._set(app_update="checking")
+
+        def work() -> None:
+            res = update.check(channel, manual=manual)
+            self._safe_after(0, lambda: self._app_update_checked(res, manual))
+
+        if not self._tasks.submit_background("app-update", work) and manual:
+            self._safe_after(1000, lambda: self.m.app_update == "checking" and self._set(app_update="none"))
+
+    def _app_update_checked(self, res: update.Check, manual: bool) -> None:
+        m = self.m
+        if m.app_update in ("downloading", "ready"):
+            return
+        if m.app_update == "checking":
+            m.app_update = "none"
+        if res.status == "available" and res.release is not None:
+            rel = self._app_release = res.release
+            m.app_update, m.app_new_version, m.app_notes = "available", rel.version, rel.notes
+            m.app_can_install = update.can_install(self._app_layout, rel)
+            m.app_update_error = ""
+            self._log(f"App update: {rel.version} is available ({'can be installed here' if m.app_can_install else 'releases page'}).")
+            if manual or update.first_notice(rel.version):
+                m.notices[self._page] = app_update_notice(m)
+        elif res.status in ("current", "none"):
+            m.app_checked = True
+            if manual:
+                text = f"Version {__version__} is the newest" + (" (prereleases included)." if self.cfg.update_channel
+                                                                  == "prerelease" else ".")
+                self._notify("This app is up to date", text if res.status == "current" else res.message)
+        else:
+            self._log(f"App update check: {res.message}")  # one line; no message unless asked
+            if manual:
+                self._notify("Couldn't check for updates", res.message)
+        self._render()
+
+    def _app_busy_reason(self) -> str:
+        m = self.m
+        if self._streaming or m.stream in ("checking", "live", "stopping"):
+            return "Stop streaming first, then update the app."
+        if m.setup == "install" or self._tasks.has_active_exclusive or m.working:
+            return "Wait until the goggles are free, then update the app."
+        if (m.outcome is not None and m.outcome.undo_pending) or (m.goggles and m.goggles.installed.interrupted):
+            return "The goggles' last install is unfinished. Finish it with Repair first, then update the app."
+        return ""
+
+    def _on_open_releases(self) -> None:
+        import webbrowser
+
+        url = self._app_release.url if self._app_release else update.RELEASES_PAGE
+        try:
+            webbrowser.open(url if url.startswith("https://github.com/") else update.RELEASES_PAGE)
+        except Exception as exc:
+            self._log(f"Could not open {url}: {exc}")
+
+    def _on_app_update(self) -> None:
+        lay, rel = self._app_layout, self._app_release
+        if rel is None or not self.m.app_can_install:
+            self._on_open_releases()
+            return
+        ok, why = update.preflight(lay, backup_dir=self.cfg.backup_dir, busy=self._app_busy_reason())
+        if not ok:
+            self._notify("The app can't update itself right now", why)
+            return
+        self.m.notices.pop(self._page, None)
+        if self._app_prepared is not None and self._app_prepared.version == rel.version:
+            self._app_swap()
+            return
+        self._set(app_update="downloading", app_progress=0, app_update_error="")
+
+        def progress(pct: int) -> None:
+            self._safe_after(0, lambda: self._set(app_progress=pct))
+
+        def work() -> None:
+            try:
+                prepared = update.prepare(rel, lay, on_log=self._log, progress=progress)
+            except Exception as exc:
+                text = str(exc) or type(exc).__name__
+                self._log(f"App update failed: {text}")
+                self._safe_after(0, lambda: self._app_update_failed(text))
+                return
+            self._safe_after(0, lambda: self._app_downloaded(prepared))
+
+        if not self._tasks.submit_background("app-update-download", work):
+            self._set(app_update="available")
+
+    def _app_update_failed(self, text: str) -> None:
+        self._app_prepared = None
+        self._set(app_update="failed", app_update_error=text)
+        self._notify("The app update didn't finish", f"{last_line(text)} Nothing was changed.")
+
+    def _app_downloaded(self, prepared: update.Prepared) -> None:
+        self._app_prepared = prepared
+        self._set(app_update="ready")
+        self._app_swap()
+
+    def _app_swap(self) -> None:
+        """Start the helper, then close. The helper swaps the folders once this app has ended."""
+        busy = self._app_busy_reason()
+        prepared = self._app_prepared
+        if busy or prepared is None:
+            self._notify("The app update is ready", f"{busy} Then click Update app.".strip())
+            return
+        lay = self._app_layout
+
+        def work() -> None:
+            try:
+                ready = update.start_swap(prepared, pids=update.app_pids(lay), names=(lay.exe.stem,))
+                if not update.wait_ready(ready, timeout=15.0):
+                    raise update.UpdateError("The update helper didn't start. Windows may block PowerShell scripts.")
+            except Exception as exc:
+                text = str(exc) or type(exc).__name__
+                self._log(f"App update failed: {text}")
+                self._safe_after(0, lambda: self._app_update_failed(text))
+                return
+            self._log(f"App update: closing so {prepared.version} can take this app's place.")
+            self._safe_after(0, self._on_close)
+
+        self._tasks.submit_background("app-update-swap", work)
+
+    def _on_app_recover(self) -> None:
+        lay = self._app_layout
+        if lay.recovery_target() is None or self.m.working:
+            return
+
+        def work() -> None:
+            try:
+                ready = update.start_recover(lay, pids=update.app_pids(lay), names=(lay.exe.stem,))
+                if not update.wait_ready(ready, timeout=15.0):
+                    raise update.UpdateError("The update helper didn't start.")
+            except Exception as exc:
+                text = str(exc) or type(exc).__name__
+                self._safe_after(0, lambda: self._notify("The app couldn't be moved back", last_line(text)))
+                return
+            self._safe_after(0, self._on_close)
+
+        self._tasks.submit_background("app-update-recover", work)
 
     # ------------------------------------------------------------ Logs --
 

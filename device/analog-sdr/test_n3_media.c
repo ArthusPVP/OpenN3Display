@@ -549,6 +549,77 @@ static void avi_test(void) {
     assert(mjd_decode(bad, sizeof bad, pixels, 640, 360) < 0);
     fclose(f);
 }
+/* DRI (Issue #29 #9): restart markers are not supported, so a non-zero interval
+ * is refused in mjd_parse instead of being decoded into garbage. */
+static void mjd_dri_test(void) {
+    static uint32_t pixels[640 * 360];
+    static uint8_t jpg[DVR_JPEG_CAP], dri[DVR_JPEG_CAP + 6];
+    unsigned n = dvr_encode_jpeg_argb(pixels, 640, 360, jpg, sizeof jpg);
+    assert(n > 4 && jpg[0] == 0xff && jpg[1] == 0xd8);
+    const uint8_t seg[6] = {0xff, 0xdd, 0, 4, 0, 1}; /* DRI, interval 1 MCU */
+    memcpy(dri, jpg, 2);
+    memcpy(dri + 2, seg, 6);
+    memcpy(dri + 8, jpg + 2, n - 2);
+    mjd_ctx_t c = {0};
+    assert(mjd_parse(&c, dri, n + 6) == -8);
+    assert(mjd_decode(dri, n + 6, pixels, 640, 360) == -8);
+    dri[7] = 0; /* DRI with interval 0 means "no restarts": still decodes */
+    assert(mjd_decode(dri, n + 6, pixels, 640, 360) == 0);
+}
+/* Truncated and bit-flipped JPEG and AVI input (Issue #29 #3): every call must
+ * return cleanly. Run under ASan/UBSan in CI via N3_TEST_CFLAGS. */
+static uint32_t t_rng = 0x2545f491u;
+static uint32_t t_next(void) {
+    t_rng = t_rng * 1664525u + 1013904223u;
+    return t_rng >> 8;
+}
+static void t_replay_bytes(const uint8_t *data, unsigned len, uint32_t *pixels) {
+    static uint8_t dst[DVR_JPEG_CAP];
+    FILE *f = fopen("fuzz.avi", "wb+");
+    assert(f && fwrite(data, 1, len, f) == len);
+    rewind(f);
+    replay r;
+    unsigned delay;
+    int k;
+    if (replay_open(&r, f))
+        while ((k = replay_next(&r, dst, sizeof dst, &delay)) != 0 && k != -1)
+            if (k > 0)
+                (void)mjd_decode(dst, (mjd_u32)k, pixels, 640, 360);
+    free(r.meta);
+    fclose(f);
+}
+static void media_fuzz_test(void) {
+    static uint32_t pixels[640 * 360];
+    static uint8_t jpg[DVR_JPEG_CAP], avi[DVR_JPEG_CAP + 256], buf[DVR_JPEG_CAP + 256];
+    for (unsigned i = 0; i < 640 * 360; i++) /* gradient: exercises many Huffman codes */
+        pixels[i] = 0xff000000u | ((i % 640 * 2) & 255) << 16 | ((i / 640 * 3) & 255) << 8 | (i % 251);
+    unsigned n = dvr_encode_jpeg_argb(pixels, 640, 360, jpg, sizeof jpg);
+    assert(n > 700 && !mjd_decode(jpg, n, pixels, 640, 360));
+    for (unsigned len = 0; len < n; len += len < 700 ? 1 : (n >> 6) | 1) /* every header cut */
+        (void)mjd_decode(jpg, len, pixels, 640, 360);
+    for (int i = 0; i < 300; i++) {
+        memcpy(buf, jpg, n);
+        for (int flips = 1 + i % 4; flips; flips--)
+            buf[t_next() % (i & 1 ? 700 : n)] ^= (uint8_t)(1u << (t_next() & 7)); /* odd: headers */
+        (void)mjd_decode(buf, n, pixels, 640, 360);
+    }
+    /* One-frame AVI as the recorder writes it. */
+    unsigned total = 240 + 8 + n + (n & 1);
+    dvr_build_avi_header(avi, 640, 360, 50, 1, n + 8, 0);
+    memcpy(avi + 240, "00dc", 4);
+    dvr_le32(avi + 244, n);
+    memcpy(avi + 248, jpg, n);
+    avi[248 + n] = 0;
+    t_replay_bytes(avi, total, pixels);
+    for (unsigned len = 0; len < total; len += len < 300 ? 1 : (total >> 6) | 1)
+        t_replay_bytes(avi, len, pixels);
+    for (int i = 0; i < 200; i++) {
+        memcpy(buf, avi, total);
+        for (int flips = 1 + i % 3; flips; flips--)
+            buf[t_next() % (i & 1 ? 248 : total)] ^= (uint8_t)(1u << (t_next() & 7)); /* odd: header */
+        t_replay_bytes(buf, total, pixels);
+    }
+}
 /* ---- AVI timeline and write errors (audit P1-8) ---- */
 static int fail_after = -1;
 static int t_write(void *ctx, const void *buf, dvr_u32 len) {
@@ -618,6 +689,8 @@ int main(void) {
     mp4_old_layout_test();
     avc_policy_test();
     avi_test();
+    mjd_dri_test();
+    media_fuzz_test();
     avi_grid_test();
     printf("n3_media: all tests passed\n");
     return 0;

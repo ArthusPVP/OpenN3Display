@@ -34,6 +34,21 @@ GOGGLES_LOG_FILES: tuple[tuple[str, str], ...] = (
 )
 
 
+SDRUART_LOGS = 3          # DJI's radio log of the newest radio boots
+SDRUART_TAIL = 262144     # bytes from the end of each
+
+
+def sdruart_command(blackbox: str = "/blackbox") -> str:
+    """Shell command that prints the end of DJI's own radio log (SDRUART) of the newest radio boots.
+
+    Only there does a stopped L1C show (issues 14-16: an ssfn that no longer moves, then an
+    L1C assert), next to DJI's own radio commands. The logs are streamed through adb, never
+    copied onto /data, and the much larger S2Whole logs are left alone.
+    """
+    return (f"for f in $(ls -t {blackbox}/flight*/sdrs/SDRUART-*.log 2>/dev/null | head -n {SDRUART_LOGS}); "
+            f'do echo "=== $f"; tail -c {SDRUART_TAIL} "$f"; echo; done')
+
+
 def app_data_dir() -> Path:
     base = Path.home() / ".openn3display"
     base.mkdir(parents=True, exist_ok=True)
@@ -163,6 +178,17 @@ def export_support_bundle(
                         included.append(arcname)
                 except Exception as exc:
                     goggles_notes.append(f"{remote_path}: {exc}")
+
+            try:
+                res = device.shell(sdruart_command(), timeout=10.0)
+                text = (res.stdout or "").replace("\x00", "")
+                if res.returncode == 0 and text.strip():
+                    zf.writestr("goggles/sdruart.log", text)
+                    included.append("goggles/sdruart.log")
+                else:
+                    goggles_notes.append("DJI radio log (SDRUART): none found")
+            except Exception as exc:
+                goggles_notes.append(f"DJI radio log (SDRUART): {exc}")
 
         summary_lines = [
             f"OpenN3Display Support Bundle",

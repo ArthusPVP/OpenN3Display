@@ -49,7 +49,7 @@
 
 | Component | Path | Language / Build | Responsibility |
 |---|---|---|---|
-| Python host & GUI | `src/openn3display/` | Python 3.10+ (`tk`/`ttk`, `pyusb`, `pytest`) | `app.py` (window), `flow.py` (screen per state, no Tk), `ui/` (pages, widgets, picture sheets), `install.py` + `bundle.py` (Install / Update / Repair), `stream_checks.py`, `usb_state.py`, `state.py` (`AppState` FSM + `DeviceTaskRunner`), `device.py`, `analog.py`, `streamer.py`, `child_process.py`, `hotkey.py`, `compat.py`, `elf_validate.py`, `gpu_probe.py`, `mod_manager.py`, `diagnostics.py`, `config.py`, `paths.py`, `cli.py` |
+| Python host & GUI | `src/openn3display/` | Python 3.10+ (`tk`/`ttk`, `pyusb`, `pytest`) | `app.py` (window), `flow.py` (screen per state, no Tk), `ui/` (pages, widgets, picture sheets), `install.py` + `bundle.py` (Install / Update / Repair), `stream_checks.py`, `usb_state.py`, `state.py` (`AppState` FSM + `DeviceTaskRunner`), `device.py`, `analog.py`, `streamer.py`, `child_process.py`, `hotkey.py`, `compat.py`, `elf_validate.py`, `gpu_probe.py`, `mod_manager.py` (read-only `/vendor` + `vendor_2` partition backup and SHA-256 verify only), `diagnostics.py`, `config.py`, `paths.py`, `cli.py` |
 | Native PC sender | `host/dxgi-nvenc-sender/` | C++17 (`n3_dxgi_nvenc.cpp`, LLVM-MinGW UCRT) | DXGI OutputDuplication → D3D11 VideoProcessor (sRGB→BT.709 NV12) → `nvEncodeAPI64.dll` bounded-QP VBR → length-prefixed TCP |
 | PC `VIDEO0` receiver | `device/video0-rx/` | C / NDK `aarch64-linux-android28-clang` | `n3_video0_rx.c` driving `/dev/ion0`, `/dev/vdec0`, `/dev/dji_display` (`VIDEO0` plane 4 + `gfx0` plane 5 HUD) |
 | Legacy `/vendor` OMX | `device/pc-display/` | C (`pc_display.c`, `pc_omx.c`) | Legacy fallback only + ASan/UBSan host parser tests (`test_host.sh`, `test_pc_omx.sh`) |
@@ -69,7 +69,7 @@
   - `/proc` uses `hidepid=2,gid=3009`: `su` cannot `pidof dji_glasses` — use `getprop init.svc.dji_glasses`, `getprop dji.glasses_service`, `grep -c 0x1c00 /proc/net/unix`, and PID files (`disp.pid`, `sdr_daemon.pid`).
 - **Critical hardware & algorithm rules (verified regressions):**
   - The DC tracker (`g_dcfit`) is on by default, but only through `dcfit_on()`: it needs a hook that reports `ODJI_CAP_DCFIT`. Never send the flag to an older `s2_ap_hook.bin`: its circle fit mutilates broad V-sync pulses on Sparrow2's 10 MHz filter skirt ([docs/ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md) §33.7).
-  - Keep `n3_tune_and_clock()` (`nf±1` → `nf`) hopping in `s2_sdr_daemon_n3.c` so `0x73029db0` slot-hold is re-applied strictly after a real `ms>0` channel switch (prevents L1C `0xc001` queue consumer stall / startup `site=5`).
+  - Keep `0x73029db0` slot-hold re-applied strictly after a real `ms>0` channel switch in `n3_tune_and_clock()` (prevents L1C `0xc001` queue consumer stall / startup `site=5`): ordinary retunes/fine-tune/DUAL-heal always hop `nf±1` → `nf`; the first tune after a radio setup skips `nf±1` only when `CUR_NF != nf` so the open-hold window stays inside DJI's ~640 ms `phy_arg_1` gap ([docs/ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md) §35.4).
   - Never change `bw` while streaming: it is chosen at start (`pick_startup_bw`), and 20 MHz needs the `bw5_experimental` flag, an unguarded session and hooks that report `ODJI_CAP_BW5`.
   - Keep `N3_FAST_GAIN_BENCH` **disabled** and `[1,1]/2 shadd16` **enabled** (`#ifndef CP_NO_IF_LPF`).
   - Keep DVR worker (`dvr_worker_main`) background CFS (`nice +10`, Cores 1–3) with integer LUT scaling; never `SCHED_FIFO` or synchronous `double` scaling in `demod_worker`.

@@ -7,10 +7,16 @@ a simulated power loss, one cut mid-sample, a finalised one and a worst-case
 the way a desktop player would (top-level box chain only, no knowledge of the
 checkpoint slots), plus ffprobe when it is installed. Structural tests pin the
 display-thread offload, watchdog, notices and the AVI write-error handling.
+
+device/analog-sdr/test_n3_dvr.c runs the real n3_dvr.h state machines on the host
+(issue #29 item 2): MP4 start/record/stop, crash and stall fallback to AVI, the
+SIGTERM/SIGKILL watchdog, and the UI guard lease, with OS calls sent to test doubles
+so it runs the same on MinGW and on Linux with ASan/UBSan.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import struct
@@ -170,6 +176,62 @@ def test_worst_case_moov_fits_a_slot(clips: Path) -> None:
         assert struct.unpack(">I", moov[at + 12 + 4 * (kind == b"stsz") : at + 16 + 4 * (kind == b"stsz")])[0] == MP4_MAX
     src = _source("n3_mp4.h")
     assert "#define MP4_MAX 54000u" in src and "stop + 8 > limit" in src
+
+
+# ---- recorder and guard state machines, executed --------------------------
+
+DVR_SCENARIOS = (
+    "test_watchdog_rule_and_status_parser",
+    "test_mp4_start_record_rollover_stop",
+    "test_worker_crash_falls_back_to_avi",
+    "test_worker_failure_causes",
+    "test_spawn_failure_records_avi",
+    "test_stop_while_the_worker_spawns",
+    "test_user_stop_then_crash_is_not_restarted",
+    "test_frozen_worker_is_killed_and_falls_back_to_avi",
+    "test_silent_worker_is_stopped_after_the_first_status_wait",
+    "test_capture_gap_up_to_the_limit_is_tolerated",
+    "test_no_sd_card_and_avi_mode",
+    "test_replay_open_failure_and_busy_service",
+    "test_guard_attach_refresh_and_loss",
+    "test_guard_lost_without_ack_or_lease",
+    "test_guard_handoff_for_sparrow2_reset",
+    "test_guard_lock_is_best_effort_and_follows_a_new_lease",
+)
+
+
+def test_dvr_state_machine_runs_on_host(tmp_path: Path) -> None:
+    """The real n3_dvr.h, compiled for this host: MinGW gcc on Windows, gcc/clang on Linux."""
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("Host C compiler unavailable")
+    exe = tmp_path / "test_n3_dvr.exe"
+    extra = os.environ.get("N3_TEST_CFLAGS", "").split()  # ASan/UBSan in CI
+    subprocess.run([compiler, "-O2", *extra, "-I", str(SDR / "test_shim"),
+                    "-I", str(ROOT / "device" / "pc-display" / "include"),
+                    str(SDR / "test_n3_dvr.c"), "-lm", "-o", str(exe)], check=True, timeout=120)
+    run = subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert re.findall(r"^PASS (\w+)$", run.stdout, re.M) == list(DVR_SCENARIOS)
+    assert f"n3_dvr: {len(DVR_SCENARIOS)} scenarios passed" in run.stdout
+
+
+def test_dvr_harness_compiles_the_real_header_and_no_analg3n_code() -> None:
+    harness = _source("test_n3_dvr.c")
+    assert harness.startswith("/* SPDX-License-Identifier: GPL-3.0-or-later */")
+    assert re.findall(r'^#include "([^"]+)"', harness, re.M) == ["n3_dvr.h"]  # not a copy of it
+    for scenario in DVR_SCENARIOS:
+        assert f"RUN({scenario});" in harness
+    # n3_dvr.h -> n3_avc.h, n3_play.h, n3_mp4.h, n3_mjdec.h: none descends from AnalG3N.
+    seen, todo = set(), ["test_n3_dvr.c"]
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        todo += [n for n in re.findall(r'^\s*#\s*include\s*"([^"]+)"', _source(name), re.M) if (SDR / n).is_file()]
+    assert {"n3_dvr.h", "n3_avc.h", "n3_play.h", "n3_mp4.h"} <= seen
+    assert not [n for n in seen if n.startswith(("s2_", "atan2_", "sdr/"))]
 
 
 # ---- recorder policy (structural) -------------------------------------------

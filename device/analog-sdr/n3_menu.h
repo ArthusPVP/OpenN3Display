@@ -8,7 +8,10 @@ typedef enum { MK_UP, MK_DOWN, MK_LEFT, MK_RIGHT, MK_OK, MK_BACK } menu_key_t;
 typedef enum { MP_CLOSED, MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_PICTURE,
                MP_RECORDINGS, MP_ADVANCED, MP_ASK_SCAN, MP_ASK_LEAVE } menu_page_t;
 typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE,
-               SET_FORMAT, SET_DECODER, SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN, SET_COUNT } menu_setting_t;
+               SET_FORMAT, SET_DECODER, SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN,
+               /* picture tuning: levels neutral, the two filters on by default (MENU_*_DEFAULT) */
+               SET_BRIGHTNESS, SET_CONTRAST, SET_SHARPNESS, SET_GAMMA, SET_DESPIKE, SET_MONO_COMB,
+               SET_COUNT } menu_setting_t;
 typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
                ACT_CLIPS_LIST, ACT_CLIP_STEP, ACT_CLIP_PLAY } menu_act_t;
 /* Antenna setting, in the order the menu steps through. DUAL combines both antennas. */
@@ -27,12 +30,19 @@ typedef struct {
 #define MENU_QUICK_US 5000000ULL
 #define MENU_BANDS 5
 #define MENU_CHANNELS 8
+/* Streak filter and Mono comb filter start on, as the receiver's own g_despike / g_mono_comb do
+ * (ANALOG_RESEARCH.md section 36). Brightness, contrast, gamma and sharpness start at 0. */
+#define MENU_DESPIKE_DEFAULT 1
+#define MENU_MONO_COMB_DEFAULT 1
 
 /* What each row of a settings page changes; the main page's rows are MAIN_*. */
 enum { ROW_CLIPS = SET_COUNT, ROW_RADIO_WIDTH };
-static const uint8_t k_menu_picture[] = { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE };
+/* At most 8 rows a page: the panel ends above the HUD (n3_ui_draw.h, UI_ROW_H). */
+static const uint8_t k_menu_picture[] = { SET_ASPECT, SET_SATURATION, SET_BRIGHTNESS, SET_CONTRAST, SET_SHARPNESS,
+                                          SET_BW, SET_STANDARD, SET_STATUS_LINE };
 static const uint8_t k_menu_recordings[] = { SET_FORMAT, ROW_CLIPS };
-static const uint8_t k_menu_advanced[] = { SET_DECODER, SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN, ROW_RADIO_WIDTH };
+static const uint8_t k_menu_advanced[] = { SET_DECODER, SET_AUTOLEVEL, SET_GAMMA, SET_DESPIKE, SET_MONO_COMB,
+                                           SET_ANTENNA, SET_VSIGN, ROW_RADIO_WIDTH };
 enum { MAIN_RECORD, MAIN_CHANNEL, MAIN_SCAN, MAIN_PICTURE, MAIN_RECORDINGS, MAIN_ADVANCED, MAIN_LEAVE, MAIN_ROWS };
 
 /* Rows Up and Down move through. The channel page has its own cursor; the others have no rows. */

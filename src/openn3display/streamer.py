@@ -311,6 +311,22 @@ def build_native_sender_cmd(cfg: StreamConfig, exe: str, dry_run: bool = False) 
     return cmd
 
 
+def native_ignored_options(cfg: StreamConfig) -> list[str]:
+    """Warnings for options that only the FFmpeg path uses, so dxgi-nvenc never drops them silently."""
+    warnings: list[str] = []
+    if cfg.csv_log_path:
+        warnings.append(
+            f"Warning: --csv {cfg.csv_log_path!r} is ignored in dxgi-nvenc mode (no per-frame CSV); "
+            "use an FFmpeg encoder mode to record it."
+        )
+    if cfg.bufsize != StreamConfig.__dataclass_fields__["bufsize"].default:
+        warnings.append(
+            f"Warning: --bufsize {cfg.bufsize} is ignored in dxgi-nvenc mode; "
+            "the native sender sizes its own VBV buffer."
+        )
+    return warnings
+
+
 class StreamWorker:
     """Runs FFmpeg -> Annex-B AU framing -> TCP [u32 LE len][AU] with clean stop."""
 
@@ -452,6 +468,8 @@ class StreamWorker:
             active_cfg = replace(active_cfg, encoder_mode=probe.selected_mode)  # type: ignore[arg-type]
 
         if active_cfg.encoder_mode == "dxgi-nvenc":
+            for warning in native_ignored_options(active_cfg):
+                self._log(warning)
             return self._run_native_dxgi_nvenc(active_cfg)
 
         cmd = build_ffmpeg_cmd(active_cfg)

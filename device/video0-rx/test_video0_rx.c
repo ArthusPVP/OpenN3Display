@@ -2,7 +2,8 @@
 /*
  * test_video0_rx.c — Host unit test for v0_link.h (latest-frame mailbox, IDR
  * gate, back-channel codec, reconnect session policy, sender pacer and IDR
- * policy). Builds with any host C compiler; no Android headers.
+ * policy, oversize AU policy). Builds with any host C compiler; no Android
+ * headers. The socket-level framing loop is tested in test_video0_rx_framing.c.
  *
  * License: GPL-3.0-or-later, see LICENSE.
  */
@@ -393,8 +394,74 @@ static void test_idr_policy(void)
     CHECK(idrs == 3);                                  /* frames 0, 1800, 3600 */
 }
 
+/* --------------------------------------------- sender oversize AU policy */
+static void test_oversize_policy(void)
+{
+    CHECK(V0_MAX_AU_BYTES == 1048576u);
+    CHECK(V0_HARD_CAP_AU_BYTES == 16u * 1048576u);
+    CHECK(V0_HARD_CAP_AU_BYTES > V0_MAX_AU_BYTES);
+
+    v0_oversize_t o;
+    v0_oversize_init(&o);
+    int changed = -1;
+    CHECK(o.qp_floor == V0_QP_FLOOR_BASE);
+    CHECK(v0_oversize_check(&o, 0, &changed) == 1 && changed == 0);
+    CHECK(v0_oversize_check(&o, V0_MAX_AU_BYTES, &changed) == 1 && changed == 0);
+    for (int i = 0; i < 5000; i++) v0_oversize_check(&o, 1000, &changed);
+    CHECK(o.qp_floor == V0_QP_FLOOR_BASE && o.skipped == 0); /* never relaxes below base */
+
+    /* Each oversize AU is skipped and raises the floor one step. */
+    CHECK(v0_oversize_check(&o, V0_MAX_AU_BYTES + 1, &changed) == 0 && changed == 1);
+    CHECK(o.qp_floor == V0_QP_FLOOR_BASE + V0_QP_FLOOR_STEP);
+    CHECK(o.skipped == 1);
+
+    /* A run of oversize AUs ends at the top floor: no endless escalation. */
+    int steps = 0;
+    while (o.qp_floor < V0_QP_FLOOR_MAX && steps < 100) {
+        v0_oversize_check(&o, 5u * V0_MAX_AU_BYTES, &changed);
+        steps++;
+    }
+    CHECK(o.qp_floor == V0_QP_FLOOR_MAX);
+    CHECK(steps <= (V0_QP_FLOOR_MAX - V0_QP_FLOOR_BASE) / V0_QP_FLOOR_STEP + 1);
+    CHECK(v0_oversize_check(&o, 5u * V0_MAX_AU_BYTES, &changed) == 0 && changed == 0);
+
+    /* The floor relaxes one step per V0_QP_RELAX_FRAMES clean frames. */
+    for (uint32_t i = 1; i < V0_QP_RELAX_FRAMES; i++) {
+        CHECK(v0_oversize_check(&o, 2000, &changed) == 1);
+        if (changed) break;
+    }
+    CHECK(o.qp_floor == V0_QP_FLOOR_MAX);
+    CHECK(v0_oversize_check(&o, 2000, &changed) == 1 && changed == 1);
+    CHECK(o.qp_floor == V0_QP_FLOOR_MAX - V0_QP_FLOOR_STEP);
+
+    /* An oversize AU in the middle restarts the clean count. */
+    for (uint32_t i = 0; i < V0_QP_RELAX_FRAMES - 1; i++) v0_oversize_check(&o, 2000, &changed);
+    int before = o.qp_floor;
+    v0_oversize_check(&o, V0_MAX_AU_BYTES + 1, &changed);
+    CHECK(o.qp_floor == (before + V0_QP_FLOOR_STEP > V0_QP_FLOOR_MAX ? V0_QP_FLOOR_MAX : before + V0_QP_FLOOR_STEP));
+    CHECK(o.clean_frames == 0);
+
+    /* Relaxing all the way back stops at the base. */
+    for (int i = 0; i < 20 * V0_QP_RELAX_FRAMES; i++) v0_oversize_check(&o, 10, &changed);
+    CHECK(o.qp_floor == V0_QP_FLOOR_BASE);
+}
+
+static void test_ratelog(void)
+{
+    v0_ratelog_t r;
+    v0_ratelog_init(&r);
+    CHECK(v0_ratelog_ok(&r, 5, 1000000));          /* first event always logs */
+    CHECK(!v0_ratelog_ok(&r, 10, 1000000));
+    CHECK(!v0_ratelog_ok(&r, 999999, 1000000));
+    CHECK(r.suppressed == 2);
+    CHECK(v0_ratelog_ok(&r, 1000005, 1000000));
+    CHECK(!v0_ratelog_ok(&r, 1000006, 1000000));
+}
+
 int main(void)
 {
+    test_oversize_policy();
+    test_ratelog();
     test_backchannel();
     test_au_kind();
     test_gate();

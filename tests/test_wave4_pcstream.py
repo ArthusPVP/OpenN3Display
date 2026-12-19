@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 from unittest.mock import patch
 
 import pytest
@@ -20,6 +23,7 @@ REPO = Path(__file__).resolve().parents[1]
 RX_DIR = REPO / "device" / "video0-rx"
 RX_SRC = (RX_DIR / "n3_video0_rx.c").read_text(encoding="utf-8")
 LINK_H = (RX_DIR / "v0_link.h").read_text(encoding="utf-8")
+SERVE_H = (RX_DIR / "v0_rx_serve.h").read_text(encoding="utf-8")
 SENDER_DIR = REPO / "host" / "dxgi-nvenc-sender"
 SENDER_SRC = (SENDER_DIR / "n3_dxgi_nvenc.cpp").read_text(encoding="utf-8")
 
@@ -158,6 +162,26 @@ def test_native_worker_reports_failure_after_reconnect_window() -> None:
             StreamWorker(StreamConfig(encoder_mode="dxgi-nvenc")).run()
 
 
+@pytest.mark.parametrize(
+    "extra,expect",
+    [({}, []), ({"csv_log_path": "f.csv"}, ["--csv"]), ({"bufsize": "800K"}, ["--bufsize"]),
+     ({"csv_log_path": "f.csv", "bufsize": "800K"}, ["--csv", "--bufsize"])],
+)
+def test_native_worker_warns_about_ffmpeg_only_options(extra: dict, expect: list[str], tmp_path: Path) -> None:
+    """Issue #29 #13: --csv and --bufsize do nothing in dxgi-nvenc mode; say so instead of dropping them."""
+    logs: list[str] = []
+    if "csv_log_path" in extra:
+        extra = {**extra, "csv_log_path": str(tmp_path / "f.csv")}
+    with patch("openn3display.streamer.find_dxgi_nvenc", return_value="fake.exe"), patch(
+        "openn3display.streamer.subprocess.Popen", return_value=_FakeProc([])
+    ):
+        StreamWorker(StreamConfig(encoder_mode="dxgi-nvenc", **extra), on_log=logs.append).run()
+    warned = [m for m in logs if "ignored in dxgi-nvenc mode" in m]
+    assert [flag for flag in ("--csv", "--bufsize") if any(flag in m for m in warned)] == expect
+    assert len(warned) == len(expect)
+    assert not (tmp_path / "f.csv").exists()  # the native path never opens it
+
+
 # ------------------------------------------------------- sender source checks
 
 
@@ -202,9 +226,11 @@ def test_receiver_mailbox_replaces_drop_newest() -> None:
 def test_receiver_waits_are_all_bounded() -> None:
     assert "pthread_cond_wait(" not in RX_SRC
     assert RX_SRC.count("pthread_cond_timedwait(") == 1
-    for call in re.findall(r"poll\(([^;]*)\);", RX_SRC):
-        assert "-1" not in call, call
+    for src in (RX_SRC, SERVE_H):
+        for call in re.findall(r"poll\(([^;]*)\);", src):
+            assert "-1" not in call, call
     assert "#define POLL_CAP_MS" in RX_SRC
+    assert "io.poll_cap_ms = POLL_CAP_MS" in RX_SRC
 
 
 def test_receiver_reconnect_and_idr_backchannel() -> None:
@@ -215,9 +241,12 @@ def test_receiver_reconnect_and_idr_backchannel() -> None:
     assert serve.count("close(lfd)") == 2  # bind failure + final teardown only
     assert "v0_sess_on_client_gone" in serve and "v0_sess_next" in serve
     client = RX_SRC[RX_SRC.index("static int serve_client("):RX_SRC.index("static int serve_tcp(")]
-    assert "send_bc(c, cfd, V0_BC_HELLO, V0_BC_VERSION)" in client
-    assert "v0_gate_admit(&gate, v0_au_kind(" in client
-    assert "v0_gate_on_loss(&gate, V0_IDR_REASON_DROP" in client
+    # The framing loop is the shared, socket-tested one (test_video0_rx_framing.c).
+    assert "v0_rx_serve_client(&io, &sink, &c->link, cfd, lfd) == V0_W_HANDOVER" in client
+    loop = SERVE_H[SERVE_H.index("static inline int v0_rx_serve_client("):]
+    assert "v0_rx_send_bc(st, cfd, V0_BC_HELLO, V0_BC_VERSION)" in loop
+    assert "v0_gate_admit(&gate, v0_au_kind(" in loop
+    assert "v0_gate_on_loss(&gate, V0_IDR_REASON_DROP" in loop
     # Self-restore never runs after a stop signal (the host drives that teardown).
     main = RX_SRC[RX_SRC.index("int main("):]
     assert "serve_tcp(c, port, grace_ms, restore_ui) && !g_stop_by_signal" in main
@@ -231,4 +260,87 @@ def test_link_protocol_constants() -> None:
     for hdr in ("<pthread.h>", "<sys/", "<windows.h>", "<winsock2.h>", "<linux/"):
         assert hdr not in LINK_H
     # Downstream framing is unchanged: [u32 LE len][AU].
-    assert "len > MAX_AU_BYTES" in RX_SRC
+    assert "uint32_t len = v0_rx_le32(hdr);" in SERVE_H
+    # The framing loop never pulls in Android, ION, vdec or threading headers.
+    for hdr in ("<pthread.h>", "<dlfcn.h>", "<linux/"):
+        assert not re.search(rf"#\s*include {re.escape(hdr)}", SERVE_H), hdr
+
+
+# ------------------------------------------ Issue #29 #1/#10: AU size limits
+
+
+def test_au_size_limit_is_shared_by_receiver_and_sender() -> None:
+    assert re.search(r"#define V0_MAX_AU_BYTES\s+\(1024u \* 1024u\)", LINK_H)
+    assert re.search(r"#define V0_HARD_CAP_AU_BYTES\s+\(16u \* 1024u \* 1024u\)", LINK_H)
+    assert re.search(r"V0_IDR_REASON_OVERSIZE\s*=\s*5\b", LINK_H)
+    # Receiver: one stream buffer is exactly the shared limit; no private copy.
+    assert re.search(r"#define STRM_BUF_BYTES\s+V0_MAX_AU_BYTES", RX_SRC)
+    assert "MAX_AU_BYTES       STRM_BUF_BYTES" not in RX_SRC
+    assert '#include "v0_rx_serve.h"' in RX_SRC
+    # Sender: checks every AU against the same constant before it touches TCP.
+    assert "v0_oversize_check(&oversize, au_len" in SENDER_SRC
+    send = SENDER_SRC[SENDER_SRC.index("v0_oversize_check(&oversize, au_len"):]
+    assert send.index("v0_oversize_check") < send.index("send_frame(sock, hdr")
+    assert "V0_MAX_AU_BYTES" in SENDER_SRC
+
+
+def test_receiver_drains_oversize_and_closes_only_above_hard_cap() -> None:
+    loop = SERVE_H[SERVE_H.index("static inline int v0_rx_serve_client("):]
+    hard = loop.index("if (len > V0_HARD_CAP_AU_BYTES)")
+    over = loop.index("if (len > V0_MAX_AU_BYTES)")
+    assert loop.index("if (len == 0)") < hard < over  # heartbeat, hard cap, then drain
+    drain = loop[over:loop.index("continue;", over)]
+    assert "v0_rx_discard_exact(io, cfd, lfd, len)" in drain
+    assert "V0_IDR_REASON_OVERSIZE" in drain and "v0_rx_maybe_request_idr" in drain
+    assert "v0_ratelog_ok(&warn" in drain  # rate-limited warning
+    assert "r = V0_W_BAD_LEN" in loop[hard:over]
+
+
+def test_sender_skips_oversize_au_and_recovers_with_smaller_idr() -> None:
+    body = SENDER_SRC[SENDER_SRC.index("v0_oversize_check(&oversize, au_len"):]
+    body = body[:body.index("frames++;")]
+    assert "v0_idr_on_request(&idr)" in body  # the receiver missed a frame: IDR next
+    assert "pipe.set_qp_floor(oversize.qp_floor)" in body
+    assert "v0_ratelog_ok(&oversize_log" in body
+    assert "nvEncReconfigureEncoder" in SENDER_SRC
+    # The skipped AU's IDR bookkeeping runs before the forced re-request.
+    assert body.index("v0_idr_on_encoded(&idr") < body.index("v0_idr_on_request(&idr)")
+
+
+def _host_cc() -> str | None:
+    return shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+
+
+def test_receiver_framing_loop_over_real_sockets(tmp_path: Path) -> None:
+    """Issue #29 #1: v0_rx_read_exact / discard_exact / serve_client over a real
+    loopback TCP connection (heartbeat, oversize drain + IDR request, hard cap,
+    EOF mid-header and mid-AU, idle timeout, handover, stop, decoder stall)."""
+    cc = _host_cc()
+    if not cc:
+        if os.environ.get("CI"):
+            pytest.fail("CI runner has no host C compiler for the framing test")
+        pytest.skip("Host C compiler unavailable")
+    assert cc is not None
+    exe = tmp_path / "test_video0_rx_framing.exe"
+    extra = os.environ.get("N3_TEST_CFLAGS", "").split()
+    libs = ["-lws2_32"] if os.name == "nt" else ["-pthread"]
+    subprocess.run([cc, "-O2", "-Wall", "-Wextra", *extra, str(RX_DIR / "test_video0_rx_framing.c"),
+                    "-o", str(exe), *libs], check=True, timeout=120)
+    run = subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "test_video0_rx_framing: all checks passed" in run.stdout
+
+
+# ------------------------------------------- Issue #29 #12: cursor staging
+
+
+def test_single_gpu_cursor_staging_grows_instead_of_capping_at_128() -> None:
+    conv = SENDER_SRC[SENDER_SRC.index("bool convert_to_enc_tex("):SENDER_SRC.index("if (vp_out_view && vdev")]
+    assert "pw <= 128 && ph <= 128" not in conv
+    assert "ensure_cursor_stage(" in conv
+    grow = SENDER_SRC[SENDER_SRC.index("bool ensure_cursor_stage("):]
+    grow = grow[:grow.index("\n    }\n")]
+    # Recreated only when the patch outgrows it: no per-frame allocation.
+    assert "if (cur_stage && w <= cur_stage_w && h <= cur_stage_h) return true;" in grow
+    assert grow.index("safe_release(cur_stage)") < grow.index("CreateTexture2D")
+    assert "kCursorStageMax" in SENDER_SRC

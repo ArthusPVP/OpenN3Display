@@ -19,6 +19,7 @@ TransportMode = Literal["usb-adb", "rndis-tcp"]
 VALID_ENCODER_MODES = ("auto", "dxgi-nvenc", "d3d11-nvenc", "nvenc-cpu", "qsv-zc", "amf-d3d11", "testsrc2")
 VALID_RECEIVER_BACKENDS = ("video0", "omx")
 VALID_TRANSPORT_MODES = ("usb-adb", "rndis-tcp")
+VALID_UPDATE_CHANNELS = ("stable", "prerelease")
 _HOST_RE = re.compile(r"\A[A-Za-z0-9._-]{1,253}\Z")
 _RATE_RE = re.compile(r"\A[1-9]\d*[kKmM]\Z")
 
@@ -100,6 +101,8 @@ class StreamConfig:
     opendji_root: str = ""
     backup_dir: str = r"C:\n3-backup"
     csv_log_path: str = ""
+    update_checks: bool = True  # look for a new version of this app on GitHub
+    update_channel: str = "stable"  # "stable" or "prerelease"
     omx: OmxConfig = field(default_factory=OmxConfig)
 
     def effective_host(self) -> str:
@@ -158,6 +161,10 @@ class StreamConfig:
             raise ValueError("duration_sec must be a finite number >= 0")
         if not math.isfinite(self.listen_timeout_sec) or not (5 <= self.listen_timeout_sec <= 300):
             raise ValueError("listen_timeout_sec must be a finite number between 5 and 300")
+        if not isinstance(self.update_checks, bool):
+            raise ValueError("update_checks must be true or false")
+        if self.update_channel not in VALID_UPDATE_CHANNELS:
+            raise ValueError(f"Unsupported update_channel: {self.update_channel!r} (stable or prerelease)")
         self.omx.validate()
 
     def to_dict(self) -> dict:
@@ -170,113 +177,6 @@ class StreamConfig:
         omx = OmxConfig(**{k: v for k, v in omx_raw.items() if k in OmxConfig.__dataclass_fields__})
         valid = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
         return cls(**valid, omx=omx)
-
-
-PRESETS: dict[str, dict] = {
-    "FPV Sim Ultra-Low Latency (<30 ms, DXGI-NVENC + RNDIS + VIDEO0)": {
-        "transport_mode": "rndis-tcp",
-        "receiver_backend": "video0",
-        "video0_max_queued": 3,
-        "encoder_mode": "auto",
-        "fps": 60,
-        "bitrate": "12M",
-        "bufsize": "400K",
-        "gop": 120,
-        "use_experimental_mod": True,
-        "omx": {
-            "disable_reorder": True,
-            "tcp_nodelay": True,
-            "in_buf": 4,
-            "main_buf": 4,
-            "skip_sub": True,
-            "ts_mode": "real",
-        },
-    },
-    "Plug-and-Play USB Bulk (No Static IP, VIDEO0 Zero-Copy)": {
-        "transport_mode": "usb-adb",
-        "receiver_backend": "video0",
-        "video0_max_queued": 3,
-        "encoder_mode": "auto",
-        "fps": 60,
-        "bitrate": "12M",
-        "bufsize": "400K",
-        "gop": 120,
-        "use_experimental_mod": True,
-        "omx": {
-            "disable_reorder": True,
-            "tcp_nodelay": True,
-            "in_buf": 4,
-            "main_buf": 4,
-            "skip_sub": True,
-            "ts_mode": "real",
-        },
-    },
-    "FPV Sim Low-Latency (OMX /vendor Mod, 38-52 ms)": {
-        "receiver_backend": "omx",
-        "encoder_mode": "d3d11-nvenc",
-        "fps": 60,
-        "bitrate": "12M",
-        "bufsize": "400K",
-        "gop": 120,
-        "use_experimental_mod": True,
-        "omx": {
-            "disable_reorder": True,
-            "tcp_nodelay": True,
-            "in_buf": 4,
-            "main_buf": 4,
-            "skip_sub": True,
-            "ts_mode": "real",
-        },
-    },
-    "FPV Sim Ultra-Low Buffer (MAIN_BUF=3)": {
-        "encoder_mode": "d3d11-nvenc",
-        "fps": 60,
-        "bitrate": "10M",
-        "bufsize": "300K",
-        "gop": 120,
-        "use_experimental_mod": True,
-        "omx": {
-            "disable_reorder": True,
-            "tcp_nodelay": True,
-            "in_buf": 3,
-            "main_buf": 3,
-            "skip_sub": True,
-            "ts_mode": "real",
-        },
-    },
-    "High Quality Desktop (20 Mbps)": {
-        "encoder_mode": "d3d11-nvenc",
-        "fps": 60,
-        "bitrate": "20M",
-        "bufsize": "700K",
-        "gop": 120,
-        "use_experimental_mod": True,
-        "omx": {
-            "disable_reorder": True,
-            "tcp_nodelay": True,
-            "in_buf": 4,
-            "main_buf": 4,
-            "skip_sub": True,
-            "ts_mode": "real",
-        },
-    },
-    "Stock OpenDJI Mod (Control)": {
-        "encoder_mode": "d3d11-nvenc",
-        "fps": 60,
-        "bitrate": "6M",
-        "bufsize": "300K",
-        "gop": 120,
-        "use_experimental_mod": False,
-        "omx": {
-            "disable_reorder": False,
-            "tcp_nodelay": False,
-            "in_buf": 16,
-            "main_buf": 7,
-            "skip_sub": False,
-            "ts_mode": "synthetic",
-        },
-    },
-}
 
 
 def settings_file_path() -> Path:

@@ -4,8 +4,8 @@
  * Input: one signed byte per sample, FM discriminator output (127 codes = pi rad/sample) at 15.36, 10.24 or
  * 7.68 MSPS, read in place from the daemon's ring through a cvbs_view_t (absolute sample positions). Gap-fill
  * holes (radio DMA seizes) are blank-filled by the daemon with cvbs_fill_byte() and listed in the view.
- * Output: one field at a time (640 x 240 NTSC / 288 PAL, ARGB8888, or YUV rows in the HYBRID preset), finished strip by strip (4 per field),
- * missing rows concealed per strip, so staged rows are final.
+ * Output: one field at a time (640 x 240 NTSC / 288 PAL, ARGB8888, or YUV rows in the HYBRID preset), finished strip by strip
+ * (4 per field by default, cfg.n_strips up to CVBS_STRIPS_MAX), missing rows concealed per strip, so staged rows are final.
  *
  *   cvbs_init(d, &cfg);
  *   loop: wait until wr >= cvbs_need(d)  (or a present deadline passed: cvbs_close_field(d, &out))
@@ -19,7 +19,11 @@
 
 #define CVBS_W      640
 #define CVBS_H_MAX  288
-#define CVBS_STRIPS 4
+#define CVBS_STRIPS 4                 /* default strips per field */
+#define CVBS_STRIPS_MAX 8             /* cfg.n_strips range: CVBS_STRIPS .. CVBS_STRIPS_MAX */
+#define CVBS_ADJ_MAX 20               /* cfg.contrast / brightness / gamma range: -CVBS_ADJ_MAX .. +CVBS_ADJ_MAX */
+#define CVBS_SHARP_MAX 3              /* cfg.sharpness range: 0 .. CVBS_SHARP_MAX */
+#define CVBS_CFG_EXT_MAGIC 0x43564231u   /* "CVB1": cfg.ext_magic, enables the picture-tuning fields below it */
 #define CVBS_STATE_BYTES (6u << 20)   /* >= sizeof(cvbs_t), for static storage */
 
 enum { CVBS_AUTO = 0, CVBS_NTSC = 1, CVBS_PAL = 2 };
@@ -72,6 +76,17 @@ typedef struct {
     int      preset;           /* CVBS_PRESET_* */
     int      fp16;             /* 1: render in half precision (AArch64 FEAT_FP16 only: check HWCAP_ASIMDHP) */
     int      auto_level;       /* 1: OpenGoggles 32-bin p2/p98 fast auto-exposure / contrast stretch */
+    /* Picture tuning (Phase 1A). Every field below is ignored (treated as 0 = off / neutral, output bit-identical to
+     * the decoder without them) unless ext_magic == CVBS_CFG_EXT_MAGIC: a caller that fills the struct field by field
+     * without clearing it (the daemon) must not pick up stack garbage here. Out-of-range values are clamped. */
+    uint32_t ext_magic;        /* CVBS_CFG_EXT_MAGIC to apply the fields below */
+    uint8_t  despike;          /* 1: remove one-line FM streaks (dark / light dashes >= 6 px) before the comb */
+    uint8_t  mono_comb;        /* 1: adaptive line comb on luma when colour is off (MONO, colour killer, 7.68 MSPS) */
+    int8_t   contrast;         /* luma gain about mid grey, percent, +-CVBS_ADJ_MAX (0 = neutral) */
+    int8_t   brightness;       /* luma offset, BT.709 video-range codes, +-CVBS_ADJ_MAX (0 = neutral) */
+    int8_t   gamma;            /* HYBRID native rows: Y' = Y^(1 / (1 + gamma / 100)), +-CVBS_ADJ_MAX (0 = neutral; > 0 lifts mids) */
+    uint8_t  sharpness;        /* 0 = [1 4 1] / 6 soften (default); 1..3: cored horizontal peaking instead */
+    uint8_t  n_strips;         /* strips per field: 0 = CVBS_STRIPS; CVBS_STRIPS .. CVBS_STRIPS_MAX (smaller strips, earlier rows) */
 } cvbs_cfg_t;
 
 typedef struct {

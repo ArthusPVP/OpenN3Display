@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "v0_link.h"
+#include "v0_rx_serve.h"
 
 /* ----------------------------------------------------- DUSS HAL ABI types */
 
@@ -91,11 +92,11 @@ typedef struct __attribute__((packed)) {
 /* Descriptor sizes and field offsets (64-bit E3T DUSS HAL) */
 #define STRM_DESC_SZ       0x1c8
 #define FRM_DESC_SZ        0x330
-#define STRM_BUF_BYTES     (1024 * 1024)
+#define STRM_BUF_BYTES     V0_MAX_AU_BYTES /* one stream buffer holds the largest AU */
 #define N_STRM_BUFS        8
 #define MAX_FRM_BUFS       16
 #define MAX_HELD_SLOTS     32
-#define MAX_AU_BYTES       STRM_BUF_BYTES
+_Static_assert(STRM_BUF_BYTES >= V0_MAX_AU_BYTES, "a stream buffer must hold V0_MAX_AU_BYTES");
 #define DUSS_FMT_NV12      2
 #define DUSS_FMT_ARGB8888  20015
 #define PLANE_VIDEO0       4
@@ -200,16 +201,14 @@ typedef struct {
     int dec_err_pending;        /* set by cb_vdec_error, served by the TCP loop */
 
     /* Stats */
-    unsigned long st_submitted;
     unsigned long st_decoded;
     unsigned long st_pushed;
     unsigned long st_popped;
     unsigned long st_reclaimed;
     unsigned long st_skipped;    /* decoded frames superseded in the mailbox */
-    unsigned long st_errors;
-    unsigned long st_dropped;    /* AUs dropped on a decoder stall */
-    unsigned long st_gated;      /* AUs discarded while waiting for an IDR */
-    unsigned long st_idr_req;    /* IDR requests sent to the sender */
+    unsigned long st_errors;     /* decoder error callbacks */
+    v0_rx_stats_t link;          /* TCP loop counters (TCP thread only) */
+    uint64_t t0;                 /* stream timestamps are relative to this */
 } rx_ctx_t;
 
 static volatile sig_atomic_t g_stop = 0;
@@ -223,7 +222,6 @@ static int g_sig_pipe[2] = { -1, -1 };
 #define CV_WAIT_MS       200
 #define POLL_CAP_MS      500     /* no poll() ever waits longer than this */
 #define STRM_STALL_MS    250     /* no free stream buffer for this long: drop the AU */
-#define IDR_REQ_US       500000ULL
 #define GRACE_MS_DEFAULT 3000
 
 /* Wait on a condition variable for at most `ms` so a stop request (which a
@@ -623,7 +621,7 @@ static int init_pipeline(rx_ctx_t *c)
         PUT_U32(c->frm_desc[i], 0xb0, 2);
     }
     fprintf(stderr, "ion: allocated %d strm (%d KiB) + %d frm (%zu KiB, stride=%d)\n",
-            N_STRM_BUFS, STRM_BUF_BYTES / 1024, c->nframes, fsize / 1024, c->stride);
+            N_STRM_BUFS, (int)(STRM_BUF_BYTES / 1024), c->nframes, fsize / 1024, c->stride);
 
     /* 4. Open & start /dev/vdec0 */
     duss_vdec_open_cfg_t oc;
@@ -886,94 +884,16 @@ static void init_osd(rx_ctx_t *c)
 
 /* ------------------------------------------------------------- TCP server */
 
-#define W_READY     0
-#define W_STOP     -1
-#define W_TIMEOUT  -2
-#define W_HANDOVER -3
-
-/* Wait until `fd` is readable. A pending connection on `lfd` (when >= 0) means a
- * new client wants the stream and wins over the current one (W_HANDOVER): a
- * reconnecting sender means the old link is dead even if TCP has not noticed.
- * Every poll() is bounded by POLL_CAP_MS; timeout_ms < 0 waits until stop. */
-static int wait_fd_or_stop(int fd, int lfd, int timeout_ms)
+/* The framing loop itself (read_exact, discard_exact, serve_client) lives in
+ * v0_rx_serve.h so the host test drives the same code over real sockets. */
+static v0_rx_io_t rx_io(void)
 {
-    uint64_t deadline = timeout_ms >= 0 ? now_us() + (uint64_t)timeout_ms * 1000ULL : 0;
-    while (!g_stop) {
-        struct pollfd pfds[3];
-        nfds_t nfds = 0;
-        int i_l = -1, i_s = -1;
-        pfds[nfds].fd = fd;
-        pfds[nfds].events = POLLIN;
-        pfds[nfds].revents = 0;
-        nfds++;
-        if (lfd >= 0) {
-            i_l = (int)nfds;
-            pfds[nfds].fd = lfd;
-            pfds[nfds].events = POLLIN;
-            pfds[nfds].revents = 0;
-            nfds++;
-        }
-        if (g_sig_pipe[0] >= 0) {
-            i_s = (int)nfds;
-            pfds[nfds].fd = g_sig_pipe[0];
-            pfds[nfds].events = POLLIN;
-            pfds[nfds].revents = 0;
-            nfds++;
-        }
-        int wait_ms = POLL_CAP_MS;
-        if (timeout_ms >= 0) {
-            uint64_t t = now_us();
-            if (t >= deadline) return W_TIMEOUT;
-            uint64_t left = (deadline - t + 999ULL) / 1000ULL;
-            if (left < (uint64_t)wait_ms) wait_ms = (int)left;
-        }
-        int pr = poll(pfds, nfds, wait_ms);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return W_STOP;
-        }
-        if (pr == 0) continue; /* re-check the deadline and the stop flag */
-        if (i_s >= 0 && (pfds[i_s].revents & POLLIN)) return W_STOP;
-        if (i_l >= 0 && (pfds[i_l].revents & POLLIN)) return W_HANDOVER;
-        if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) return W_READY;
-    }
-    return W_STOP;
-}
-
-/* 0 = got n bytes, W_STOP = dead link/stop, W_HANDOVER = a new client is waiting. */
-static int read_exact(int fd, int lfd, uint8_t *buf, size_t n)
-{
-    size_t got = 0;
-    while (got < n) {
-        if (g_stop) return W_STOP;
-        int w = wait_fd_or_stop(fd, lfd, CLIENT_IDLE_MS);
-        if (w == W_TIMEOUT) {
-            fprintf(stderr, "client silent for %d ms: treating the link as dead\n", CLIENT_IDLE_MS);
-            return W_STOP;
-        }
-        if (w != W_READY) return w;
-        ssize_t r = read(fd, buf + got, n - got);
-        if (r == 0) return W_STOP;
-        if (r < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
-            return W_STOP;
-        }
-        got += (size_t)r;
-    }
-    return 0;
-}
-
-/* Consume and drop an AU payload that has no stream buffer to land in. */
-static int discard_exact(int fd, int lfd, size_t n)
-{
-    static uint8_t scratch[64 * 1024];
-    while (n > 0) {
-        size_t chunk = n < sizeof scratch ? n : sizeof scratch;
-        int r = read_exact(fd, lfd, scratch, chunk);
-        if (r != 0) return r;
-        n -= chunk;
-    }
-    return 0;
+    v0_rx_io_t io;
+    io.stop = &g_stop;
+    io.sig_fd = g_sig_pipe[0];
+    io.idle_ms = CLIENT_IDLE_MS;
+    io.poll_cap_ms = POLL_CAP_MS;
+    return io;
 }
 
 /* Stream buffer index, -1 on stop, -2 when the decoder held every buffer for
@@ -1004,45 +924,63 @@ static int acquire_strm_buf(rx_ctx_t *c, int stall_ms)
     }
 }
 
-/* Back-channel: a 4-byte message on the same socket. Never blocks; an old sender
- * that never reads simply accumulates a few bytes in its receive buffer. */
-static void send_bc(rx_ctx_t *c, int fd, uint8_t type, uint8_t arg)
-{
-    uint8_t msg[V0_BC_LEN];
-    v0_bc_encode(msg, type, arg);
-    ssize_t r = send(fd, msg, sizeof msg, MSG_DONTWAIT | MSG_NOSIGNAL);
-    if (r == (ssize_t)sizeof msg && type == V0_BC_IDR) {
-        __atomic_add_fetch(&c->st_idr_req, 1, __ATOMIC_RELAXED);
-    }
-}
-
-static void maybe_request_idr(rx_ctx_t *c, int fd, v0_gate_t *g)
-{
-    if (__atomic_exchange_n(&c->dec_err_pending, 0, __ATOMIC_RELAXED)) {
-        v0_gate_on_decode_error(g);
-    }
-    int reason = v0_gate_want_request(g, now_us(), IDR_REQ_US);
-    if (reason > 0) send_bc(c, fd, V0_BC_IDR, (uint8_t)reason);
-}
-
 static void log_stats(rx_ctx_t *c, const char *tag)
 {
     fprintf(stderr, "%s: sub=%lu dec=%lu push=%lu pop=%lu reclaim=%lu skip=%lu err=%lu "
-            "drop=%lu gated=%lu idr_req=%lu\n",
-            tag, c->st_submitted,
+            "drop=%lu gated=%lu oversize=%lu hb=%lu idr_req=%lu\n",
+            tag, c->link.submitted,
             __atomic_load_n(&c->st_decoded, __ATOMIC_RELAXED),
             __atomic_load_n(&c->st_pushed, __ATOMIC_RELAXED),
             __atomic_load_n(&c->st_popped, __ATOMIC_RELAXED),
             __atomic_load_n(&c->st_reclaimed, __ATOMIC_RELAXED),
             __atomic_load_n(&c->st_skipped, __ATOMIC_RELAXED),
-            __atomic_load_n(&c->st_errors, __ATOMIC_RELAXED),
-            c->st_dropped, c->st_gated,
-            __atomic_load_n(&c->st_idr_req, __ATOMIC_RELAXED));
+            __atomic_load_n(&c->st_errors, __ATOMIC_RELAXED) + c->link.submit_errors,
+            c->link.dropped, c->link.gated, c->link.oversize, c->link.heartbeats,
+            c->link.idr_req);
     fflush(stderr);
 }
 
+/* ------------------------------------------------- v0_rx_sink_t over vdec0 */
+
+static int sink_acquire(void *user, uint8_t **buf, size_t *cap)
+{
+    rx_ctx_t *c = (rx_ctx_t *)user;
+    int i = acquire_strm_buf(c, STRM_STALL_MS);
+    if (i >= 0) {
+        *buf = (uint8_t *)c->strm_va[i];
+        *cap = STRM_BUF_BYTES;
+    }
+    return i;
+}
+
+static void sink_release(void *user, int idx)
+{
+    rx_ctx_t *c = (rx_ctx_t *)user;
+    cb_strm_empty(c, c->strm_desc[idx]);
+}
+
+static int sink_submit(void *user, int idx, uint32_t len)
+{
+    rx_ctx_t *c = (rx_ctx_t *)user;
+    PUT_U32(c->strm_desc[idx], 0x40, len);
+    PUT_U64(c->strm_desc[idx], 0x1c0, now_us() - c->t0);
+    void *req[2] = { NULL, c->strm_desc[idx] };
+    return c->sym.vdec_decstrm(c->vdec, req);
+}
+
+static int sink_take_decode_error(void *user)
+{
+    rx_ctx_t *c = (rx_ctx_t *)user;
+    return __atomic_exchange_n(&c->dec_err_pending, 0, __ATOMIC_RELAXED) != 0;
+}
+
+static void sink_log(void *user, const char *tag)
+{
+    log_stats((rx_ctx_t *)user, tag);
+}
+
 /* Serve one client. Returns 1 if another client is already waiting (handover). */
-static int serve_client(rx_ctx_t *c, int cfd, int lfd, uint64_t t0)
+static int serve_client(rx_ctx_t *c, int cfd, int lfd)
 {
     int one = 1;
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -1053,63 +991,18 @@ static int serve_client(rx_ctx_t *c, int cfd, int lfd, uint64_t t0)
     setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &ka_intvl, sizeof ka_intvl);
     setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &ka_cnt, sizeof ka_cnt);
 
-    /* Announce the back-channel so a new sender can switch to on-demand IDR. */
-    send_bc(c, cfd, V0_BC_HELLO, V0_BC_VERSION);
-
-    v0_gate_t gate;
-    v0_gate_reset(&gate, now_us());
-    __atomic_store_n(&c->dec_err_pending, 0, __ATOMIC_RELAXED);
-
-    int r = 0;
-    uint8_t hdr[4];
-    while (!g_stop) {
-        r = read_exact(cfd, lfd, hdr, 4);
-        if (r != 0) break;
-        uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) |
-                       ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
-        if (len == 0 || len > MAX_AU_BYTES) {
-            fprintf(stderr, "bad AU length %u\n", len);
-            r = W_STOP;
-            break;
-        }
-        int sidx = acquire_strm_buf(c, STRM_STALL_MS);
-        if (sidx == -1) { r = W_STOP; break; }
-        if (sidx < 0) {
-            /* Decoder stalled: drop this AU; the reference chain is now broken. */
-            r = discard_exact(cfd, lfd, len);
-            if (r != 0) break;
-            c->st_dropped++;
-            v0_gate_on_loss(&gate, V0_IDR_REASON_DROP, now_us(), IDR_REQ_US);
-            maybe_request_idr(c, cfd, &gate);
-            continue;
-        }
-        r = read_exact(cfd, lfd, (uint8_t *)c->strm_va[sidx], len);
-        if (r != 0) {
-            cb_strm_empty(c, c->strm_desc[sidx]);
-            break;
-        }
-        if (!v0_gate_admit(&gate, v0_au_kind((const uint8_t *)c->strm_va[sidx], len))) {
-            cb_strm_empty(c, c->strm_desc[sidx]);
-            c->st_gated++;
-            maybe_request_idr(c, cfd, &gate);
-            continue;
-        }
-        PUT_U32(c->strm_desc[sidx], 0x40, len);
-        PUT_U64(c->strm_desc[sidx], 0x1c0, now_us() - t0);
-        void *req[2] = { NULL, c->strm_desc[sidx] };
-        int rc = c->sym.vdec_decstrm(c->vdec, req);
-        if (rc != 0) {
-            cb_strm_empty(c, c->strm_desc[sidx]);
-            __atomic_add_fetch(&c->st_errors, 1, __ATOMIC_RELAXED);
-            v0_gate_on_loss(&gate, V0_IDR_REASON_SUBMIT, now_us(), IDR_REQ_US);
-        } else {
-            c->st_submitted++;
-            if (c->st_submitted == 1 || (c->st_submitted % 240) == 0) log_stats(c, "stats");
-        }
-        maybe_request_idr(c, cfd, &gate);
-    }
-    log_stats(c, r == W_HANDOVER ? "client replaced" : "client closed");
-    return r == W_HANDOVER;
+    /* Hello, IDR gate, heartbeats, oversize drain and the hard cap are all in
+     * v0_rx_serve_client (v0_rx_serve.h). */
+    const v0_rx_io_t io = rx_io();
+    const v0_rx_sink_t sink = {
+        .user = c,
+        .acquire = sink_acquire,
+        .release = sink_release,
+        .submit = sink_submit,
+        .take_decode_error = sink_take_decode_error,
+        .log = sink_log,
+    };
+    return v0_rx_serve_client(&io, &sink, &c->link, cfd, lfd) == V0_W_HANDOVER;
 }
 
 /* Accept clients until the grace period after the last one runs out (or the
@@ -1122,6 +1015,14 @@ static int serve_tcp(rx_ctx_t *c, int port, int grace_ms, int restore_ui)
     int one = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 
+    /* INADDR_ANY on purpose: the PC reaches this port over two interfaces,
+     * RNDIS (192.168.60.2, "rndis-tcp") and the loopback end of `adb forward`
+     * ("usb-adb", PC side 127.0.0.1). Binding one address would break the
+     * other mode.
+     * A new connection also takes over from the current client (V0_W_HANDOVER in
+     * v0_rx_wait) on purpose: a sender that reconnects means the old link
+     * is dead even when TCP has not noticed yet, so waiting for it to time out
+     * would leave VIDEO0 frozen for seconds. */
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
@@ -1139,9 +1040,10 @@ static int serve_tcp(rx_ctx_t *c, int port, int grace_ms, int restore_ui)
     fprintf(stderr, "listening on 0.0.0.0:%d (VIDEO0 zero-copy, reconnect grace %d ms)\n", port, grace_ms);
     fflush(stderr);
 
-    const uint64_t t0 = now_us();
+    c->t0 = now_us();
+    const v0_rx_io_t io = rx_io();
     v0_sess_t s;
-    v0_sess_init(&s, t0, ACCEPT_WAIT_MS);
+    v0_sess_init(&s, c->t0, ACCEPT_WAIT_MS);
     int act = V0_ACT_EXIT_NO_RESTORE;
     int handover = 0;
     for (;;) {
@@ -1149,9 +1051,9 @@ static int serve_tcp(rx_ctx_t *c, int port, int grace_ms, int restore_ui)
             int wait_ms = 0;
             act = v0_sess_next(&s, now_us(), g_stop, g_stop_by_signal, restore_ui, POLL_CAP_MS, &wait_ms);
             if (act != V0_ACT_ACCEPT_WAIT) break;
-            int w = wait_fd_or_stop(lfd, -1, wait_ms);
-            if (w == W_TIMEOUT) continue;
-            if (w != W_READY) {
+            int w = v0_rx_wait(&io, lfd, V0_SOCK_NONE, wait_ms);
+            if (w == V0_W_TIMEOUT) continue;
+            if (w != V0_W_READY) {
                 if (!g_stop) { /* poll failure: do not spin, give the UI back */
                     act = restore_ui ? V0_ACT_RESTORE_EXIT : V0_ACT_EXIT_NO_RESTORE;
                     break;
@@ -1172,7 +1074,7 @@ static int serve_tcp(rx_ctx_t *c, int port, int grace_ms, int restore_ui)
         v0_sess_on_accept(&s);
         fprintf(stderr, "client connected (session %u, reconnects %u)\n", s.sessions, s.reconnects);
         fflush(stderr);
-        handover = serve_client(c, cfd, lfd, t0);
+        handover = serve_client(c, cfd, lfd);
         close(cfd);
         v0_sess_on_client_gone(&s, now_us(), (uint32_t)grace_ms);
         if (!handover && !g_stop) {

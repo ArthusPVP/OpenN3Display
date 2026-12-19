@@ -10,6 +10,8 @@
 #define RCAT2(a, b) a##b
 #define RCAT(a, b) RCAT2(a, b)
 #define soften_ RCAT(soften, RSUF)
+#define sharpen_ RCAT(sharpen, RSUF)
+#define comb_ RCAT(comb, RSUF)
 #define CABS(x) ((x) < (CF)0 ? -(x) : (x))
 #define CCLAMP(x, lo, hi) ((x) < (lo) ? (lo) : ((x) > (hi) ? (hi) : (x)))
 
@@ -19,6 +21,46 @@ RATTR static inline void soften_(const CF *y, CF *Y)
 {
     const CF n = (CF)(1.0f / (LUMA_C + 2.0f)), c = (CF)LUMA_C;
     for (int i = -2; i < CH + 2; i++) Y[i] = n * (y[i - 1] + c * y[i] + y[i + 1]);
+}
+
+/* cfg.sharpness, in place of soften_: cored horizontal peaking Y = y + k core(y - [1 2 1] / 4 y), core(h) =
+ * sign(h) min(|h| - thr, pmax) where |h| > thr, else 0. FM grain (|h| <= thr) passes untouched (not even softened),
+ * real edges get an overshoot of at most k pmax. Same range as soften_. */
+RATTR static inline void sharpen_(const CF *y, CF *Y, CF thr, CF k, CF pmax)
+{
+    const CF c0 = (CF)0, ch = (CF)0.5f, cq = (CF)0.25f;
+    for (int i = -2; i < CH + 2; i++) {
+        CF h = ch * y[i] - cq * (y[i - 1] + y[i + 1]);
+        CF ah = CABS(h) - thr;
+        if (ah <= c0) { Y[i] = y[i]; continue; }
+        ah = ah > pmax ? pmax : ah;
+        Y[i] = y[i] + k * (h < c0 ? -ah : ah);
+    }
+}
+
+/* Comb match for one chunk: 3-line where both neighbours match, else the matching 2-line, else 1-D (band-pass
+ * alone). Match: the line difference with the subcarrier notched out, over 3 px. Missing neighbour: bu / bd huge.
+ * Out: c (the comb's chroma estimate) and kw (0 lines match .. 1 1-D) at [-5, CH+5); s[-8 .. CH+8). */
+RATTR static inline void comb_(const CF *s, const float *uu0, const float *ww0, CF bu, CF bd, int both_lines, CF T,
+                               CF iT2, CF m0, CF m1, CF m2, CF m3, CF *c, CF *kw)
+{
+    const CF c0 = (CF)0, c1 = (CF)1, chalf = (CF)0.5f, cq = (CF)0.25f;
+    CF dub[CH + 16], dwb[CH + 16], *du = dub + 8, *dw = dwb + 8;
+    for (int i = -8; i < CH + 8; i++) { du[i] = s[i] - (CF)uu0[i]; dw[i] = s[i] - (CF)ww0[i]; }
+    for (int i = -5; i < CH + 5; i++) {
+        CF du_ = du[i], dw_ = dw[i];
+        CF fu = m0 * du[i] + m1 * (du[i - 1] + du[i + 1]) + m2 * (du[i - 2] + du[i + 2]) + m3 * (du[i - 3] + du[i + 3]);
+        CF fd = m0 * dw[i] + m1 * (dw[i - 1] + dw[i + 1]) + m2 * (dw[i - 2] + dw[i + 2]) + m3 * (dw[i - 3] + dw[i + 3]);
+        CF eu = CABS(fu) + bu, ed = CABS(fd) + bd;
+        CF c3 = cq * (du_ + dw_), cu = chalf * du_, cd = chalf * dw_;
+        int both = (eu < T) & (ed < T) & both_lines;
+        CF c2 = eu <= ed ? cu : cd, e2 = eu <= ed ? eu : ed;
+        CF cm = both ? c3 : c2, e = both ? (eu > ed ? eu : ed) : e2;
+        CF al = (e - T) * iT2;
+        al = CCLAMP(al, c0, c1);
+        c[i] = cm + al * (s[i] - cm);
+        kw[i] = al;
+    }
 }
 
 #ifdef RYUV
@@ -36,11 +78,24 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
     const float spanf = (float)S->span_ratio * d->depth_f;
     const float inv0_f = 1.0f / spanf;
     const CF inv_raw = (CF)inv0_f, bl_raw = (CF)rc->blank;
-    const CF inv = (CF)(inv0_f * (d->cfg.auto_level ? d->ae_gain : 1.0f));
-    const CF bl = (CF)(rc->blank + (d->cfg.auto_level ? d->ae_black * spanf : 0.0f));
-    const int color = rc->color;
-    /* comb: 3-line where both neighbours match, else the matching 2-line, else 1-D (band-pass alone). Match: the
-     * line difference with the subcarrier notched out, over 3 px. Missing neighbour: an infinite mismatch. */
+    float invf = inv0_f * (d->cfg.auto_level ? d->ae_gain : 1.0f);
+    float blf = rc->blank + (d->cfg.auto_level ? d->ae_black * spanf : 0.0f);
+    if (d->cfg.contrast || d->cfg.brightness) {   /* yv' = g (yv - 1/2) + 1/2 + beta, folded into inv and bl */
+        const float g = 1.0f + 0.01f * (float)d->cfg.contrast, beta = (float)d->cfg.brightness * (1.0f / 219.0f);
+        blf += (0.5f * (g - 1.0f) - beta) / (g * invf);
+        invf *= g;
+    }
+    const CF inv = (CF)invf, bl = (CF)blf;
+    const int color = rc->color, mcomb = !color && d->cfg.mono_comb;
+    const int sharp = d->cfg.sharpness;           /* 0: [1 4 1] / 6 soften; 1..3: cored peaking (thresholds in codes / 219) */
+    const CF s_thr = (CF)(SHARP_CORE * (1.0f / 219.0f) * spanf), s_pk = (CF)(SHARP_PEAK * (1.0f / 219.0f) * spanf);
+    const CF s_k = (CF)(0.25f * (float)sharp);
+#define LUMA_(src) do { if (sharp) sharpen_(src, Y, s_thr, s_k, s_pk); else soften_(src, Y); } while (0)
+    /* the line, despiked (cfg.despike) into the slice scratch when it has a streak; the comb neighbours stay as loaded */
+    const float *line = a->px;
+    if (d->cfg.despike && up && dn && sc && cvbs_despike_line(d, lam, rc->blank, color, a->px, up->px, dn->px, sc, sc->raw))
+        line = sc->raw;
+    /* comb (comb_): 3-line, 2-line or 1-D. Missing neighbour: an infinite mismatch. */
     const float *u = up ? up->px + PXO : a->px + PXO, *w = dn ? dn->px + PXO : a->px + PXO;
     const CF huge = (CF)60000.0f;
     const CF bu = up ? (CF)0 : huge, bd = dn ? (CF)0 : huge;
@@ -48,7 +103,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
     const CF T = (CF)(0.05f * spanf), iT2 = (CF)(1.0f / (0.10f * spanf));
     const CF m0 = (CF)d->mk[0], m1 = (CF)d->mk[1], m2 = (CF)d->mk[2], m3 = (CF)d->mk[3];
     const CF b0 = (CF)d->bp[0], b1 = (CF)d->bp[1], b2 = (CF)d->bp[2];
-    const CF c0 = (CF)0, c1 = (CF)1, chalf = (CF)0.5f, cq = (CF)0.25f;
+    const CF c0 = (CF)0, c1 = (CF)1, chalf = (CF)0.5f;
     /* demodulation reference, rotated to pixel 0's carrier phase on this line */
     const float rre = color ? rc->rre * a->cth - rc->rim * a->sth : 0.0f, rim = color ? rc->rre * a->sth + rc->rim * a->cth : 0.0f;
     const float gu = color ? rc->gu : 0.0f, gv = color ? rc->gv : 0.0f;
@@ -60,29 +115,14 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
     CF dprev = c0;                                          /* TNR change at x0 - 1 (before yh[x0 - 1] was updated) */
 
     for (int x0 = 0; x0 < CVBS_W; x0 += CH) {
-        const float *sf = a->px + PXO + x0, *uu0 = u + x0, *ww0 = w + x0;   /* index i = x - x0 */
+        const float *sf = line + PXO + x0, *uu0 = u + x0, *ww0 = w + x0;    /* index i = x - x0 */
         CF sb[CH + 16], *s = sb + 8;                        /* this line, s[-8 .. CH+8) */
         for (int i = -8; i < CH + 8; i++) s[i] = (CF)sf[i];
         CF Yb[CH + 4], U[CH], V[CH], *Y = Yb + 2;           /* Y[-2 .. CH+1] */
         if (color) {
             CF cbuf[CH + 10], kwb[CH + 10], wrb[CH + 6], wib[CH + 6], yrb[CH + 6];
             CF *c = cbuf + 5, *kw = kwb + 5, *wr = wrb + 3, *wi = wib + 3, *yr = yrb + 3;
-            CF dub[CH + 16], dwb[CH + 16], *du = dub + 8, *dw = dwb + 8;
-            for (int i = -8; i < CH + 8; i++) { du[i] = s[i] - (CF)uu0[i]; dw[i] = s[i] - (CF)ww0[i]; }
-            for (int i = -5; i < CH + 5; i++) {
-                CF du_ = du[i], dw_ = dw[i];
-                CF fu = m0 * du[i] + m1 * (du[i - 1] + du[i + 1]) + m2 * (du[i - 2] + du[i + 2]) + m3 * (du[i - 3] + du[i + 3]);
-                CF fd = m0 * dw[i] + m1 * (dw[i - 1] + dw[i + 1]) + m2 * (dw[i - 2] + dw[i + 2]) + m3 * (dw[i - 3] + dw[i + 3]);
-                CF eu = CABS(fu) + bu, ed = CABS(fd) + bd;
-                CF c3 = cq * (du_ + dw_), cu = chalf * du_, cd = chalf * dw_;
-                int both = (eu < T) & (ed < T) & both_lines;
-                CF c2 = eu <= ed ? cu : cd, e2 = eu <= ed ? eu : ed;
-                CF cm = both ? c3 : c2, e = both ? (eu > ed ? eu : ed) : e2;
-                CF al = (e - T) * iT2;
-                al = CCLAMP(al, c0, c1);
-                c[i] = cm + al * (s[i] - cm);
-                kw[i] = al;
-            }
+            comb_(s, uu0, ww0, bu, bd, both_lines, T, iT2, m0, m1, m2, m3, c, kw);
             /* band-pass at fsc, luma = rest; demodulate by the carrier table (the line's phase is in rre / rim).
              * Luma: where the lines match (kw -> 0) the whole comb output, which also averages the luma over the
              * matching lines ([1 2 1] / 4 vertically, or 2 lines): FM noise down by ~1.6x, vertical detail kept
@@ -94,7 +134,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
                 wi[i] = -v * (CF)ls[i];
                 yr[i] = s[i] - v - (c1 - kw[i]) * (c[i] - v);
             }
-            soften_(yr, Y);
+            LUMA_(yr);
             if (x0 == 0) Y[-2] = Y[-1] = huge;               /* no chroma in the 2 edge pixels (step test below) */
             if (x0 + CH == CVBS_W) Y[CH] = Y[CH + 1] = huge;
             /* chroma low-pass [1 2 3 4 3 2 1] / 16 (kills the 2 fsc image, which the pixel rate folds to 3.5..5 MHz),
@@ -115,8 +155,21 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
                 U[i] = at * (wr[i - 3] + wr[i + 3] + c2f * (wr[i - 2] + wr[i + 2]) + c3f * (wr[i - 1] + wr[i + 1]) + c4f * wr[i]);
                 V[i] = at * (wi[i - 3] + wi[i + 3] + c2f * (wi[i - 2] + wi[i + 2]) + c3f * (wi[i - 1] + wi[i + 1]) + c4f * wi[i]);
             }
+        } else if (mcomb) {
+            /* colour off (MONO, colour killer, 7.68 MSPS), cfg.mono_comb: the same comb, luma only. The subcarrier
+             * of a colour camera is still in the line; [1 4 1] / 6 alone leaves it at -4.8 dB (dot crawl). No
+             * demodulation, no chroma filter: less work than the colour path. */
+            CF cbuf[CH + 10], kwb[CH + 10], yrb[CH + 6];
+            CF *c = cbuf + 5, *kw = kwb + 5, *yr = yrb + 3;
+            comb_(s, uu0, ww0, bu, bd, both_lines, T, iT2, m0, m1, m2, m3, c, kw);
+            for (int i = -3; i < CH + 3; i++) {
+                CF v = b0 * c[i] + b1 * (c[i - 1] + c[i + 1]) + b2 * (c[i - 2] + c[i + 2]);
+                yr[i] = s[i] - v - (c1 - kw[i]) * (c[i] - v);
+            }
+            LUMA_(yr);
+            for (int i = 0; i < CH; i++) U[i] = V[i] = c0;
         } else {
-            soften_(s, Y);
+            LUMA_(s);
             for (int i = 0; i < CH; i++) U[i] = V[i] = c0;
         }
         if (yh) {
@@ -202,7 +255,10 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
     }
 }
 
+#undef LUMA_
 #undef soften_
+#undef sharpen_
+#undef comb_
 #undef CABS
 #undef CCLAMP
 #undef RCAT

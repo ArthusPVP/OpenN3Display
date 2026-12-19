@@ -4,13 +4,35 @@ param(
     [switch]$Portable,
     [switch]$Console,
     [switch]$RebuildSender,
-    [string]$OpenDjiRoot = ""
+    [string]$OpenDjiRoot = "",
+    # For a release: stop if OpenDJI, FFmpeg, ADB or Zadig would be missing from the portable package.
+    [switch]$StrictRelease
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+# FILES.sha256 lists every file of a package with its SHA-256 (LF, paths with "/"). The in-app
+# updater (src/openn3display/update.py) checks each unpacked file against it.
+function Write-FileList([string]$Dir) {
+    $list = Join-Path $Dir "FILES.sha256"
+    if (Test-Path -LiteralPath $list) { Remove-Item -LiteralPath $list -Force }
+    $base = (Resolve-Path -LiteralPath $Dir).ProviderPath.TrimEnd('\') + '\'
+    $lines = @(Get-ChildItem -LiteralPath $Dir -Recurse -File -Force | Sort-Object FullName | ForEach-Object {
+        $rel = $_.FullName.Substring($base.Length).Replace('\', '/')
+        "{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $rel
+    })
+    [System.IO.File]::WriteAllText($list, (($lines -join "`n") + "`n"), $Utf8NoBom)
+    Write-Host ("Wrote {0} ({1} files)" -f $list, $lines.Count)
+}
+
+$BuildStart = Get-Date
 Push-Location $Root
 try {
+    if ($StrictRelease -and -not $Portable) {
+        Write-Warning "-StrictRelease only checks the portable package; add -Portable to build it."
+    }
     if ($Portable) { $OneDir = $true }
     $ModeFlag = if ($OneDir) { "--onedir" } else { "--onefile" }
     $WinFlag  = if ($Console) { "--console" } else { "--windowed" }
@@ -79,6 +101,7 @@ try {
         --add-data "device\prebuilt\analog;device\prebuilt\analog" `
         --add-data "device\scripts\run_pcd_exp.sh;device\scripts" `
         --add-data "src\openn3display\ui\assets;openn3display\ui\assets" `
+        --add-data "src\openn3display\update_swap.ps1;openn3display" `
         @ExtraData `
         --collect-all "libusb_package" `
         --collect-all "usb" `
@@ -134,6 +157,8 @@ try {
             }
             Write-Host "Bundling SHA-256-verified Zadig 2.9 (MI_04 WinUSB helper) from $ZadigSrc..."
             Copy-Item $ZadigSrc (Join-Path $BinDir "zadig-2.9.exe") -Force
+        } elseif ($StrictRelease) {
+            throw "-StrictRelease: Zadig 2.9 is missing at $ZadigSrc."
         }
 
         $Staged = @($KeptLicenses) + @(Get-Item (Join-Path $Root "build\dist_backup_*\licenses"),
@@ -167,6 +192,8 @@ try {
             New-Item -ItemType Directory -Force -Path $OdjiRootDst, $OdjiDumlDst | Out-Null
             Copy-Item $OdjiRootSrc (Join-Path $OdjiRootDst "vendor_push.py") -Force
             Copy-Item (Join-Path $OdjiDumlSrc "*.py") $OdjiDumlDst -Force
+        } elseif ($StrictRelease) {
+            throw "-StrictRelease: OpenDJI (tools\root\vendor_push.py and tools\duml\duml) was not found. Pass -OpenDjiRoot or set OPENDJI_ROOT."
         } else {
             Write-Host "Note: OpenDJI not found locally; skipping optional legacy /vendor push helper (not needed for default VIDEO0 mode)."
         }
@@ -195,6 +222,8 @@ try {
             Copy-Item -LiteralPath $rel -Destination $target -Force
         }
 
+        Write-FileList $DistDir
+
         $ZipPath = Join-Path $Root "dist\OpenN3Display-Portable-Windows-x64.zip"
         if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
         Start-Sleep -Seconds 2
@@ -203,6 +232,48 @@ try {
         $ZipItem = Get-Item $ZipPath
         Write-Host ("Portable package ready: {0} ({1:N0} bytes)" -f $ZipItem.FullName, $ZipItem.Length)
     }
+
+    $Version = (& python -c "import sys; sys.path.insert(0, 'src'); import openn3display; print(openn3display.__version__)").Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $Version) { throw "Could not read the app version from src\openn3display\__init__.py" }
+
+    if (-not $OneDir) {
+        # The single .exe as a ZIP for the in-app updater: OpenN3Display\OpenN3Display.exe and FILES.sha256.
+        $SingleStage = Join-Path $Root "build\single_zip"
+        if (Test-Path $SingleStage) { Remove-Item $SingleStage -Recurse -Force }
+        $SingleDir = Join-Path $SingleStage "OpenN3Display"
+        New-Item -ItemType Directory -Force -Path $SingleDir | Out-Null
+        Copy-Item $OutPath (Join-Path $SingleDir "OpenN3Display.exe") -Force
+        foreach ($name in @("LICENSE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md")) {
+            $src = Join-Path $Root $name
+            if (Test-Path $src) { Copy-Item $src (Join-Path $SingleDir $name) -Force }
+        }
+        $SourceNote = "OpenN3Display.exe and the goggles programs inside it are under GPL-3.0-or-later.`n" +
+            "Corresponding source: https://github.com/nitinbngowda/OpenN3Display/tree/v$Version`n"
+        [System.IO.File]::WriteAllText((Join-Path $SingleDir "SOURCE.txt"), $SourceNote, $Utf8NoBom)
+        Write-FileList $SingleDir
+        $SingleZip = Join-Path $Root "dist\OpenN3Display-SingleExe-Windows-x64.zip"
+        if (Test-Path $SingleZip) { Remove-Item $SingleZip -Force }
+        Compress-Archive -Path $SingleDir -DestinationPath $SingleZip -CompressionLevel Optimal
+        Write-Host ("Single-exe package ready: {0} ({1:N0} bytes)" -f $SingleZip, (Get-Item $SingleZip).Length)
+    }
+
+    # SHA256SUMS.txt for the release: its first line names the version, so an old signed list can't
+    # be passed off as a newer release. Sign it with tools\sign_release.ps1 -Sign.
+    $SumsLines = @("# OpenN3Display $Version")
+    foreach ($name in @("OpenN3Display-Portable-Windows-x64.zip", "OpenN3Display-SingleExe-Windows-x64.zip")) {
+        $zip = Join-Path $DistRoot $name
+        if (Test-Path -LiteralPath $zip) {
+            if ((Get-Item -LiteralPath $zip).LastWriteTime -lt $BuildStart) {
+                Write-Warning "$name is from an earlier build; it is listed in SHA256SUMS.txt as it is."
+            }
+            $SumsLines += ("{0}  {1}" -f (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant(), $name)
+        }
+    }
+    $SumsPath = Join-Path $DistRoot "SHA256SUMS.txt"
+    [System.IO.File]::WriteAllText($SumsPath, (($SumsLines -join "`n") + "`n"), $Utf8NoBom)
+    $OldSig = Join-Path $DistRoot "SHA256SUMS.txt.sig"
+    if (Test-Path -LiteralPath $OldSig) { Remove-Item -LiteralPath $OldSig -Force }  # it signed the last list
+    Write-Host "Wrote $SumsPath for $Version ($($SumsLines.Count - 1) ZIP files). Sign it with tools\sign_release.ps1 -Sign."
 
     $Item = Get-Item $OutPath
     Write-Host ("Build succeeded: {0} ({1:N0} bytes)" -f $Item.FullName, $Item.Length)

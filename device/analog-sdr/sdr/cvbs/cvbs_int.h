@@ -43,6 +43,7 @@ typedef struct {
     int     ok;                      /* 0 = in a hole / not available */
     int     dead;                    /* not ok because it was received, but holds no signal */
     int   nclk, nin;               /* FM clicks removed / input samples (noise telemetry) */
+    float nzy;                     /* weak_adapt / chroma_smooth: mean |px - pedestal| on the porch after the burst */
 } cvbs_aline_t;
 
 typedef struct {                     /* per-slice line scratch */
@@ -131,6 +132,11 @@ struct cvbs {
     int      gamma_on;                   /* gamma_lut is not the identity */
     int8_t   gamma_lut_v;                /* cfg.gamma the table was built for */
     uint8_t  gamma_lut[256];             /* HYBRID native rows: Y' = lut[Y] */
+    /* weak-signal experiments (cfg.weak_adapt, cfg.chroma_smooth); untouched while both are 0 */
+    int      wa, cs;                     /* sub-rules in use (WA_*, CS_*), 0 = off */
+    float    nz, nz_f;                   /* picture noise, porch mean |deviation| in codes: running / fixed per field */
+    int64_t  cs_lam;                     /* chroma_smooth: line held in cs_last, INT64_MIN = none */
+    uint8_t  cs_last[CVBS_YUV_ROW];      /* ... that row before smoothing (the last row of the previous strip) */
 
     int8_t   acq[ACQ_MAX];
     cvbs_stats_t st;
@@ -197,6 +203,62 @@ void   cvbs_adaptive_row_ref(const uint8_t *A, const uint8_t *B, const uint8_t *
 void   cvbs_gamma_row(const uint8_t *lut, uint8_t *y, int n);             /* n % 16 == 0 */
 void   cvbs_gamma_row_ref(const uint8_t *lut, uint8_t *y, int n);
 void   cvbs_gamma_lut(int gamma, uint8_t *lut);                            /* returns the identity for gamma 0 */
+/* weak_adapt: ADAPTIVE with motion threshold thr (cvbs_adaptive_row is thr = 6); the threshold of this field */
+void   cvbs_adaptive_row_t(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2, const uint8_t *pr,
+                           uint8_t *o, int thr);
+void   cvbs_adaptive_row_t_ref(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2,
+                               const uint8_t *pr, uint8_t *o, int thr);
+int    cvbs_adaptive_thr(const cvbs_t *d);
+float  cvbs_noise_y(const cvbs_t *d);                                     /* nz_f in BT.709 Y codes */
+void   cvbs_chroma_smooth_rows(cvbs_t *d, int r0, int r1);                /* HYBRID, decoded rows of one strip */
+/* weak_adapt: the grain filter with its motion sums scaled by qy / qc (256 = cvbs_grain_row) */
+void   cvbs_grain_row_t(uint8_t *cur, const uint8_t *prev, int qy, int qc);
+void   cvbs_grain_row_t_ref(uint8_t *cur, const uint8_t *prev, int qy, int qc);
+void   cvbs_grain_q(const cvbs_t *d, int *qy, int *qc);
+
+/* Experiment constants (weak_adapt, chroma_smooth). The bench (test_cvbs_quality.c) measured them. */
+#define WA_ADAPT   1                 /* weak_adapt sub-rules (bits, for the bench; the flag turns on WA_ALL) */
+#define WA_GRAIN   2
+#define WA_COMB    4
+#ifndef WA_ALL
+#define WA_ALL     (WA_ADAPT | WA_GRAIN | WA_COMB)
+#endif
+#ifndef WA_ADAPT_K
+#define WA_ADAPT_K 0.7f              /* ADAPTIVE motion threshold 6 + K x noise (Y codes) */
+#endif
+#define WA_ADAPT_MAX 40
+#ifndef WA_GRAIN_N0
+#define WA_GRAIN_N0 4.0f             /* grain sums scaled by N0 / noise above this noise (Y codes) */
+#endif
+#ifndef WA_GRAIN_QMIN
+#define WA_GRAIN_QMIN 64             /* ... at most down to QMIN / 256 */
+#endif
+#ifndef WA_COMB_K
+#define WA_COMB_K  1.5f              /* comb match threshold >= K x noise (composite codes) */
+#endif
+#define CS_VERT    1                 /* chroma_smooth sub-rules */
+#define CS_CORE    2
+#ifndef CS_ALL
+#define CS_ALL     (CS_VERT | CS_CORE)
+#endif
+#ifndef CS_CORE_K
+#define CS_CORE_K  0.25f             /* chroma noise power taken off the saturation: (K x noise)^2, Cb/Cr codes */
+#endif
+#ifndef CS_AGREE
+#define CS_AGREE   0.94f             /* rows average only where their burst references agree (cos 20 deg) */
+#endif
+#ifndef CS_TY
+#define CS_TY      12                /* luma gate, codes per pixel pair: full weight below, none above 2x ... */
+#endif
+#ifndef CS_TY_K
+#define CS_TY_K    2.0f              /* ... + K x noise (Y codes) */
+#endif
+#ifndef CS_TC
+#define CS_TC      16                /* chroma gate |dCb| + |dCr|, codes */
+#endif
+#ifndef CS_TC_K
+#define CS_TC_K    3.0f
+#endif
 void   cvbs_blit_640x360_yuv(const cvbs_t *d, uint32_t *dst, int aspect_16_9);
 
 static inline float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }

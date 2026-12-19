@@ -64,8 +64,8 @@ static inline void blend_j8(uint8_t *o, const uint8_t *p, int16x8_t j)
 
 /* ADAPTIVE. Motion S = |5-px sum of A - A2| + |5-px sum of B - B2| (<= 2550), m = S / 5 by a doubling multiply-high
  * (S * 13108 >> 16 = floor(S / 5) for S < 4096), weight wv = clamp((m - 6) * 32, 0, 256) = 32 j, j = clamp(m - 6, 0, 8). */
-static void adaptive_row_neon(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2,
-                              const uint8_t *pr, uint8_t *o)
+static inline void adaptive_row_neon_t(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2,
+                                       const uint8_t *pr, uint8_t *o, int thr)
 {
     ela_row_neon(A, B, o);
     int16_t dA[W + 16], dB[W + 16], jv[W];                /* dA[x + 2] = A[x] - A2[x], edges repeated */
@@ -78,7 +78,7 @@ static void adaptive_row_neon(const uint8_t *A, const uint8_t *B, const uint8_t 
     }
     dA[0] = dA[1] = dA[2]; dB[0] = dB[1] = dB[2];
     dA[W + 2] = dA[W + 3] = dA[W + 1]; dB[W + 2] = dB[W + 3] = dB[W + 1];
-    const int16x8_t z = vdupq_n_s16(0), c6 = vdupq_n_s16(6), c8 = vdupq_n_s16(8);
+    const int16x8_t z = vdupq_n_s16(0), c6 = vdupq_n_s16((int16_t)thr), c8 = vdupq_n_s16(8);   /* thr = 6 by default */
     for (int x = 0; x < W; x += 8) {
         int16x8_t sa = vaddq_s16(vaddq_s16(vld1q_s16(dA + x), vld1q_s16(dA + x + 1)),
                                  vaddq_s16(vaddq_s16(vld1q_s16(dA + x + 2), vld1q_s16(dA + x + 3)), vld1q_s16(dA + x + 4)));
@@ -95,6 +95,12 @@ static void adaptive_row_neon(const uint8_t *A, const uint8_t *B, const uint8_t 
         blend_j8(o + W + i, pr + W + i, j);
         blend_j8(o + W + C2 + i, pr + W + C2 + i, j);
     }
+}
+
+static void adaptive_row_neon(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2,
+                              const uint8_t *pr, uint8_t *o)
+{
+    adaptive_row_neon_t(A, B, A2, B2, pr, o, 6);
 }
 
 /* y = lut[y], 16 px per pass: four 64-entry table lookups (an index past its table leaves the lane unchanged) */

@@ -65,6 +65,35 @@ void cvbs_grain_row_ref(uint8_t *cur, const uint8_t *prev)
     }
 }
 
+/* weak_adapt: the same filter on motion sums scaled by q / 256 (q = 256: exactly cvbs_grain_row_ref). Noise sums grow
+ * with the picture noise and read as motion, so the filter stopped where it is needed most. */
+void cvbs_grain_row_t_ref(uint8_t *cur, const uint8_t *prev, int qy, int qc)
+{
+    int16_t db[C2 + 2], dr[C2 + 2];
+    for (int i = 0; i < C2; i++) {
+        db[i + 1] = (int16_t)(cur[W + i] - prev[W + i]);
+        dr[i + 1] = (int16_t)(cur[W + C2 + i] - prev[W + C2 + i]);
+    }
+    db[0] = db[1]; db[C2 + 1] = db[C2];
+    dr[0] = dr[1]; dr[C2 + 1] = dr[C2];
+    int16_t dd[W + 4];
+    uint8_t wv[W];
+    for (int x = 0; x < W; x++) dd[x + 2] = (int16_t)(cur[x] - prev[x]);
+    dd[0] = dd[1] = dd[2];
+    dd[W + 2] = dd[W + 3] = dd[W + 1];
+    for (int x = 0; x < W; x++)
+        wv[x] = (uint8_t)grain_w(((dd[x] + dd[x + 1] + dd[x + 2] + dd[x + 3] + dd[x + 4]) * qy) >> 8);
+    for (int x = 0; x < W; x++) cur[x] = (uint8_t)blend(cur[x], prev[x], wv[x]);
+    for (int i = 0; i < C2; i++) {
+        int w = wv[2 * i] < wv[2 * i + 1] ? wv[2 * i] : wv[2 * i + 1];
+        int wb = grain_wc(((db[i] + db[i + 1] + db[i + 2]) * qc) >> 8), wr = grain_wc(((dr[i] + dr[i + 1] + dr[i + 2]) * qc) >> 8);
+        w = w < wb ? w : wb;
+        w = w < wr ? w : wr;
+        cur[W + i] = (uint8_t)blend(cur[W + i], prev[W + i], w);
+        cur[W + C2 + i] = (uint8_t)blend(cur[W + C2 + i], prev[W + C2 + i], w);
+    }
+}
+
 #if defined(__aarch64__)
 static inline uint8x8_t blend8(uint8x8_t c8, uint8x8_t p8, int16x8_t w)
 {
@@ -118,6 +147,115 @@ void cvbs_grain_row(uint8_t *cur, const uint8_t *prev)   /* bit-identical to cvb
 #else
 void cvbs_grain_row(uint8_t *cur, const uint8_t *prev) { cvbs_grain_row_ref(cur, prev); }
 #endif
+void cvbs_grain_row_t(uint8_t *cur, const uint8_t *prev, int qy, int qc) { cvbs_grain_row_t_ref(cur, prev, qy, qc); }
+
+/* ---------------------------------------------------------------- weak-signal experiments (cfg.weak_adapt) */
+float cvbs_noise_y(const cvbs_t *d)
+{
+    const float span = (float)d->std->span_ratio * d->depth_f;
+    return span > 0.0f ? d->nz_f * (219.0f / span) : 0.0f;
+}
+
+int cvbs_adaptive_thr(const cvbs_t *d)
+{
+    if (!(d->wa & WA_ADAPT)) return 6;
+    return clampi(6 + (int)(WA_ADAPT_K * cvbs_noise_y(d) + 0.5f), 6, WA_ADAPT_MAX);
+}
+
+void cvbs_grain_q(const cvbs_t *d, int *qy, int *qc)
+{
+    const float n = cvbs_noise_y(d);
+    *qy = *qc = 256;
+    if (!(d->wa & WA_GRAIN) || !(n > WA_GRAIN_N0)) return;
+    *qy = *qc = clampi((int)(256.0f * WA_GRAIN_N0 / n), WA_GRAIN_QMIN, 256);
+}
+
+/* ---------------------------------------------------------------- chroma_smooth: vertical chroma average
+ * At 8 dB the decoded colour turns from line to line (NTSC ~9 deg, PAL ~17 deg in test_cvbs_weak.c): chroma noise, and
+ * in PAL the line-alternating phase error a PAL delay line would cancel. Field rows are consecutive lines (in PAL with
+ * the V switch already undone), so each decoded row takes [1 2 1] / 4 of its neighbours' Cb / Cr where
+ *  - both neighbours are decoded rows in colour whose burst references agree within ~20 deg (no burst step between);
+ *  - the luma of the pixel pair and the chroma match (no edge): full weight below a threshold, none above twice it,
+ *    thresholds raised with the measured picture noise.
+ * The last row of a strip has no row below yet (rows are final when staged): it averages with the row above only. */
+static inline int cs_w(int d, int t) { return d <= t ? 64 : d >= 2 * t ? 0 : ((2 * t - d) * 64) / t; }
+
+/* CS_CORE: noise adds power to the chroma, so weak colour reads too saturated. |c| -> sqrt(|c|^2 - s^2), s from the
+ * measured picture noise. */
+static void chroma_core_row(uint8_t *row, float s)
+{
+    const float s2 = s * s;
+    for (int i = 0; i < C2; i++) {
+        const int u = row[W + i] - 128, v = row[W + C2 + i] - 128, m2 = u * u + v * v;
+        if (!m2) continue;
+        const float g = (float)m2 > s2 ? m_sqrtf(((float)m2 - s2) / (float)m2) : 0.0f;
+        row[W + i] = (uint8_t)(128 + (int)((float)u * g + (u < 0 ? -0.5f : 0.5f)));
+        row[W + C2 + i] = (uint8_t)(128 + (int)((float)v * g + (v < 0 ? -0.5f : 0.5f)));
+    }
+}
+
+static void smooth_vert(cvbs_t *d, int r0, int r1, float n)
+{
+    const int ty = CS_TY + (int)(CS_TY_K * n), tc = CS_TC + (int)(CS_TC_K * n);
+    uint8_t up[RB], cur[RB];
+    int up_ok = 0;
+    float ur = 0.0f, ui = 0.0f;
+    const int64_t lam0 = d->lam0 + d->std->first_active;
+    if (r0 > 0 && d->cs_lam == lam0 + r0 - 1 && d->row_ok[r0 - 1] == 1 && d->rowc[r0 - 1].color) {
+        m_copy32((uint32_t *)up, (const uint32_t *)d->cs_last, RB / 4);
+        ur = d->rowc[r0 - 1].rre; ui = d->rowc[r0 - 1].rim;
+        up_ok = 1;
+    }
+    for (int r = r0; r < r1; r++) {
+        uint8_t *row = crow(d, r);
+        const int ok = d->row_ok[r] == 1 && d->rowc[r].color;
+        m_copy32((uint32_t *)cur, (const uint32_t *)row, RB / 4);             /* unsmoothed, for the row below */
+        if (ok) {
+            const float rr = d->rowc[r].rre, ri = d->rowc[r].rim;
+            const int use_u = up_ok && ur * rr + ui * ri > CS_AGREE;
+            const uint8_t *dn = r + 1 < r1 ? crow(d, r + 1) : 0;
+            const int use_d = dn && d->row_ok[r + 1] == 1 && d->rowc[r + 1].color &&
+                              d->rowc[r + 1].rre * rr + d->rowc[r + 1].rim * ri > CS_AGREE;
+            if (use_u || use_d) {
+                for (int i = 0; i < C2; i++) {
+                    const int cb = cur[W + i], cr = cur[W + C2 + i], y0 = cur[2 * i], y1 = cur[2 * i + 1];
+                    int acc_b = 0, acc_r = 0;
+                    for (int s = 0; s < 2; s++) {
+                        const uint8_t *nb = s ? dn : up;
+                        if (!(s ? use_d : use_u)) continue;
+                        const int wy = cs_w(__builtin_abs(nb[2 * i] - y0) + __builtin_abs(nb[2 * i + 1] - y1), ty);
+                        const int wc = cs_w(__builtin_abs(nb[W + i] - cb) + __builtin_abs(nb[W + C2 + i] - cr), tc);
+                        const int w = wy < wc ? wy : wc;                  /* 0 .. 64 */
+                        acc_b += w * (nb[W + i] - cb);
+                        acc_r += w * (nb[W + C2 + i] - cr);
+                    }
+                    if (!use_d || !use_u) { acc_b *= 2; acc_r *= 2; }      /* one neighbour: [1 1] / 2 */
+                    row[W + i] = (uint8_t)clampi(cb + (acc_b >= 0 ? (acc_b + 128) >> 8 : -((-acc_b + 128) >> 8)), 0, 255);
+                    row[W + C2 + i] = (uint8_t)clampi(cr + (acc_r >= 0 ? (acc_r + 128) >> 8 : -((-acc_r + 128) >> 8)), 0, 255);
+                }
+            }
+            ur = rr; ui = ri;
+        }
+        m_copy32((uint32_t *)up, (const uint32_t *)cur, RB / 4);
+        up_ok = ok;
+    }
+    if (d->row_ok[r1 - 1] == 1) {
+        m_copy32((uint32_t *)d->cs_last, (const uint32_t *)up, RB / 4);
+        d->cs_lam = lam0 + r1 - 1;
+    } else {
+        d->cs_lam = INT64_MIN;
+    }
+}
+
+void cvbs_chroma_smooth_rows(cvbs_t *d, int r0, int r1)
+{
+    if (r1 <= r0) return;
+    const float n = cvbs_noise_y(d);
+    if (d->cs & CS_VERT) smooth_vert(d, r0, r1, n);
+    if ((d->cs & CS_CORE) && n > 0.0f)
+        for (int r = r0; r < r1; r++)
+            if (d->row_ok[r] == 1 && d->rowc[r].color) chroma_core_row(crow(d, r), CS_CORE_K * n);
+}
 
 /* ---------------------------------------------------------------- concealment
  * Rows [a, b) not decoded (Wi-Fi burst, radio seize), held at most twice per parity:
@@ -256,6 +394,13 @@ void cvbs_ela_row_ref(const uint8_t *A, const uint8_t *B, uint8_t *o)
 void cvbs_adaptive_row_ref(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2, const uint8_t *pr,
                            uint8_t *o)
 {
+    cvbs_adaptive_row_t_ref(A, B, A2, B2, pr, o, 6);
+}
+
+/* weak_adapt: the motion test with threshold thr (6 above) */
+void cvbs_adaptive_row_t_ref(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2,
+                             const uint8_t *pr, uint8_t *o, int thr)
+{
     cvbs_ela_row_ref(A, B, o);
     int16_t dA[W + 4], dB[W + 4];
     uint16_t wv[W];
@@ -266,7 +411,7 @@ void cvbs_adaptive_row_ref(const uint8_t *A, const uint8_t *B, const uint8_t *A2
         int sa = dA[x] + dA[x + 1] + dA[x + 2] + dA[x + 3] + dA[x + 4];
         int sb = dB[x] + dB[x + 1] + dB[x + 2] + dB[x + 3] + dB[x + 4];
         int m = (__builtin_abs(sa) + __builtin_abs(sb)) / 5;
-        wv[x] = (uint16_t)clampi((m - 6) * 32, 0, 256);               /* 0 still (woven) .. 256 moving (ELA) */
+        wv[x] = (uint16_t)clampi((m - thr) * 32, 0, 256);             /* 0 still (woven) .. 256 moving (ELA) */
         o[x] = (uint8_t)(pr[x] + (((o[x] - pr[x]) * (int)wv[x]) >> 8));
     }
     for (int i = 0; i < C2; i++) {
@@ -284,11 +429,15 @@ void cvbs_gamma_row_ref(const uint8_t *lut, uint8_t *y, int n)
 void cvbs_ela_row(const uint8_t *A, const uint8_t *B, uint8_t *o) { ela_row_neon(A, B, o); }
 void cvbs_adaptive_row(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2, const uint8_t *pr,
                        uint8_t *o) { adaptive_row_neon(A, B, A2, B2, pr, o); }
+void cvbs_adaptive_row_t(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2, const uint8_t *pr,
+                         uint8_t *o, int thr) { adaptive_row_neon_t(A, B, A2, B2, pr, o, thr); }
 void cvbs_gamma_row(const uint8_t *lut, uint8_t *y, int n) { gamma_row_neon(lut, y, n); }
 #else
 void cvbs_ela_row(const uint8_t *A, const uint8_t *B, uint8_t *o) { cvbs_ela_row_ref(A, B, o); }
 void cvbs_adaptive_row(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2, const uint8_t *pr,
                        uint8_t *o) { cvbs_adaptive_row_ref(A, B, A2, B2, pr, o); }
+void cvbs_adaptive_row_t(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2, const uint8_t *pr,
+                         uint8_t *o, int thr) { cvbs_adaptive_row_t_ref(A, B, A2, B2, pr, o, thr); }
 void cvbs_gamma_row(const uint8_t *lut, uint8_t *y, int n) { cvbs_gamma_row_ref(lut, y, n); }
 #endif
 
@@ -314,6 +463,7 @@ void cvbs_render_native_rows_yuv(const cvbs_t *d, uint8_t *dst, int pitch, int r
     const int k0 = d->pushed;
     const uint32_t *prev = cvbs_hist_k(d, 1 + k0, &pp), *p2 = cvbs_hist_k(d, 2 + k0, &pp2);
     const int prev_ok = prev && il && pp != d->par, p2_ok = p2 && pp2 == d->par;
+    const int thr = cvbs_adaptive_thr(d);                 /* 6 unless weak_adapt */
     for (int y = r0; y < r1; y++) {
         uint8_t *o = dst + (long)y * pitch;
         if (!full_frame(d)) {
@@ -325,6 +475,8 @@ void cvbs_render_native_rows_yuv(const cvbs_t *d, uint8_t *dst, int pitch, int r
             const uint8_t *A = crow(d, ra), *B = crow(d, rb);
             const uint8_t *pr = prev ? frow(prev, clampi((y - (1 - p)) >> 1, 0, h - 1)) : 0;
             if (d->cfg.deint == CVBS_DEINT_WEAVE && prev_ok) m_copy32((uint32_t *)o, (const uint32_t *)pr, RB / 4);
+            else if (d->cfg.deint == CVBS_DEINT_ADAPTIVE && prev_ok && p2_ok && thr != 6)
+                cvbs_adaptive_row_t(A, B, frow(p2, ra), frow(p2, rb), pr, o, thr);
             else if (d->cfg.deint == CVBS_DEINT_ADAPTIVE && prev_ok && p2_ok) cvbs_adaptive_row(A, B, frow(p2, ra), frow(p2, rb), pr, o);
             else cvbs_ela_row(A, B, o);
         }

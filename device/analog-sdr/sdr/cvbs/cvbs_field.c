@@ -176,6 +176,7 @@ void cvbs_render_native_rows(const cvbs_t *d, uint32_t *dst, int stride, int r0,
     const int k0 = d->pushed;                    /* after the close, hist[hh] is this field itself */
     const uint32_t *prev = cvbs_hist_k(d, 1 + k0, &pp), *p2 = cvbs_hist_k(d, 2 + k0, &pp2);
     const int prev_ok = prev && il && pp != d->par, p2_ok = p2 && pp2 == d->par;
+    const int thr = cvbs_adaptive_thr(d);                /* 6 unless weak_adapt */
     for (int y = r0; y < r1; y++) {
         uint32_t *o = dst + (long)y * stride;            /* dst = frame row 0 (rows are staged strip by strip) */
         if (!full_frame(d)) { m_copy32(o, d->fb + clampi(y, 0, h - 1) * W, W); continue; }
@@ -196,7 +197,7 @@ void cvbs_render_native_rows(const cvbs_t *d, uint32_t *dst, int stride, int r0,
                 int sa = 0, sb = 0;
                 for (int k = -2; k <= 2; k++) { int xx = clampi(x + k, 0, W - 1); sa += dA[xx]; sb += dB[xx]; }
                 int m = (__builtin_abs(sa) + __builtin_abs(sb)) / 5;
-                o[x] = mix(pr[x], o[x], clampi((m - 6) * 32, 0, 256));
+                o[x] = mix(pr[x], o[x], clampi((m - thr) * 32, 0, 256));
             }
         } else {
             ela_row(d, ra, o);

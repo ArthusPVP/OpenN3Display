@@ -100,7 +100,9 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
     const CF huge = (CF)60000.0f;
     const CF bu = up ? (CF)0 : huge, bd = dn ? (CF)0 : huge;
     const int both_lines = up && dn;
-    const CF T = (CF)(0.05f * spanf), iT2 = (CF)(1.0f / (0.10f * spanf));
+    float Tf = 0.05f * spanf;
+    if (d->wa & WA_COMB) Tf = Tf > WA_COMB_K * d->nz_f ? Tf : WA_COMB_K * d->nz_f;   /* noise is no mismatch */
+    const CF T = (CF)Tf, iT2 = (CF)(1.0f / (2.0f * Tf));
     const CF m0 = (CF)d->mk[0], m1 = (CF)d->mk[1], m2 = (CF)d->mk[2], m3 = (CF)d->mk[3];
     const CF b0 = (CF)d->bp[0], b1 = (CF)d->bp[1], b2 = (CF)d->bp[2];
     const CF c0 = (CF)0, c1 = (CF)1, chalf = (CF)0.5f;

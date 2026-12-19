@@ -338,6 +338,11 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
         ni -= (px[k] - pedestal) * d->lo_s[k];
     }
     a->porch_amp = 2.0f * m_sqrtf(nr * nr + ni * ni) / (float)(p1 - p0);
+    if (d->wa || d->cs) {           /* picture noise: no picture on the porch */
+        float dev = 0.0f;
+        for (int k = p0; k < p1; ++k) dev += m_fabsf(px[k] - pedestal);
+        a->nzy = dev / (float)(p1 - p0);
+    }
     a->nre = nr * a->cth + ni * a->sth;
     a->nim = ni * a->cth - nr * a->sth;
     a->ok = 1;

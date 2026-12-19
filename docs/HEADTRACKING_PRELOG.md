@@ -14,6 +14,12 @@ measurement describes when fresh poses became visible to the PC as the file grew
 In a separate 10 s live test, 85.17 polls/s yielded 13.43 new latest poses/s.
 The median host gap was 77.0 ms, p95 was 140.6 ms and the maximum was 205.6 ms.
 
+**PROVEN with the polling delay removed.** In a separate 10 s run, a
+persistent ADB session repeatedly read the last 1,024 bytes without a
+deliberate delay. 175.79 reads/s yielded 12.88 new latest poses/s
+(median gap 76.5 ms, p95 142.0 ms). Faster GFLY polling did not increase
+fresh pose delivery on this run.
+
 **PROVEN during a rotation trial.** A 30.1405 s window contained 6,032 valid
 GFLY poses with distinct timestamps. After normalizing each quaternion and
 aligning its sign to its predecessor, all 6,031 adjacent pairs had a nonzero
@@ -149,6 +155,12 @@ frames. File replay measures parsing and output timing. Live pipe timing
 also includes USB and producer buffering.
 
 ## Live capture and app integration (OPEN)
+
+The stock topic list marks `cam_imu_motion` and `cam_imu_calib_info`
+disabled. The `imu_data` block of `dji.json` is a camera-index-6 routing
+table for flight, gimbal and vision endpoints. We found no connection
+between that table and the goggles' standalone orientation source.
+No subscription or transport settings were changed.
 
 1. Identify a passive producer. Capture a copy of its frames without draining the queue consumed by
    DJI or changing M7 state. Confirm the framing against stationary, yaw-only

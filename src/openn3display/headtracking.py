@@ -28,8 +28,11 @@ def iter_samples(source: BinaryIO) -> Iterator[HeadTrackingSample]:
         record = source.read(_FRAME.size)
         if not record:
             return
-        if len(record) != _FRAME.size:
-            raise ValueError("truncated head-tracking frame")
+        while len(record) < _FRAME.size:
+            chunk = source.read(_FRAME.size - len(record))
+            if not chunk:
+                raise ValueError("truncated head-tracking frame")
+            record += chunk
         received_ns = monotonic_ns()
         marker, yaw, pitch, mode = _FRAME.unpack(record)
         if marker != 0xFF:

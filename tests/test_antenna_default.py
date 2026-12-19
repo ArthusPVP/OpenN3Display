@@ -165,3 +165,22 @@ def test_auto_is_probed_whenever_one_antenna_is_used() -> None:
     assert "const u32 sel_ant = ant_in_use(cur_ant);" in DAEMON
     # The fallback to one antenna survives a new channel only if DUAL took the radio down.
     assert DAEMON.count("g_dual_fallback = g_dual_crashed;") == 4
+
+
+def test_auto_starts_on_ant2_and_site5_swaps_to_ant3(tmp_path: Path) -> None:
+    """AUTO's first chain is ANT2 (index 0), a connected antenna: RX1 (index 3) idles on N3 and showed no picture until
+    the first probe moved off it. A site=5 re-arm swaps index ^ 1, so AUTO stays on ANT2 <-> ANT3."""
+    init = re.search(r"^static u32 g_auto_ant_idx = (\w+);", DAEMON, re.M)
+    assert init and init[1] == "0u"
+    assert DAEMON.count("g_auto_ant_idx ^= 1u;") == 1
+    names = _between(DAEMON, "static const char *ant_chain_name(u32 idx)", "\n}\n")
+    out = _run(tmp_path, "#include <stdio.h>\n#include <stdint.h>\ntypedef uint32_t u32;\n" + names + rf'''
+int main(void)
+{{
+    u32 idx = {init[1]};
+    printf("%s ", ant_chain_name(idx & 3u));
+    idx ^= 1u; printf("%s ", ant_chain_name(idx & 3u));
+    idx ^= 1u; printf("%s", ant_chain_name(idx & 3u));
+    return 0;
+}}''')
+    assert out == "ANT2 ANT3 ANT2"

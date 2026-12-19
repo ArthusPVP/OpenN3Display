@@ -1606,7 +1606,7 @@ static const char *ant_chain_name(u32 idx)
 static u32 g_live_fps = 0u;
 static u64 g_fps_win_us = 0ULL;
 static u32 g_fps_win_cnt = 0u;
-static u32 g_auto_ant_idx = 3u;  /* Start on RX1 (0x02), probe all 4 chains on lock */
+static u32 g_auto_ant_idx = 0u;  /* AUTO starts on ANT2 (a connected antenna; RX1 idles on N3), probes all 4 chains on lock */
 static s32 g_finetune_nf = 0;
 static volatile int g_locked_ntsc = 0;
 

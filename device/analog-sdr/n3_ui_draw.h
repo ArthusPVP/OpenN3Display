@@ -13,6 +13,7 @@
 #include "n3_menu.h"
 #include "n3_overlay_yuv.h"
 #include "n3_ui_font.h"
+#include "n3_ui_icons.h"
 
 #ifndef UI_ON_TEXT
 #define UI_ON_TEXT(x, y, w, size, s) ((void)0) /* the PC test looks at every text here */
@@ -159,6 +160,22 @@ static void ui_text_at(ui_list *l, int px, int y, int size, const char *s, uint3
     UI_ON_TEXT(px / UI_SCALE, y, ui_text_width(size, s), size, s);
 }
 
+/* Width of an icon, in units. */
+static int ui_icon_w(int icon)
+{
+    return icon >= 0 && icon < UI_ICONS ? (ui_icon[icon].w + UI_SCALE - 1) / UI_SCALE : 0;
+}
+
+/* An icon, its left edge at x and its middle on row cy (units). One item. */
+static void ui_icon_at(ui_list *l, int x, int cy, int icon, uint32_t color)
+{
+    if (icon < 0 || icon >= UI_ICONS) return;
+    const ui_glyph *g = &ui_icon[icon];
+    ui_item *it = ui_add(l, x * UI_SCALE, cy * UI_SCALE + g->y, g->w, g->h, color);
+    it->text = 2;
+    it->s[0] = (char)icon;
+}
+
 /* y is the baseline. */
 static void ui_text(ui_list *l, int x, int y, int size, const char *s, uint32_t color)
 {
@@ -234,39 +251,51 @@ static void ui_box_uv(uint8_t *out, const ui_item *it, int dy)
     }
 }
 
-/* Cover 0..15 of one pixel of a letter. */
-static inline int ui_ink(const ui_glyph *g, int gx, int gy)
+/* Cover 0..15 of one pixel of a letter or an icon. */
+static inline int ui_ink(const ui_glyph *g, const uint32_t *bits, int gx, int gy)
 {
     if (gx < 0 || gy < 0 || gx >= g->w || gy >= g->h) return 0;
     const uint32_t at = g->at + (uint32_t)(gy * g->w + gx);
-    return (int)((ui_font_bits[at / 8] >> (4 * (at % 8))) & 15);
+    return (int)((bits[at / 8] >> (4 * (at % 8))) & 15);
 }
 
+/* Row gy of one glyph, its left edge at display pixel x0. */
+static void ui_glyph_row(uint8_t *out, const ui_glyph *g, const uint32_t *bits, int x0, int gy, int chroma,
+                         overlay_px color)
+{
+    const int width = (int)CANVAS_W * UI_SCALE;
+    if (gy + chroma < 0 || gy >= g->h) return;
+    if (!chroma) {
+        uint32_t at = g->at + (uint32_t)(gy * g->w);
+        for (int x = x0; x < x0 + g->w; x++, at++) {
+            const int ink = (int)((bits[at / 8] >> (4 * (at % 8))) & 15);
+            if (!ink || x < 0 || x >= width) continue;
+            out[x] = ink == 15 ? color.y : ui_mix(out[x], color.y, 17 * ink);
+        }
+        return;
+    }
+    for (int x = x0 & ~1; x < x0 + g->w; x += 2) {
+        const int gx = x - x0;
+        const int ink = ui_ink(g, bits, gx, gy) + ui_ink(g, bits, gx + 1, gy) + ui_ink(g, bits, gx, gy + 1) +
+                        ui_ink(g, bits, gx + 1, gy + 1);
+        if (!ink || x < 0 || x >= width) continue;
+        out[x] = ui_mix(out[x], color.cb, ink * 256 / 60);
+        out[x + 1] = ui_mix(out[x + 1], color.cr, ink * 256 / 60);
+    }
+}
+
+/* A text item (text 1) or an icon (text 2: its number in s[0], y the icon's top row). */
 static void ui_text_row(uint8_t *out, const ui_item *it, int dy, int chroma)
 {
-    const char *s = it->s;
-    const int width = (int)CANVAS_W * UI_SCALE;
-    int pen = it->x;
-    for (const ui_glyph *g; (g = ui_next(&s, it->size)); pen += g->adv) {
-        const int gy = dy - ui_up[it->size] - g->y, x0 = pen + g->x;
-        if (gy + chroma < 0 || gy >= g->h) continue;
-        if (!chroma) {
-            uint32_t at = g->at + (uint32_t)(gy * g->w);
-            for (int x = x0; x < x0 + g->w; x++, at++) {
-                const int ink = (int)((ui_font_bits[at / 8] >> (4 * (at % 8))) & 15);
-                if (!ink || x < 0 || x >= width) continue;
-                out[x] = ink == 15 ? it->color.y : ui_mix(out[x], it->color.y, 17 * ink);
-            }
-            continue;
-        }
-        for (int x = x0 & ~1; x < x0 + g->w; x += 2) {
-            const int gx = x - x0;
-            const int ink = ui_ink(g, gx, gy) + ui_ink(g, gx + 1, gy) + ui_ink(g, gx, gy + 1) + ui_ink(g, gx + 1, gy + 1);
-            if (!ink || x < 0 || x >= width) continue;
-            out[x] = ui_mix(out[x], it->color.cb, ink * 256 / 60);
-            out[x + 1] = ui_mix(out[x + 1], it->color.cr, ink * 256 / 60);
-        }
+    if (it->text == 2) {
+        if ((uint8_t)it->s[0] < UI_ICONS)
+            ui_glyph_row(out, &ui_icon[(uint8_t)it->s[0]], ui_icon_bits, it->x, dy, chroma, it->color);
+        return;
     }
+    const char *s = it->s;
+    int pen = it->x;
+    for (const ui_glyph *g; (g = ui_next(&s, it->size)); pen += g->adv)
+        ui_glyph_row(out, g, ui_font_bits, pen + g->x, dy - ui_up[it->size] - g->y, chroma, it->color);
 }
 
 /* Something is on display row y, or on the colour row of rows y and y + 1. */

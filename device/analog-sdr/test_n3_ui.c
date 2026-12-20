@@ -1192,6 +1192,50 @@ static void draw_font(void)
     }
     CHECK(ui_text_width(UI_VALUE, "Search") > ui_text_width(UI_BODY, "Search"));
 }
+/* Coverage of an icon, in total and as the span of columns with ink. */
+static int icon_ink(int icon, int *first, int *last)
+{
+    const ui_glyph *g = &ui_icon[icon];
+    int sum = 0;
+    *first = g->w; *last = -1;
+    for (int y = 0; y < g->h; y++)
+        for (int x = 0; x < g->w; x++) {
+            const uint32_t at = g->at + (uint32_t)(y * g->w + x);
+            const int v = (int)((ui_icon_bits[at / 8] >> (4 * (at % 8))) & 15);
+            if (!v) continue;
+            sum += v;
+            if (x < *first) *first = x;
+            if (x > *last) *last = x;
+        }
+    return sum;
+}
+static void draw_icons(void)
+{
+    static const int height[UI_ICONS] = { 14, 14, 14, 14, 14, 14, 14, 14, 12, 12, 12, 8, 8, 8, 9, 6, 6 };
+    for (int i = 0; i < UI_ICONS; i++) {
+        list = (ui_list){ 0 };
+        ui_area(&list, 0, 0, 640, 360);
+        ui_icon_at(&list, 100, 100, i, UI_FG);
+        CHECK(list.count == 1 && list.item[0].text == 2);
+        CHECK(ui_icon[i].h == 3 * height[i] && ui_icon_w(i) == (ui_icon[i].w + 2) / 3);
+        const int top = 100 - (ui_icon[i].h / 2 + 2) / 3, end = 100 + (ui_icon[i].h + 2) / 6 + 1;
+        show(&screen, &list);
+        CHECK(touched(&screen, 100, top, 100 + ui_icon_w(i), end));
+        CHECK(!touched(&screen, 0, 0, 640, top) && !touched(&screen, 0, end, 640, 360) &&
+              !touched(&screen, 0, 0, 100, 360) && !touched(&screen, 100 + ui_icon_w(i), 0, 640, 360));
+    }
+    int f, l0, l1, l2;
+    const int a0 = icon_ink(UI_IC_ANT0, &f, &l0), a1 = icon_ink(UI_IC_ANT1, &f, &l1), a2 = icon_ink(UI_IC_ANT2, &f, &l2);
+    CHECK(a0 < a1 && a1 < a2);
+    int sf, sl, lf, ll;
+    icon_ink(UI_IC_BW_SHORT, &sf, &sl);
+    icon_ink(UI_IC_BW_LONG, &lf, &ll);
+    CHECK(ll - lf > sl - sf + 10);
+    /* placed by the centre line: an icon centred on a text's middle sits on the same rows */
+    list = (ui_list){ 0 };
+    ui_icon_at(&list, 0, 50, UI_IC_UP, UI_FG);
+    CHECK(list.item[0].y == 150 - 9 && list.item[0].h == 18);
+}
 static void draw_banner(void)
 {
     ui_banner(&list, "DVR PLAYBACK | ANY KEY: LIVE");
@@ -1216,6 +1260,7 @@ static void draw_banner(void)
 static void suite_draw(void)
 {
     draw_font();
+    draw_icons();
     draw_banner();
     draw_pages();
     draw_hud();

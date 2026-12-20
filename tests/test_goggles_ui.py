@@ -91,6 +91,17 @@ def test_settings_follow_a_channel_changed_in_flight() -> None:
 
 # ---------------------------------------------------------------- font licence
 
+def test_icons_are_ours() -> None:
+    header = _source("n3_ui_icons.h")
+    assert header.startswith("/* SPDX-License-Identifier: GPL-3.0-or-later */")
+    assert "make_ui_icons.ps1" in header
+    script = _source("make_ui_icons.ps1")
+    assert script.startswith("# SPDX-License-Identifier: GPL-3.0-or-later")
+    # the shapes are in the script itself: it opens no picture or font file
+    for reads in (".svg", ".ttf", ".otf", "Get-Content", "ReadAll", "-LiteralPath", "param("):
+        assert reads not in script
+
+
 def test_font_licence_travels_with_the_font() -> None:
     repo = ROOT.parents[1]
     header = _source("n3_ui_font.h")

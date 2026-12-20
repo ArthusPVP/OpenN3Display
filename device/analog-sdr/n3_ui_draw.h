@@ -23,11 +23,8 @@
 enum { UI_LABEL, UI_STATUS, UI_BODY, UI_VALUE, UI_TITLE, UI_FONTS };
 #define UI_SCALE 3                                        /* display pixels per unit; the font has it built in */
 #define UI_PANEL 0xFF10151Bu
-#define UI_CARD  0xFF1A222Cu
-#define UI_CELL  0xFF1D242Cu
 #define UI_LINE  0xFF2C353Fu
 #define UI_FG    0xFFE8EDF2u
-#define UI_MUTED 0xFF9FB0BFu
 #define UI_PICK  0xFFF2C94Cu
 #define UI_DARK  0xFF14181Du
 #define UI_RED   0xFFFF6B63u
@@ -62,14 +59,6 @@ enum { UI_LABEL, UI_STATUS, UI_BODY, UI_VALUE, UI_TITLE, UI_FONTS };
 #define UI_MSG_Y_TALL 278
 
 #define UI_PANEL_X 20
-#define UI_PANEL_Y 34
-#define UI_PANEL_W 272
-#define UI_GRID_W 290
-#define UI_PAD 14
-#define UI_HEAD_H 32
-#define UI_ROW_H 27
-#define UI_FOOT_H 24
-#define UI_WARN_Y 298
 #define UI_WARN_H 22
 #define UI_HUD_Y 326
 #define UI_HUD_H 24
@@ -79,7 +68,7 @@ typedef struct {
     const n3_menu *menu; const hud_view *hud;
     const char *channel; unsigned mhz; int db;            /* "A1"; mhz 0: unknown */
     unsigned searching;                                   /* MHz the receiver looks at now; 0: no search */
-    int rec_s, goggles_mv, status_line;                   /* rec_s -1: not recording; mv 0: unknown */
+    int rec_s, status_line;                               /* rec_s -1: not recording */
     const char *notice; int notice_bad;                   /* shown with WARN_NOTICE; bad: something failed */
     const char *clip_name[3]; int clip_pick;              /* the clips page: up to 3 names, the selected one */
     const char *clip_note;                                /* no names: "Stop recording first"; NULL: none yet */
@@ -147,8 +136,9 @@ static void ui_rounded(ui_list *l, int x, int y, int w, int h, int r, uint32_t c
             }
             ui_corner[r][j][i] = (uint8_t)in;
         }
+    const unsigned before = l->count;
     ui_fill(l, x, y, w, h, color);
-    if (l->count <= UI_ITEMS && l->count) l->item[l->count - 1].r = (uint8_t)r;
+    if (l->count > before) l->item[l->count - 1].r = (uint8_t)r; /* a full list drew nothing */
 }
 
 static void ui_round(ui_list *l, int x, int y, int w, int h, uint32_t color)

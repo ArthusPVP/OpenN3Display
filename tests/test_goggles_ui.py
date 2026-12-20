@@ -295,3 +295,20 @@ def test_timing_line_reports_the_slowest_frame() -> None:
     assert "blit_max_us=%u work_max_us=%u" in src
     # Each window starts again from zero, like the means.
     assert src.count("blit_max = work_max = 0") == 3
+
+
+def test_picture_tile_counts_the_video_system() -> None:
+    """Review, 2026-12-20: NTSC or PAL picked on the Picture page still read "As it comes"."""
+    now = _function(_source("n3_analog_disp.c"), "ui_now")
+    adjusted = now[now.index(".picture_adjusted ="):]
+    assert "ic->std_mode" in adjusted[:adjusted.index(",\n")]
+
+
+def test_drawing_header_has_no_unused_constants() -> None:
+    """Review, 2026-12-20: the old list screen left constants nothing uses."""
+    head = _source("n3_ui_draw.h")
+    rest = head + "".join(_source(n) for n in ("n3_analog_disp.c", "test_n3_ui.c", "mod_n3_menu.c", "n3_hud.h"))
+    unused = [n for n in re.findall(r"^#define (UI_\w+)", head, re.M)
+              if len(re.findall(rf"\b{n}\b", rest)) < 2]
+    assert unused == []
+    assert "goggles_mv" not in head

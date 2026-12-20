@@ -1059,7 +1059,7 @@ static ui_view view(menu_page_t page)
     }
     g_hud = (hud_view){ .bars = 3, .warn = WARN_NONE, .card = 0 };
     return (ui_view){ .menu = &g_m, .hud = &g_hud, .channel = "A1", .mhz = 5865, .db = -44, .rec_s = -1,
-                      .goggles_mv = 7945, .status_line = 1, .clip_name = { "DJI_0005.MP4" }, .filters_on = 4,
+                      .status_line = 1, .clip_name = { "DJI_0005.MP4" }, .filters_on = 4,
                       .batt_pct = 82, .ant_label = "Quad", .ant_waves = 2, .left_shown = 1,
                       .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Quality", "Off", "Quad", "+1",
                                  "-20", "+20", "Medium", "-20", "Off", "Off", "20 MHz next start", "Off", "Off" } };
@@ -1540,6 +1540,18 @@ static void draw_busiest(void)
     }
 }
 
+/* A rounded box that no longer fits must not round the box drawn before it. */
+static void draw_full_list(void)
+{
+    ui_list l = { 0 };
+    for (int i = 0; i < UI_ITEMS; i++) ui_fill(&l, 0, 0, 1, 1, UI_WHITE);
+    ui_rounded(&l, 10, 10, 20, 20, 4, UI_RED);
+    CHECK(l.count == UI_ITEMS && l.item[UI_ITEMS - 1].r == 0);
+    l.count = UI_ITEMS - 1;
+    ui_rounded(&l, 10, 10, 20, 20, 4, UI_RED);
+    CHECK(l.count == UI_ITEMS && l.item[UI_ITEMS - 1].r == 4);
+}
+
 static int blocks(const shown *s, int x0, int y0, int x1, int y1)
 {
     int other = 0;
@@ -1702,6 +1714,7 @@ static void suite_draw(void)
     draw_card();
     draw_search();
     draw_busiest();
+    draw_full_list();
     draw_sharp();
     draw_rows_alone();
 }

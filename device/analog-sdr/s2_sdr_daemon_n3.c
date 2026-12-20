@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * s2_sdr_daemon.c â€” Freestanding aarch64 Sparrow2 Internal SDR Engine for DJI Goggles N3.
+ * s2_sdr_daemon.c — Freestanding aarch64 Sparrow2 Internal SDR Engine for DJI Goggles N3.
  *
  * Runs natively on N3 E3T Linux (ARM64, zero libc/libusb dependencies).
  * Bridges Sparrow2 USB 3.0 SuperSpeed (2ca3:1020 iface 10 / usb0bulk10, ep 0x0b/0x8b)
@@ -199,7 +199,7 @@ struct linux_dirent64 {
 #define ODJI_CAP_IQ_PAIR     (1u << 7)    /* ... and FM_FLG_IQ_OUT for one antenna at 20 MHz (with bit 6) */
 #define ODJI_TUNE_PA_PREARM  (1u << 0)    /* CMD_TUNE_5G a1: arm the DUAL path alignment before the tune */
 #define ODJI_TUNE_QUAD4R     (1u << 1)    /* CMD_TUNE_5G a1: L1C maps all 4 RX chains at this tune (QUAD, 10 MHz) */
-#define CP_READY_MAGIC       0x59445243u  /* 'CRDY' â€” Sparrow2 CP 624 MHz Cortex-M7 DSP active */
+#define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
 
 struct __attribute__((packed)) odji_req {
     u32 magic, cmd, a0, a1, a2, a3;

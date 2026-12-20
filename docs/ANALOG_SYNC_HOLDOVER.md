@@ -129,3 +129,20 @@ When H coverage is below 40%, three consistent, strong horizontal blanking obser
 In an NTSC phone recording around 1:10–1:22, the side seam stayed near mid-picture while the scene rolled vertically, then the picture aligned as colour returned. The bench log also showed horizontal phase estimates of both signs during weak reception. To reduce the influence of picture content in any one strip, the decoder now folds samples from across the entire field and casts a single horizontal blanking vote at field close.
 
 A later NTSC run held fields at 263 lines for roughly 31 seconds after conflicting vertical realignments. Compared with alternating 262 and 263 lines, that adds about 30 lines of vertical drift per second. Once cadence is confirmed, a wide vertical search now accepts realignment only when the detected period and interlace agree with it. A successful realignment preserves the confirmed cadence and its lock. A fresh grid acquisition can establish a different cadence.
+
+### NTSC recovery when broad pulses disappear
+
+Two fields can agree on the horizontal edge while the broad sync pulses
+blend into vertical blanking. On the second bench capture the first
+pulse-train search failed at all four slice levels. With confirmed
+525-half-line interlaced cadence, the fallback checks for a dark interval
+followed by picture and a back-porch transition on the candidate grid.
+It requires the transition in two fields separated by 262 or 263 lines.
+The 22-line offset is empirical for the tested source.
+
+Replaying the sync routines with reconstructed starting levels and grid
+gave +31.28 us / -15 lines and +22.84 us / +128 lines on the two captures.
+Flat input, noise and a repeating horizontal profile without vertical
+blanking produced no correction in the bench controls. The tester confirmed
+recovery on N3 before the v0.6.1 rebase. Both replay results survived the
+rebase. Live testing of the rebased build is pending.

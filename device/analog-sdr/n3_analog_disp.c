@@ -792,7 +792,7 @@ static void send_analog_cmd(const char *cmd_path, const char *line)
 static struct {
     pthread_mutex_t lock;
     ui_readings r;
-} reader = { .lock = PTHREAD_MUTEX_INITIALIZER };
+} reader = { .lock = PTHREAD_MUTEX_INITIALIZER, .r.goggles_pct = -1 }; /* no battery reading yet */
 #define LOG_TAIL (256u << 10) /* holds a voltage line in 97 % of reads of a saved log; 64 KiB in 85 % */
 
 /* The last cap - 1 bytes of a file, ended with a 0 byte. Returns the length. */
@@ -1616,6 +1616,7 @@ int main(int argc, char **argv)
             plane, synth_test ? "synth-test" : shm_path);
 
     input_ctl_t ic = {0};
+    ic.read.goggles_pct = -1; /* no battery reading yet: none drawn, not "0 %" */
     input_init(&ic, cmd_path, init_band, init_ch, !no_osd);
     if (!synth_test) {
         load_and_apply_analog_conf(&ic, cli_band_set, cli_ch_set);

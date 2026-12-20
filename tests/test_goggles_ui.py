@@ -227,6 +227,14 @@ def test_menu_tune_says_now_on_unless_a_red_notice_shows() -> None:
     assert _source("n3_analog_disp.c").count('"Now on') == 1
 
 
+def test_battery_is_unknown_until_the_first_read() -> None:
+    """Zeroed readings would draw an amber "0 %" before the reader thread's first pass."""
+    disp = _source("n3_analog_disp.c")
+    main = _function(disp, "main")
+    assert "ic.read.goggles_pct = -1" in main
+    assert re.search(r"reader\s*=\s*\{[^;]*\.r\.goggles_pct\s*=\s*-1", disp)
+
+
 def test_screen_takes_the_new_readings() -> None:
     now = _function(_source("n3_analog_disp.c"), "ui_now")
     for part in ("read.goggles_pct", "read.ant_active", "read.wide_radio", "hud_trend_step(", "hud_left_shown(",

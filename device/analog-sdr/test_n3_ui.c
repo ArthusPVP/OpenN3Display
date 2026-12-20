@@ -430,13 +430,21 @@ static void suite_hud(void)
     for (uint64_t at = 0; at <= 3 * S; at += S / 10) CHECK(hud_trend_step(&t, -50, at) == 0);
     t = (hud_trend){ 0 };
     for (uint64_t at = 0; at < 2 * S; at += S / 10) hud_trend_step(&t, -50, at);
-    CHECK(hud_trend_step(&t, -47, 2 * S) == 1);
+    CHECK(hud_trend_step(&t, -47, 2 * S + S / 10) == 1);
     t = (hud_trend){ 0 };
     for (uint64_t at = 0; at < 2 * S; at += S / 10) hud_trend_step(&t, -50, at);
-    CHECK(hud_trend_step(&t, -53, 2 * S) == -1);
+    CHECK(hud_trend_step(&t, -53, 2 * S + S / 10) == -1);
     t = (hud_trend){ 0 };
     for (uint64_t at = 0; at < 2 * S; at += S / 10) hud_trend_step(&t, -50, at);
-    CHECK(hud_trend_step(&t, -48, 2 * S) == 0);
+    CHECK(hud_trend_step(&t, -48, 2 * S + S / 10) == 0);
+    /* decided once a sample (250 ms): a reading wobbling around 3 dB between samples does not blink it */
+    t = (hud_trend){ 0 };
+    for (uint64_t at = 0; at < 2 * S; at += S / 10) hud_trend_step(&t, -50, at);
+    CHECK(hud_trend_step(&t, -47, 2 * S + S / 10) == 1);
+    int blinks = 0;
+    for (uint64_t at = 2 * S + S / 10 + 16000; at < 2 * S + S / 10 + 240000; at += 16000)
+        blinks += hud_trend_step(&t, (at / 16000) % 2 ? -48 : -47, at) != 1;
+    CHECK(blinks == 0);
     t = (hud_trend){ 0 };
     hud_trend_step(&t, -50, 0);
     CHECK(hud_trend_step(&t, -40, S) == 0); /* too soon to call it */
@@ -1081,6 +1089,16 @@ static unsigned draw_checked(const ui_view *v, overlay_rect r[3])
             outside += !in_uv && screen.uv[y / 2][x] != PICTURE;
         }
     CHECK(!outside);
+    /* Drawing clips to the areas, so the screen alone can't show what was cut off: every item lies whole
+       inside one area. */
+    for (unsigned k = 0; k < list.count; k++) {
+        const ui_item *it = &list.item[k];
+        int inside = 0;
+        for (unsigned i = 0; i < n; i++)
+            inside |= it->x >= 3 * (int)r[i].left && it->x + it->w <= 3 * (int)r[i].right &&
+                      it->y >= 3 * (int)r[i].first && it->y + it->h <= 3 * (int)r[i].end;
+        if (!inside) { failures++; printf("item %u cut off: text %d at %d,%d %dx%d\n", k, it->text, it->x, it->y, it->w, it->h); }
+    }
     for (unsigned i = 0; i < n; i++) {
         CHECK(r[i].first < r[i].end && r[i].left < r[i].right && r[i].end <= 360 && r[i].right <= 640);
         if (i) CHECK(r[i].first >= r[i - 1].first);

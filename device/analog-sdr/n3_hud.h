@@ -160,28 +160,27 @@ static int batt_pct(const batt_state *b, uint64_t now)
 }
 
 /* ---- the signal trend after the dB ----
- * One sample each 250 ms over the last 2 s. Up or down once the oldest is 1.5 s old and 3 dB away. */
+ * One sample each 250 ms over the last 2 s. Up or down once the oldest is 1.5 s old and 3 dB away.
+ * Decided when a sample is taken and held until the next, so a reading near 3 dB can't blink it. */
 #define HUD_TREND_US 2000000ULL
 #define HUD_TREND_MIN_US 1500000ULL
 #define HUD_TREND_STEP_US 250000ULL
-typedef struct { int db[9]; uint64_t at[9]; unsigned n; } hud_trend;
+typedef struct { int db[9]; uint64_t at[9]; unsigned n; int shown; } hud_trend;
 
 static int hud_trend_step(hud_trend *t, int db, uint64_t now)
 {
+    if (t->n && now - t->at[t->n - 1] < HUD_TREND_STEP_US) return t->shown;
     unsigned drop = 0;
     while (drop < t->n && now - t->at[drop] > HUD_TREND_US) drop++;
-    if (!t->n || now - t->at[t->n - 1] >= HUD_TREND_STEP_US) {
-        if (t->n - drop == sizeof t->db / sizeof t->db[0]) drop++;
-        t->n -= drop;
-        memmove(t->db, t->db + drop, t->n * sizeof t->db[0]);
-        memmove(t->at, t->at + drop, t->n * sizeof t->at[0]);
-        drop = 0;
-        t->db[t->n] = db;
-        t->at[t->n++] = now;
-    }
-    if (drop >= t->n || now - t->at[drop] < HUD_TREND_MIN_US) return 0;
-    const int d = db - t->db[drop];
-    return d >= 3 ? 1 : d <= -3 ? -1 : 0;
+    if (t->n - drop == sizeof t->db / sizeof t->db[0]) drop++;
+    t->n -= drop;
+    memmove(t->db, t->db + drop, t->n * sizeof t->db[0]);
+    memmove(t->at, t->at + drop, t->n * sizeof t->at[0]);
+    t->db[t->n] = db;
+    t->at[t->n++] = now;
+    const int d = db - t->db[0];
+    t->shown = now - t->at[0] < HUD_TREND_MIN_US ? 0 : d >= 3 ? 1 : d <= -3 ? -1 : 0;
+    return t->shown;
 }
 
 /* ---- the bottom left corner ----

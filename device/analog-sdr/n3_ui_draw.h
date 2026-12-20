@@ -758,7 +758,8 @@ static void ui_corners(ui_list *l, const ui_view *v)
     }
 
     const int stack = v->tall && UI_CORNERS_STACK_43, lines = stack ? (rl > ll ? rl : ll) : 1;
-    const int top = UI_BASE - (lines - 1) * UI_LINE_STEP - 11, right_edge = (int)CANVAS_W - UI_EDGE;
+    /* The tallest bar and the No-signal slash reach 12 units above their baseline. */
+    const int top = UI_BASE - (lines - 1) * UI_LINE_STEP - 12, right_edge = (int)CANVAS_W - UI_EDGE;
     int lo = right_edge, hi = UI_EDGE;
     /* the widths first, for the area */
     if (stack) {

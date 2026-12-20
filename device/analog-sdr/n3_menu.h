@@ -7,8 +7,9 @@
 #include <string.h>
 
 typedef enum { MK_UP, MK_DOWN, MK_LEFT, MK_RIGHT, MK_OK, MK_BACK } menu_key_t;
-typedef enum { MP_CLOSED, MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_PICTURE,
-               MP_RECORDINGS, MP_ADVANCED, MP_ASK_SCAN, MP_ASK_LEAVE } menu_page_t;
+/* MORE holds the three groups PICTURE, FILTERS and RECEIVER. */
+typedef enum { MP_CLOSED, MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS,
+               MP_RECEIVER, MP_CLIPS, MP_ASK_SCAN, MP_ASK_LEAVE } menu_page_t;
 typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE,
                SET_FORMAT, SET_DECODER, SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN,
                /* picture tuning: levels neutral, the two filters on by default (MENU_*_DEFAULT) */
@@ -24,8 +25,7 @@ typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
 enum { ANT_AUTO, ANT_2, ANT_3, ANT_DUAL, ANT_QUAD, ANT_MODES, ANT_DEFAULT = ANT_QUAD };
 typedef struct { menu_act_t act; menu_setting_t set; int delta, band, ch; } menu_action;
 typedef struct {
-    menu_page_t page; int row;        /* row: selected row on the page */
-    int main_row;                     /* where Back returns to on the main page */
+    menu_page_t page; int row, col;   /* the selected tile on the page */
     int band, ch;                     /* channel page cursor, 0-based, R F E B A */
     int cur_band, cur_ch;             /* tuned channel; cur_band -1: not in the grid */
     int stick, quick;                 /* quick: channel page opened by a joystick push; 2: moved since */
@@ -46,20 +46,78 @@ typedef struct {
 #define MENU_CHROMA_SMOOTH_DEFAULT 0
 #define MENU_WEAK_ADAPT_DEFAULT 1
 #define MENU_RF_BW_DEFAULT 4
-/* Rows a settings page shows at once: the panel ends above the HUD (n3_ui_draw.h, UI_ROW_H). Longer pages scroll. */
-#define MENU_PAGE_ROWS 8
+/* What a tile does: a setting (menu_setting_t), or one of these. */
+enum { TILE_CHANNEL = SET_COUNT, TILE_RECORD, TILE_FIND, TILE_CLIPS, TILE_MORE, TILE_LEAVE, TILE_PICTURE,
+       TILE_FILTERS, TILE_RECEIVER, TILE_BACK, TILE_STAY, TILE_YES, TILE_NONE = 0xFF };
+/* The pages of tiles: rows of one or two. */
+#define MENU_MAX_ROWS 5
+typedef uint8_t menu_row_t[2];
+static const menu_row_t k_page_main[] = { { TILE_CHANNEL, TILE_NONE }, { TILE_RECORD, TILE_FIND },
+                                          { SET_ASPECT, SET_SATURATION }, { SET_STATUS_LINE, TILE_CLIPS },
+                                          { TILE_MORE, TILE_LEAVE } };
+static const menu_row_t k_page_more[] = { { TILE_PICTURE, TILE_FILTERS }, { TILE_RECEIVER, SET_FORMAT },
+                                          { TILE_BACK, TILE_NONE } };
+static const menu_row_t k_page_picture[] = { { SET_BRIGHTNESS, SET_CONTRAST }, { SET_SHARPNESS, SET_GAMMA },
+                                             { SET_BW, SET_STANDARD }, { TILE_BACK, TILE_NONE } };
+static const menu_row_t k_page_filters[] = { { SET_DESPIKE, SET_MONO_COMB }, { SET_CHROMA_SMOOTH, SET_WEAK_ADAPT },
+                                             { TILE_BACK, TILE_NONE } };
+static const menu_row_t k_page_receiver[] = { { SET_ANTENNA, SET_DECODER }, { SET_AUTOLEVEL, SET_VSIGN },
+                                              { SET_RF_BW, TILE_NONE }, { TILE_BACK, TILE_NONE } };
+static const menu_row_t k_page_ask[] = { { TILE_STAY, TILE_YES } };
+static const menu_row_t k_page_nostick[] = { { TILE_RECORD, TILE_NONE } };
 
-/* What each row of a settings page changes; the main page's rows are MAIN_*. */
-enum { ROW_CLIPS = SET_COUNT };
-/* A page with more than MENU_PAGE_ROWS rows scrolls (menu_first_row). */
-static const uint8_t k_menu_picture[] = { SET_ASPECT, SET_SATURATION, SET_BRIGHTNESS, SET_CONTRAST, SET_SHARPNESS,
-                                          SET_BW, SET_STANDARD, SET_STATUS_LINE };
-static const uint8_t k_menu_recordings[] = { SET_FORMAT, ROW_CLIPS };
-static const uint8_t k_menu_advanced[] = { SET_DECODER, SET_AUTOLEVEL, SET_GAMMA, SET_DESPIKE, SET_MONO_COMB,
-                                           SET_CHROMA_SMOOTH, SET_WEAK_ADAPT, SET_ANTENNA, SET_RF_BW, SET_VSIGN };
-enum { MAIN_RECORD, MAIN_CHANNEL, MAIN_SCAN, MAIN_PICTURE, MAIN_RECORDINGS, MAIN_ADVANCED, MAIN_LEAVE, MAIN_ROWS };
+static const menu_row_t *menu_page_rows(menu_page_t page, int *rows)
+{
+#define MENU_PAGE(t) (*rows = (int)(sizeof t / sizeof t[0]), t)
+    switch (page) {
+    case MP_MAIN: return MENU_PAGE(k_page_main);
+    case MP_MORE: return MENU_PAGE(k_page_more);
+    case MP_PICTURE: return MENU_PAGE(k_page_picture);
+    case MP_FILTERS: return MENU_PAGE(k_page_filters);
+    case MP_RECEIVER: return MENU_PAGE(k_page_receiver);
+    case MP_ASK_SCAN: case MP_ASK_LEAVE: return MENU_PAGE(k_page_ask);
+    case MP_NOSTICK: return MENU_PAGE(k_page_nostick);
+    default: *rows = 0; return NULL;
+    }
+#undef MENU_PAGE
+}
 
-/* Rows Up and Down move through. The channel page has its own cursor; the others have no rows. */
+/* Rows of tiles on a page; 0 on pages without tiles (channel grid, clips, loading). */
+static int menu_rows(menu_page_t page)
+{
+    int rows;
+    menu_page_rows(page, &rows);
+    return rows;
+}
+
+static int menu_tile(menu_page_t page, int row, int col)
+{
+    int rows;
+    const menu_row_t *t = menu_page_rows(page, &rows);
+    return t && row >= 0 && row < rows && col >= 0 && col < 2 ? t[row][col] : TILE_NONE;
+}
+
+static int menu_cols(menu_page_t page, int row)
+{
+    return menu_tile(page, row, 0) == TILE_NONE ? 0 : menu_tile(page, row, 1) == TILE_NONE ? 1 : 2;
+}
+
+/* The page above one, and the tile there that opens it. */
+static menu_page_t menu_parent(menu_page_t page, int *tile)
+{
+    switch (page) {
+    case MP_CHANNEL: *tile = TILE_CHANNEL; return MP_MAIN;
+    case MP_MORE: *tile = TILE_MORE; return MP_MAIN;
+    case MP_CLIPS: *tile = TILE_CLIPS; return MP_MAIN;
+    case MP_ASK_SCAN: *tile = TILE_FIND; return MP_MAIN;
+    case MP_ASK_LEAVE: *tile = TILE_LEAVE; return MP_MAIN;
+    case MP_PICTURE: *tile = TILE_PICTURE; return MP_MORE;
+    case MP_FILTERS: *tile = TILE_FILTERS; return MP_MORE;
+    case MP_RECEIVER: *tile = TILE_RECEIVER; return MP_MORE;
+    default: *tile = TILE_NONE; return MP_CLOSED;
+    }
+}
+
 /* What the bottom left corner calls the antennas the receiver runs (status ant_active=), for the
  * Antenna setting. Returns how many waves its icon has: Quad 2, Dual 1, one antenna 0. With Auto set,
  * the antenna Auto picked; anything unknown says the setting itself. */
@@ -84,37 +142,10 @@ static int menu_ant_label(int setting, const char *active, char out[8])
     return waves[run];
 }
 
-static int menu_row_count(menu_page_t page)
-{
-    switch (page) {
-    case MP_MAIN: return MAIN_ROWS;
-    case MP_PICTURE: return (int)sizeof k_menu_picture;
-    case MP_RECORDINGS: return (int)sizeof k_menu_recordings;
-    case MP_ADVANCED: return (int)sizeof k_menu_advanced;
-    case MP_NOSTICK: return 1;
-    default: return 0;
-    }
-}
-
-/* First row on screen of a page with `rows` rows while `row` is selected: the top of the page, or, once the
- * selection is past the first MENU_PAGE_ROWS, the window that ends on the selected row. */
-static int menu_first_row(int rows, int row)
-{
-    return rows <= MENU_PAGE_ROWS || row < MENU_PAGE_ROWS ? 0 : row - MENU_PAGE_ROWS + 1;
-}
-
-/* A menu_setting_t or ROW_CLIPS. Settings pages only. */
-static int menu_row_kind(menu_page_t page, int row)
-{
-    return page == MP_PICTURE ? k_menu_picture[row]
-         : page == MP_RECORDINGS ? k_menu_recordings[row] : k_menu_advanced[row];
-}
-
 static void menu_open(n3_menu *m, menu_page_t page)
 {
-    if (m->page == MP_MAIN) m->main_row = m->row;
     m->page = page;
-    m->row = 0;
+    m->row = m->col = 0;
     m->quick = 0;
     if (page == MP_CHANNEL) {
         m->band = m->cur_band < 0 ? 0 : m->cur_band;
@@ -157,11 +188,18 @@ static void menu_stick(n3_menu *m, int present, uint64_t now)
     if (present) m->ok_after = now + MENU_OK_GUARD_US;
 }
 
+/* Up one page, onto the tile that opened this one; the first page, a pushed channel page and the
+ * pages without a joystick close. */
 static menu_action menu_back(n3_menu *m)
 {
-    int up = m->page > MP_MAIN && !m->quick;
-    m->page = up ? MP_MAIN : MP_CLOSED;
-    if (up) m->row = m->main_row;
+    int tile = TILE_NONE;
+    const menu_page_t up = m->quick ? MP_CLOSED : menu_parent(m->page, &tile);
+    m->page = up;
+    m->row = m->col = 0;
+    m->quick = 0;
+    for (int r = 0; r < menu_rows(up); r++)
+        for (int c = 0; c < menu_cols(up, r); c++)
+            if (menu_tile(up, r, c) == tile) { m->row = r; m->col = c; }
     return (menu_action){ ACT_NONE, SET_COUNT, 0, 0, 0 };
 }
 
@@ -207,39 +245,51 @@ static menu_action menu_key(n3_menu *m, menu_key_t key, uint64_t now)
         }
         m->page = MP_CLOSED;
         return a;
-    case MP_ASK_SCAN:
-    case MP_ASK_LEAVE:
-        if (key != MK_OK) return a;
-        a.act = m->page == MP_ASK_SCAN ? ACT_SCAN : ACT_LEAVE;
-        m->page = MP_CLOSED;
+    case MP_CLIPS:
+        if (down) {
+            a.act = ACT_CLIP_STEP;
+            a.delta = down;
+        } else if (key == MK_OK) a.act = ACT_CLIP_PLAY;
         return a;
     default:
         break;
     }
 
-    const int rows = menu_row_count(m->page);
+    const int rows = menu_rows(m->page);
+    if (!rows) return a;
     if (down) {
         m->row = (m->row + rows + down) % rows;
+        if (m->col >= menu_cols(m->page, m->row)) m->col = menu_cols(m->page, m->row) - 1;
         return a;
     }
-    if (m->page == MP_MAIN) {
-        static const uint8_t pages[MAIN_ROWS] = { MP_MAIN, MP_CHANNEL, MP_ASK_SCAN, MP_PICTURE, MP_RECORDINGS,
-                                                  MP_ADVANCED, MP_ASK_LEAVE };
-        if (key != MK_OK) return a;
-        if (m->row == MAIN_RECORD) {
-            a.act = ACT_RECORD;
-            return a;
-        }
-        menu_open(m, (menu_page_t)pages[m->row]);
-        if (m->page == MP_RECORDINGS) a.act = ACT_CLIPS_LIST;
+    if (side) {
+        const int cols = menu_cols(m->page, m->row);
+        m->col = (m->col + cols + side) % cols;
         return a;
     }
-    const int kind = menu_row_kind(m->page, m->row);
-    a.delta = side ? side : 1;
-    if (kind == ROW_CLIPS) a.act = side ? ACT_CLIP_STEP : ACT_CLIP_PLAY;
+    const int kind = menu_tile(m->page, m->row, m->col);
     if (kind < SET_COUNT) {
         a.act = ACT_SET;
         a.set = (menu_setting_t)kind;
+        a.delta = 1;
+        return a;
+    }
+    switch (kind) {
+    case TILE_CHANNEL: menu_open(m, MP_CHANNEL); break;
+    case TILE_RECORD: a.act = ACT_RECORD; break;
+    case TILE_FIND: menu_open(m, MP_ASK_SCAN); break;
+    case TILE_CLIPS: menu_open(m, MP_CLIPS); a.act = ACT_CLIPS_LIST; break;
+    case TILE_MORE: menu_open(m, MP_MORE); break;
+    case TILE_LEAVE: menu_open(m, MP_ASK_LEAVE); break;
+    case TILE_PICTURE: menu_open(m, MP_PICTURE); break;
+    case TILE_FILTERS: menu_open(m, MP_FILTERS); break;
+    case TILE_RECEIVER: menu_open(m, MP_RECEIVER); break;
+    case TILE_BACK: case TILE_STAY: return menu_back(m);
+    case TILE_YES:
+        a.act = m->page == MP_ASK_SCAN ? ACT_SCAN : ACT_LEAVE;
+        m->page = MP_CLOSED;
+        break;
+    default: break;
     }
     return a;
 }

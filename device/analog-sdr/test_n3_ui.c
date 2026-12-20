@@ -79,11 +79,11 @@ static void suite_conf(void)
 /* ---- menu ---- */
 #define S 1000000ULL
 #define MS 1000ULL
-static const menu_page_t OPEN_PAGES[] = { MP_MAIN, MP_CHANNEL, MP_PICTURE, MP_RECORDINGS, MP_ADVANCED,
-                                          MP_ASK_SCAN, MP_ASK_LEAVE };
+static const menu_page_t OPEN_PAGES[] = { MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS, MP_RECEIVER,
+                                          MP_CLIPS, MP_ASK_SCAN, MP_ASK_LEAVE };
 enum { N_OPEN = sizeof OPEN_PAGES / sizeof OPEN_PAGES[0] };
-/* Row of the main page that opens each of them (main itself: 0). */
-static const int OPEN_ROW[N_OPEN] = { 0, 1, 3, 4, 5, 2, 6 };
+/* The keys after the first OK that reach each of them: D down, R right, O OK. */
+static const char *const OPEN_PATH[N_OPEN] = { "", "O", "DDDDO", "DDDDOO", "DDDDORO", "DDDDODO", "DDDRO", "DRO", "DDDDRO" };
 
 /* Joystick ready, menu closed, tuned to A1 (band 4), time 10 s. */
 static n3_menu ready(void)
@@ -99,21 +99,23 @@ static n3_menu at_page(menu_page_t page)
     n3_menu m = ready();
     menu_key(&m, MK_OK, 10 * S);
     for (int i = 0; i < N_OPEN; i++) {
-        if (OPEN_PAGES[i] != page || page == MP_MAIN) continue;
-        for (int r = 0; r < OPEN_ROW[i]; r++) menu_key(&m, MK_DOWN, 10 * S);
-        menu_key(&m, MK_OK, 10 * S);
+        if (OPEN_PAGES[i] != page) continue;
+        for (const char *k = OPEN_PATH[i]; *k; k++)
+            menu_key(&m, *k == 'D' ? MK_DOWN : *k == 'R' ? MK_RIGHT : MK_OK, 10 * S);
     }
     if (m.page != page) { failures++; printf("at_page(%d) reached %d\n", page, m.page); }
     return m;
 }
 static menu_act_t act(n3_menu *m, menu_key_t k, uint64_t now) { return menu_key(m, k, now).act; }
+static int tile(const n3_menu *m) { return menu_tile(m->page, m->row, m->col); }
 
 static void menu_opening(void)
 {
     n3_menu m = ready();
     CHECK(m.page == MP_CLOSED);
     CHECK(act(&m, MK_BACK, 10 * S) == ACT_NONE && m.page == MP_CLOSED);
-    CHECK(act(&m, MK_OK, 10 * S) == ACT_NONE && m.page == MP_MAIN && m.row == 0);
+    CHECK(act(&m, MK_OK, 10 * S) == ACT_NONE && m.page == MP_MAIN && tile(&m) == TILE_CHANNEL);
+    menu_key(&m, MK_DOWN, 10 * S);
     CHECK(act(&m, MK_OK, 10 * S) == ACT_RECORD && m.page == MP_MAIN); /* opened by hand: no waiting */
 
     menu_init(&m, 4, 0, 100 * S);
@@ -130,7 +132,8 @@ static void menu_opening(void)
     menu_stick(&m, 0, 102 * S);
     CHECK(m.page == MP_LOADING);
     menu_stick(&m, 1, 103 * S);
-    CHECK(m.page == MP_MAIN && m.row == 0);
+    CHECK(m.page == MP_MAIN && tile(&m) == TILE_CHANNEL);
+    menu_key(&m, MK_DOWN, 103 * S);
     n3_menu early = m;
     CHECK(act(&early, MK_OK, 103 * S + 499000) == ACT_NONE && early.page == MP_MAIN);
     CHECK(act(&m, MK_OK, 103 * S + 500000) == ACT_RECORD);
@@ -148,7 +151,7 @@ static void menu_no_stick(void)
     menu_tick(&m, 160 * S - 1);
     CHECK(m.page == MP_LOADING);
     menu_tick(&m, 160 * S);
-    CHECK(m.page == MP_NOSTICK && menu_row_count(MP_NOSTICK) == 1);
+    CHECK(m.page == MP_NOSTICK && menu_rows(MP_NOSTICK) == 1 && menu_tile(MP_NOSTICK, 0, 0) == TILE_RECORD);
     n3_menu impatient = m;
     for (int i = 1; i < 20; i++) CHECK(act(&impatient, MK_OK, 160 * S + (uint64_t)i * 300 * MS) == ACT_NONE);
     CHECK(act(&m, MK_OK, 161 * S) == ACT_RECORD && m.page == MP_NOSTICK);
@@ -175,52 +178,158 @@ static void menu_no_stick(void)
     CHECK(act(&m, MK_RIGHT, 201 * S) == ACT_NONE && m.page == MP_CLOSED);
 }
 
-static void menu_back_and_rows(void)
-{
-    for (int i = 0; i < N_OPEN; i++) {
-        menu_page_t page = OPEN_PAGES[i];
-        n3_menu m = at_page(page);
-        CHECK(act(&m, MK_BACK, 11 * S) == ACT_NONE);
-        if (page == MP_MAIN) CHECK(m.page == MP_CLOSED);
-        else CHECK(m.page == MP_MAIN && m.row == OPEN_ROW[i]);
 
-        int n = menu_row_count(page);
-        if (!n) continue;
-        unsigned down = 0, up = 0;
-        m = at_page(page);
-        CHECK(m.row == 0);
-        for (int r = 0; r < n; r++) { down |= 1u << m.row; CHECK(act(&m, MK_DOWN, 11 * S) == ACT_NONE); }
-        CHECK(m.row == 0 && down == (1u << n) - 1);
-        for (int r = 0; r < n; r++) { CHECK(act(&m, MK_UP, 11 * S) == ACT_NONE); up |= 1u << m.row; }
-        CHECK(m.row == 0 && up == (1u << n) - 1);
-    }
-    CHECK(menu_row_count(MP_MAIN) == 7 && menu_row_count(MP_PICTURE) == 8);
-    CHECK(menu_row_count(MP_RECORDINGS) == 2 && menu_row_count(MP_ADVANCED) == 10);
-    /* Picture tuning: Brightness, Contrast, Sharpness after Colour; Gamma, Streak and Mono comb filter under Advanced. */
-    CHECK(k_menu_picture[2] == SET_BRIGHTNESS && k_menu_picture[3] == SET_CONTRAST && k_menu_picture[4] == SET_SHARPNESS);
-    CHECK(k_menu_advanced[2] == SET_GAMMA && k_menu_advanced[3] == SET_DESPIKE && k_menu_advanced[4] == SET_MONO_COMB);
-    /* Both filters start on (live A/B bench, ANALOG_RESEARCH.md section 36); the receiver's defaults match. */
+/* The pages as tiles, and moving between them. */
+static void menu_tiles(void)
+{
+    static const int main_tiles[5][2] = { { TILE_CHANNEL, TILE_NONE }, { TILE_RECORD, TILE_FIND },
+                                          { SET_ASPECT, SET_SATURATION }, { SET_STATUS_LINE, TILE_CLIPS },
+                                          { TILE_MORE, TILE_LEAVE } };
+    CHECK(menu_rows(MP_MAIN) == 5);
+    for (int r = 0; r < 5; r++)
+        for (int c = 0; c < 2; c++) {
+            CHECK(menu_tile(MP_MAIN, r, c) == main_tiles[r][c]);
+            CHECK(menu_cols(MP_MAIN, r) == (main_tiles[r][1] == TILE_NONE ? 1 : 2));
+        }
+    CHECK(menu_tile(MP_MAIN, 5, 0) == TILE_NONE && menu_tile(MP_MAIN, -1, 0) == TILE_NONE);
+    CHECK(menu_rows(MP_MORE) == 3 && menu_tile(MP_MORE, 0, 0) == TILE_PICTURE && menu_tile(MP_MORE, 0, 1) == TILE_FILTERS);
+    CHECK(menu_tile(MP_MORE, 1, 0) == TILE_RECEIVER && menu_tile(MP_MORE, 1, 1) == SET_FORMAT);
+    CHECK(menu_tile(MP_MORE, 2, 0) == TILE_BACK && menu_cols(MP_MORE, 2) == 1);
+    CHECK(menu_rows(MP_PICTURE) == 4 && menu_tile(MP_PICTURE, 0, 0) == SET_BRIGHTNESS && menu_tile(MP_PICTURE, 0, 1) == SET_CONTRAST);
+    CHECK(menu_tile(MP_PICTURE, 1, 0) == SET_SHARPNESS && menu_tile(MP_PICTURE, 1, 1) == SET_GAMMA);
+    CHECK(menu_tile(MP_PICTURE, 2, 0) == SET_BW && menu_tile(MP_PICTURE, 2, 1) == SET_STANDARD);
+    CHECK(menu_tile(MP_PICTURE, 3, 0) == TILE_BACK);
+    CHECK(menu_rows(MP_FILTERS) == 3 && menu_tile(MP_FILTERS, 0, 0) == SET_DESPIKE && menu_tile(MP_FILTERS, 0, 1) == SET_MONO_COMB);
+    CHECK(menu_tile(MP_FILTERS, 1, 0) == SET_CHROMA_SMOOTH && menu_tile(MP_FILTERS, 1, 1) == SET_WEAK_ADAPT);
+    CHECK(menu_rows(MP_RECEIVER) == 4 && menu_tile(MP_RECEIVER, 0, 0) == SET_ANTENNA && menu_tile(MP_RECEIVER, 0, 1) == SET_DECODER);
+    CHECK(menu_tile(MP_RECEIVER, 1, 0) == SET_AUTOLEVEL && menu_tile(MP_RECEIVER, 1, 1) == SET_VSIGN);
+    CHECK(menu_tile(MP_RECEIVER, 2, 0) == SET_RF_BW && menu_cols(MP_RECEIVER, 2) == 1);
+    CHECK(menu_rows(MP_ASK_SCAN) == 1 && menu_tile(MP_ASK_SCAN, 0, 0) == TILE_STAY && menu_tile(MP_ASK_SCAN, 0, 1) == TILE_YES);
+    CHECK(menu_rows(MP_CHANNEL) == 0 && menu_rows(MP_CLIPS) == 0 && menu_rows(MP_LOADING) == 0);
+
+    /* Defaults the menu shows are the receiver's (n3_menu.h, read when built) */
     CHECK(MENU_DESPIKE_DEFAULT == 1 && MENU_MONO_COMB_DEFAULT == 1);
-    /* Chroma smooth, Weak-signal adapt, Antenna, Bandwidth, NTSC V-sign: every row changes something. */
-    CHECK(k_menu_advanced[5] == SET_CHROMA_SMOOTH && k_menu_advanced[6] == SET_WEAK_ADAPT);
-    CHECK(k_menu_advanced[7] == SET_ANTENNA && k_menu_advanced[8] == SET_RF_BW && k_menu_advanced[9] == SET_VSIGN);
     CHECK(MENU_CHROMA_SMOOTH_DEFAULT == 0 && MENU_WEAK_ADAPT_DEFAULT == 1 && MENU_RF_BW_DEFAULT == 4);
     CHECK(ANT_DEFAULT == ANT_QUAD);
-    /* Longer pages scroll: the selected row is always in the window of MENU_PAGE_ROWS. */
-    CHECK(MENU_PAGE_ROWS == 8 && menu_row_count(MP_PICTURE) <= MENU_PAGE_ROWS);
-    for (int rows = 1; rows <= 12; rows++)
-        for (int row = 0; row < rows; row++) {
-            const int first = menu_first_row(rows, row);
-            CHECK(first >= 0 && first <= row && row < first + MENU_PAGE_ROWS);
-            CHECK(rows > MENU_PAGE_ROWS ? first + MENU_PAGE_ROWS <= rows : first == 0);
-        }
-    CHECK(menu_first_row(10, 7) == 0 && menu_first_row(10, 8) == 1 && menu_first_row(10, 9) == 2);
-    /* Left and right do nothing on the main page: no row there has a value to change. */
+
     n3_menu m = at_page(MP_MAIN);
-    for (int r = 0; r < 7; r++) {
-        CHECK(act(&m, MK_LEFT, 11 * S) == ACT_NONE && act(&m, MK_RIGHT, 11 * S) == ACT_NONE && m.page == MP_MAIN);
-        menu_key(&m, MK_DOWN, 11 * S);
+    CHECK(tile(&m) == TILE_CHANNEL);
+    menu_key(&m, MK_DOWN, 11 * S);
+    CHECK(tile(&m) == TILE_RECORD);
+    menu_key(&m, MK_RIGHT, 11 * S);
+    CHECK(tile(&m) == TILE_FIND);
+    menu_key(&m, MK_DOWN, 11 * S);
+    CHECK(tile(&m) == SET_SATURATION);
+    for (int i = 0; i < 2; i++) menu_key(&m, MK_UP, 11 * S);
+    CHECK(tile(&m) == TILE_CHANNEL && m.col == 0); /* a one-tile row */
+    menu_key(&m, MK_UP, 11 * S);
+    CHECK(tile(&m) == TILE_MORE); /* wraps */
+    menu_key(&m, MK_RIGHT, 11 * S);
+    menu_key(&m, MK_RIGHT, 11 * S);
+    CHECK(tile(&m) == TILE_MORE); /* wraps in the row */
+    menu_key(&m, MK_LEFT, 11 * S);
+    CHECK(tile(&m) == TILE_LEAVE);
+    menu_key(&m, MK_DOWN, 11 * S);
+    CHECK(tile(&m) == TILE_CHANNEL && m.col == 0);
+    CHECK(act(&m, MK_LEFT, 11 * S) == ACT_NONE && tile(&m) == TILE_CHANNEL);
+
+    /* every setting is a tile somewhere, and OK steps it to its next value */
+    unsigned found[SET_COUNT] = { 0 };
+    for (int i = 0; i < N_OPEN; i++)
+        for (int r = 0; r < menu_rows(OPEN_PAGES[i]); r++)
+            for (int c = 0; c < menu_cols(OPEN_PAGES[i], r); c++) {
+                const int kind = menu_tile(OPEN_PAGES[i], r, c);
+                if (kind >= SET_COUNT) continue;
+                found[kind]++;
+                m = at_page(OPEN_PAGES[i]);
+                while (m.row != r) menu_key(&m, MK_DOWN, 11 * S);
+                while (m.col != c) menu_key(&m, MK_RIGHT, 11 * S);
+                menu_action a = menu_key(&m, MK_OK, 11 * S);
+                CHECK(a.act == ACT_SET && a.set == (menu_setting_t)kind && a.delta == 1 && m.page == OPEN_PAGES[i]);
+                CHECK(act(&m, MK_LEFT, 11 * S) == ACT_NONE && act(&m, MK_RIGHT, 11 * S) == ACT_NONE);
+            }
+    for (int k = 0; k < SET_COUNT; k++) CHECK(found[k] == 1);
+}
+
+/* Back goes up one page and selects the tile it came from; the first page then closes. */
+static void menu_groups(void)
+{
+    static const struct { menu_page_t page, parent; int tile; } up[] = {
+        { MP_CHANNEL, MP_MAIN, TILE_CHANNEL }, { MP_MORE, MP_MAIN, TILE_MORE }, { MP_CLIPS, MP_MAIN, TILE_CLIPS },
+        { MP_ASK_SCAN, MP_MAIN, TILE_FIND }, { MP_ASK_LEAVE, MP_MAIN, TILE_LEAVE },
+        { MP_PICTURE, MP_MORE, TILE_PICTURE }, { MP_FILTERS, MP_MORE, TILE_FILTERS }, { MP_RECEIVER, MP_MORE, TILE_RECEIVER },
+    };
+    for (unsigned i = 0; i < sizeof up / sizeof up[0]; i++) {
+        n3_menu m = at_page(up[i].page);
+        CHECK(act(&m, MK_BACK, 11 * S) == ACT_NONE && m.page == up[i].parent && tile(&m) == up[i].tile);
     }
+    n3_menu m = at_page(MP_PICTURE);
+    menu_key(&m, MK_BACK, 11 * S);
+    menu_key(&m, MK_BACK, 11 * S);
+    CHECK(m.page == MP_MAIN && tile(&m) == TILE_MORE);
+    menu_key(&m, MK_BACK, 11 * S);
+    CHECK(m.page == MP_CLOSED);
+    menu_key(&m, MK_OK, 12 * S);
+    CHECK(m.page == MP_MAIN && tile(&m) == TILE_CHANNEL); /* opens on Channel again */
+
+    /* the Back tile does what the Back key does */
+    static const menu_page_t with_back[] = { MP_MORE, MP_PICTURE, MP_FILTERS, MP_RECEIVER };
+    for (unsigned i = 0; i < sizeof with_back / sizeof with_back[0]; i++) {
+        n3_menu key = at_page(with_back[i]), by_tile = key;
+        menu_key(&key, MK_BACK, 11 * S);
+        menu_key(&by_tile, MK_UP, 11 * S);
+        CHECK(tile(&by_tile) == TILE_BACK);
+        CHECK(act(&by_tile, MK_OK, 11 * S) == ACT_NONE && by_tile.page == key.page && tile(&by_tile) == tile(&key));
+    }
+    /* Receiver: the Bandwidth row holds one tile */
+    m = at_page(MP_RECEIVER);
+    menu_key(&m, MK_DOWN, 11 * S);
+    menu_key(&m, MK_RIGHT, 11 * S);
+    CHECK(tile(&m) == SET_VSIGN);
+    menu_key(&m, MK_DOWN, 11 * S);
+    CHECK(tile(&m) == SET_RF_BW && m.col == 0);
+    menu_key(&m, MK_LEFT, 11 * S);
+    menu_key(&m, MK_RIGHT, 11 * S);
+    CHECK(tile(&m) == SET_RF_BW);
+    /* the group's own page opens on its first tile */
+    m = at_page(MP_FILTERS);
+    CHECK(m.row == 0 && m.col == 0);
+}
+
+/* Questions open on Stay; Stay goes back, the other tile says yes. */
+static void menu_questions(void)
+{
+    n3_menu m = at_page(MP_ASK_SCAN);
+    CHECK(tile(&m) == TILE_STAY);
+    CHECK(act(&m, MK_DOWN, 11 * S) == ACT_NONE && act(&m, MK_UP, 11 * S) == ACT_NONE && tile(&m) == TILE_STAY);
+    CHECK(act(&m, MK_OK, 11 * S) == ACT_NONE && m.page == MP_MAIN && tile(&m) == TILE_FIND);
+    m = at_page(MP_ASK_SCAN);
+    menu_key(&m, MK_RIGHT, 11 * S);
+    CHECK(tile(&m) == TILE_YES && act(&m, MK_OK, 11 * S) == ACT_SCAN && m.page == MP_CLOSED);
+    m = at_page(MP_ASK_LEAVE);
+    CHECK(act(&m, MK_OK, 11 * S) == ACT_NONE && m.page == MP_MAIN && tile(&m) == TILE_LEAVE);
+    m = at_page(MP_ASK_LEAVE);
+    menu_key(&m, MK_LEFT, 11 * S); /* wraps to the other tile */
+    CHECK(tile(&m) == TILE_YES && act(&m, MK_OK, 11 * S) == ACT_LEAVE && m.page == MP_CLOSED);
+}
+
+/* Clips: opening lists them; up and down step, OK plays. */
+static void menu_clips(void)
+{
+    n3_menu m = at_page(MP_MAIN);
+    for (int i = 0; i < 3; i++) menu_key(&m, MK_DOWN, 11 * S);
+    menu_key(&m, MK_RIGHT, 11 * S);
+    CHECK(tile(&m) == TILE_CLIPS && act(&m, MK_OK, 11 * S) == ACT_CLIPS_LIST && m.page == MP_CLIPS);
+    menu_action a = menu_key(&m, MK_DOWN, 11 * S);
+    CHECK(a.act == ACT_CLIP_STEP && a.delta == 1);
+    a = menu_key(&m, MK_UP, 11 * S);
+    CHECK(a.act == ACT_CLIP_STEP && a.delta == -1);
+    CHECK(act(&m, MK_LEFT, 11 * S) == ACT_NONE && act(&m, MK_RIGHT, 11 * S) == ACT_NONE);
+    CHECK(act(&m, MK_OK, 11 * S) == ACT_CLIP_PLAY && m.page == MP_CLIPS);
+    /* Record and the other actions of the first page */
+    m = at_page(MP_MAIN);
+    menu_key(&m, MK_DOWN, 11 * S);
+    CHECK(act(&m, MK_OK, 11 * S) == ACT_RECORD && m.page == MP_MAIN && tile(&m) == TILE_RECORD);
 }
 
 static void menu_channel(void)
@@ -290,54 +399,15 @@ static void menu_channel(void)
     CHECK(m.band == 4 && m.ch == 1 && m.cur_band == 0 && m.cur_ch == 4);
 }
 
-static void menu_actions(void)
-{
-    n3_menu m = at_page(MP_ASK_SCAN);
-    CHECK(act(&m, MK_DOWN, 11 * S) == ACT_NONE && act(&m, MK_RIGHT, 11 * S) == ACT_NONE && m.page == MP_ASK_SCAN);
-    CHECK(act(&m, MK_OK, 11 * S) == ACT_SCAN && m.page == MP_CLOSED);
-    m = at_page(MP_ASK_LEAVE);
-    CHECK(act(&m, MK_OK, 11 * S) == ACT_LEAVE && m.page == MP_CLOSED);
-
-    m = at_page(MP_MAIN);
-    for (int i = 0; i < 4; i++) menu_key(&m, MK_DOWN, 11 * S);
-    CHECK(act(&m, MK_OK, 11 * S) == ACT_CLIPS_LIST && m.page == MP_RECORDINGS);
-    menu_key(&m, MK_DOWN, 11 * S);
-    menu_action a = menu_key(&m, MK_LEFT, 11 * S);
-    CHECK(a.act == ACT_CLIP_STEP && a.delta == -1);
-    a = menu_key(&m, MK_RIGHT, 11 * S);
-    CHECK(a.act == ACT_CLIP_STEP && a.delta == 1);
-    CHECK(act(&m, MK_OK, 11 * S) == ACT_CLIP_PLAY && m.page == MP_RECORDINGS);
-
-    unsigned settings[SET_COUNT] = { 0 };
-    int silent = 0;
-    static const menu_page_t pages[3] = { MP_PICTURE, MP_RECORDINGS, MP_ADVANCED };
-    for (int p = 0; p < 3; p++) {
-        m = at_page(pages[p]);
-        for (int r = 0; r < menu_row_count(pages[p]); r++) {
-            menu_action l = menu_key(&m, MK_LEFT, 11 * S), rt = menu_key(&m, MK_RIGHT, 11 * S),
-                        ok = menu_key(&m, MK_OK, 11 * S);
-            CHECK(m.page == pages[p] && m.row == r);
-            if (ok.act == ACT_SET) {
-                settings[ok.set]++;
-                CHECK(l.act == ACT_SET && rt.act == ACT_SET && l.set == ok.set && rt.set == ok.set);
-                CHECK(l.delta == -1 && rt.delta == 1 && ok.delta == 1);
-            } else if (ok.act == ACT_NONE) {
-                silent++;
-                CHECK(l.act == ACT_NONE && rt.act == ACT_NONE);
-            }
-            menu_key(&m, MK_DOWN, 11 * S);
-        }
-    }
-    for (int s = 0; s < SET_COUNT; s++) CHECK(settings[s] == 1);
-    CHECK(silent == 0); /* Bandwidth replaced the read-only Radio width row */
-}
 static void suite_menu(void)
 {
     menu_opening();
     menu_no_stick();
-    menu_back_and_rows();
+    menu_tiles();
+    menu_groups();
+    menu_questions();
+    menu_clips();
     menu_channel();
-    menu_actions();
 }
 
 /* ---- HUD ---- */
@@ -1015,13 +1085,14 @@ static unsigned draw_checked(const ui_view *v, overlay_rect r[3])
 static void draw_pages(void)
 {
     overlay_rect r[3] = { { 0 } };
-    static const int widest[] = { MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_PICTURE, MP_RECORDINGS,
-                                  MP_ADVANCED, MP_ASK_SCAN, MP_ASK_LEAVE };
+    static const int widest[] = { MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS,
+                                  MP_RECEIVER, MP_CLIPS, MP_ASK_SCAN, MP_ASK_LEAVE };
     for (unsigned p = 0; p < sizeof widest / sizeof widest[0]; p++) {
         ui_view v = view((menu_page_t)widest[p]);
-        int rows = menu_row_count(g_m.page);
+        int rows = menu_rows(g_m.page);
         for (int row = 0; row < (rows ? rows : 1); row++) {
             g_m.row = row;
+            g_m.col = 0;
             v.rec_s = row & 1 ? 5999 : -1;
             unsigned n = draw_checked(&v, r);
             CHECK(n == 2);
@@ -1034,7 +1105,7 @@ static void draw_pages(void)
 
     ui_view v = view(MP_MAIN);
     draw_checked(&v, r);
-    CHECK(drew("Analog") && drew("A1  -44 dB") && drew("Record") && drew("Start") && drew("Leave Analog"));
+    CHECK(drew("Analog") && drew("A1  -44 dB") && drew("Record") && drew("Start") && drew("Channel"));
     v.rec_s = 134;
     draw_checked(&v, r);
     CHECK(drew("Stop 02:14") && drew("02:14"));
@@ -1074,28 +1145,11 @@ static void draw_pages(void)
     draw_checked(&v, r);
     CHECK(drew("Now on H3") && memcmp(&second, &screen, sizeof screen));
 
-    v = view(MP_RECORDINGS);
-    g_m.row = 1;
+    v = view(MP_CLIPS);
     v.clip = "Stop recording first";
     draw_checked(&v, r);
     CHECK(drew_part("Stop recording first") && !drew_part("..."));
 
-    /* Advanced has 10 rows and shows 8: the top, then the window that ends on the selection, and where it is. */
-    v = view(MP_ADVANCED);
-    draw_checked(&v, r);
-    CHECK(drew("1/10") && drew("Decoder") && drew("Antenna") && !drew("Bandwidth") && !drew("NTSC V-sign"));
-    g_m.row = 8;
-    draw_checked(&v, r);
-    CHECK(drew("9/10") && !drew("Decoder") && drew("Auto level") && drew("Bandwidth") && !drew("NTSC V-sign"));
-    CHECK(drew("‹ 20 MHz next start ›"));
-    g_m.row = 9;
-    draw_checked(&v, r);
-    CHECK(drew("10/10") && !drew("Auto level") && drew("Gamma") && drew("NTSC V-sign"));
-    CHECK(drew("Chroma smooth") && drew("Weak-signal adapt") && !drew_part("..."));
-    v = view(MP_PICTURE);
-    g_m.row = 7;
-    draw_checked(&v, r);
-    CHECK(drew("Shape") && drew("Status line") && !drew_part("/8")); /* fits: no position shown */
 }
 
 static void draw_hud(void)

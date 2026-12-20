@@ -368,57 +368,47 @@ static const char *ui_record_value(const ui_view *v, char out[32])
     return out;
 }
 
-static void ui_main_page(ui_list *l, const ui_view *v, const char *note)
-{
-    static const char *labels[MAIN_ROWS] = { "Record", "Channel", "Find my channel", "Picture", "Recordings",
-                                             "Advanced", "Leave Analog" };
-    static const ui_hint hints[] = { { "OK", "select" }, { "Back", "close" }, { 0 } };
-    char rec[32], ch[32];
-    int y = ui_panel(l, UI_PANEL_W, MAIN_ROWS * UI_ROW_H + 8, "Analog", note, hints);
-    snprintf(ch, sizeof ch, "%s ›", v->channel);
-    for (int i = 0; i < MAIN_ROWS; i++, y += UI_ROW_H) {
-        if (i == MAIN_LEAVE) {
-            ui_fill(l, UI_PANEL_X + UI_PAD, y + 3, UI_PANEL_W - 2 * UI_PAD, 1, UI_LINE);
-            y += 8;
-        }
-        const char *value = i == MAIN_RECORD ? ui_record_value(v, rec) : i == MAIN_CHANNEL ? ch
-                          : i == MAIN_SCAN ? "Scan" : i == MAIN_LEAVE ? "" : "›";
-        ui_row(l, y, labels[i], value, i == v->menu->row);
-    }
-}
-
-static void ui_settings_page(ui_list *l, const ui_view *v)
+/* Until the tile pages are drawn: every tile of a page as one row. */
+static void ui_tiles_as_rows(ui_list *l, const ui_view *v, const char *note)
 {
     static const char *labels[] = {
         [SET_ASPECT] = "Shape", [SET_SATURATION] = "Colour", [SET_BW] = "Black and white",
         [SET_STANDARD] = "Video system", [SET_STATUS_LINE] = "Status line", [SET_FORMAT] = "Format",
         [SET_DECODER] = "Decoder", [SET_AUTOLEVEL] = "Auto level", [SET_ANTENNA] = "Antenna",
-        [SET_VSIGN] = "NTSC V-sign", [ROW_CLIPS] = "Play clips", [SET_RF_BW] = "Bandwidth",
+        [SET_VSIGN] = "NTSC V-sign", [SET_RF_BW] = "Bandwidth",
         [SET_BRIGHTNESS] = "Brightness", [SET_CONTRAST] = "Contrast", [SET_SHARPNESS] = "Sharpness",
         [SET_GAMMA] = "Gamma", [SET_DESPIKE] = "Streak filter", [SET_MONO_COMB] = "Mono comb filter",
         [SET_CHROMA_SMOOTH] = "Chroma smooth", [SET_WEAK_ADAPT] = "Weak-signal adapt",
+        [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record", [TILE_FIND] = "Find channel", [TILE_CLIPS] = "Clips",
+        [TILE_MORE] = "More", [TILE_LEAVE] = "Leave Analog", [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters",
+        [TILE_RECEIVER] = "Receiver", [TILE_BACK] = "Back", [TILE_STAY] = "Stay", [TILE_YES] = "Yes",
     };
-    static const ui_hint change[] = { { "‹ ›", "change" }, { "Back", "menu" }, { 0 } };
-    static const ui_hint clips[] = { { "‹ ›", "pick" }, { "OK", "play" }, { "Back", "menu" }, { 0 } };
+    static const ui_hint hints[] = { { "OK", "select" }, { "Back", "close" }, { 0 } };
     const menu_page_t page = v->menu->page;
-    const int rows = menu_row_count(page), picked = menu_row_kind(page, v->menu->row);
-    /* A page longer than the panel shows MENU_PAGE_ROWS rows round the selection, and where it is: "9/10". */
-    const int first = menu_first_row(rows, v->menu->row), shown = rows < MENU_PAGE_ROWS ? rows : MENU_PAGE_ROWS;
-    char where[24] = "";
-    if (shown < rows) snprintf(where, sizeof where, "%d/%d", v->menu->row + 1, rows);
-    int y = ui_panel(l, UI_PANEL_W, shown * UI_ROW_H,
-                     page == MP_PICTURE ? "Picture" : page == MP_RECORDINGS ? "Recordings" : "Advanced", where,
-                     picked == ROW_CLIPS ? clips : change);
-    for (int i = first; i < first + shown; i++, y += UI_ROW_H) {
-        const int kind = menu_row_kind(page, i), selected = i == v->menu->row;
-        const char *value = kind == ROW_CLIPS ? v->clip : v->value[kind];
-        char arrows[64];
-        if (selected && kind < SET_COUNT) {
-            snprintf(arrows, sizeof arrows, "‹ %s ›", value);
-            value = arrows;
-        }
-        ui_row(l, y, labels[kind], value, selected);
+    char rec[32];
+    int n = 0;
+    for (int r = 0; r < menu_rows(page); r++) n += menu_cols(page, r);
+    if (page == MP_CLIPS) n = 1;
+    int at = 0, pick = 0;
+    for (int r = 0; r < menu_rows(page); r++)
+        for (int c = 0; c < menu_cols(page, r); c++, at++)
+            if (r == v->menu->row && c == v->menu->col) pick = at;
+    const int first = n <= 8 || pick < 8 ? 0 : pick - 7, shown = n < 8 ? n : 8;
+    int y = ui_panel(l, UI_PANEL_W, shown * UI_ROW_H, "Analog", note, hints);
+    if (page == MP_CLIPS) {
+        ui_row(l, y, "Play clips", v->clip ? v->clip : "", 1);
+        return;
     }
+    at = 0;
+    for (int r = 0; r < menu_rows(page); r++)
+        for (int c = 0; c < menu_cols(page, r); c++, at++) {
+            if (at < first || at >= first + shown) continue;
+            const int kind = menu_tile(page, r, c);
+            const char *value = kind < SET_COUNT ? v->value[kind] : kind == TILE_RECORD ? ui_record_value(v, rec)
+                              : kind == TILE_CHANNEL ? v->channel : "";
+            ui_row(l, y, labels[kind], value ? value : "", r == v->menu->row && c == v->menu->col);
+            y += UI_ROW_H;
+        }
 }
 
 static void ui_channel_page(ui_list *l, const ui_view *v)
@@ -584,9 +574,10 @@ static void ui_draw(ui_list *l, const ui_view *v)
         if (v->searching) ui_search_card(l, v);
         else if (v->hud->card) ui_card(l, v);
         break;
-    case MP_MAIN: ui_main_page(l, v, note); break;
     case MP_CHANNEL: ui_channel_page(l, v); break;
-    case MP_PICTURE: case MP_RECORDINGS: case MP_ADVANCED: ui_settings_page(l, v); break;
+    case MP_MAIN: case MP_MORE: case MP_PICTURE: case MP_FILTERS: case MP_RECEIVER: case MP_CLIPS:
+        ui_tiles_as_rows(l, v, note);
+        break;
     default: ui_text_page(l, v, note); break;
     }
     const int panel_right = page == MP_CLOSED ? 0 : (int)l->area[0].right;

@@ -145,4 +145,19 @@ gave +31.28 us / -15 lines and +22.84 us / +128 lines on the two captures.
 Flat input, noise and a repeating horizontal profile without vertical
 blanking produced no correction in the bench controls. The tester confirmed
 recovery on N3 before the v0.6.1 rebase. Both replay results survived the
-rebase. Live testing of the rebased build is pending.
+rebase. The rebased build failed the subsequent live test.
+
+### Open regression after rebasing onto v0.6.1
+
+On the same N3 with unchanged transmitter settings, the receiver reported
+0% H-sync in all 141 display log samples, including 139 on A1 (5865 MHz)
+at roughly -30 dB and around 16 displayed frames/s. The running daemon
+hash matched the rebased release build. The only available raw dump
+matched the earlier capture byte for byte, so it cannot explain this run.
+
+The CVBS and picture-quality suites passed. The two replays exercise
+recovery from a reconstructed grid and do not verify initial acquisition
+or the live receiver path. The cause remains open. Repeat a cold start
+with the known-good pre-rebase bundle and the rebased bundle under the
+same conditions, then compare against unmodified v0.6.1 and collect
+fresh baseband samples before attributing the failure to a component.

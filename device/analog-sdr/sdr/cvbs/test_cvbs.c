@@ -216,7 +216,7 @@ static void (*g_cfg_fix)(cvbs_cfg_t *);
  * cp_update_dc), 0 below ma 24. click_shift 0: no blank. */
 static struct { int on, if_lpf, click_shift; } g_cpm;
 /* strip bookkeeping of the last run: rows of each cvbs_step in order, contiguous from 0 to the field's end */
-static struct { int field, next, fbad, steps, bad, smin, smax, max_rows; } g_cov;
+static struct { int field, next, fbad, steps, bad, smin, smax, max_rows, direct_swaps; } g_cov;
 
 /* The same signal is generated once for back-to-back runs that differ only in the decoder settings. The key is
  * everything the generator reads (a time-varying CNR, g_cnr_at, may depend on more: never cached). */
@@ -342,6 +342,11 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
         for (int it = 0; it < 64 && cvbs_need(d) <= v.wr; it++) {
             cvbs_out_t o;
             cvbs_step(d, &v, &o);
+            if (o.err == CVBS_E_SLIP) {
+                CHECK(o.locked && cvbs_has_grid(d) && d->vs_done && d->strip == 0,
+                      "confirmed replacement installs the grid and VBI immediately");
+                g_cov.direct_swaps++;
+            }
             if (o.rows_to > o.rows_from) {
                 g_cov.fbad |= o.rows_from != g_cov.next;
                 g_cov.next = o.rows_to;
@@ -638,8 +643,12 @@ static void test_gaps(void)
             run(&g, (long)(0.5 * g.fs), see_gap, &c);
             printf("%s gap of %.2f lines: right after %d fields, V realign=%u H resets=%u\n",
                    s ? "PAL" : "NTSC", gaps[i], c.back, c.vertical, c.resets);
+            if (gaps[i] == 37.5)
+                CHECK(g_cov.direct_swaps == 1 || (c.vertical == 1 && c.resets == 1 && c.back <= 5),
+                      "half-line jump must recover by confirmed replacement or phase correction");
             if (gaps[i] == 12.0 || gaps[i] == 100.0)
-                CHECK(c.vertical == 1 && c.resets == 1, "whole-line gap must retain the H grid");
+                CHECK(c.vertical == 1 && c.resets == 1 && c.back <= 4,
+                      "whole-line gap must recover within four fields on the same H grid");
             CHECK(c.fields > 8 && c.on >= 90, "%s, gap of %.2f lines: %d%% of the lines in sync", s ? "PAL" : "NTSC", gaps[i], c.on);
             CHECK(fabs(c.off) < 0.3, "%s, gap of %.2f lines: picture off by %.1f half lines", s ? "PAL" : "NTSC", gaps[i], c.off);
         }
@@ -1407,7 +1416,7 @@ static void test_clock_fit_telemetry(void)
 static void test_blanking_recenter(void)
 {
     cvbs_t *d = calloc(1, cvbs_sizeof());
-    const size_t size = 1u << 20;
+    const size_t size = 1u << 23;
     int8_t *samples = malloc(size);
     CHECK(d && samples, "blanking test allocation");
     if (!d || !samples) {
@@ -1423,7 +1432,6 @@ static void test_blanking_recenter(void)
         d->ga = 2000;
         d->blank = -20;
         d->sync_h = 30;
-        d->stable_clock_used = 1;
         for (size_t i = 0; i < size; ++i) {
             double phase = fmod((double)i - d->ga - sign * 28.0 * d->spu, d->gb);
             if (phase < 0.0) phase += d->gb;
@@ -1447,18 +1455,100 @@ static void test_blanking_recenter(void)
         d->blanking_pending = 0.0;
         d->lam0 += d->std->field_lines + 1;
         cvbs_coast_blanking(d, &view, 0, 60);
-        CHECK(sign * d->blanking_pending >= 2.4 * d->spu &&
-              sign * d->blanking_pending <= 2.5 * d->spu,
+        CHECK(sign * d->blanking_pending >= 6.0 * d->spu &&
+              sign * d->blanking_pending <= 12.0 * d->spu,
               "three coherent fields permit faster recentering near half a line (%d)", sign);
+        for (int field = 0; field < 20; field++) {
+            d->ga += d->blanking_pending;
+            d->blanking_candidate -= d->blanking_pending;
+            d->blanking_pending = 0.0;
+            d->lam0 += d->std->field_lines + (field & 1);
+            cvbs_coast_blanking(d, &view, 0, 60);
+        }
+        CHECK(fabs((d->ga - 2000) / d->spu - sign * 28.0) <= 1.0,
+              "stationary blanking near half a line converges within 23 fields (%d)", sign);
+
     }
     free(samples);
     free(d);
+}
+
+static void test_coast_vertical_realign(void)
+{
+    const size_t size = 1u << 20;
+    int8_t *samples = malloc(size);
+    cvbs_t *d = calloc(1, cvbs_sizeof());
+    CHECK(samples && d, "joint H/V recovery allocation");
+    if (!samples || !d) {
+        free(samples);
+        free(d);
+        return;
+    }
+
+    const cvbs_cfg_t cfg = {.fs = 15360000u, .std = CVBS_NTSC};
+    const gen_t g = {&CVBS_STD_NTSC_M, cfg.fs, 0, 0, 0, 0};
+    const cvbs_view_t view = {.buf = samples, .mask = size - 1, .wr = size};
+    cvbs_init(d, &cfg);
+    d->gb = d->L_nom;
+    d->blank = -20;
+    d->tip = -50;
+    d->sync_h = 30;
+    const double true_anchor = 2000;
+    const int64_t true_field = 525;
+    for (size_t i = 0; i < size; i++) {
+        const double t = ((double)i - true_anchor) / cfg.fs;
+        samples[i] = t < 0 ? -20 : (int8_t)lround(-20 + 100 * level(&g, t));
+    }
+
+    d->ga = true_anchor - 20 * d->spu;
+    const double active_anchor = d->ga;
+    d->lam0 = true_field + 17;
+    d->v_miss = 3;
+    d->v_matches = 2;
+    d->v_period = 525;
+    d->il_score = 2;
+    d->step[0] = 263;
+    d->step[1] = 262;
+    d->blanking_candidate = 20 * d->spu;
+    d->blanking_field = d->lam0 - d->std->field_lines;
+    d->blanking_strong_votes = 2;
+    cvbs_vsync_check(d, &view);
+    CHECK(d->lam0 == true_field + 17, "weak H evidence must not move V");
+
+    d->blanking_strong_votes = 3;
+    cvbs_vsync_check(d, &view);
+    CHECK(d->lam0 == true_field && d->vertical_realigns == 1,
+          "aligned blanking evidence recovers V with no tracked H edges (line %lld)",
+          (long long)d->lam0);
+    CHECK(d->v_matches == 2 && d->il_score >= 2 && d->step[0] == 263 && d->step[1] == 262,
+          "weak-signal V recovery must retain the confirmed field cadence");
+    CHECK(d->ga == active_anchor && d->gb == d->L_nom,
+          "weak-signal V recovery must preserve the live H phase and period");
+    d->lam0 = true_field + 17;
+    d->v_miss = 3;
+    d->raw_blanking_votes = 2;
+    d->raw_blanking_field = d->lam0 - d->std->field_lines;
+    d->raw_blanking_phase = 20 * d->spu;
+    cvbs_view_t missing_vbi = view;
+    missing_vbi.floor = view.wr;
+    cvbs_vsync_check(d, &missing_vbi);
+    CHECK(d->ga == active_anchor && d->lam0 == true_field + 17,
+          "raw band alone must not move the grid");
+
+    d->v_miss = 3;
+    cvbs_vsync_check(d, &view);
+    CHECK(fabs(d->ga - true_anchor) < 0.01 && d->lam0 == true_field &&
+          d->v_matches == 2 && d->blanking_corrections == 1,
+          "a raw band with two matching VBIs must recover both axes");
+    free(d);
+    free(samples);
 }
 
 int main(int argc, char **argv)
 {
     test_clock_fit_telemetry();
     test_blanking_recenter();
+    test_coast_vertical_realign();
     n3_video_lock video = {0};
     for (uint64_t t = 20000; t < 3000000; t += 20000)
         n3_video_lock_field(&video, t, 0, 50);
@@ -1491,7 +1581,7 @@ int main(int argc, char **argv)
           "scattered pulses must not steer H timing");
     cvbs_resume_t attempt = cvbs_timing(d).resume;
     CHECK(attempt.detected == 8 && attempt.tried == 32 && attempt.coherent < 6 &&
-          !attempt.accepted && attempt.correction_ns == 0 && attempt.measured_period_ns == 0,
+          !attempt.accepted && attempt.correction_ns == 0,
           "rejected H timing diagnostics");
     float aligned[] = {15, 15, 15, 15, 15, 15, 15, 15};
     CHECK(cvbs_grid_resume(d, aligned, 8, 32), "coherent H pulses recover");

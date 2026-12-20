@@ -119,6 +119,7 @@ void     cvbs_init(cvbs_t *d, const cvbs_cfg_t *cfg);
 void     cvbs_config(cvbs_t *d, const cvbs_cfg_t *cfg);
 void     cvbs_reset(cvbs_t *d);                         /* drop lock (retune, antenna, epoch restart) */
 
+int      cvbs_has_grid(const cvbs_t *d);
 uint64_t cvbs_need(const cvbs_t *d);
 void     cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o);
 void     cvbs_close_field(cvbs_t *d, cvbs_out_t *o);    /* deadline: conceal the rest, close now */
@@ -126,10 +127,9 @@ int      cvbs_fill_byte(const cvbs_t *d);                /* raw ring byte for bl
 int      cvbs_carrier_khz(const cvbs_t *d);              /* transmitter channel minus tuned frequency, about +-300 */
 typedef struct {
     uint32_t sequence, missing_ms;
-    uint32_t tried, detected, coherent, used;
+    uint32_t tried, detected, coherent;
     int accepted;
     int32_t phase_ns, correction_ns;
-    uint32_t previous_period_ns, measured_period_ns;
 } cvbs_resume_t;
 typedef enum {
     CVBS_RESET_EXTERNAL,
@@ -138,22 +138,15 @@ typedef enum {
 
 typedef struct {
     uint32_t sequence, inliers, span_lines, residual_rms_ns;
-    int32_t observed_ppb, applied_ppb, phase_ns;
+    int32_t observed_ppb, applied_ppb;
 } cvbs_clock_fit_t;
 
 /* Horizontal timing state, independent of whether a field is displayed. */
 typedef struct {
     int has_grid;
-    uint32_t missing_h_ms;
-    uint32_t resets, line_period_ns, vertical_realigns;
-    int32_t vertical_shift_lines;
-    int vertical_parity;
-    uint32_t probe_sequence, probe_votes;
-    uint32_t clock_anchor_count, blanking_corrections;
-    int32_t trusted_ppb, blanking_phase_ns, blanking_delta_ns;
+    uint32_t resets, vertical_realigns, blanking_corrections;
+    int32_t vertical_shift_lines, trusted_ppb, blanking_phase_ns, blanking_delta_ns;
     int stable_clock_used;
-    int probe_vbi;
-    int32_t probe_phase_ns;
     cvbs_reset_reason_t reset_reason;
     cvbs_resume_t resume;
     cvbs_clock_fit_t clock_fit;

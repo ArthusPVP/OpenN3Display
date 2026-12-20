@@ -39,8 +39,9 @@ weak-signal fades remain unmeasured.
   crossing transport holes use the existing concealment. H-sync coverage is
   still measured from accepted pulses.
 - Confirm an alternate grid in independent sample windows using H timing and
-  recognizable VBI before replacing it. A verified vertical shift can move
-  the field origin and parity without resetting the horizontal clock.
+  recognizable VBI, then install the confirmed grid directly. A verified
+  vertical shift can move the field origin and parity without resetting the
+  horizontal clock.
 - Use a repeated sync-tip and porch pattern over multiple lines to recenter
   the picture. Apply the correction between fields. A strong, distant
   candidate can use a larger step after three consistent field observations.
@@ -87,15 +88,10 @@ reproducing a fade, capture the session log before starting Analog again.
 adb pull /data/local/tmp/odji/sdr_daemon.log
 ```
 
-- `[hsync]` reports acquisition, grid/reset transitions and recovery
-  decisions, including pulse counts, phase, applied correction and period.
-  Repeated rejections are sampled about every 200 ms.
-- `[hsync-clock]` samples observed and applied offsets, fit residual,
-  accepted observations and the trusted estimate. Divide ppb by 1,000 for ppm.
-- `[hsync-probe]` reports alternate-grid votes and VBI evidence.
-- `[hsync-coast]` reports use of the stable clock and blanking corrections.
-- `[hsync-field]` samples abnormal fields with predicted start/end sample
-  positions, the renderer sequence, parity, luma rows and close reason.
+- `[hsync]` reports grid transitions and accepted corrections.
+- `[hsync-clock]` samples clock fits and use of the trusted period.
+- `[hsync-field]` samples abnormal fields with predicted start and end sample
+  positions, horizontal coverage and rendered luma rows.
 
 The shipping build omits these new logs. Both builds retain the project's
 existing operational logs. Neither build adds a sync HUD to live video or
@@ -121,3 +117,15 @@ These references motivate the architecture. The ±100 ppm learning gate,
 acceptance windows, field counts and unbounded COAST duration are local design
 choices. The cited devices do not validate those values or show that picture
 detail survives when the received samples contain no usable video.
+
+### Recovery tuning for a stationary blanking band
+
+After three fields agree on a strong horizontal blanking interval, the correction limit doubles for each 7 us of phase error, up to 12 us per field. The step is capped at half the measured error and takes effect at the next field boundary. Sparse H-sync detections do not clear the blanking evidence. The correction changes horizontal phase while preserving the line period.
+
+With sufficient horizontal coverage, four missed vertical checks trigger a wider search on the active H grid. Two vertical blanking intervals with valid field spacing are required.
+
+When H coverage is below 40%, three consistent, strong horizontal blanking observations allow a vertical search at the measured H phase. This search requires a higher sync pulse duty and two vertical intervals at field cadence. If cadence was already learned, both intervals must match it. The V correction preserves the active horizontal phase and line period. A synthetic NTSC case combines a 20 us H phase error with a 17-line V offset and zero tracked H edges.
+
+In an NTSC phone recording around 1:10–1:22, the side seam stayed near mid-picture while the scene rolled vertically, then the picture aligned as colour returned. The bench log also showed horizontal phase estimates of both signs during weak reception. To reduce the influence of picture content in any one strip, the decoder now folds samples from across the entire field and casts a single horizontal blanking vote at field close.
+
+A later NTSC run held fields at 263 lines for roughly 31 seconds after conflicting vertical realignments. Compared with alternating 262 and 263 lines, that adds about 30 lines of vertical drift per second. Once cadence is confirmed, a wide vertical search now accepts realignment only when the detected period and interlace agree with it. A successful realignment preserves the confirmed cadence and its lock. A fresh grid acquisition can establish a different cadence.

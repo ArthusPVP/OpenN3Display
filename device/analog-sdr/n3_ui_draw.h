@@ -18,7 +18,8 @@
 #define UI_ON_TEXT(x, y, w, size, s) ((void)0) /* the PC test looks at every text here */
 #endif
 
-enum { UI_SMALL, UI_TEXT, UI_LARGE };                     /* 12, 16, 21 units high */
+/* Barlow Medium 10, 12, 13 units, Bold 13 and 17 units high (n3_ui_font.h, in this order) */
+enum { UI_LABEL, UI_STATUS, UI_BODY, UI_VALUE, UI_TITLE, UI_FONTS };
 #define UI_SCALE 3                                        /* display pixels per unit; the font has it built in */
 #define UI_PANEL 0xFF10151Bu
 #define UI_CARD  0xFF1A222Cu
@@ -147,7 +148,7 @@ static int ui_text_width(int size, const char *s)
 }
 
 /* Rows above and below the baseline that any letter of a size reaches, in display pixels. */
-static const short ui_up[3] = { 36, 48, 63 }, ui_down[3] = { 12, 16, 21 };
+static const short ui_up[UI_FONTS] = { 24, 29, 32, 32, 41 }, ui_down[UI_FONTS] = { 7, 8, 9, 9, 11 };
 
 static void ui_text_at(ui_list *l, int px, int y, int size, const char *s, uint32_t color)
 {
@@ -307,14 +308,14 @@ static int ui_panel(ui_list *l, int w, int body_h, const char *title, const char
     const int x = UI_PANEL_X, y = UI_PANEL_Y, h = UI_HEAD_H + body_h + UI_FOOT_H;
     ui_area(l, x, y, w, h);
     ui_round(l, x, y, w, h, UI_PANEL);
-    ui_text(l, x + UI_PAD, y + 22, UI_TEXT, title, UI_FG);
-    ui_text_right(l, x + w - UI_PAD, y + 22, UI_SMALL, note, UI_MUTED);
+    ui_text(l, x + UI_PAD, y + 22, UI_BODY, title, UI_FG);
+    ui_text_right(l, x + w - UI_PAD, y + 22, UI_LABEL, note, UI_MUTED);
     int hx = x + UI_PAD;
     for (; hints->key; hints++) {
-        ui_text(l, hx, y + h - 9, UI_SMALL, hints->key, UI_FG);
-        hx += ui_text_width(UI_SMALL, hints->key) + 4;
-        ui_text(l, hx, y + h - 9, UI_SMALL, hints->does, UI_MUTED);
-        hx += ui_text_width(UI_SMALL, hints->does) + 12;
+        ui_text(l, hx, y + h - 9, UI_LABEL, hints->key, UI_FG);
+        hx += ui_text_width(UI_LABEL, hints->key) + 4;
+        ui_text(l, hx, y + h - 9, UI_LABEL, hints->does, UI_MUTED);
+        hx += ui_text_width(UI_LABEL, hints->does) + 12;
     }
     return y + UI_HEAD_H;
 }
@@ -323,10 +324,10 @@ static void ui_row(ui_list *l, int y, const char *label, const char *value, int 
 {
     const int right = UI_PANEL_X + UI_PANEL_W - UI_PAD;
     if (selected) ui_round(l, UI_PANEL_X + 6, y, UI_PANEL_W - 12, UI_ROW_H, UI_PICK);
-    ui_text(l, UI_PANEL_X + UI_PAD, y + 19, UI_TEXT, label, selected ? UI_DARK : UI_FG);
+    ui_text(l, UI_PANEL_X + UI_PAD, y + 19, UI_BODY, label, selected ? UI_DARK : UI_FG);
     char fit[64];
-    ui_fit(fit, sizeof fit, UI_TEXT, value, right - (UI_PANEL_X + UI_PAD + ui_text_width(UI_TEXT, label) + 8));
-    ui_text_right(l, right, y + 19, UI_TEXT, fit, selected ? UI_DARK : UI_MUTED);
+    ui_fit(fit, sizeof fit, UI_BODY, value, right - (UI_PANEL_X + UI_PAD + ui_text_width(UI_BODY, label) + 8));
+    ui_text_right(l, right, y + 19, UI_BODY, fit, selected ? UI_DARK : UI_MUTED);
 }
 
 static const char *ui_record_value(const ui_view *v, char out[32])
@@ -401,19 +402,19 @@ static void ui_channel_page(ui_list *l, const ui_view *v)
     int y = ui_panel(l, UI_GRID_W, MENU_BANDS * UI_ROW_H + 28, "Channel", note, hints);
     for (int b = 0; b < MENU_BANDS; b++, y += UI_ROW_H) {
         const char band[2] = { "RFEBA"[b], 0 };
-        ui_text(l, UI_PANEL_X + UI_PAD, y + 18, UI_TEXT, band, UI_MUTED);
+        ui_text(l, UI_PANEL_X + UI_PAD, y + 18, UI_BODY, band, UI_MUTED);
         for (int ch = 0; ch < MENU_CHANNELS; ch++) {
             const int x = UI_PANEL_X + UI_PAD + 20 + ch * 31, cursor = b == m->band && ch == m->ch;
             const int tuned = b == m->cur_band && ch == m->cur_ch;
             const char digit[2] = { (char)('1' + ch), 0 };
             ui_round(l, x, y, 28, 24, cursor || tuned ? UI_PICK : UI_CELL);
             if (tuned && !cursor) ui_rounded(l, x + 1, y + 1, 26, 22, 2, UI_CELL);
-            ui_text(l, x + (28 - ui_text_width(UI_TEXT, digit)) / 2, y + 18, UI_TEXT, digit,
+            ui_text(l, x + (28 - ui_text_width(UI_BODY, digit)) / 2, y + 18, UI_BODY, digit,
                     cursor ? UI_DARK : tuned ? UI_PICK : UI_FG);
         }
     }
     snprintf(name, sizeof name, "%c%d  %u MHz", "RFEBA"[m->band], m->ch + 1, (unsigned)k_ui_mhz[m->band][m->ch]);
-    ui_text(l, UI_PANEL_X + UI_PAD, y + 21, UI_LARGE, name, UI_FG);
+    ui_text(l, UI_PANEL_X + UI_PAD, y + 21, UI_TITLE, name, UI_FG);
 }
 
 /* Loading, no joystick and the two questions: a title and a few lines. */
@@ -429,10 +430,10 @@ static void ui_text_page(ui_list *l, const ui_view *v, const char *note)
         const int y = ui_panel(l, UI_PANEL_W, 70, "Analog", note, close), part = 80, way = w - part;
         int at = (int)(v->anim_ms / 8 % (unsigned)(2 * way));
         if (at > way) at = 2 * way - at;
-        ui_text(l, x, y + 19, UI_TEXT, "Loading menu", UI_FG);
+        ui_text(l, x, y + 19, UI_BODY, "Loading menu", UI_FG);
         ui_fill(l, x, y + 34, w, 5, UI_LINE);
         ui_fill(l, x + at, y + 34, part, 5, UI_PICK);
-        ui_text(l, x, y + 60, UI_SMALL, "Your video keeps running", UI_MUTED);
+        ui_text(l, x, y + 60, UI_LABEL, "Your video keeps running", UI_MUTED);
         return;
     }
     const int nostick = page == MP_NOSTICK, row = nostick ? UI_ROW_H + 4 : 0;
@@ -447,8 +448,8 @@ static void ui_text_page(ui_list *l, const ui_view *v, const char *note)
         { "The picture goes away and the", "normal DJI screen returns." },
     };
     const char **lines = text[nostick ? 0 : page == MP_ASK_SCAN ? 1 : 2];
-    ui_text(l, x, y + row + 18, UI_TEXT, lines[0], UI_MUTED);
-    ui_text(l, x, y + row + 38, UI_TEXT, lines[1], UI_MUTED);
+    ui_text(l, x, y + row + 18, UI_BODY, lines[0], UI_MUTED);
+    ui_text(l, x, y + row + 38, UI_BODY, lines[1], UI_MUTED);
 }
 
 /* ---- HUD ---- */
@@ -460,21 +461,21 @@ static void ui_card(ui_list *l, const ui_view *v)
     ui_area(l, x, y, w, h);
     ui_round(l, x, y, w, h, UI_CARD);
     snprintf(line, sizeof line, "No signal on %s", v->channel);
-    ui_text(l, tx, y + 34, UI_LARGE, line, UI_FG);
-    ui_text(l, tx, y + 60, UI_TEXT, v->mhz ? "Is your drone on, and set to" : "Is your drone on?", UI_MUTED);
+    ui_text(l, tx, y + 34, UI_TITLE, line, UI_FG);
+    ui_text(l, tx, y + 60, UI_BODY, v->mhz ? "Is your drone on, and set to" : "Is your drone on?", UI_MUTED);
     if (v->mhz) {
         snprintf(line, sizeof line, "%s, %u MHz?", v->channel, v->mhz);
-        ui_text(l, tx, y + 80, UI_TEXT, line, UI_MUTED);
+        ui_text(l, tx, y + 80, UI_BODY, line, UI_MUTED);
     }
-    ui_text(l, tx, y + 108, UI_TEXT, "OK", UI_FG);
-    ui_text(l, tx + ui_text_width(UI_TEXT, "OK") + 8, y + 108, UI_TEXT, "menu or scan", UI_MUTED);
+    ui_text(l, tx, y + 108, UI_BODY, "OK", UI_FG);
+    ui_text(l, tx + ui_text_width(UI_BODY, "OK") + 8, y + 108, UI_BODY, "menu or scan", UI_MUTED);
 }
 
 /* Centred in what the panel leaves free. */
 static void ui_warning(ui_list *l, const char *s, uint32_t fg, uint32_t bg, int panel_right)
 {
     const int lo = panel_right ? panel_right + 10 : 20, pad = 12, max = UI_RIGHT - lo - 2 * pad;
-    const int size = ui_text_width(UI_TEXT, s) <= max ? UI_TEXT : UI_SMALL;
+    const int size = ui_text_width(UI_BODY, s) <= max ? UI_BODY : UI_LABEL;
     char fit[96];
     ui_fit(fit, sizeof fit, size, s, max);
     int w = ui_text_width(size, fit) + 2 * pad;
@@ -482,7 +483,7 @@ static void ui_warning(ui_list *l, const char *s, uint32_t fg, uint32_t bg, int 
     const int x = (lo + UI_RIGHT - w) / 2;
     ui_area(l, x, UI_WARN_Y, w, UI_WARN_H);
     ui_round(l, x, UI_WARN_Y, w, UI_WARN_H, bg);
-    ui_text(l, x + pad, UI_WARN_Y + (size == UI_TEXT ? 17 : 15), size, fit, fg);
+    ui_text(l, x + pad, UI_WARN_Y + (size == UI_BODY ? 17 : 15), size, fit, fg);
 }
 
 static void ui_corners(ui_list *l, const ui_view *v)
@@ -493,15 +494,15 @@ static void ui_corners(ui_list *l, const ui_view *v)
     const int show_volts = v->status_line && v->goggles_mv > 0;
     if (v->status_line) {
         if (v->mhz) snprintf(mhz, sizeof mhz, "%u", v->mhz);
-        chan_w = 9 + 19 + 8 + ui_text_width(UI_TEXT, v->channel) + (v->mhz ? 7 : 0) + ui_text_width(UI_SMALL, mhz) + 10;
+        chan_w = 9 + 19 + 8 + ui_text_width(UI_BODY, v->channel) + (v->mhz ? 7 : 0) + ui_text_width(UI_LABEL, mhz) + 10;
     }
     if (v->rec_s >= 0) {
         ui_time(rec, v->rec_s);
-        rec_w = 10 + 8 + 6 + ui_text_width(UI_TEXT, rec) + 10;
+        rec_w = 10 + 8 + 6 + ui_text_width(UI_BODY, rec) + 10;
     }
     if (show_volts) {
         snprintf(volts, sizeof volts, "%d.%d V", v->goggles_mv / 1000, v->goggles_mv / 100 % 10);
-        volt_w = 10 + ui_text_width(UI_SMALL, "Goggles") + 7 + ui_text_width(UI_TEXT, volts) + 10;
+        volt_w = 10 + ui_text_width(UI_LABEL, "Goggles") + 7 + ui_text_width(UI_BODY, volts) + 10;
     }
     if (!chan_w && !rec_w && !volt_w) return;
     const int rec_x = UI_PANEL_X + (chan_w ? chan_w + gap : 0);
@@ -515,19 +516,19 @@ static void ui_corners(ui_list *l, const ui_view *v)
             ui_fill(l, x + i * 5, base - 4 - 3 * i, 4, 4 + 3 * i,
                     i >= v->hud->bars ? 0xFF3A444Fu : v->hud->bars == 1 ? UI_PICK : UI_FG);
         x += 19 + 8;
-        ui_text(l, x, base, UI_TEXT, v->channel, UI_FG);
-        if (v->mhz) ui_text(l, x + ui_text_width(UI_TEXT, v->channel) + 7, base, UI_SMALL, mhz, UI_MUTED);
+        ui_text(l, x, base, UI_BODY, v->channel, UI_FG);
+        if (v->mhz) ui_text(l, x + ui_text_width(UI_BODY, v->channel) + 7, base, UI_LABEL, mhz, UI_MUTED);
     }
     if (rec_w) {
         ui_round(l, rec_x, y, rec_w, UI_HUD_H, UI_PANEL);
         ui_rounded(l, rec_x + 10, y + 8, 8, 8, 4, UI_RED);
-        ui_text(l, rec_x + 24, base, UI_TEXT, rec, UI_FG);
+        ui_text(l, rec_x + 24, base, UI_BODY, rec, UI_FG);
     }
     if (volt_w) {
         const int x = UI_RIGHT - volt_w;
         ui_round(l, x, y, volt_w, UI_HUD_H, UI_PANEL);
-        ui_text(l, x + 10, base, UI_SMALL, "Goggles", UI_MUTED);
-        ui_text_right(l, UI_RIGHT - 10, base, UI_TEXT, volts, UI_FG);
+        ui_text(l, x + 10, base, UI_LABEL, "Goggles", UI_MUTED);
+        ui_text_right(l, UI_RIGHT - 10, base, UI_BODY, volts, UI_FG);
     }
 }
 
@@ -538,9 +539,9 @@ static void ui_search_card(ui_list *l, const ui_view *v)
     char line[32];
     ui_area(l, x, y, w, h);
     ui_round(l, x, y, w, h, UI_CARD);
-    ui_text(l, x + 18, y + 36, UI_LARGE, "Finding your channel", UI_FG);
+    ui_text(l, x + 18, y + 36, UI_TITLE, "Finding your channel", UI_FG);
     snprintf(line, sizeof line, "Checking %u MHz", v->searching);
-    ui_text(l, x + 18, y + 64, UI_TEXT, line, UI_MUTED);
+    ui_text(l, x + 18, y + 64, UI_BODY, line, UI_MUTED);
 }
 
 static void ui_draw(ui_list *l, const ui_view *v)
@@ -572,11 +573,11 @@ static void ui_draw(ui_list *l, const ui_view *v)
 static void ui_banner_at(ui_list *l, int y, const char *s, uint32_t color)
 {
     char fit[96];
-    ui_fit(fit, sizeof fit, UI_SMALL, s, UI_RIGHT - UI_PANEL_X - 24);
-    const int w = ui_text_width(UI_SMALL, fit) + 24;
+    ui_fit(fit, sizeof fit, UI_LABEL, s, UI_RIGHT - UI_PANEL_X - 24);
+    const int w = ui_text_width(UI_LABEL, fit) + 24;
     ui_area(l, UI_PANEL_X, y, w, UI_HUD_H);
     ui_round(l, UI_PANEL_X, y, w, UI_HUD_H, UI_PANEL);
-    ui_text(l, UI_PANEL_X + 12, y + 16, UI_SMALL, fit, color);
+    ui_text(l, UI_PANEL_X + 12, y + 16, UI_LABEL, fit, color);
 }
 
 /* One line at the bottom left, for the start-up and test pictures and for playback. */

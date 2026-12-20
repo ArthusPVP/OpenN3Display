@@ -193,5 +193,5 @@ jobs:
             LICENSE
             LICENSE-MIT
             THIRD_PARTY_NOTICES.md
-            device/analog-sdr/LICENSE-Roboto.txt
+            device/analog-sdr/LICENSE-Barlow.txt
             SOURCE.txt

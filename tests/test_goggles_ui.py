@@ -94,12 +94,13 @@ def test_settings_follow_a_channel_changed_in_flight() -> None:
 def test_font_licence_travels_with_the_font() -> None:
     repo = ROOT.parents[1]
     header = _source("n3_ui_font.h")
-    assert "SPDX-License-Identifier: Apache-2.0" in header and "Roboto Medium" in header
-    assert "Version 2.0, January 2004" in _source("LICENSE-Roboto.txt")
+    assert "SPDX-License-Identifier: OFL-1.1" in header and "Barlow Medium" in header and "Barlow Bold" in header
+    assert "SIL OPEN FONT LICENSE Version 1.1" in _source("LICENSE-Barlow.txt")
     notices = (repo / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
-    assert "n3_ui_font.h" in notices and "Roboto" in notices
+    assert "n3_ui_font.h" in notices and "Barlow" in notices and "Roboto" not in notices
     assert "ls-files" in (repo / "build_exe.ps1").read_text(encoding="utf-8")  # the ZIP holds every tracked file
-    assert "device/analog-sdr/LICENSE-Roboto.txt" in (repo / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "device/analog-sdr/LICENSE-Barlow.txt" in (repo / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert not list(ROOT.glob("*.ttf")) and not list(ROOT.glob("*.otf"))  # only the generated header ships
 
 
 # ---------------------------------------------------------------- live renderer

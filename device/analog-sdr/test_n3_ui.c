@@ -820,7 +820,7 @@ static void suite_search(void)
 }
 
 /* ---- drawing ---- */
-static struct { int x, y, w, size; char s[64]; } texts[64];
+static struct { int x, y, w, size; char s[96]; } texts[64];
 static int n_texts;
 static void saw_text(int x, int y, int w, int size, const char *s)
 {
@@ -911,14 +911,15 @@ static unsigned draw_checked(const ui_view *v, overlay_rect r[3])
             CHECK(r[i].first >= r[j].end || r[j].first >= r[i].end || r[i].left >= r[j].right || r[j].left >= r[i].right);
     }
     for (int i = 0; i < drawn; i++) {
-        static const int above[3] = { 10, 13, 17 }, below[3] = { 3, 4, 5 };
-        int top = texts[i].y - above[texts[i].size], end = texts[i].y + below[texts[i].size], in = 0;
+#define above(size) ((ui_up[size] + UI_SCALE - 1) / UI_SCALE)   /* the line box, in units */
+#define below(size) ((ui_down[size] + UI_SCALE - 1) / UI_SCALE)
+        int top = texts[i].y - above(texts[i].size), end = texts[i].y + below(texts[i].size), in = 0;
         for (unsigned k = 0; k < n; k++)
             in |= top >= (int)r[k].first && end <= (int)r[k].end && texts[i].x >= (int)r[k].left &&
                   texts[i].x + texts[i].w <= (int)r[k].right;
         if (!in) { failures++; printf("text outside: %s\n", texts[i].s); }
         for (int j = 0; j < i; j++) {
-            int jt = texts[j].y - above[texts[j].size], je = texts[j].y + below[texts[j].size];
+            int jt = texts[j].y - above(texts[j].size), je = texts[j].y + below(texts[j].size);
             if (texts[i].x < texts[j].x + texts[j].w && texts[j].x < texts[i].x + texts[i].w && top < je && jt < end) {
                 failures++;
                 printf("texts overlap: '%s' and '%s'\n", texts[i].s, texts[j].s);
@@ -1067,7 +1068,7 @@ static void draw_hud(void)
     }
     v = view(MP_CHANNEL);
     g_hud.warn = WARN_NOTICE;
-    v.notice = "A notice so long that it can not fit next to the open menu in any way at all";
+    v.notice = "A notice so long that it can not fit next to the open menu in any way at all, not even in Barlow";
     draw_checked(&v, r);
     CHECK(drew_part("...") && drew_part("A notice so"));
 }
@@ -1163,19 +1164,33 @@ static void draw_rows_alone(void)
 
 static void draw_font(void)
 {
-    CHECK(ui_text_width(UI_TEXT, "") == 0 && ui_text_width(UI_TEXT, "AB") > ui_text_width(UI_TEXT, "A"));
-    CHECK(ui_text_width(UI_LARGE, "A1") > ui_text_width(UI_TEXT, "A1"));
-    CHECK(ui_text_width(UI_TEXT, "‹") > 0);
+    CHECK(ui_text_width(UI_BODY, "") == 0 && ui_text_width(UI_BODY, "AB") > ui_text_width(UI_BODY, "A"));
+    CHECK(ui_text_width(UI_TITLE, "A1") > ui_text_width(UI_BODY, "A1"));
+    CHECK(ui_text_width(UI_BODY, "‹") > 0);
     /* characters that are not in the font are skipped, not drawn as something else */
-    CHECK(ui_text_width(UI_TEXT, "Aé\x01") == ui_text_width(UI_TEXT, "A"));
+    CHECK(ui_text_width(UI_BODY, "Aé\x01") == ui_text_width(UI_BODY, "A"));
     list = (ui_list){ 0 };
     ui_area(&list, 0, 0, 640, 360);
-    ui_text(&list, 630, 5, UI_LARGE, "WWW", UI_FG); /* over two edges: no crash */
-    ui_text(&list, -8, 362, UI_LARGE, "WWW", UI_FG);
+    ui_text(&list, 630, 5, UI_TITLE, "WWW", UI_FG); /* over two edges: no crash */
+    ui_text(&list, -8, 362, UI_TITLE, "WWW", UI_FG);
     show(&screen, &list);
     CHECK(!touched(&screen, 100, 0, 600, 360) && touched(&screen, 630, 0, 640, 10));
-    for (int i = 0; i < 2 * UI_ITEMS; i++) ui_text(&list, 10, 10, UI_TEXT, "x", UI_FG);
+    for (int i = 0; i < 2 * UI_ITEMS; i++) ui_text(&list, 10, 10, UI_BODY, "x", UI_FG);
     CHECK(list.count == UI_ITEMS); /* full: the rest is left out */
+    /* Barlow: five sizes, each drawn; Bold is wider than Medium at the same height; every glyph fits its line box */
+    for (int size = 0; size < UI_FONTS; size++) {
+        list = (ui_list){ 0 };
+        ui_area(&list, 0, 0, 640, 360);
+        ui_text(&list, 100, 100, size, "Hg", UI_FG);
+        show(&screen, &list);
+        CHECK(touched(&screen, 100, 100 - ui_up[size] / UI_SCALE, 140, 100) && touched(&screen, 100, 100, 140, 108));
+        for (int c = 0; c < UI_GLYPHS; c++) {
+            const ui_glyph *g = &ui_font[size][c];
+            if (g->h) CHECK(-g->y <= ui_up[size] && g->y + g->h <= ui_down[size]);
+        }
+        if (size) CHECK(ui_text_width(size, "Search") >= ui_text_width(size - 1, "Search"));
+    }
+    CHECK(ui_text_width(UI_VALUE, "Search") > ui_text_width(UI_BODY, "Search"));
 }
 static void draw_banner(void)
 {

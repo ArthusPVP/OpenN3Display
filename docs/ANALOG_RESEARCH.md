@@ -2456,7 +2456,7 @@ The goggles had no `/vendor` menu, so there was no guarded session and no joysti
 | Quality 16:9, Channel page | 4.4 ms | 0 | 6.2 ms | 35.5–36.4 | |
 | Quality 16:9, menu closed (branch build) | 2.6 ms | 0 | 4.5 ms | 36.1–36.7 | |
 
-- **Hybrid 4:3 with the panel open is just over the line:** a mean of 10.3 ms with 4 of 30 windows above 10.5 ms. The rate did not drop. One-line corners save about 0.25 ms and keep every window under the limit.
+- **Hybrid 4:3 with the panel open is just over the line:** a mean of 10.3 ms with 4 of 30 windows above 10.5 ms. The rate did not drop. One-line corners save about 0.25 ms and keep every window under the limit. *The owner decided:* keep the two-line corners (`UI_CORNERS_STACK_43` stays 1), since the cost appears only with the menu open in 4:3 and nobody flies with the menu open.
 - **The panel's main cost is not the corners.** The rows under an open panel cannot be pre-staged, so they are scaled at push time. That moves about 1 ms of work into the frame and raises the field-to-push delay from 4.3 ms to 11–12 ms while the panel is open. With the panel closed the delay is as before.
 - **Slowest frames:** the closed-menu baseline already reaches 10–25 ms per frame (the first run to report it; §38.1). So a per-frame 10.5 ms limit would fail with no UI at all.
 - **Quality decodes at about 36 fps here, with the menu open or closed** (`dec_us` 12 ms, `di_us` 15 ms in `[perf]`). The renderer is not the limit, and the 59.9 fps target does not apply to Quality.

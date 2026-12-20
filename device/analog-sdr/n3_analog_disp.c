@@ -1636,6 +1636,7 @@ int main(int argc, char **argv)
     double cur_fps = 0.0;
     static ui_list ui;    /* the menu and HUD of the frame being made */
     uint64_t blit_us = 0, scale_us = 0, prestage_us = 0;
+    uint64_t blit_max = 0, work_max = 0, pre_since = 0;   /* slowest frame of the window */
 
     if (synth_test) {
         while (!g_stop) {
@@ -1755,6 +1756,7 @@ int main(int argc, char **argv)
             t_report = now_us();
             last_report_frames = frames;
             blit_us = scale_us = prestage_us = 0;
+            blit_max = work_max = 0;
             staged.gen = 0;
         }
         dvr_poll(&ic);
@@ -1768,6 +1770,7 @@ int main(int argc, char **argv)
                 t_report = now_us();
                 last_report_frames = frames;
                 blit_us = scale_us = prestage_us = 0;
+                blit_max = work_max = 0;
                 continue;
             }
             next_frame += delay;
@@ -1784,7 +1787,9 @@ int main(int argc, char **argv)
         uint32_t cur_commit = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
         if (cur_commit == last_commit) {
             uint32_t cur_pub = __atomic_load_n(&shm->pub_seq, __ATOMIC_ACQUIRE);
+            const uint64_t pre0 = prestage_us;
             prestage_us += try_prestage_yuv(shm, ic.aspect_16_9, ui_rows, ion_va[pending_slot], &staged);
+            pre_since += prestage_us - pre0;
             cur_commit = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
             if (cur_commit == last_commit &&
                 __atomic_load_n(&shm->pub_seq, __ATOMIC_ACQUIRE) == cur_pub) {
@@ -1837,7 +1842,7 @@ int main(int argc, char **argv)
         const uint32_t *strip = (shm->hud_meta & (1u << 10)) ? NULL : shm->ovl;
         int slot = pending_slot;
         pending_slot = -1;
-        uint64_t start_blit = now_us();
+        uint64_t start_blit = now_us(), frame_scale = 0;
         ui_draw(&ui, &view);
         if (sfmt & SHM3_FMT_YUV) {
             if (sw != CANVAS_W) _exit(1);
@@ -1858,7 +1863,8 @@ int main(int argc, char **argv)
             const uint64_t start_scale = now_us();
             render_yuv_finish(shm->pixels[sidx], sh, sstride, sfmt, ic.aspect_16_9,
                               ion_va[slot], &overlay, y_from, !staged_ok);
-            scale_us += now_us() - start_scale;
+            frame_scale = now_us() - start_scale;
+            scale_us += frame_scale;
         } else {
             if (view.searching) {
                 /* Our card replaces the receiver's, which is drawn at 640x360. */
@@ -1873,7 +1879,11 @@ int main(int argc, char **argv)
             }
         }
         staged.gen = 0; staged.done_y = 0;
-        blit_us += now_us() - start_blit;
+        const uint64_t frame_blit = now_us() - start_blit, frame_work = frame_scale + pre_since;
+        blit_us += frame_blit;
+        pre_since = 0;
+        if (frame_blit > blit_max) blit_max = frame_blit;
+        if (frame_work > work_max) work_max = frame_work;
         if (g_dl.cap) {
             /* exp_disp_latest: never stack a frame behind one already queued in VOP (n3_disp_policy.h) */
             const uint64_t w0 = now_us();
@@ -1911,6 +1921,8 @@ int main(int argc, char **argv)
             unsigned avg_scale = (unsigned)(scale_us / nrep);
             unsigned avg_work = (unsigned)((scale_us + prestage_us) / nrep);
             blit_us = scale_us = prestage_us = 0;
+            const unsigned max_blit = (unsigned)blit_max, max_work = (unsigned)work_max;
+            blit_max = work_max = 0;
             last_report_frames = frames;
             /* Phase 0: frames VIDEO0 held after each push (mean), and push-to-recycle time (mean) */
             const uint32_t n_rec = __atomic_exchange_n(&recyc_n, 0u, __ATOMIC_RELAXED);
@@ -1929,8 +1941,8 @@ int main(int argc, char **argv)
             g_dl_drops = 0;
             g_dl_wait_us = 0;
             fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u"
-                            " inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u%s\n",
-                    frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work,
+                            " blit_max_us=%u work_max_us=%u inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u%s\n",
+                    frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work, max_blit, max_work,
                     inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec,
                     rec_min == UINT64_MAX ? 0u : (unsigned)rec_min, (unsigned)lat50, (unsigned)lat95, dl);
             exp_disp_latest_update();

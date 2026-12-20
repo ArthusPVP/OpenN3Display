@@ -287,3 +287,11 @@ def test_old_menu_is_gone() -> None:
     both = _source("n3_analog_disp.c") + _source("n3_dvr.h")
     for old in ("draw_quick_menu", "MENU_ROWS", "menu_cursor", "menu_open", "replay_label", "k_band_freqs"):
         assert old not in both, old
+
+
+def test_timing_line_reports_the_slowest_frame() -> None:
+    """The goggles check needs the slowest frame of each 2 s window, not only the mean."""
+    src = _source("n3_analog_disp.c")
+    assert "blit_max_us=%u work_max_us=%u" in src
+    # Each window starts again from zero, like the means.
+    assert src.count("blit_max = work_max = 0") == 3

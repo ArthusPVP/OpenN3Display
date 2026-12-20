@@ -73,12 +73,15 @@ jobs:
               choco install adb -y --no-progress
             }
           }
-          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
-            choco install ffmpeg -y --no-progress
-          }
-          # Refresh PATH for newly installed chocolatey shims
-          $chocoBin = "C:\ProgramData\chocolatey\bin"
-          if (Test-Path $chocoBin) { $env:PATH = "$chocoBin;$env:PATH" }
+          # Download full Gyan.dev FFmpeg essentials ZIP so LICENSE and README.txt sit beside bin\ffmpeg.exe
+          $ffZip = Join-Path $env:RUNNER_TEMP "ffmpeg-release-essentials.zip"
+          $ffOut = Join-Path $env:RUNNER_TEMP "ffmpeg-dist"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip
+          Expand-Archive -Path $ffZip -DestinationPath $ffOut -Force
+          $ffBin = (Get-ChildItem -Path $ffOut -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1).DirectoryName
+          if (-not $ffBin) { throw "ffmpeg.exe not found inside $ffOut" }
+          "$ffBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Staged full FFmpeg build at $ffBin"
 
           # Download Zadig 2.9 and verify its pinned SHA-256 (build_exe.ps1 re-checks it too)
           New-Item -ItemType Directory -Force -Path "host\tools" | Out-Null

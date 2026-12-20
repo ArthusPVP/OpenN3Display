@@ -1028,7 +1028,7 @@ static ui_view view(menu_page_t page)
     }
     g_hud = (hud_view){ 3, WARN_NONE, 0 };
     return (ui_view){ .menu = &g_m, .hud = &g_hud, .channel = "A1", .mhz = 5865, .db = -44, .rec_s = -1,
-                      .goggles_mv = 7945, .status_line = 1, .clip = "DJI_0005.MP4",
+                      .goggles_mv = 7945, .status_line = 1, .clip_name = { "DJI_0005.MP4" }, .filters_on = 4,
                       .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Quality", "Off", "Quad", "+1",
                                  "-20", "+20", "Medium", "-20", "Off", "Off", "20 MHz next start", "Off", "Off" } };
 }
@@ -1085,34 +1085,67 @@ static unsigned draw_checked(const ui_view *v, overlay_rect r[3])
 static void draw_pages(void)
 {
     overlay_rect r[3] = { { 0 } };
-    static const int widest[] = { MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS,
-                                  MP_RECEIVER, MP_CLIPS, MP_ASK_SCAN, MP_ASK_LEAVE };
-    for (unsigned p = 0; p < sizeof widest / sizeof widest[0]; p++) {
-        ui_view v = view((menu_page_t)widest[p]);
-        int rows = menu_rows(g_m.page);
-        for (int row = 0; row < (rows ? rows : 1); row++) {
-            g_m.row = row;
-            g_m.col = 0;
-            v.rec_s = row & 1 ? 5999 : -1;
-            unsigned n = draw_checked(&v, r);
-            CHECK(n == 2);
-            CHECK(r[0].left == 20 && r[0].right <= 310 && r[0].first >= 34 && r[0].end <= 322);
-            CHECK(r[1].first == 326 && r[1].end == 350);
-            CHECK(!drew_part("...")); /* nothing of ours needs shortening */
-        }
-        CHECK(drew("Back"));
+    static const int pages[] = { MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS,
+                                 MP_RECEIVER, MP_CLIPS, MP_ASK_SCAN, MP_ASK_LEAVE };
+    /* every tile selected in turn: inside the panel, nothing shortened */
+    for (unsigned p = 0; p < sizeof pages / sizeof pages[0]; p++) {
+        ui_view v = view((menu_page_t)pages[p]);
+        const int rows = menu_rows(g_m.page);
+        for (int row = 0; row < (rows ? rows : 1); row++)
+            for (int col = 0; col < (rows ? menu_cols(g_m.page, row) : 1); col++) {
+                g_m.row = row;
+                g_m.col = col;
+                v.rec_s = (row + col) & 1 ? 5999 : -1;
+                unsigned n = draw_checked(&v, r);
+                CHECK(n == 2);
+                CHECK(r[0].left == UI_TILE_X && r[0].right <= UI_TILE_X + UI_TILE_W && r[0].first >= UI_TILE_Y &&
+                      r[0].end <= 240);
+                CHECK(!drew_part("...")); /* nothing of ours needs shortening */
+            }
     }
 
     ui_view v = view(MP_MAIN);
     draw_checked(&v, r);
-    CHECK(drew("Analog") && drew("A1  -44 dB") && drew("Record") && drew("Start") && drew("Channel"));
+    CHECK(drew("Channel") && drew("A1") && drew("5865 MHz") && drew("Record") && drew("Off"));
+    CHECK(drew("Find channel") && drew("Search") && drew("Shape") && drew("16:9") && drew("Colour") && drew("120 %"));
+    CHECK(drew("Status") && drew("Clips") && drew("Play") && drew("Settings") && drew("More") && drew("Analog") &&
+          drew("Leave"));
+    CHECK(!drew("Pick another channel") && !drew("Back to the first page")); /* the first page has no helper line */
     v.rec_s = 134;
     draw_checked(&v, r);
-    CHECK(drew("Stop 02:14") && drew("02:14"));
+    CHECK(drew("2 min"));
     second = screen;
-    g_m.row = 1;
+    menu_key(&g_m, MK_DOWN, 11 * S);
     draw_checked(&v, r);
-    CHECK(memcmp(&second, &screen, sizeof screen)); /* the selected row can be seen */
+    CHECK(memcmp(&second, &screen, sizeof screen)); /* the selected tile can be seen */
+    second = screen;
+    menu_key(&g_m, MK_RIGHT, 11 * S);
+    draw_checked(&v, r);
+    CHECK(memcmp(&second, &screen, sizeof screen));
+
+    v = view(MP_MORE);
+    draw_checked(&v, r);
+    CHECK(drew("Picture") && drew("As it comes") && drew("Filters") && drew("All on") && drew("Receiver") &&
+          drew("Quad") && drew("Recording") && drew("MP4 + HUD") && drew("Settings") && drew("Back"));
+    CHECK(drew("Brightness, contrast and more"));
+    v.picture_adjusted = 1;
+    v.filters_on = 3;
+    draw_checked(&v, r);
+    CHECK(drew("Adjusted") && drew("3 of 4 on") && !drew("All on"));
+    g_m.row = 2;
+    draw_checked(&v, r);
+    CHECK(drew("Back to the first page"));
+    v = view(MP_PICTURE);
+    g_m.row = 3;
+    draw_checked(&v, r);
+    CHECK(drew("More") && drew("Back") && drew("Back to More") && drew("Brightness") && drew("Black and white"));
+    v = view(MP_FILTERS);
+    draw_checked(&v, r);
+    CHECK(drew("Streak filter") && drew("Mono comb") && drew("Chroma smooth") && drew("Weak-signal adapt"));
+    v = view(MP_RECEIVER);
+    draw_checked(&v, r);
+    CHECK(drew("Antenna") && drew("Decoder") && drew("Auto level") && drew("NTSC V-sign") && drew("Bandwidth") &&
+          drew("20 MHz next start") && drew("Joins all 4 antenna inputs"));
 
     v = view(MP_LOADING);
     draw_checked(&v, r);
@@ -1127,8 +1160,7 @@ static void draw_pages(void)
 
     v = view(MP_NOSTICK);
     draw_checked(&v, r);
-    CHECK(drew("Record") && drew("The joystick is not available.") && drew("Change channels in the PC app."));
-    CHECK(!drew("Channel"));
+    CHECK(drew("Record") && drew("Change channels in the PC app") && !drew("Channel"));
 
     v = view(MP_CHANNEL);
     for (int c = 0; c < 40; c++) {
@@ -1137,19 +1169,90 @@ static void draw_pages(void)
     }
     g_m.band = 0; g_m.ch = 4;
     draw_checked(&v, r);
-    CHECK(drew("R5  5806 MHz") && drew("Now on A1"));
-    /* Band H: shown by name, no cell outlined. */
+    CHECK(drew("R5") && drew("5806 MHz") && drew("A8") && drew("R1"));
+    /* Band H: no cell outlined */
     second = screen;
     g_m.cur_band = -1;
     v.channel = "H3";
     draw_checked(&v, r);
-    CHECK(drew("Now on H3") && memcmp(&second, &screen, sizeof screen));
+    CHECK(memcmp(&second, &screen, sizeof screen));
+    /* channels that stood out in the last search get a dot */
+    second = screen;
+    v.hits = 1ULL << (1 * 8 + 3);
+    draw_checked(&v, r);
+    CHECK(memcmp(&second, &screen, sizeof screen));
 
     v = view(MP_CLIPS);
-    v.clip = "Stop recording first";
+    v.clip_name[0] = NULL;
+    v.clip_note = "Stop recording first";
     draw_checked(&v, r);
-    CHECK(drew_part("Stop recording first") && !drew_part("..."));
+    CHECK(drew("Stop recording first") && !drew_part("..."));
+    v.clip_note = NULL;
+    draw_checked(&v, r);
+    CHECK(drew("No recordings yet"));
+    v.clip_name[0] = "DJI_0007.MP4";
+    v.clip_name[1] = "DJI_0006.MP4";
+    v.clip_name[2] = "N3_0005.AVI";
+    v.clip_pick = 1;
+    draw_checked(&v, r);
+    CHECK(drew("DJI_0007.MP4") && drew("DJI_0006.MP4") && drew("N3_0005.AVI") && !drew("No recordings yet"));
 
+    v = view(MP_ASK_SCAN);
+    draw_checked(&v, r);
+    CHECK(drew("Find your channel?") && drew("Stay") && drew("Search"));
+    v = view(MP_ASK_LEAVE);
+    draw_checked(&v, r);
+    CHECK(drew("Leave Analog?") && drew("Stay") && drew("Leave"));
+}
+
+/* The helper line under More and its groups follows the selected tile and its value. */
+static void draw_help(void)
+{
+    overlay_rect r[3] = { { 0 } };
+    static const char *const onoff[] = { "On", "Off", NULL };
+    static const char *const values[SET_COUNT][5] = {
+        [SET_ANTENNA] = { "Auto", "2", "3", "Dual", "Quad" }, [SET_SHARPNESS] = { "Off", "Low", "Medium", "High" },
+        [SET_STANDARD] = { "Auto", "NTSC", "PAL" }, [SET_FORMAT] = { "MP4 clean", "AVI", "MP4 + HUD" },
+        [SET_DECODER] = { "Hybrid", "Quality" }, [SET_VSIGN] = { "+1", "-1" },
+        [SET_RF_BW] = { "10 MHz", "20 MHz", "10 MHz next start", "20 MHz next start" },
+        [SET_BRIGHTNESS] = { "-20", "0", "+20" }, [SET_CONTRAST] = { "-20", "0", "+20" }, [SET_GAMMA] = { "-5", "0" },
+    };
+    static const menu_page_t pages[] = { MP_MORE, MP_PICTURE, MP_FILTERS, MP_RECEIVER };
+    for (unsigned p = 0; p < sizeof pages / sizeof pages[0]; p++)
+        for (int row = 0; row < menu_rows(pages[p]); row++)
+            for (int col = 0; col < menu_cols(pages[p], row); col++) {
+                ui_view v = view(pages[p]);
+                g_m.row = row;
+                g_m.col = col;
+                const int kind = menu_tile(pages[p], row, col);
+                const char *const *list_of = kind < SET_COUNT && values[kind][0] ? values[kind] : onoff;
+                for (int i = 0; i < 5 && list_of[i]; i++) {
+                    if (kind < SET_COUNT) v.value[kind] = list_of[i];
+                    const char *help = pages[p] == MP_MORE && kind == TILE_BACK ? "Back to the first page"
+                                     : ui_help(kind, kind < SET_COUNT ? v.value[kind] : "", 0);
+                    CHECK(help != NULL);
+                    draw_checked(&v, r);
+                    if (help && !drew(help)) { failures++; printf("help not drawn: %d %s\n", kind, help); }
+                    CHECK(!drew_part("..."));
+                }
+            }
+    CHECK(!strcmp(ui_help(SET_FORMAT, "AVI", 1), "Stop recording first"));
+    CHECK(!strcmp(ui_help(SET_FORMAT, "AVI", 0), "Bigger files, simple format"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad", 0), "Joins all 4 antenna inputs"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Dual", 0), "Joins antennas 2 and 3"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Auto", 0), "Uses the best single antenna"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "2", 0), "Antenna 2 only"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "20 MHz next start", 0), "Stronger colour, one antenna"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz", 0), "Best on a weak signal"));
+    CHECK(!strcmp(ui_help(SET_BW, "On", 0), "Can be easier to see when weak"));
+    CHECK(!strcmp(ui_help(SET_SHARPNESS, "Low", 0), "Crisper edges, more grain"));
+    CHECK(!strcmp(ui_help(SET_DECODER, "Quality", 0), "The older decoder, to compare"));
+    CHECK(!strcmp(ui_help(TILE_BACK, "", 0), "Back to More"));
+    CHECK(ui_help(TILE_CHANNEL, "", 0) == NULL && ui_help(SET_ASPECT, "16:9", 0) == NULL);
+    /* the first page and the questions draw no helper line */
+    ui_view v = view(MP_MAIN);
+    draw_checked(&v, r);
+    CHECK(!drew("Back to the first page") && !drew("Back to More"));
 }
 
 static void draw_hud(void)
@@ -1205,7 +1308,7 @@ static void draw_hud(void)
     }
     v = view(MP_CHANNEL);
     g_hud.warn = WARN_NOTICE;
-    v.notice = "A notice so long that it can not fit next to the open menu in any way at all, not even in Barlow";
+    v.notice = "A notice so long that it can not fit next to the open menu in any way at all, not even in Barlow, now that the panel of tiles is narrower than the list was";
     draw_checked(&v, r);
     CHECK(drew_part("...") && drew_part("A notice so"));
 }
@@ -1400,6 +1503,7 @@ static void suite_draw(void)
     draw_icons();
     draw_banner();
     draw_pages();
+    draw_help();
     draw_hud();
     draw_card();
     draw_search();

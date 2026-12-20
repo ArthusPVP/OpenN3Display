@@ -32,6 +32,21 @@ enum { UI_LABEL, UI_STATUS, UI_BODY, UI_VALUE, UI_TITLE, UI_FONTS };
 #define UI_DARK  0xFF14181Du
 #define UI_RED   0xFFFF6B63u
 
+/* The panel of tiles at the top left */
+#define UI_TILE_X 14
+#define UI_TILE_Y 30
+#define UI_TILE_W 191
+#define UI_TILE_HW 93
+#define UI_TILE_H 37
+#define UI_TILE_GAP 5
+#define UI_HELP_H 19
+#define UI_WHITE 0xFFFFFFFFu
+#define UI_INK   0xFF0B1016u                              /* text on a white tile */
+#define UI_KEY   0xFFB9C4CFu                              /* a tile's label */
+#define UI_KEY_ON 0xFF3D4A57u
+#define UI_HIT   0xFF69C3FFu                              /* stood out in the last search */
+#define UI_HIT_ON 0xFF0B6FC0u
+
 #define UI_PANEL_X 20
 #define UI_PANEL_Y 34
 #define UI_PANEL_W 272
@@ -52,8 +67,12 @@ typedef struct {
     unsigned searching;                                   /* MHz the receiver looks at now; 0: no search */
     int rec_s, goggles_mv, status_line;                   /* rec_s -1: not recording; mv 0: unknown */
     const char *notice; int notice_bad;                   /* shown with WARN_NOTICE; bad: something failed */
-    const char *clip;                                     /* Play clips row */
+    const char *clip_name[3]; int clip_pick;              /* the clips page: up to 3 names, the selected one */
+    const char *clip_note;                                /* no names: "Stop recording first"; NULL: none yet */
     const char *value[SET_COUNT];
+    int tall;                                             /* the picture is 4:3 */
+    int picture_adjusted, filters_on;                     /* More: any picture setting changed; filters on, 0..4 */
+    uint64_t hits;                                        /* stood out in the last search: bit band * 8 + ch */
     unsigned anim_ms;
 } ui_view;
 
@@ -190,8 +209,14 @@ static void ui_text_right(ui_list *l, int right, int y, int size, const char *s,
 /* Copies s, shortened with "..." to at most max units. */
 static void ui_fit(char *out, size_t cap, int size, const char *s, int max)
 {
-    snprintf(out, cap, "%s", s);
-    for (size_t n = strlen(out); n && ui_text_width(size, out) > max; ) {
+    /* Text longer than out is shortened too, with the dots that say so. */
+    const int cut = snprintf(out, cap, "%s", s) >= (int)cap;
+    size_t n = strlen(out);
+    if (cut && n >= 3) {
+        n -= 3;
+        snprintf(out + n, cap - n, "...");
+    }
+    while (n && ui_text_width(size, out) > max) {
         n--;
         snprintf(out + n, cap - n, "...");
     }
@@ -324,154 +349,235 @@ static void ui_compose(uint8_t *out, int y, int chroma, const void *context)
 
 /* ---- menu panel ---- */
 
-typedef struct { const char *key, *does; } ui_hint;
-
 static void ui_time(char out[16], int s)
 {
     snprintf(out, 16, "%02d:%02d", s / 60 % 100, s % 60);
 }
 
-/* Panel with title, right-hand note and key hints. Returns the y below the title. */
-static int ui_panel(ui_list *l, int w, int body_h, const char *title, const char *note, const ui_hint *hints)
+/* The helper line of More and its groups: what the selected tile does, for the value it has now. */
+static const char *ui_help(int tile, const char *value, int recording)
 {
-    const int x = UI_PANEL_X, y = UI_PANEL_Y, h = UI_HEAD_H + body_h + UI_FOOT_H;
-    ui_area(l, x, y, w, h);
-    ui_round(l, x, y, w, h, UI_PANEL);
-    ui_text(l, x + UI_PAD, y + 22, UI_BODY, title, UI_FG);
-    ui_text_right(l, x + w - UI_PAD, y + 22, UI_LABEL, note, UI_MUTED);
-    int hx = x + UI_PAD;
-    for (; hints->key; hints++) {
-        ui_text(l, hx, y + h - 9, UI_LABEL, hints->key, UI_FG);
-        hx += ui_text_width(UI_LABEL, hints->key) + 4;
-        ui_text(l, hx, y + h - 9, UI_LABEL, hints->does, UI_MUTED);
-        hx += ui_text_width(UI_LABEL, hints->does) + 12;
+    const char *v = value ? value : "";
+#define UI_IS(s) (!strcmp(v, s))
+    switch (tile) {
+    case TILE_PICTURE: return "Brightness, contrast and more";
+    case TILE_FILTERS: return "Clean up a noisy picture";
+    case TILE_RECEIVER: return "Antenna, decoder, bandwidth";
+    case TILE_BACK: return "Back to More";
+    case SET_FORMAT:
+        return recording ? "Stop recording first" : UI_IS("AVI") ? "Bigger files, simple format"
+             : UI_IS("MP4 + HUD") ? "MP4 with the goggles' text on it" : "MP4 of the picture alone";
+    case SET_BRIGHTNESS: return "Lifts or darkens everything";
+    case SET_CONTRAST: return "Gap between dark and light";
+    case SET_SHARPNESS:
+        return UI_IS("Off") ? "Soft, with the least grain" : UI_IS("High") ? "Crispest edges, most grain"
+             : "Crisper edges, more grain";
+    case SET_GAMMA: return "Lifts or darkens the mid-tones";
+    case SET_BW: return UI_IS("On") ? "Can be easier to see when weak" : "Full colour";
+    case SET_STANDARD:
+        return UI_IS("NTSC") ? "Always NTSC" : UI_IS("PAL") ? "Always PAL" : "Finds NTSC or PAL by itself";
+    case SET_DESPIKE: return "Removes white noise streaks";
+    case SET_MONO_COMB: return "Finer detail when colour is off";
+    case SET_CHROMA_SMOOTH: return "Calmer colours when weak";
+    case SET_WEAK_ADAPT: return "Less flicker on a weak signal";
+    case SET_ANTENNA:
+        return UI_IS("Quad") ? "Joins all 4 antenna inputs" : UI_IS("Dual") ? "Joins antennas 2 and 3"
+             : UI_IS("2") ? "Antenna 2 only" : UI_IS("3") ? "Antenna 3 only" : "Uses the best single antenna";
+    case SET_DECODER: return UI_IS("Quality") ? "The older decoder, to compare" : "The newer decoder, the normal one";
+    case SET_AUTOLEVEL: return UI_IS("On") ? "Evens out dark or bright scenes" : "The picture as the camera sends it";
+    case SET_VSIGN: return "Try -1 if NTSC colours look wrong";
+    case SET_RF_BW: return !strncmp(v, "20", 2) ? "Stronger colour, one antenna" : "Best on a weak signal";
+    default: return NULL;
     }
-    return y + UI_HEAD_H;
+#undef UI_IS
 }
 
-static void ui_row(ui_list *l, int y, const char *label, const char *value, int selected)
+/* The Record tile's mark: a red dot while it records, a ring when not. */
+#define UI_REC_OFF UI_ICONS
+#define UI_REC_ON (UI_ICONS + 1)
+
+/* One tile: a solid box, an icon (-1: none), a small label and its value. White when selected. */
+static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label, const char *value, int selected)
 {
-    const int right = UI_PANEL_X + UI_PANEL_W - UI_PAD;
-    if (selected) ui_round(l, UI_PANEL_X + 6, y, UI_PANEL_W - 12, UI_ROW_H, UI_PICK);
-    ui_text(l, UI_PANEL_X + UI_PAD, y + 19, UI_BODY, label, selected ? UI_DARK : UI_FG);
+    const uint32_t bg = selected ? UI_WHITE : UI_PANEL, fg = selected ? UI_INK : UI_WHITE;
+    ui_rounded(l, x, y, w, UI_TILE_H, 4, bg);
+    const int tx = x + (icon >= 0 ? 30 : 10), cy = y + UI_TILE_H / 2;
+    if (icon == UI_REC_ON) {
+        ui_rounded(l, x + 13, cy - 4, 8, 8, 4, UI_RED);
+    } else if (icon == UI_REC_OFF) {
+        ui_rounded(l, x + 13, cy - 4, 8, 8, 4, fg);
+        ui_rounded(l, x + 14, cy - 3, 6, 6, 3, bg);
+    } else if (icon >= 0) {
+        ui_icon_at(l, x + 10, cy, icon, fg);
+    }
+    ui_text(l, tx, y + 14, UI_LABEL, label, selected ? UI_KEY_ON : UI_KEY);
     char fit[64];
-    ui_fit(fit, sizeof fit, UI_BODY, value, right - (UI_PANEL_X + UI_PAD + ui_text_width(UI_BODY, label) + 8));
-    ui_text_right(l, right, y + 19, UI_BODY, fit, selected ? UI_DARK : UI_MUTED);
+    ui_fit(fit, sizeof fit, UI_VALUE, value ? value : "", x + w - 8 - tx);
+    ui_text(l, tx, y + 29, UI_VALUE, fit, fg);
 }
 
-static const char *ui_record_value(const ui_view *v, char out[32])
-{
-    char t[16];
-    if (v->rec_s < 0) return "Start";
-    ui_time(t, v->rec_s);
-    snprintf(out, 32, "Stop %s", t);
-    return out;
-}
+static const char *const ui_tile_labels[] = {
+    [SET_ASPECT] = "Shape", [SET_SATURATION] = "Colour", [SET_BW] = "Black and white",
+    [SET_STANDARD] = "Video system", [SET_STATUS_LINE] = "Status", [SET_FORMAT] = "Recording",
+    [SET_DECODER] = "Decoder", [SET_AUTOLEVEL] = "Auto level", [SET_ANTENNA] = "Antenna",
+    [SET_VSIGN] = "NTSC V-sign", [SET_RF_BW] = "Bandwidth", [SET_BRIGHTNESS] = "Brightness",
+    [SET_CONTRAST] = "Contrast", [SET_SHARPNESS] = "Sharpness", [SET_GAMMA] = "Gamma",
+    [SET_DESPIKE] = "Streak filter", [SET_MONO_COMB] = "Mono comb", [SET_CHROMA_SMOOTH] = "Chroma smooth",
+    [SET_WEAK_ADAPT] = "Weak-signal adapt", [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record",
+    [TILE_FIND] = "Find channel", [TILE_CLIPS] = "Clips", [TILE_MORE] = "Settings", [TILE_LEAVE] = "Analog",
+    [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters", [TILE_RECEIVER] = "Receiver",
+};
 
-/* Until the tile pages are drawn: every tile of a page as one row. */
-static void ui_tiles_as_rows(ui_list *l, const ui_view *v, const char *note)
+/* A tile of a page by what it does. Icons on the first page only. */
+static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int w, int selected)
 {
-    static const char *labels[] = {
-        [SET_ASPECT] = "Shape", [SET_SATURATION] = "Colour", [SET_BW] = "Black and white",
-        [SET_STANDARD] = "Video system", [SET_STATUS_LINE] = "Status line", [SET_FORMAT] = "Format",
-        [SET_DECODER] = "Decoder", [SET_AUTOLEVEL] = "Auto level", [SET_ANTENNA] = "Antenna",
-        [SET_VSIGN] = "NTSC V-sign", [SET_RF_BW] = "Bandwidth",
-        [SET_BRIGHTNESS] = "Brightness", [SET_CONTRAST] = "Contrast", [SET_SHARPNESS] = "Sharpness",
-        [SET_GAMMA] = "Gamma", [SET_DESPIKE] = "Streak filter", [SET_MONO_COMB] = "Mono comb filter",
-        [SET_CHROMA_SMOOTH] = "Chroma smooth", [SET_WEAK_ADAPT] = "Weak-signal adapt",
-        [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record", [TILE_FIND] = "Find channel", [TILE_CLIPS] = "Clips",
-        [TILE_MORE] = "More", [TILE_LEAVE] = "Leave Analog", [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters",
-        [TILE_RECEIVER] = "Receiver", [TILE_BACK] = "Back", [TILE_STAY] = "Stay", [TILE_YES] = "Yes",
-    };
-    static const ui_hint hints[] = { { "OK", "select" }, { "Back", "close" }, { 0 } };
-    const menu_page_t page = v->menu->page;
-    char rec[32];
-    int n = 0;
-    for (int r = 0; r < menu_rows(page); r++) n += menu_cols(page, r);
-    if (page == MP_CLIPS) n = 1;
-    int at = 0, pick = 0;
-    for (int r = 0; r < menu_rows(page); r++)
-        for (int c = 0; c < menu_cols(page, r); c++, at++)
-            if (r == v->menu->row && c == v->menu->col) pick = at;
-    const int first = n <= 8 || pick < 8 ? 0 : pick - 7, shown = n < 8 ? n : 8;
-    int y = ui_panel(l, UI_PANEL_W, shown * UI_ROW_H, "Analog", note, hints);
-    if (page == MP_CLIPS) {
-        ui_row(l, y, "Play clips", v->clip ? v->clip : "", 1);
-        return;
+    static const signed char icons[] = {   /* 0: none (CHANNEL, number 0, is set below) */ [SET_ASPECT] = UI_IC_SHAPE, [SET_SATURATION] = UI_IC_COLOUR,
+                                         [SET_STATUS_LINE] = UI_IC_STATUS, [TILE_CHANNEL] = UI_IC_CHANNEL,
+                                         [TILE_FIND] = UI_IC_FIND, [TILE_CLIPS] = UI_IC_CLIPS,
+                                         [TILE_MORE] = UI_IC_MORE, [TILE_LEAVE] = UI_IC_LEAVE };
+    const int first = v->menu->page == MP_MAIN;
+    int icon = first && kind < (int)sizeof icons && icons[kind] ? icons[kind] : -1;
+    char text[24];
+    const char *label = kind < (int)(sizeof ui_tile_labels / sizeof ui_tile_labels[0]) ? ui_tile_labels[kind] : "";
+    const char *value = kind < SET_COUNT ? v->value[kind] : "";
+    switch (kind) {
+    case TILE_CHANNEL: value = v->channel; icon = first ? UI_IC_CHANNEL : -1; break;
+    case TILE_RECORD:
+        icon = v->rec_s >= 0 ? UI_REC_ON : UI_REC_OFF;
+        if (v->rec_s >= 0) snprintf(text, sizeof text, "%d min", v->rec_s / 60);
+        value = v->rec_s >= 0 ? text : "Off";
+        break;
+    case TILE_FIND: value = "Search"; break;
+    case TILE_CLIPS: value = "Play"; break;
+    case TILE_MORE: value = "More"; break;
+    case TILE_LEAVE: value = "Leave"; break;
+    case TILE_PICTURE: value = v->picture_adjusted ? "Adjusted" : "As it comes"; break;
+    case TILE_FILTERS:
+        snprintf(text, sizeof text, "%d of 4 on", v->filters_on);
+        value = v->filters_on >= 4 ? "All on" : text;
+        break;
+    case TILE_RECEIVER: value = v->value[SET_ANTENNA]; break;
+    case TILE_BACK: label = v->menu->page == MP_MORE ? "Settings" : "More"; value = "Back"; break;
+    default: break;
     }
-    at = 0;
-    for (int r = 0; r < menu_rows(page); r++)
-        for (int c = 0; c < menu_cols(page, r); c++, at++) {
-            if (at < first || at >= first + shown) continue;
-            const int kind = menu_tile(page, r, c);
-            const char *value = kind < SET_COUNT ? v->value[kind] : kind == TILE_RECORD ? ui_record_value(v, rec)
-                              : kind == TILE_CHANNEL ? v->channel : "";
-            ui_row(l, y, labels[kind], value ? value : "", r == v->menu->row && c == v->menu->col);
-            y += UI_ROW_H;
-        }
+    ui_tile(l, x, y, w, icon, label, value, selected);
+    if (kind == TILE_CHANNEL && v->mhz) {
+        char mhz[16];
+        snprintf(mhz, sizeof mhz, "%u MHz", v->mhz);
+        ui_text_right(l, x + w - 10, y + 29, UI_BODY, mhz, selected ? UI_INK : UI_WHITE);
+    }
 }
 
+/* A line of text in its own low tile under the others. */
+static void ui_help_tile(ui_list *l, int y, const char *s)
+{
+    ui_rounded(l, UI_TILE_X, y, UI_TILE_W, UI_HELP_H, 4, UI_PANEL);
+    if (!s) return;
+    char fit[64];
+    ui_fit(fit, sizeof fit, UI_LABEL, s, UI_TILE_W - 12);
+    ui_text(l, UI_TILE_X + (UI_TILE_W - ui_text_width(UI_LABEL, fit)) / 2, y + 13, UI_LABEL, fit, UI_KEY);
+}
+
+/* The first page, More and the three groups. */
+static void ui_tile_page(ui_list *l, const ui_view *v)
+{
+    const n3_menu *m = v->menu;
+    const int rows = menu_rows(m->page), help = m->page != MP_MAIN;
+    const int step = UI_TILE_H + UI_TILE_GAP, h = rows * step - UI_TILE_GAP + (help ? UI_TILE_GAP + UI_HELP_H : 0);
+    ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, h);
+    for (int r = 0; r < rows; r++)
+        for (int c = 0, cols = menu_cols(m->page, r); c < cols; c++)
+            ui_tile_of(l, v, menu_tile(m->page, r, c), UI_TILE_X + c * (UI_TILE_HW + UI_TILE_GAP),
+                       UI_TILE_Y + r * step, cols == 2 ? UI_TILE_HW : UI_TILE_W, r == m->row && c == m->col);
+    if (!help) return;
+    const int kind = menu_tile(m->page, m->row, m->col);
+    ui_help_tile(l, UI_TILE_Y + rows * step,
+                 m->page == MP_MORE && kind == TILE_BACK ? "Back to the first page"
+                 : ui_help(kind, kind < SET_COUNT ? v->value[kind] : "", v->rec_s >= 0));
+}
+
+/* The channel the cursor is on, then the 40 channels: the cursor white, the tuned one outlined. */
 static void ui_channel_page(ui_list *l, const ui_view *v)
 {
     const n3_menu *m = v->menu;
-    char note[32], name[32], keep[32];
-    snprintf(note, sizeof note, "Now on %s", v->channel);
-    snprintf(keep, sizeof keep, "keep %s", v->channel);
-    const ui_hint hints[] = { { "OK", "switch to it" }, { "Back", keep }, { 0 } };
-    int y = ui_panel(l, UI_GRID_W, MENU_BANDS * UI_ROW_H + 28, "Channel", note, hints);
-    for (int b = 0; b < MENU_BANDS; b++, y += UI_ROW_H) {
-        const char band[2] = { "RFEBA"[b], 0 };
-        ui_text(l, UI_PANEL_X + UI_PAD, y + 18, UI_BODY, band, UI_MUTED);
+    const int grid_y = UI_TILE_Y + UI_TILE_H + UI_TILE_GAP, grid_h = 139;
+    ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, grid_y + grid_h - UI_TILE_Y);
+    ui_rounded(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, UI_TILE_H, 4, UI_PANEL);
+    char name[16], mhz[16];
+    snprintf(name, sizeof name, "%c%d", "RFEBA"[m->band], m->ch + 1);
+    snprintf(mhz, sizeof mhz, "%u MHz", (unsigned)k_ui_mhz[m->band][m->ch]);
+    ui_text(l, UI_TILE_X + 10, UI_TILE_Y + 26, UI_TITLE, name, UI_WHITE);
+    ui_text_right(l, UI_TILE_X + UI_TILE_W - 10, UI_TILE_Y + 26, UI_BODY, mhz, UI_WHITE);
+    ui_rounded(l, UI_TILE_X, grid_y, UI_TILE_W, grid_h, 4, UI_PANEL);
+    for (int b = 0; b < MENU_BANDS; b++)
         for (int ch = 0; ch < MENU_CHANNELS; ch++) {
-            const int x = UI_PANEL_X + UI_PAD + 20 + ch * 31, cursor = b == m->band && ch == m->ch;
-            const int tuned = b == m->cur_band && ch == m->cur_ch;
-            const char digit[2] = { (char)('1' + ch), 0 };
-            ui_round(l, x, y, 28, 24, cursor || tuned ? UI_PICK : UI_CELL);
-            if (tuned && !cursor) ui_rounded(l, x + 1, y + 1, 26, 22, 2, UI_CELL);
-            ui_text(l, x + (28 - ui_text_width(UI_BODY, digit)) / 2, y + 18, UI_BODY, digit,
-                    cursor ? UI_DARK : tuned ? UI_PICK : UI_FG);
+            const int x = UI_TILE_X + 6 + ch * 22, y = grid_y + 5 + b * 26;
+            const int cursor = b == m->band && ch == m->ch, tuned = b == m->cur_band && ch == m->cur_ch;
+            if (cursor || tuned) ui_rounded(l, x, y, 21, 24, 4, UI_WHITE);
+            if (tuned && !cursor) ui_rounded(l, x + 1, y + 1, 19, 22, 3, UI_PANEL);
+            const char cell[3] = { "RFEBA"[b], (char)('1' + ch), 0 };
+            const int size = cursor || tuned ? UI_VALUE : UI_BODY;
+            ui_text(l, x + (21 - ui_text_width(size, cell)) / 2, y + 17, size, cell, cursor ? UI_INK : UI_WHITE);
+            if (v->hits >> (b * MENU_CHANNELS + ch) & 1) ui_rounded(l, x + 9, y + 20, 3, 3, 1, cursor ? UI_HIT_ON : UI_HIT);
         }
-    }
-    snprintf(name, sizeof name, "%c%d  %u MHz", "RFEBA"[m->band], m->ch + 1, (unsigned)k_ui_mhz[m->band][m->ch]);
-    ui_text(l, UI_PANEL_X + UI_PAD, y + 21, UI_TITLE, name, UI_FG);
 }
 
-/* Loading, no joystick and the two questions: a title and a few lines. */
-static void ui_text_page(ui_list *l, const ui_view *v, const char *note)
+/* Up to three clips, newest first; or why there are none. */
+static void ui_clips_page(ui_list *l, const ui_view *v)
 {
-    static const ui_hint close[] = { { "Back", "close" }, { 0 } };
-    static const ui_hint pick[] = { { "OK", "select" }, { "Back", "close" }, { 0 } };
-    static const ui_hint scan[] = { { "OK", "search" }, { "Back", "no" }, { 0 } };
-    static const ui_hint leave[] = { { "OK", "leave" }, { "Back", "no" }, { 0 } };
-    const menu_page_t page = v->menu->page;
-    const int x = UI_PANEL_X + UI_PAD, w = UI_PANEL_W - 2 * UI_PAD;
-    if (page == MP_LOADING) {
-        const int y = ui_panel(l, UI_PANEL_W, 70, "Analog", note, close), part = 80, way = w - part;
-        int at = (int)(v->anim_ms / 8 % (unsigned)(2 * way));
-        if (at > way) at = 2 * way - at;
-        ui_text(l, x, y + 19, UI_BODY, "Loading menu", UI_FG);
-        ui_fill(l, x, y + 34, w, 5, UI_LINE);
-        ui_fill(l, x + at, y + 34, part, 5, UI_PICK);
-        ui_text(l, x, y + 60, UI_LABEL, "Your video keeps running", UI_MUTED);
+    const int step = UI_TILE_H + UI_TILE_GAP;
+    int n = 0;
+    while (n < 3 && v->clip_name[n]) n++;
+    ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, (n ? n : 1) * step - UI_TILE_GAP);
+    if (!n) {
+        ui_tile(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, -1, "Clips", v->clip_note ? v->clip_note : "No recordings yet", 0);
         return;
     }
-    const int nostick = page == MP_NOSTICK, row = nostick ? UI_ROW_H + 4 : 0;
-    const int y = ui_panel(l, UI_PANEL_W, row + 52,
-                           nostick ? "Analog" : page == MP_ASK_SCAN ? "Find my channel?" : "Leave Analog?",
-                           nostick ? note : "", nostick ? pick : page == MP_ASK_SCAN ? scan : leave);
-    char rec[32];
-    if (nostick) ui_row(l, y, "Record", ui_record_value(v, rec), 1);
-    static const char *text[3][2] = {
-        { "The joystick is not available.", "Change channels in the PC app." },
-        { "The picture goes away while", "the goggles search." },
-        { "The picture goes away and the", "normal DJI screen returns." },
-    };
-    const char **lines = text[nostick ? 0 : page == MP_ASK_SCAN ? 1 : 2];
-    ui_text(l, x, y + row + 18, UI_BODY, lines[0], UI_MUTED);
-    ui_text(l, x, y + row + 38, UI_BODY, lines[1], UI_MUTED);
+    for (int i = 0; i < n; i++) {
+        const int y = UI_TILE_Y + i * step, selected = i == v->clip_pick;
+        ui_rounded(l, UI_TILE_X, y, UI_TILE_W, UI_TILE_H, 4, selected ? UI_WHITE : UI_PANEL);
+        ui_icon_at(l, UI_TILE_X + 10, y + UI_TILE_H / 2, UI_IC_CLIPS, selected ? UI_INK : UI_WHITE);
+        char fit[64];
+        ui_fit(fit, sizeof fit, UI_VALUE, v->clip_name[i], UI_TILE_W - 38);
+        ui_text(l, UI_TILE_X + 30, y + 23, UI_VALUE, fit, selected ? UI_INK : UI_WHITE);
+    }
 }
 
-/* ---- HUD ---- */
+/* "Find your channel?" or "Leave Analog?", then Stay and the other answer. */
+static void ui_ask_page(ui_list *l, const ui_view *v)
+{
+    const int find = v->menu->page == MP_ASK_SCAN, ay = UI_TILE_Y + 42 + UI_TILE_GAP, ah = 29;
+    ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, ay + ah - UI_TILE_Y);
+    ui_rounded(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, 42, 4, UI_PANEL);
+    ui_text(l, UI_TILE_X + 10, UI_TILE_Y + 17, UI_VALUE, find ? "Find your channel?" : "Leave Analog?", UI_WHITE);
+    ui_text(l, UI_TILE_X + 10, UI_TILE_Y + 33, UI_LABEL,
+            find ? "The picture stops while it searches" : "The DJI screen comes back", UI_KEY);
+    for (int c = 0; c < 2; c++) {
+        const int x = UI_TILE_X + c * (UI_TILE_HW + UI_TILE_GAP), selected = c == v->menu->col;
+        const char *s = c ? (find ? "Search" : "Leave") : "Stay";
+        ui_rounded(l, x, ay, UI_TILE_HW, ah, 4, selected ? UI_WHITE : UI_PANEL);
+        ui_text(l, x + (UI_TILE_HW - ui_text_width(UI_VALUE, s)) / 2, ay + 19, UI_VALUE, s, selected ? UI_INK : UI_WHITE);
+    }
+}
+
+/* Before the joystick works: a moving bar; without one after 60 s: Record and where to change channels. */
+static void ui_wait_page(ui_list *l, const ui_view *v)
+{
+    if (v->menu->page == MP_LOADING) {
+        const int w = UI_TILE_W - 20, part = 50, way = w - part;
+        int at = (int)(v->anim_ms / 8 % (unsigned)(2 * way));
+        if (at > way) at = 2 * way - at;
+        ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, UI_TILE_H);
+        ui_rounded(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, UI_TILE_H, 4, UI_PANEL);
+        ui_text(l, UI_TILE_X + 10, UI_TILE_Y + 18, UI_VALUE, "Loading menu", UI_WHITE);
+        ui_fill(l, UI_TILE_X + 10, UI_TILE_Y + 27, w, 3, UI_LINE);
+        ui_fill(l, UI_TILE_X + 10 + at, UI_TILE_Y + 27, part, 3, UI_WHITE);
+        return;
+    }
+    ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, UI_TILE_H + UI_TILE_GAP + UI_HELP_H);
+    ui_tile_of(l, v, TILE_RECORD, UI_TILE_X, UI_TILE_Y, UI_TILE_W, 1);
+    ui_help_tile(l, UI_TILE_Y + UI_TILE_H + UI_TILE_GAP, "Change channels in the PC app");
+}
 
 static void ui_card(ui_list *l, const ui_view *v)
 {
@@ -566,19 +672,17 @@ static void ui_search_card(ui_list *l, const ui_view *v)
 static void ui_draw(ui_list *l, const ui_view *v)
 {
     const menu_page_t page = v->menu->page;
-    char note[32];
     l->areas = l->count = 0;
-    snprintf(note, sizeof note, "%s  %d dB", v->channel, v->db);
     switch (page) {
     case MP_CLOSED:
         if (v->searching) ui_search_card(l, v);
         else if (v->hud->card) ui_card(l, v);
         break;
+    case MP_MAIN: case MP_MORE: case MP_PICTURE: case MP_FILTERS: case MP_RECEIVER: ui_tile_page(l, v); break;
     case MP_CHANNEL: ui_channel_page(l, v); break;
-    case MP_MAIN: case MP_MORE: case MP_PICTURE: case MP_FILTERS: case MP_RECEIVER: case MP_CLIPS:
-        ui_tiles_as_rows(l, v, note);
-        break;
-    default: ui_text_page(l, v, note); break;
+    case MP_CLIPS: ui_clips_page(l, v); break;
+    case MP_ASK_SCAN: case MP_ASK_LEAVE: ui_ask_page(l, v); break;
+    case MP_LOADING: case MP_NOSTICK: ui_wait_page(l, v); break;
     }
     const int panel_right = page == MP_CLOSED ? 0 : (int)l->area[0].right;
     hud_warn warn = v->hud->warn;

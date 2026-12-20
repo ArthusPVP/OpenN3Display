@@ -7,8 +7,11 @@ import importlib.util
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 import threading
+import time
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -332,7 +335,8 @@ def test_analog_status_uses_ground_truth_persistent_root_check() -> None:
 def test_cli_help_has_no_raw_argparse_interpolation() -> None:
     root = Path(__file__).resolve().parents[1]
     proc = subprocess.run(
-        ["python", "-m", "openn3display", "--help"],
+        # The interpreter running the tests: a bare "python" may be another one without the app.
+        [sys.executable, "-m", "openn3display", "--help"],
         cwd=root,
         capture_output=True,
         text=True,
@@ -602,3 +606,310 @@ def test_packaged_entry_point_routes_every_cli_command() -> None:
     routed = set(re.findall(r'^ {8}"([^"]+)",$', entry, re.MULTILINE))
     assert "analog-dvr" in commands
     assert routed - {"--help", "-h", "--version"} == commands
+
+
+# ------------------------------------------------------------------ Issue #28: Windows app, tests and build
+
+
+def test_no_test_runs_a_bare_python_from_path() -> None:
+    """Item 1: a bare "python" may be another interpreter without the app installed."""
+    for path in Path(__file__).resolve().parent.glob("test_*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert not re.search(r"""\[\s*["']python["']\s*,\s*["']-m["']""", text), path.name
+
+
+def test_report_hides_the_short_8dot3_form_of_the_user_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Item 2: %TEMP% is often C:\\Users\\JANEDO~1\\..., the short form of C:\\Users\\Jane Doe."""
+    from openn3display import diagnostics
+
+    monkeypatch.setattr(diagnostics.Path, "home", classmethod(lambda cls: Path(r"C:\Users\Jane Doe")))
+    monkeypatch.setattr(diagnostics, "_short_path", lambda p: r"C:\Users\JANEDO~1" if p.endswith("Jane Doe") else "")
+    text = (
+        r"adb: error: cannot stat 'C:\Users\JANEDO~1\AppData\Local\Temp\tmpab12\n3_video0_rx'" "\n"
+        r'{"backup_dir": "C:\\Users\\Jane Doe\\Documents"}' "\n"
+        "c:/users/janedo~1/AppData x C:\\Users\\JANEDO~12\\other"
+    )
+    out = diagnostics._without_user_name(text)
+    assert "JANEDO~1\\" not in out and "Jane Doe" not in out and "janedo~1/" not in out
+    assert r"%USERPROFILE%\AppData\Local\Temp" in out
+    assert "%USERPROFILE%/AppData" in out
+    assert "JANEDO~12" in out  # another folder that only starts the same is left alone
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="GetShortPathNameW is Windows only")
+def test_short_path_of_the_real_home_folder_is_found() -> None:
+    from openn3display import diagnostics
+
+    home = str(Path.home())
+    short = diagnostics._short_path(home)
+    assert short and Path(short).resolve() == Path(home).resolve()
+    assert diagnostics._without_user_name(short + r"\x") == r"%USERPROFILE%\x"
+
+
+@pytest.mark.parametrize("value, ok", [(0, True), (1, False), (2, True), (3, True), (8, True), (9, False), (-1, False)])
+def test_video0_max_queued_rejects_one(value: int, ok: bool) -> None:
+    """Item 4: with one display slot the first frame is never popped, so the picture freezes."""
+    cfg = StreamConfig(video0_max_queued=value)
+    if ok:
+        cfg.validate()
+    else:
+        with pytest.raises(ValueError, match="video0_max_queued"):
+            cfg.validate()
+
+
+def test_a_saved_max_queued_of_one_is_reset(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"video0_max_queued": 1}), encoding="utf-8")
+    warned: list[str] = []
+    cfg = load_settings(path, on_warn=warned.append)
+    assert cfg.video0_max_queued == StreamConfig().video0_max_queued and warned
+
+
+def test_task_goes_idle_before_the_runner_lets_go() -> None:
+    """Item 5: no gap where the task is gone but the state is still busy."""
+    held: list[bool] = []
+    runner: DeviceTaskRunner
+
+    def on_change(state: AppState, _label: str) -> None:
+        if state == AppState.IDLE:
+            held.append(runner._lock.locked())
+
+    fsm = StateMachine(on_change=on_change)
+    runner = DeviceTaskRunner(fsm)
+    done = threading.Event()
+    assert runner.submit_exclusive(AppState.DEVICE_OP, "x", lambda _c: None, on_finally=done.set)
+    assert done.wait(5.0)
+    assert held == [True]
+    # on_finally runs after both: a follow-up task can start from there at once.
+    assert fsm.is_idle and runner.submit_exclusive(AppState.DEVICE_OP, "y", lambda _c: None)
+
+
+def test_a_refused_device_op_still_clears_its_busy_flags() -> None:
+    """Item 5: on_done runs when the task did not start, so `working` can't stay set."""
+    from fake_app import headless_app
+
+    a = headless_app()
+    a._notify = MagicMock()
+    a._tasks = MagicMock()
+    a._tasks.submit_exclusive.return_value = False
+    a.m.other_work = True
+    started = a._run_serialized_device_op("Busy", lambda: None, on_done=lambda: setattr(a.m, "other_work", False))
+    assert started is False and a.m.other_work is False
+    a._notify.assert_called_once()
+
+
+def _ps_runs(monkeypatch: pytest.MonkeyPatch, dev: DeviceController, out: str = "") -> list[list[str]]:
+    from openn3display import device as device_mod
+
+    seen: list[list[str]] = []
+
+    def fake_run(cmd: list[str], timeout: float = 20.0, **_k: Any) -> subprocess.CompletedProcess:
+        seen.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(device_mod.sys, "platform", "win32")
+    monkeypatch.setattr(dev, "_run", fake_run)
+    return seen
+
+
+def test_usb_network_adapter_is_matched_on_dji_vendor_id_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Item 6: 'RNDIS' in the description also matches a phone's USB tethering or a dock."""
+    dev = DeviceController(StreamConfig())
+    seen = _ps_runs(monkeypatch, dev, "Ethernet 7\n")
+    assert dev.detect_windows_rndis_adapter() == "Ethernet 7"
+    script = seen[0][-1]
+    assert "VID_2CA3" in script and "PnPDeviceID" in script
+    assert "RNDIS" not in script and "InterfaceDescription" not in script and "DJI" not in script
+
+
+@pytest.mark.parametrize("adapter, static, expect_netsh", [("Ethernet 7", True, True), ("Ethernet 7", False, False),
+                                                           ("", True, False)])
+def test_uninstall_puts_the_usb_network_back_on_dhcp(
+    monkeypatch: pytest.MonkeyPatch, adapter: str, static: bool, expect_netsh: bool
+) -> None:
+    from openn3display import device as device_mod
+
+    dev = DeviceController(StreamConfig())
+    monkeypatch.setattr(device_mod.sys, "platform", "win32")
+    monkeypatch.setattr(dev, "detect_windows_rndis_adapter", lambda: adapter)
+    monkeypatch.setattr(dev, "windows_rndis_has_static_ip", lambda name, ip="": static)
+    netsh: list[list[str]] = []
+    monkeypatch.setattr(dev, "_run", lambda cmd, timeout=10.0: netsh.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    ok, _msg = dev.restore_windows_rndis_dhcp()
+    assert ok
+    if expect_netsh:
+        assert netsh == [["netsh", "interface", "ip", "set", "address", "name=Ethernet 7", "dhcp"]]
+    else:
+        assert netsh == []  # nothing to undo: no permission prompt either
+
+
+def test_dhcp_restore_asks_windows_for_permission_only_when_needed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openn3display import device as device_mod
+
+    dev = DeviceController(StreamConfig())
+    monkeypatch.setattr(device_mod.sys, "platform", "win32")
+    monkeypatch.setattr(device_mod, "is_admin", lambda: False)
+    asked = MagicMock(return_value=(False, "The user said no."))
+    monkeypatch.setattr(device_mod, "run_as_admin", asked)
+    monkeypatch.setattr(dev, "windows_rndis_has_static_ip", lambda name, ip="": True)
+    monkeypatch.setattr(dev, "_run", lambda cmd, timeout=10.0: subprocess.CompletedProcess(cmd, 1, "", "denied"))
+    ok, msg = dev.restore_windows_rndis_dhcp("Ethernet 7")
+    assert not ok and "The user said no." in msg
+    assert asked.call_args.args == ("netsh.exe", ["interface", "ip", "set", "address", "name=Ethernet 7", "dhcp"])
+
+
+def test_static_address_check_reads_the_manual_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    dev = DeviceController(StreamConfig())
+    seen = _ps_runs(monkeypatch, dev, "STATIC\n")
+    assert dev.windows_rndis_has_static_ip("Ether'net") is True
+    assert "-InterfaceAlias 'Ether''net'" in seen[0][-1] and "192.168.60.1" in seen[0][-1]
+    assert "Manual" in seen[0][-1]
+
+
+def test_gui_uninstall_restores_dhcp_and_says_when_it_could_not() -> None:
+    from fake_app import headless_app
+
+    a = headless_app()
+    notes: list[tuple[str, str]] = []
+    a._notify = lambda title, text, *b, page="": notes.append((title, text))
+    a._refresh_all_status_async = MagicMock()
+    with patch.object(app_mod, "AnalogController") as analog, patch.object(app_mod, "DeviceController") as dev:
+        analog.return_value.uninstall_everything.return_value = (True, "done")
+        dev.return_value.restore_windows_rndis_dhcp.return_value = (False, "denied")
+        a._on_uninstall_everything()
+        end = time.monotonic() + 5.0
+        while not (notes and a._fsm.is_idle):
+            assert time.monotonic() < end
+            time.sleep(0.01)
+    dev.return_value.restore_windows_rndis_dhcp.assert_called_once()
+    assert notes[0][0] == "Everything is uninstalled" and "still set by hand" in notes[0][1]
+
+
+def test_cli_uninstall_restores_dhcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openn3display import cli
+
+    with patch.object(cli, "AnalogController") as analog, patch.object(cli, "DeviceController") as dev, \
+         patch.object(cli, "load_settings", return_value=StreamConfig()):
+        analog.return_value.uninstall_everything.return_value = (True, "done")
+        dev.return_value.restore_windows_rndis_dhcp.return_value = (True, "'Ethernet 7' is back on DHCP.")
+        assert cli.main(["analog-uninstall-all"]) == 0
+    dev.return_value.restore_windows_rndis_dhcp.assert_called_once()
+
+
+def test_idle_watch_starts_adb_once_per_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Item 7: one `adb get-state` per tick, not a 0.5 s retry loop of two or three."""
+    dev = DeviceController(StreamConfig())
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(dev, "adb", lambda *a, timeout=20.0: calls.append(a) or subprocess.CompletedProcess(a, 1, "", "no device"))
+    assert dev.adb_answers() is False
+    assert calls == [("get-state",)]
+
+    from fake_app import headless_app
+
+    a = headless_app()
+    a._safe_after = MagicMock()  # only the poll itself here, not the reading that follows an answer
+    with patch.object(app_mod, "DeviceController") as dc, patch.object(app_mod, "goggles_on_usb", return_value="ready"):
+        dc.return_value.adb_answers.return_value = True
+        a._watch_goggles(0, False, True, False, 1)
+    dc.return_value.adb_answers.assert_called_once_with()
+    dc.return_value.wait_for_adb_ready.assert_not_called()
+
+
+def test_bundled_adb_server_is_stopped_only_when_it_is_ours(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Item 7: our bin\\adb.exe server outlives the app and locks the folder; another adb is the user's."""
+    from openn3display import device as device_mod
+
+    ours = tmp_path / "bin" / "adb.exe"
+    ours.parent.mkdir()
+    ours.write_bytes(b"MZ")
+    monkeypatch.setattr(device_mod, "bundled_adb", lambda: ours)
+    monkeypatch.setattr(device_mod.time, "sleep", lambda _s: None)
+    ran: list[list[str]] = []
+    run = lambda cmd, **_k: ran.append(cmd)  # noqa: E731
+
+    running = [r"C:\Android\platform-tools\adb.exe"]
+    assert device_mod.stop_bundled_adb_server(images=lambda _n: running, run=run) is False
+    assert ran == []
+
+    running = [str(ours).upper()]  # Windows paths are case-insensitive
+    if sys.platform != "win32":
+        running = [str(ours)]
+    snapshots = iter([running, []])
+    assert device_mod.stop_bundled_adb_server(images=lambda _n: next(snapshots, []), run=run) is True
+    assert ran == [[str(ours), "kill-server"]]
+
+    monkeypatch.setattr(device_mod, "bundled_adb", lambda: None)  # a source checkout without bin\
+    assert device_mod.stop_bundled_adb_server(images=lambda _n: pytest.fail("not looked at"), run=run) is False
+
+
+def test_app_exit_stops_the_bundled_adb_server() -> None:
+    order: list[str] = []
+    fake_app = MagicMock()
+    fake_app.mainloop.side_effect = lambda: order.append("mainloop")
+    with patch.object(app_mod, "OpenN3DisplayApp", return_value=fake_app), \
+         patch.object(app_mod, "make_dpi_aware"), \
+         patch.object(app_mod, "stop_bundled_adb_server", side_effect=lambda: order.append("stop")):
+        assert app_mod.launch_gui() == 0
+    assert order == ["mainloop", "stop"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Toolhelp process list is Windows only")
+def test_running_images_finds_this_python() -> None:
+    from openn3display.device import running_images
+
+    me = Path(sys.executable).name
+    assert any(Path(p).name.lower() == me.lower() for p in running_images(me))
+
+
+BUILD_PS1 = Path(__file__).resolve().parents[1] / "build_exe.ps1"
+
+
+def test_build_checks_bundled_ffmpeg_and_adb_hashes() -> None:
+    """Item 3: ffmpeg.exe / adb.exe are hashed, pinned when asked, and the copies re-checked."""
+    text = BUILD_PS1.read_text(encoding="utf-8")
+    assert "$FfmpegSha256 = $env:OPENN3_FFMPEG_SHA256" in text and "$AdbSha256 = $env:OPENN3_ADB_SHA256" in text
+    assert 'Test-ToolHash "ffmpeg.exe" $ffPath $FfmpegSha256' in text
+    assert 'Test-ToolHash "adb.exe" $adbPath $AdbSha256' in text
+    assert 'Copy-CheckedTool "ffmpeg.exe"' in text and 'Copy-CheckedTool "adb.exe"' in text
+    # CI takes the tools from PATH (Chocolatey, Android SDK): no fixed hash may be baked in.
+    pins = re.findall(r"\b[0-9A-Fa-f]{64}\b", text)
+    assert pins == ["4ECAA95DF3DA3621486A043AEF8B3050B8BAFE7C901402871E816229EF82039B"]  # Zadig only
+
+
+def _powershell() -> str | None:
+    import shutil
+
+    return shutil.which("powershell") or shutil.which("pwsh")
+
+
+@pytest.mark.skipif(_powershell() is None, reason="needs PowerShell")
+@pytest.mark.parametrize("pin, ok", [("", True), ("same", True), ("other", False), ("nothex", False)])
+def test_build_tool_hash_function(tmp_path: Path, pin: str, ok: bool) -> None:
+    import hashlib
+
+    text = BUILD_PS1.read_text(encoding="utf-8")
+    fn = text[text.index("function Test-ToolHash"):text.index("$BuildStart = Get-Date")]
+    tool = tmp_path / "ffmpeg.exe"
+    tool.write_bytes(b"not really ffmpeg")
+    sha = hashlib.sha256(tool.read_bytes()).hexdigest()
+    want = {"": "", "same": sha.upper(), "other": "0" * 64, "nothex": "xyz"}[pin]
+    script = tmp_path / "t.ps1"
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n$StrictRelease = $false\n" + fn
+        + f"\n$h = Test-ToolHash 'ffmpeg.exe' '{tool}' '{want}'\n"
+        + f"Copy-CheckedTool 'ffmpeg.exe' '{tool}' '{tmp_path / 'copy.exe'}' $h\n"
+        + "Write-Output \"HASH=$h\"\n",
+        encoding="utf-8",
+    )
+    import os
+
+    # A PowerShell 7 parent's module path hides Get-FileHash from Windows PowerShell 5.1.
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    r = subprocess.run([_powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                       capture_output=True, text=True, timeout=60, env=env)
+    if ok:
+        assert r.returncode == 0, r.stderr
+        assert f"HASH={sha}" in r.stdout and (tmp_path / "copy.exe").read_bytes() == tool.read_bytes()
+    else:
+        assert r.returncode != 0 and not (tmp_path / "copy.exe").exists()
+        assert ("mismatch" in r.stderr) if pin == "other" else ("64 hex digits" in r.stderr)

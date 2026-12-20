@@ -126,8 +126,10 @@ class StreamConfig:
             raise ValueError("output_idx must be between 0 and 7")
         if self.receiver_backend not in VALID_RECEIVER_BACKENDS:
             raise ValueError(f"Unsupported receiver_backend: {self.receiver_backend!r}")
-        if not (0 <= self.video0_max_queued <= 8):
-            raise ValueError("video0_max_queued must be between 0 and 8")
+        # 0 = no cap. 1 freezes the picture: the frame on screen leaves the display queue
+        # only when the next one replaces it, so with one slot nothing more is ever pushed.
+        if not (self.video0_max_queued == 0 or 2 <= self.video0_max_queued <= 8):
+            raise ValueError("video0_max_queued must be 0 (no cap) or between 2 and 8")
         if not (15 <= self.fps <= 240):
             raise ValueError(f"Invalid fps: {self.fps}")
         if not (320 <= self.width <= 3840) or (self.width % 2):

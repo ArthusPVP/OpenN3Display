@@ -344,3 +344,104 @@ def test_single_gpu_cursor_staging_grows_instead_of_capping_at_128() -> None:
     assert "if (cur_stage && w <= cur_stage_w && h <= cur_stage_h) return true;" in grow
     assert grow.index("safe_release(cur_stage)") < grow.index("CreateTexture2D")
     assert "kCursorStageMax" in SENDER_SRC
+
+
+# ----------------------------------------------- NVENC API negotiation (#22, #24, #30)
+
+NVENC_VER_H = SENDER_DIR / "nvenc_api_ver.h"
+
+
+def test_sender_negotiates_the_nvenc_api_with_the_driver() -> None:
+    """R580 drivers (GTX 900/1000, Quadro M) stop at API 13.0: a 13.1 apiVersion gets error 15."""
+    init = SENDER_SRC[SENDER_SRC.index("bool init_nvenc("):SENDER_SRC.index("bool set_qp_floor(")]
+    assert "NvEncodeAPIGetMaxSupportedVersion" in init
+    assert init.index("NvEncodeAPIGetMaxSupportedVersion") < init.index("nvEncOpenEncodeSessionEx")
+    assert "n3_nvenc_pick(" in init and "open_p.apiVersion = nv_api;" in init
+    assert '#include "nvenc_api_ver.h"' in SENDER_SRC
+    assert '"--nvenc-api"' in SENDER_SRC
+
+
+def test_every_nvenc_struct_version_carries_the_negotiated_api() -> None:
+    """A struct stamped with the header's 13.1 next to apiVersion 13.0 is refused just the same."""
+    sets = re.findall(r"\.version\s*=\s*([^;]+);", SENDER_SRC)
+    assert len(sets) >= 14, sets
+    bad = [s for s in sets if not re.fullmatch(r"(pipe\.)?ver\((NV_ENC\w*_VER|NV_ENCODE_API_FUNCTION_LIST_VER)\)", s)]
+    assert bad == []
+    # The header's API appears only as the default and in the self-checks, never sent as is.
+    uses = [ln.strip() for ln in SENDER_SRC.splitlines() if "NVENCAPI_VERSION" in ln]
+    assert all(u.startswith(("static_assert", "uint32_t nv_api = NVENCAPI_VERSION;", "if (nv_api != ")) for u in uses), uses
+    for name in ("NV_ENC_INITIALIZE_PARAMS_VER", "NV_ENC_CONFIG_VER", "NV_ENC_PIC_PARAMS_VER",
+                 "NV_ENC_LOCK_BITSTREAM_VER", "NV_ENC_REGISTER_RESOURCE_VER", "NV_ENC_MAP_INPUT_RESOURCE_VER",
+                 "NV_ENC_PRESET_CONFIG_VER", "NV_ENC_RECONFIGURE_PARAMS_VER", "NV_ENC_CREATE_BITSTREAM_BUFFER_VER",
+                 "NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER", "NV_ENCODE_API_FUNCTION_LIST_VER"):
+        assert f"ver({name})" in SENDER_SRC, name
+
+
+def test_struct_revisions_are_the_ones_checked_for_12_2_to_13_1() -> None:
+    """nvenc_api_ver.h relies on these revisions; a new header must be checked again."""
+    header = (SENDER_DIR / "nvEncodeAPI.h").read_text(encoding="utf-8")
+    want = {"NV_ENCODE_API_FUNCTION_LIST_VER": 2, "NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER": 1,
+            "NV_ENC_PRESET_CONFIG_VER": 5, "NV_ENC_CONFIG_VER": 9, "NV_ENC_INITIALIZE_PARAMS_VER": 7,
+            "NV_ENC_RECONFIGURE_PARAMS_VER": 2, "NV_ENC_REGISTER_RESOURCE_VER": 5,
+            "NV_ENC_CREATE_BITSTREAM_BUFFER_VER": 1, "NV_ENC_MAP_INPUT_RESOURCE_VER": 4,
+            "NV_ENC_PIC_PARAMS_VER": 7, "NV_ENC_LOCK_BITSTREAM_VER": 2}
+    for name, rev in want.items():
+        m = re.search(rf"^#define {name}\s+\(?NVENCAPI_STRUCT_VERSION\((\d+)\)", header, re.M)
+        assert m and int(m[1]) == rev, name
+        assert f"(({name} >> 16) & 0xFF) == {rev}" in SENDER_SRC, name  # also checked when it builds
+    assert re.search(r"^#define NVENCAPI_MAJOR_VERSION 13$", header, re.M)
+    assert re.search(r"^#define NVENCAPI_MINOR_VERSION 1$", header, re.M)
+
+
+_NVENC_VER_TEST = r"""
+#include <stdio.h>
+#include "nvEncodeAPI.h"
+#include "nvenc_api_ver.h"
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+int main(void)
+{
+    uint32_t ma = 0, mi = 0;
+    /* Re-stamping with the header's own API changes nothing. */
+    CHECK(n3_nvenc_api(NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION) == NVENCAPI_VERSION);
+    CHECK(n3_nvenc_restamp(NV_ENC_CONFIG_VER, NVENCAPI_VERSION) == NV_ENC_CONFIG_VER);
+    CHECK(n3_nvenc_restamp(NV_ENC_REGISTER_RESOURCE_VER, NVENCAPI_VERSION) == NV_ENC_REGISTER_RESOURCE_VER);
+    /* SDK 13.0 / 12.2 values of the same struct revisions (bit 31 and revision kept). */
+    CHECK(n3_nvenc_restamp(NV_ENC_CONFIG_VER, n3_nvenc_api(13, 0)) == (13u | (9u << 16) | (7u << 28) | (1u << 31)));
+    CHECK(n3_nvenc_restamp(NV_ENC_PIC_PARAMS_VER, n3_nvenc_api(12, 2))
+          == (12u | (2u << 24) | (7u << 16) | (7u << 28) | (1u << 31)));
+    CHECK(n3_nvenc_restamp(NV_ENC_MAP_INPUT_RESOURCE_VER, n3_nvenc_api(13, 0)) == (13u | (4u << 16) | (7u << 28)));
+    /* GTX 970 / 1080 Ti / Quadro M2200 on R580 (582.xx): driver maximum 13.0. */
+    CHECK(n3_nvenc_pick((13u << 4) | 0u, 13, 1, &ma, &mi) == 1 && ma == 13 && mi == 0);
+    /* RTX on a current driver: the header's 13.1, also when the driver knows more. */
+    CHECK(n3_nvenc_pick((13u << 4) | 1u, 13, 1, &ma, &mi) == 1 && ma == 13 && mi == 1);
+    CHECK(n3_nvenc_pick((14u << 4) | 0u, 13, 1, &ma, &mi) == 1 && ma == 13 && mi == 1);
+    CHECK(n3_nvenc_pick((13u << 4) | 5u, 13, 1, &ma, &mi) == 1 && ma == 13 && mi == 1);
+    /* R550: 12.2 is the oldest API with these layouts. */
+    CHECK(n3_nvenc_pick((12u << 4) | 2u, 13, 1, &ma, &mi) == 1 && ma == 12 && mi == 2);
+    /* Older layouts are refused, and the driver's version is given back for the message. */
+    CHECK(n3_nvenc_pick((12u << 4) | 1u, 13, 1, &ma, &mi) == 0 && ma == 12 && mi == 1);
+    CHECK(n3_nvenc_pick((12u << 4) | 0u, 13, 1, &ma, &mi) == 0);
+    CHECK(n3_nvenc_pick((11u << 4) | 1u, 13, 1, &ma, &mi) == 0 && ma == 11 && mi == 1);
+    CHECK(n3_nvenc_pick(0, 13, 1, &ma, &mi) == 0);
+    if (!fails) printf("NVENC_VER_OK\n");
+    return fails != 0;
+}
+"""
+
+
+def test_nvenc_api_pick_and_restamp_in_c(tmp_path: Path) -> None:
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("Host C compiler unavailable")
+    src = tmp_path / "t.c"
+    src.write_text(_NVENC_VER_TEST, encoding="utf-8")
+    exe = tmp_path / ("t.exe" if os.name == "nt" else "t")
+    b = subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(SENDER_DIR), str(src),
+                        "-o", str(exe)], capture_output=True, text=True, timeout=120)
+    assert b.returncode == 0, b.stderr
+    r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and "NVENC_VER_OK" in r.stdout, r.stdout + r.stderr
+

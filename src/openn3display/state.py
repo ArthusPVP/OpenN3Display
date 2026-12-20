@@ -182,11 +182,13 @@ class DeviceTaskRunner:
                     if on_error is not None:
                         on_error(exc)
                 finally:
+                    # Clear the task and go back to IDLE in one step: a submit in between
+                    # would see no task but a busy state, and be refused.
                     with self._lock:
                         self._active_thread = None
                         self._active_critical = False
-                    if not self.fsm.is_closing:
-                        self.fsm.transition(AppState.IDLE, label=AppState.IDLE.value)
+                        if not self.fsm.is_closing:
+                            self.fsm.transition(AppState.IDLE, label=AppState.IDLE.value)
                     if on_finally is not None:
                         on_finally()
 

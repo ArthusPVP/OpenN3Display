@@ -197,6 +197,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "analog-uninstall-all":
         ok, msg = AnalogController(cfg, on_log=print).uninstall_everything()
         print(("OK: " if ok else "FAILED: ") + msg)
+        # The PC side too: the fixed address Fast network gave the goggles' USB adapter.
+        net_ok, net_msg = DeviceController(cfg, on_log=print).restore_windows_rndis_dhcp()
+        if net_msg:
+            print(("" if net_ok else "WARNING: ") + net_msg)
         return 0 if ok else 1
 
     if args.cmd == "analog-start":

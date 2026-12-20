@@ -51,6 +51,14 @@ def _portable_bin_candidates(exe_name: str) -> list[Path]:
     return candidates
 
 
+def bundled_adb() -> Path | None:
+    """The adb.exe shipped in this app's own bin\\ folder, if there is one."""
+    for cand in _portable_bin_candidates("adb.exe"):
+        if cand.is_file():
+            return cand
+    return None
+
+
 def find_ffmpeg(preferred: str = "") -> str:
     """Locate ffmpeg.exe from preferred override, bundled portable bin/, PATH, or WinGet."""
     if preferred and Path(preferred).is_file():

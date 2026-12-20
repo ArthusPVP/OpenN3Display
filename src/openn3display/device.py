@@ -18,9 +18,13 @@ from typing import Callable, Literal
 from .compat import check_device_compatibility, load_compatibility_manifest
 from .config import StreamConfig
 from .elf_validate import ElfValidationError, validate_executable
-from .paths import bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root, find_zadig
+from .paths import bundled_adb, bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root, find_zadig
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
+# The PC's address on the goggles' USB (RNDIS) network, and how its adapter is recognised:
+# DJI's USB vendor ID in the adapter's PnP ID (USB\VID_2CA3&PID_0020&MI_00\...).
+RNDIS_HOST_IP = "192.168.60.1"
+DJI_USB_VID_MATCH = "VID_2CA3&"
 # Run by ensure_scratch(). -h: change a link itself, never what it points to. The three
 # names inside are ours and may not be there yet. dji_mb_ctrl takes short commands only.
 _UNLOCK_SCRATCH = (
@@ -253,6 +257,89 @@ def _is_another_device(name: str) -> bool:
     return bool(name) and name not in load_compatibility_manifest()["targets"]
 
 
+def running_images(exe_name: str) -> list[str]:
+    """Full paths of the running processes called ``exe_name`` (Windows; [] elsewhere or on error)."""
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Entry(ctypes.Structure):  # PROCESSENTRY32W
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Entry)]
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Entry)]
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                   ctypes.POINTER(wintypes.DWORD)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return []
+        found: list[str] = []
+        try:
+            entry = _Entry()
+            entry.dwSize = ctypes.sizeof(_Entry)
+            more = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while more:
+                if entry.szExeFile.lower() == exe_name.lower():
+                    h = k32.OpenProcess(0x1000, False, entry.th32ProcessID)  # QUERY_LIMITED_INFORMATION
+                    if h:
+                        try:
+                            buf = ctypes.create_unicode_buffer(32768)
+                            size = wintypes.DWORD(len(buf))
+                            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                                found.append(buf.value)
+                        finally:
+                            k32.CloseHandle(h)
+                more = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+        return found
+    except (AttributeError, OSError, ValueError):
+        return []
+
+
+def _same_file(a: str | Path, b: str | Path) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def stop_bundled_adb_server(
+    *,
+    images: Callable[[str], list[str]] = running_images,
+    run: Callable[..., object] = subprocess.run,
+    wait_sec: float = 3.0,
+) -> bool:
+    """Stop the adb server if it runs from this app's own bin\\adb.exe. True if one was stopped.
+
+    That server outlives the app and keeps bin\\adb.exe open, so Windows can't replace the
+    app folder (in-app update) or delete it. A server started from another adb (Android
+    Studio, platform-tools on PATH) belongs to the user and is left alone.
+    """
+    ours = bundled_adb()
+    if ours is None or not any(_same_file(p, ours) for p in images("adb.exe")):
+        return False
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        run([str(ours), "kill-server"], capture_output=True, timeout=10.0, creationflags=flags)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    deadline = time.monotonic() + wait_sec  # the server exits a moment after it answers
+    while time.monotonic() < deadline and any(_same_file(p, ours) for p in images("adb.exe")):
+        time.sleep(0.1)
+    return True
+
+
 class DeviceController:
     """Manages ADB commands, RNDIS health, safe UI start/stop sequencing, and launcher execution."""
 
@@ -350,17 +437,26 @@ class DeviceController:
             return False, [], f"mapping check failed (rc={res.returncode}): {res.stderr or res.stdout}".strip()
         return True, [line.strip() for line in res.stdout.splitlines() if line.strip()], ""
 
+    def adb_answers(self) -> bool:
+        """One `adb get-state`: True if the goggles answer now. A phone doesn't count.
+
+        The idle watch calls this once per tick; every call starts an adb.exe process.
+        """
+        try:
+            st_r = self.adb("get-state", timeout=2.0)
+            if st_r.returncode == 0 and "device" in (st_r.stdout or "").lower():
+                if _goggles_serial or not _is_another_device(_device_name(self.shell(_NAME_SH, timeout=2.0).stdout)):
+                    return True
+        except Exception:
+            pass
+        return False
+
     def wait_for_adb_ready(self, timeout: float = 4.0) -> bool:
         """Poll `adb get-state` briefly until the goggles answer. A phone doesn't count."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            try:
-                st_r = self.adb("get-state", timeout=2.0)
-                if st_r.returncode == 0 and "device" in (st_r.stdout or "").lower():
-                    if _goggles_serial or not _is_another_device(_device_name(self.shell(_NAME_SH, timeout=2.0).stdout)):
-                        return True
-            except Exception:
-                pass
+            if self.adb_answers():
+                return True
             time.sleep(0.2)
         return False
 
@@ -961,12 +1057,16 @@ class DeviceController:
         return pc_log, ui_out
 
     def detect_windows_rndis_adapter(self) -> str:
-        """Auto-detect the Windows network interface name for DJI Goggles N3 RNDIS."""
+        """The Windows name of the goggles' USB network adapter, or "".
+
+        Matched on DJI's USB vendor ID only. A description match ('RNDIS') would also take a
+        phone's USB tethering or a dock, and the app would then change that adapter's address.
+        """
         if sys.platform != "win32":
             return ""
         ps_cmd = (
             "Get-NetAdapter -ErrorAction SilentlyContinue | "
-            "Where-Object { $_.InterfaceDescription -match 'RNDIS|DJI' -or $_.PnPDeviceID -match 'VID_2CA3' } | "
+            f"Where-Object {{ $_.PnPDeviceID -match '{DJI_USB_VID_MATCH}' }} | "
             "Select-Object -First 1 -ExpandProperty Name"
         )
         try:
@@ -978,12 +1078,8 @@ class DeviceController:
             pass
         return ""
 
-    def assign_windows_rndis_ip(self, adapter_name: str = "", ip: str = "192.168.60.1") -> tuple[bool, str]:
-        """Give this PC a fixed address on the goggles' USB network. Asks for permission if it has to."""
-        target = adapter_name.strip() or self.detect_windows_rndis_adapter()
-        if not target:
-            return False, "No DJI/RNDIS network adapter found. Connect goggles over USB first."
-        args = ["interface", "ip", "set", "address", f"name={target}", "static", ip, "255.255.255.0"]
+    def _netsh_ip(self, target: str, args: list[str]) -> tuple[bool, str]:
+        """Run ``netsh interface ip set address ...``. Asks Windows for permission if it has to."""
         r = self._run(["netsh", *args], timeout=10.0)
         if r.returncode != 0:
             if sys.platform != "win32" or is_admin():
@@ -991,7 +1087,53 @@ class DeviceController:
             ok, msg = run_as_admin("netsh.exe", args)
             if not ok:
                 return False, msg
+        return True, ""
+
+    def assign_windows_rndis_ip(self, adapter_name: str = "", ip: str = RNDIS_HOST_IP) -> tuple[bool, str]:
+        """Give this PC a fixed address on the goggles' USB network. Asks for permission if it has to."""
+        target = adapter_name.strip() or self.detect_windows_rndis_adapter()
+        if not target:
+            return False, "No DJI/RNDIS network adapter found. Connect goggles over USB first."
+        args = ["interface", "ip", "set", "address", f"name={target}", "static", ip, "255.255.255.0"]
+        ok, msg = self._netsh_ip(target, args)
+        if not ok:
+            return False, msg
         return True, f"Assigned {ip}/24 to '{target}'"
+
+    def windows_rndis_has_static_ip(self, adapter_name: str, ip: str = RNDIS_HOST_IP) -> bool:
+        """True if ``adapter_name`` still carries the fixed address set by assign_windows_rndis_ip."""
+        if sys.platform != "win32" or not adapter_name:
+            return False
+        name = adapter_name.replace("'", "''")
+        ps_cmd = (
+            f"$a = Get-NetIPAddress -InterfaceAlias '{name}' -AddressFamily IPv4 -IPAddress '{ip}' "
+            "-ErrorAction SilentlyContinue | Where-Object { $_.PrefixOrigin -eq 'Manual' }; "
+            "if ($a) { 'STATIC' } else { 'NO' }"
+        )
+        try:
+            r = self._run(["powershell", "-NoProfile", "-Command", ps_cmd], timeout=8.0)
+        except Exception:
+            return False
+        return r.returncode == 0 and (r.stdout or "").strip() == "STATIC"
+
+    def restore_windows_rndis_dhcp(self, adapter_name: str = "", ip: str = RNDIS_HOST_IP) -> tuple[bool, str]:
+        """Undo assign_windows_rndis_ip: put the goggles' USB adapter back on DHCP.
+
+        Does nothing (and asks for no permission) when the adapter is absent or doesn't carry
+        the app's fixed address. Windows keeps that address with the adapter while the goggles
+        are unplugged, so it can only be undone while they are connected.
+        """
+        if sys.platform != "win32":
+            return True, ""
+        target = adapter_name.strip() or self.detect_windows_rndis_adapter()
+        if not target:
+            return True, "The goggles' USB network adapter isn't present; its address was left as it is."
+        if not self.windows_rndis_has_static_ip(target, ip):
+            return True, f"'{target}' has no fixed address from this app."
+        ok, msg = self._netsh_ip(target, ["interface", "ip", "set", "address", f"name={target}", "dhcp"])
+        if not ok:
+            return False, f"Couldn't put '{target}' back on DHCP: {msg}"
+        return True, f"'{target}' is back on DHCP."
 
     def check_mi04_driver(self) -> tuple[str, str]:
         """Check whether DJI Goggles N3 USB interface MI_04 has WinUSB bound on Windows."""

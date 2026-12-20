@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import platform
 import re
+import sys
 import threading
 import zipfile
 from datetime import datetime
@@ -94,10 +95,42 @@ class RotatingLogWriter:
                 pass
 
 
+def _short_path(path: str) -> str:
+    """The Windows 8.3 form of ``path`` (C:\\Users\\JANEDO~1), or "" where there is none."""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        fn = ctypes.WinDLL("kernel32").GetShortPathNameW  # type: ignore[attr-defined]
+        fn.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        fn.restype = wintypes.DWORD
+        buf = ctypes.create_unicode_buffer(1024)
+        n = fn(path, buf, len(buf))
+        return buf.value if 0 < n < len(buf) else ""
+    except (AttributeError, OSError):
+        return ""
+
+
+def _home_forms() -> list[str]:
+    """Every spelling of the user folder that may show up in a log, longest first."""
+    home = str(Path.home())
+    forms = {home}
+    short = _short_path(home)
+    if short:
+        forms.add(short)  # %TEMP% is often C:\Users\JANEDO~1\AppData\Local\Temp
+    return sorted(forms, key=len, reverse=True)
+
+
 def _without_user_name(text: str) -> str:
     """Hide the Windows user folder: people share the report. Covers \\, \\\\ (JSON) and / paths."""
-    parts = [re.escape(p) for p in re.split(r"[\\/]+", str(Path.home())) if p]
-    return re.sub(r"[\\/]+".join(parts) + r"(?![\w.-])", "%USERPROFILE%", text, flags=re.IGNORECASE)
+    for home in _home_forms():
+        parts = [re.escape(p) for p in re.split(r"[\\/]+", home) if p]
+        if not parts:
+            continue
+        text = re.sub(r"[\\/]+".join(parts) + r"(?![\w.-])", "%USERPROFILE%", text, flags=re.IGNORECASE)
+    return text
 
 
 def export_support_bundle(

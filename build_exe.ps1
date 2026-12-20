@@ -6,7 +6,11 @@ param(
     [switch]$RebuildSender,
     [string]$OpenDjiRoot = "",
     # For a release: stop if OpenDJI, FFmpeg, ADB or Zadig would be missing from the portable package.
-    [switch]$StrictRelease
+    [switch]$StrictRelease,
+    # Expected SHA-256 of the ffmpeg.exe / adb.exe to bundle. Empty: the hash is only logged
+    # (CI takes them from PATH, so their builds change). Set: any other file stops the build.
+    [string]$FfmpegSha256 = $env:OPENN3_FFMPEG_SHA256,
+    [string]$AdbSha256 = $env:OPENN3_ADB_SHA256
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +29,29 @@ function Write-FileList([string]$Dir) {
     })
     [System.IO.File]::WriteAllText($list, (($lines -join "`n") + "`n"), $Utf8NoBom)
     Write-Host ("Wrote {0} ({1} files)" -f $list, $lines.Count)
+}
+
+# ffmpeg.exe and adb.exe are found in bin\, on PATH or under WinGet, so the copy that ends up in
+# the package depends on the build machine. Log each one's SHA-256 and, when a pin is given,
+# stop on any other file. Returns the hash so the copy in the package can be checked too.
+function Test-ToolHash([string]$Name, [string]$Path, [string]$Expected) {
+    $got = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $want = "$Expected".Trim().ToLowerInvariant()
+    if ($want) {
+        if ($want -notmatch '^[0-9a-f]{64}$') { throw "The pinned SHA-256 for $Name is not 64 hex digits: $want" }
+        if ($got -ne $want) { throw "$Name SHA-256 mismatch at $Path (expected $want, got $got)" }
+        Write-Host "$Name SHA-256 matches the pin: $got"
+    } else {
+        Write-Host "$Name SHA-256 (not pinned): $got from $Path"
+        if ($StrictRelease) { Write-Warning "-StrictRelease: $Name is not pinned; pass its SHA-256 to pin it." }
+    }
+    return $got
+}
+
+function Copy-CheckedTool([string]$Name, [string]$Src, [string]$Dst, [string]$Sha) {
+    Copy-Item -LiteralPath $Src -Destination $Dst -Force
+    $copied = (Get-FileHash -LiteralPath $Dst -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($copied -ne $Sha) { throw "$Name changed while it was copied into the package (expected $Sha, got $copied)" }
 }
 
 $BuildStart = Get-Date
@@ -139,8 +166,11 @@ try {
         if (-not (Test-Path $ffPath)) { throw "ffmpeg.exe not found at: $ffPath" }
         if (-not (Test-Path $adbPath)) { throw "adb.exe not found at: $adbPath" }
 
+        $ffSha = Test-ToolHash "ffmpeg.exe" $ffPath $FfmpegSha256
+        $adbSha = Test-ToolHash "adb.exe" $adbPath $AdbSha256
+
         Write-Host "Bundling FFmpeg from $ffPath..."
-        Copy-Item $ffPath (Join-Path $BinDir "ffmpeg.exe") -Force
+        Copy-CheckedTool "ffmpeg.exe" $ffPath (Join-Path $BinDir "ffmpeg.exe") $ffSha
 
         $DxgiSrc = Join-Path $Root "host\dxgi-nvenc-sender\n3_dxgi_nvenc.exe"
         if (Test-Path $DxgiSrc) {
@@ -168,10 +198,12 @@ try {
 
         $AdbDir = Split-Path -Parent $adbPath
         Write-Host "Bundling ADB + DLLs from $AdbDir..."
-        foreach ($f in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "libwinpthread-1.dll")) {
+        Copy-CheckedTool "adb.exe" $adbPath (Join-Path $BinDir "adb.exe") $adbSha
+        foreach ($f in @("AdbWinApi.dll", "AdbWinUsbApi.dll", "libwinpthread-1.dll")) {
             $srcFile = Join-Path $AdbDir $f
             if (Test-Path $srcFile) {
                 Copy-Item $srcFile (Join-Path $BinDir $f) -Force
+                Write-Host ("{0} SHA-256: {1}" -f $f, (Get-FileHash -LiteralPath $srcFile -Algorithm SHA256).Hash.ToLowerInvariant())
             }
         }
 

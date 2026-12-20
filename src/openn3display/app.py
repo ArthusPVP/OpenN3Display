@@ -24,7 +24,7 @@ from typing import Any, Callable
 from . import __app_name__, __version__, update
 from .analog import AnalogController
 from .config import StreamConfig, load_settings, save_settings
-from .device import DeviceController
+from .device import DeviceController, stop_bundled_adb_server
 from .diagnostics import RotatingLogWriter, export_support_bundle, log_file_path
 from .flow import Live, Model, Strip, app_update_notice, device_rows, last_line, side
 from .gpu_probe import detect_best_encoder
@@ -445,7 +445,8 @@ class OpenN3DisplayApp(tk.Tk):
                 net = net or (answers and ctl.dev.ping_host())
         elif quiet and usb != "absent":
             # ADB is already on after a restart with Persistent Root, or from an earlier session.
-            answers = DeviceController(self.cfg).wait_for_adb_ready(timeout=0.5)
+            # One try per tick: the watch comes back in WATCH_MS anyway.
+            answers = DeviceController(self.cfg).adb_answers()
         self._safe_after(0, lambda: self._seen(epoch, usb, known, quiet, answers, net, status))
 
     def _seen(self, epoch: int, usb: UsbState, known: bool, quiet: bool, answers: bool, net: bool,
@@ -582,6 +583,9 @@ class OpenN3DisplayApp(tk.Tk):
             AppState.DEVICE_OP, badge, lambda _cancel: fn(), on_error=_on_err, on_finally=_on_fin, critical=critical
         )
         if not started:
+            # The caller set its busy flags before asking; on_done clears them again.
+            if on_done is not None:
+                on_done()
             self._notify("The goggles are busy", "Wait until the current step has finished.")
         self._render()
         return started
@@ -713,6 +717,16 @@ class OpenN3DisplayApp(tk.Tk):
 
         self._run_serialized_device_op("Copying Analog", work, on_done=done, refresh_after=True, critical=True)
 
+    def _restore_rndis_dhcp(self, cfg: StreamConfig) -> str:
+        """Undo the fixed USB network address of Fast network. Returns what went wrong, or ""."""
+        try:
+            ok, msg = DeviceController(cfg, on_log=self._log).restore_windows_rndis_dhcp()
+        except Exception as exc:
+            ok, msg = False, str(exc) or type(exc).__name__
+        if msg:
+            self._log(f"Fast network: {msg}")
+        return "" if ok else "The goggles' USB network on this PC is still set by hand (see the log)."
+
     def _on_ask_uninstall(self) -> None:
         self.m.uninstall = "ask"
         self._select_page("Device")
@@ -724,8 +738,11 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).uninstall_everything()
             self._log(msg)
+            net_problem = self._restore_rndis_dhcp(cfg)
             title = "Everything is uninstalled" if ok else "The uninstall didn't finish"
             text = "Restart the goggles once. ADB goes off then." if ok else f"{last_line(msg)} Try again, or save a report."
+            if net_problem:
+                text += f" {net_problem}"
             self._safe_after(0, lambda: self._notify(title, text, page="Device"))
 
         def done() -> None:
@@ -1191,6 +1208,8 @@ class OpenN3DisplayApp(tk.Tk):
 
         def work() -> None:
             try:
+                # Our adb server keeps bin\adb.exe open: the helper couldn't replace the folder.
+                stop_bundled_adb_server()
                 ready = update.start_swap(prepared, pids=update.app_pids(lay), names=(lay.exe.stem,))
                 if not update.wait_ready(ready, timeout=15.0):
                     raise update.UpdateError("The update helper didn't start. Windows may block PowerShell scripts.")
@@ -1211,6 +1230,7 @@ class OpenN3DisplayApp(tk.Tk):
 
         def work() -> None:
             try:
+                stop_bundled_adb_server()
                 ready = update.start_recover(lay, pids=update.app_pids(lay), names=(lay.exe.stem,))
                 if not update.wait_ready(ready, timeout=15.0):
                     raise update.UpdateError("The update helper didn't start.")
@@ -1310,5 +1330,10 @@ class OpenN3DisplayApp(tk.Tk):
 def launch_gui() -> int:
     make_dpi_aware()
     app = OpenN3DisplayApp()
-    app.mainloop()
+    try:
+        app.mainloop()
+    finally:
+        # The adb server started from bin\adb.exe would outlive the app and keep that file
+        # open, so the app folder couldn't be replaced (update) or deleted.
+        stop_bundled_adb_server()
     return 0

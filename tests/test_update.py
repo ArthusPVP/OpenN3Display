@@ -766,3 +766,31 @@ def test_startup_reports_what_the_last_update_did() -> None:
     b = _app()
     b._app_update_startup()
     assert b.notified[0][0] == f"App updated to {__version__}"
+
+
+@pytest.mark.parametrize("kind", ["swap", "recover"])
+def test_our_adb_server_is_stopped_before_the_helper_starts(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """A running bin\\adb.exe server keeps the app folder locked, so the swap couldn't replace it."""
+    from unittest.mock import MagicMock
+
+    from openn3display import app as app_mod
+
+    order: list[str] = []
+    a = _app()
+    a._tasks = MagicMock()
+    a._tasks.submit_background.side_effect = lambda _name, work: work() or True
+    a._tasks.has_active_exclusive = False
+    a._on_close = lambda: order.append("close")
+    monkeypatch.setattr(app_mod, "stop_bundled_adb_server", lambda: order.append("stop adb"))
+    monkeypatch.setattr(update, "wait_ready", lambda *_a, **_k: True)
+    if kind == "swap":
+        a._app_prepared = update.Prepared(a._app_layout, NEW)
+        monkeypatch.setattr(update, "start_swap", lambda *_a, **_k: order.append("helper"))
+        a._app_swap()
+    else:
+        a._app_layout = update.Layout("portable", Path("C:/Apps/OpenN3Display.prev"),
+                                      Path("C:/Apps/OpenN3Display.prev/OpenN3Display.exe"))
+        monkeypatch.setattr(update.Layout, "recovery_target", lambda self: Path("C:/Apps/OpenN3Display"))
+        monkeypatch.setattr(update, "start_recover", lambda *_a, **_k: order.append("helper"))
+        a._on_app_recover()
+    assert order == ["stop adb", "helper", "close"]

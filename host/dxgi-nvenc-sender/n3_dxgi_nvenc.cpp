@@ -17,6 +17,10 @@
  *   - retries a lost desktop duplication for up to --access-lost-sec while
  *     re-sending the last frame so the receiver's dead-link timer never fires.
  *
+ * NVENC: speaks the lower of this header's API (13.1) and the driver's maximum,
+ * down to 12.2 (nvenc_api_ver.h), so R580 drivers for GTX 900/1000 and Quadro
+ * M/P GPUs (API 13.0) work too. --nvenc-api X.Y caps it for testing.
+ *
  * License: GPL-3.0-or-later, see LICENSE; linking permission in THIRD_PARTY_NOTICES.md 1.1.
  */
 
@@ -41,9 +45,29 @@
 #include <vector>
 
 #include "nvEncodeAPI.h"
+#include "nvenc_api_ver.h"
 #include "../../device/video0-rx/v0_link.h"
 
-#define N3_SENDER_VERSION "0.4.0"
+#define N3_SENDER_VERSION "0.4.1"
+
+// Re-stamping with the header's own API must give back every *_VER macro unchanged.
+static_assert(n3_nvenc_api(NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION) == NVENCAPI_VERSION, "API bits");
+static_assert(n3_nvenc_restamp(NV_ENC_CONFIG_VER, NVENCAPI_VERSION) == NV_ENC_CONFIG_VER, "restamp");
+static_assert(n3_nvenc_restamp(NV_ENC_PIC_PARAMS_VER, NVENCAPI_VERSION) == NV_ENC_PIC_PARAMS_VER, "restamp");
+static_assert(n3_nvenc_restamp(NV_ENC_LOCK_BITSTREAM_VER, NVENCAPI_VERSION) == NV_ENC_LOCK_BITSTREAM_VER, "restamp");
+// The struct revisions nvenc_api_ver.h was checked against (12.2 .. 13.1). A newer
+// nvEncodeAPI.h that changes one of them must be checked again before it builds.
+static_assert(((NV_ENCODE_API_FUNCTION_LIST_VER >> 16) & 0xFF) == 2, "FUNCTION_LIST revision");
+static_assert(((NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER >> 16) & 0xFF) == 1, "OPEN_ENCODE_SESSION_EX revision");
+static_assert(((NV_ENC_PRESET_CONFIG_VER >> 16) & 0xFF) == 5, "PRESET_CONFIG revision");
+static_assert(((NV_ENC_CONFIG_VER >> 16) & 0xFF) == 9, "CONFIG revision");
+static_assert(((NV_ENC_INITIALIZE_PARAMS_VER >> 16) & 0xFF) == 7, "INITIALIZE_PARAMS revision");
+static_assert(((NV_ENC_RECONFIGURE_PARAMS_VER >> 16) & 0xFF) == 2, "RECONFIGURE_PARAMS revision");
+static_assert(((NV_ENC_REGISTER_RESOURCE_VER >> 16) & 0xFF) == 5, "REGISTER_RESOURCE revision");
+static_assert(((NV_ENC_CREATE_BITSTREAM_BUFFER_VER >> 16) & 0xFF) == 1, "CREATE_BITSTREAM_BUFFER revision");
+static_assert(((NV_ENC_MAP_INPUT_RESOURCE_VER >> 16) & 0xFF) == 4, "MAP_INPUT_RESOURCE revision");
+static_assert(((NV_ENC_PIC_PARAMS_VER >> 16) & 0xFF) == 7, "PIC_PARAMS revision");
+static_assert(((NV_ENC_LOCK_BITSTREAM_VER >> 16) & 0xFF) == 2, "LOCK_BITSTREAM revision");
 
 namespace {
 
@@ -134,6 +158,10 @@ struct Config {
     bool probe = false;
     bool self_test = false;
     bool show_version = false;
+    // --nvenc-api X.Y: use at most this NVENC API, as (major << 4) | minor like the
+    // driver reports it; 0 = as high as the driver goes. Lets a new driver run the
+    // path an older one takes.
+    uint32_t nvenc_api_cap = 0;
 };
 
 struct DxgiNvenc {
@@ -180,6 +208,16 @@ struct DxgiNvenc {
 
     HMODULE nv_dll = nullptr;
     NV_ENCODE_API_FUNCTION_LIST nv{};
+    // NVENC API agreed with the driver (nvenc_api_ver.h): the header's, or the
+    // driver's maximum when that is older (R580 for GTX 900/1000 stops at 13.0).
+    uint32_t nv_major = NVENCAPI_MAJOR_VERSION;
+    uint32_t nv_minor = NVENCAPI_MINOR_VERSION;
+    uint32_t drv_major = 0;
+    uint32_t drv_minor = 0;
+    uint32_t nv_api = NVENCAPI_VERSION;
+    // Every struct version passed to NVENC goes through this: the header's
+    // revision, stamped with the agreed API version.
+    uint32_t ver(uint32_t header_ver) const { return n3_nvenc_restamp(header_ver, nv_api); }
     void* enc = nullptr;
     NV_ENC_REGISTERED_PTR reg_res = nullptr;
     NV_ENC_OUTPUT_PTR bitstream = nullptr;
@@ -565,6 +603,33 @@ struct DxgiNvenc {
             return false;
         }
 
+        using FnMaxVersion = NVENCSTATUS(NVENCAPI*)(uint32_t*);
+        auto max_version = reinterpret_cast<FnMaxVersion>(
+            GetProcAddress(nv_dll, "NvEncodeAPIGetMaxSupportedVersion"));
+        uint32_t driver_max = 0;
+        if (!max_version || max_version(&driver_max) != NV_ENC_SUCCESS) {
+            std::fprintf(stderr, "NvEncodeAPIGetMaxSupportedVersion failed: the NVIDIA driver is too old "
+                                 "(NVENC API %u.%u or newer is needed, R550 / 551.76 or newer)\n",
+                         N3_NVENC_MIN_MAJOR, N3_NVENC_MIN_MINOR);
+            return false;
+        }
+        drv_major = driver_max >> 4;
+        drv_minor = driver_max & 0xFu;
+        const uint32_t usable = (cfg.nvenc_api_cap && cfg.nvenc_api_cap < driver_max) ? cfg.nvenc_api_cap : driver_max;
+        if (!n3_nvenc_pick(usable, NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION, &nv_major, &nv_minor)) {
+            std::fprintf(stderr, "NVENC API %u.%u is too old: this sender needs %u.%u or newer "
+                                 "(NVIDIA driver R550 / 551.76 or newer; this driver goes up to %u.%u).\n",
+                         nv_major, nv_minor, N3_NVENC_MIN_MAJOR, N3_NVENC_MIN_MINOR, drv_major, drv_minor);
+            return false;
+        }
+        nv_api = n3_nvenc_api(nv_major, nv_minor);
+        if (nv_api != static_cast<uint32_t>(NVENCAPI_VERSION)) {
+            std::fprintf(stderr, "NVENC API %u.%u (driver maximum %u.%u; sender built for %u.%u)\n",
+                         nv_major, nv_minor, drv_major, drv_minor,
+                         static_cast<unsigned>(NVENCAPI_MAJOR_VERSION), static_cast<unsigned>(NVENCAPI_MINOR_VERSION));
+            std::fflush(stderr);
+        }
+
         using FnCreateInstance = NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*);
         auto create_inst = reinterpret_cast<FnCreateInstance>(
             GetProcAddress(nv_dll, "NvEncodeAPICreateInstance"));
@@ -574,27 +639,29 @@ struct DxgiNvenc {
         }
 
         std::memset(&nv, 0, sizeof(nv));
-        nv.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+        nv.version = ver(NV_ENCODE_API_FUNCTION_LIST_VER);
         NVENCSTATUS st = create_inst(&nv);
         if (st != NV_ENC_SUCCESS) {
-            std::fprintf(stderr, "NvEncodeAPICreateInstance failed: %d\n", static_cast<int>(st));
+            std::fprintf(stderr, "NvEncodeAPICreateInstance failed: %d (NVENC API %u.%u)\n",
+                         static_cast<int>(st), nv_major, nv_minor);
             return false;
         }
 
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open_p{};
-        open_p.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        open_p.version = ver(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER);
         open_p.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
         open_p.device = dev;
-        open_p.apiVersion = NVENCAPI_VERSION;
+        open_p.apiVersion = nv_api;
         st = nv.nvEncOpenEncodeSessionEx(&open_p, &enc);
         if (st != NV_ENC_SUCCESS || !enc) {
-            std::fprintf(stderr, "nvEncOpenEncodeSessionEx failed: %d\n", static_cast<int>(st));
+            std::fprintf(stderr, "nvEncOpenEncodeSessionEx failed: %d (NVENC API %u.%u, driver maximum %u.%u)\n",
+                         static_cast<int>(st), nv_major, nv_minor, drv_major, drv_minor);
             return false;
         }
 
         NV_ENC_PRESET_CONFIG preset_cfg{};
-        preset_cfg.version = NV_ENC_PRESET_CONFIG_VER;
-        preset_cfg.presetCfg.version = NV_ENC_CONFIG_VER;
+        preset_cfg.version = ver(NV_ENC_PRESET_CONFIG_VER);
+        preset_cfg.presetCfg.version = ver(NV_ENC_CONFIG_VER);
         st = nv.nvEncGetEncodePresetConfigEx(
             enc, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P1_GUID,
             NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset_cfg);
@@ -609,7 +676,7 @@ struct DxgiNvenc {
         const int enc_fps = (cfg.max_fps > 0 && cfg.max_fps < cfg.fps) ? cfg.max_fps : cfg.fps;
         NV_ENC_CONFIG& enc_cfg = enc_config;
         enc_cfg = preset_cfg.presetCfg;
-        enc_cfg.version = NV_ENC_CONFIG_VER;
+        enc_cfg.version = ver(NV_ENC_CONFIG_VER);
         // Infinite GOP: every IDR is forced by the sender (connect, receiver
         // request, legacy --gop cadence or safety refresh), never inserted by NVENC.
         enc_cfg.gopLength = NVENC_INFINITE_GOPLENGTH;
@@ -636,7 +703,7 @@ struct DxgiNvenc {
 
         NV_ENC_INITIALIZE_PARAMS& init_p = init_params;
         init_p = NV_ENC_INITIALIZE_PARAMS{};
-        init_p.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        init_p.version = ver(NV_ENC_INITIALIZE_PARAMS_VER);
         init_p.encodeGUID = NV_ENC_CODEC_H264_GUID;
         init_p.presetGUID = NV_ENC_PRESET_P1_GUID;
         init_p.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
@@ -656,7 +723,7 @@ struct DxgiNvenc {
         }
 
         NV_ENC_REGISTER_RESOURCE rr{};
-        rr.version = NV_ENC_REGISTER_RESOURCE_VER;
+        rr.version = ver(NV_ENC_REGISTER_RESOURCE_VER);
         rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
         rr.width = static_cast<uint32_t>(cfg.width);
         rr.height = static_cast<uint32_t>(cfg.height);
@@ -671,7 +738,7 @@ struct DxgiNvenc {
         reg_res = rr.registeredResource;
 
         NV_ENC_CREATE_BITSTREAM_BUFFER cb{};
-        cb.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        cb.version = ver(NV_ENC_CREATE_BITSTREAM_BUFFER_VER);
         st = nv.nvEncCreateBitstreamBuffer(enc, &cb);
         if (st != NV_ENC_SUCCESS) {
             std::fprintf(stderr, "nvEncCreateBitstreamBuffer failed: %d\n", static_cast<int>(st));
@@ -687,7 +754,7 @@ struct DxgiNvenc {
         if (!enc || !nv.nvEncReconfigureEncoder) return false;
         apply_qp_bounds(enc_config.rcParams, floor);
         NV_ENC_RECONFIGURE_PARAMS rp{};
-        rp.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        rp.version = ver(NV_ENC_RECONFIGURE_PARAMS_VER);
         rp.reInitEncodeParams = init_params;
         rp.reInitEncodeParams.encodeConfig = &enc_config;
         rp.resetEncoder = 0;
@@ -1022,6 +1089,15 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             if (!parse_strict_int(v, cfg.output_idx)) return false;
         } else if (a == "--duration" && next(v)) {
             if (!parse_strict_double(v, cfg.duration_sec)) return false;
+        } else if (a == "--nvenc-api" && next(v)) {
+            unsigned major = 0, minor = 0;
+            char extra = 0;
+            if (std::sscanf(v.c_str(), "%u.%u%c", &major, &minor, &extra) != 2 ||
+                major < 1 || major > 255 || minor > 15) {
+                std::fprintf(stderr, "invalid --nvenc-api (expected MAJOR.MINOR, e.g. 13.0)\n");
+                return false;
+            }
+            cfg.nvenc_api_cap = (major << 4) | minor;
         } else {
             std::fprintf(stderr, "Unknown or incomplete argument: %s\n", a.c_str());
             return false;
@@ -1167,7 +1243,9 @@ int main(int argc, char** argv) {
     }
     if (cfg.show_version) {
         // Fixed version string (no build date/time) so builds are reproducible.
-        std::printf("n3_dxgi_nvenc " N3_SENDER_VERSION " (max_res=3840x2160, link_proto=%d)\n", V0_BC_VERSION);
+        std::printf("n3_dxgi_nvenc " N3_SENDER_VERSION " (max_res=3840x2160, link_proto=%d, nvenc_api=%u.%u, nvenc_min=%u.%u)\n",
+                    V0_BC_VERSION, static_cast<unsigned>(NVENCAPI_MAJOR_VERSION),
+                    static_cast<unsigned>(NVENCAPI_MINOR_VERSION), N3_NVENC_MIN_MAJOR, N3_NVENC_MIN_MINOR);
         std::fflush(stdout);
         return 0;
     }
@@ -1178,10 +1256,11 @@ int main(int argc, char** argv) {
     }
 
     if (cfg.probe) {
-        std::printf("PROBE_OK src=%ux%u mode=%s fmt=%s\n",
+        std::printf("PROBE_OK src=%ux%u mode=%s fmt=%s nvenc_api=%u.%u driver_max=%u.%u\n",
                     pipe.src_w, pipe.src_h,
                     pipe.dual_adapter ? "optimus_dual" : "dgpu_zerocopy",
-                    pipe.nv_fmt == NV_ENC_BUFFER_FORMAT_NV12 ? "NV12_VP" : "BGRA_DIRECT");
+                    pipe.nv_fmt == NV_ENC_BUFFER_FORMAT_NV12 ? "NV12_VP" : "BGRA_DIRECT",
+                    pipe.nv_major, pipe.nv_minor, pipe.drv_major, pipe.drv_minor);
         std::fflush(stdout);
         return 0;
     }
@@ -1216,11 +1295,11 @@ int main(int argc, char** argv) {
                 return 6;
             }
             NV_ENC_MAP_INPUT_RESOURCE mr{};
-            mr.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+            mr.version = pipe.ver(NV_ENC_MAP_INPUT_RESOURCE_VER);
             mr.registeredResource = pipe.reg_res;
             if (pipe.nv.nvEncMapInputResource(pipe.enc, &mr) != NV_ENC_SUCCESS) return 6;
             NV_ENC_PIC_PARAMS pic{};
-            pic.version = NV_ENC_PIC_PARAMS_VER;
+            pic.version = pipe.ver(NV_ENC_PIC_PARAMS_VER);
             pic.inputWidth = static_cast<uint32_t>(cfg.width);
             pic.inputHeight = static_cast<uint32_t>(cfg.height);
             pic.inputBuffer = mr.mappedResource;
@@ -1233,7 +1312,7 @@ int main(int argc, char** argv) {
             pipe.nv.nvEncUnmapInputResource(pipe.enc, mr.mappedResource);
             if (st != NV_ENC_SUCCESS) return 6;
             NV_ENC_LOCK_BITSTREAM lb{};
-            lb.version = NV_ENC_LOCK_BITSTREAM_VER;
+            lb.version = pipe.ver(NV_ENC_LOCK_BITSTREAM_VER);
             lb.outputBitstream = pipe.bitstream;
             if (pipe.nv.nvEncLockBitstream(pipe.enc, &lb) != NV_ENC_SUCCESS) return 6;
             if (i == 0) {
@@ -1247,9 +1326,10 @@ int main(int argc, char** argv) {
         }
         double total_ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
         syn_tex->Release();
-        std::printf("SELF_TEST_OK frames=%d idr=%d first_au=%uB aud=%d avg_enc_ms=%.2f fmt=%s\n",
+        std::printf("SELF_TEST_OK frames=%d idr=%d first_au=%uB aud=%d avg_enc_ms=%.2f fmt=%s nvenc_api=%u.%u\n",
                     ok_frames, idrs, first_len, has_aud ? 1 : 0, total_ms / ok_frames,
-                    pipe.nv_fmt == NV_ENC_BUFFER_FORMAT_NV12 ? "NV12_VP" : "BGRA_DIRECT");
+                    pipe.nv_fmt == NV_ENC_BUFFER_FORMAT_NV12 ? "NV12_VP" : "BGRA_DIRECT",
+                    pipe.nv_major, pipe.nv_minor);
         return 0;
     }
 
@@ -1415,7 +1495,7 @@ int main(int argc, char** argv) {
         const uint64_t decided_us = now; // paces on this: the encode below takes milliseconds
 
         NV_ENC_MAP_INPUT_RESOURCE mr{};
-        mr.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+        mr.version = pipe.ver(NV_ENC_MAP_INPUT_RESOURCE_VER);
         mr.registeredResource = pipe.reg_res;
         if (pipe.nv.nvEncMapInputResource(pipe.enc, &mr) != NV_ENC_SUCCESS) {
             std::fprintf(stderr, "nvEncMapInputResource failed\n");
@@ -1425,7 +1505,7 @@ int main(int argc, char** argv) {
 
         const bool force_idr = v0_idr_should_force(&idr) != 0;
         NV_ENC_PIC_PARAMS pic{};
-        pic.version = NV_ENC_PIC_PARAMS_VER;
+        pic.version = pipe.ver(NV_ENC_PIC_PARAMS_VER);
         pic.inputWidth = static_cast<uint32_t>(cfg.width);
         pic.inputHeight = static_cast<uint32_t>(cfg.height);
         pic.inputBuffer = mr.mappedResource;
@@ -1446,7 +1526,7 @@ int main(int argc, char** argv) {
         }
 
         NV_ENC_LOCK_BITSTREAM lb{};
-        lb.version = NV_ENC_LOCK_BITSTREAM_VER;
+        lb.version = pipe.ver(NV_ENC_LOCK_BITSTREAM_VER);
         lb.outputBitstream = pipe.bitstream;
         if (pipe.nv.nvEncLockBitstream(pipe.enc, &lb) != NV_ENC_SUCCESS) {
             std::fprintf(stderr, "nvEncLockBitstream failed\n");

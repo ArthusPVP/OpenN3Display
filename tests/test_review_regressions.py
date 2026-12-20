@@ -913,3 +913,19 @@ def test_build_tool_hash_function(tmp_path: Path, pin: str, ok: bool) -> None:
     else:
         assert r.returncode != 0 and not (tmp_path / "copy.exe").exists()
         assert ("mismatch" in r.stderr) if pin == "other" else ("64 hex digits" in r.stderr)
+
+
+def test_release_workflow_enforces_strict_release_and_opendji() -> None:
+    """Release builds must pin OpenDJI, pass -StrictRelease to both builds, and verify ZIP contents."""
+    rel_yml = (BUILD_PS1.parent / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    build_ps1 = BUILD_PS1.read_text(encoding="utf-8")
+    # Pinned 40-char SHA checkout of OpenDJI
+    assert re.search(r"git -C \$odjiDir checkout [0-9a-f]{40}\b", rel_yml)
+    # Both SingleExe and Portable calls pass -StrictRelease and -OpenDjiRoot
+    assert r".\build_exe.ps1 -StrictRelease -OpenDjiRoot $odjiDir" in rel_yml
+    assert r".\build_exe.ps1 -Portable -StrictRelease -OpenDjiRoot $odjiDir" in rel_yml
+    # Post-build ZIP contents gate checks vendor_push.py + duml
+    assert "OpenN3Display/opendji/tools/root/vendor_push.py" in rel_yml
+    assert "OpenN3Display/opendji/tools/duml/duml/__init__.py" in rel_yml
+    # SingleExe also bundles opendji into PyInstaller --add-data
+    assert '"$OdjiStage;opendji"' in build_ps1

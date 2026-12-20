@@ -216,6 +216,27 @@ def test_receiver_strip_is_hidden_while_it_records() -> None:
     assert live.count("shm->ovl") == 1
 
 
+def test_menu_tune_says_now_on_unless_a_red_notice_shows() -> None:
+    run = _function(_source("n3_analog_disp.c"), "run_action")
+    tune = run[run.index("case ACT_TUNE:"):run.index("case ACT_SCAN:")]
+    assert "Now on" in tune and "dvr_notify(" in tune
+    assert "dvr_notice_text()" in tune and "dvr_notice_bad" in tune
+    scan = run[run.index("case ACT_SCAN:"):run.index("case ACT_LEAVE:")]
+    assert "dvr_notify" not in scan
+    # only a channel picked in the goggles: searches, starts and the PC app say nothing
+    assert _source("n3_analog_disp.c").count('"Now on') == 1
+
+
+def test_screen_takes_the_new_readings() -> None:
+    now = _function(_source("n3_analog_disp.c"), "ui_now")
+    for part in ("read.goggles_pct", "read.ant_active", "read.wide_radio", "hud_trend_step(", "hud_left_shown(",
+                 "menu_ant_label(", "clip_window(", "scan_hit_bits(", ".tall", ".picture_adjusted",
+                 ".filters_on", ".trying", ".clip_name", ".left_shown"):
+        assert part in now, part
+    # the trend compares readings of one picture: none, and no history, while there is none
+    assert "ic->trend.n = 0" in now and "picture ? hud_trend_step(" in now
+
+
 def test_menu_and_hud_are_drawn_at_display_resolution_on_every_path() -> None:
     """User, 2026-12-15: "The text looks a bit pixelated": it was drawn at 640x360 and enlarged."""
     disp = _source("n3_analog_disp.c")

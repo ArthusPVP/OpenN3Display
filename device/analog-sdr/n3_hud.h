@@ -86,7 +86,29 @@ static hud_view hud_update(hud_state *h, uint32_t lock, int db, uint64_t frame_a
 #ifndef HUD_BATT_FROM_MV
 #define HUD_BATT_FROM_MV 0
 #endif
-typedef struct { char stamp[24]; int mv, pct; uint64_t changed_at; int seen; } batt_state;   /* pct -1: none */
+/* pct: DJI's, -1 none. vpct: from the voltage for HUD_BATT_FROM_MV, moved 1 a reading; valid with mv. */
+typedef struct { char stamp[24]; int mv, pct, vpct; uint64_t changed_at; int seen; } batt_state;
+
+/* A percentage from the voltage of the goggles' 2S battery, for HUD_BATT_FROM_MV. -1: unknown. */
+static int batt_pct_from_mv(int mv)
+{
+    static const int k[][2] = { { 8400, 100 }, { 8000, 85 }, { 7600, 60 }, { 7300, 35 }, { 7000, 15 }, { 6600, 0 } };
+    if (mv <= 0) return -1;
+    if (mv >= k[0][0]) return 100;
+    for (unsigned i = 1; i < sizeof k / sizeof k[0]; i++)
+        if (mv >= k[i][0]) {
+            const int num = (mv - k[i][0]) * (k[i - 1][1] - k[i][1]), den = k[i - 1][0] - k[i][0];
+            return k[i][1] + (2 * num + den) / (2 * den);
+        }
+    return 0;
+}
+
+/* The shown percentage moves 1 a reading towards the voltage's, so it never jumps about. */
+static int batt_pct_step(int shown, int target)
+{
+    if (shown < 0 || target < 0) return target;
+    return shown + (target > shown) - (target < shown);
+}
 
 /* tail: the end of the log, not necessarily from the start of a line; ends in a 0 byte. */
 static void batt_feed(batt_state *b, const char *tail, size_t n, uint64_t now)
@@ -110,6 +132,7 @@ static void batt_feed(batt_state *b, const char *tail, size_t n, uint64_t now)
                 if (b->seen && memcmp(b->stamp, text, BATT_STAMP)) {
                     const char *c = strstr(p, "capacity:");
                     long pct = c ? strtol(c + 9, &stop, 10) : -1;
+                    b->vpct = batt_pct_step(b->mv ? b->vpct : -1, batt_pct_from_mv((int)mv));
                     b->mv = (int)mv;
                     b->pct = c && stop != c + 9 && (*stop == ',' || *stop == 0) && pct >= 0 && pct <= 100 ? (int)pct : -1;
                     b->changed_at = now;
@@ -129,32 +152,11 @@ static int batt_mv(const batt_state *b, uint64_t now)
     return b->mv && now - b->changed_at < BATT_OLD_US ? b->mv : 0;
 }
 
-/* A percentage from the voltage of the goggles' 2S battery, for HUD_BATT_FROM_MV. -1: unknown. */
-static int batt_pct_from_mv(int mv)
-{
-    static const int k[][2] = { { 8400, 100 }, { 8000, 85 }, { 7600, 60 }, { 7300, 35 }, { 7000, 15 }, { 6600, 0 } };
-    if (mv <= 0) return -1;
-    if (mv >= k[0][0]) return 100;
-    for (unsigned i = 1; i < sizeof k / sizeof k[0]; i++)
-        if (mv >= k[i][0]) {
-            const int num = (mv - k[i][0]) * (k[i - 1][1] - k[i][1]), den = k[i - 1][0] - k[i][0];
-            return k[i][1] + (2 * num + den) / (2 * den);
-        }
-    return 0;
-}
-
-/* The shown percentage moves 1 a reading towards the voltage's, so it never jumps about. */
-static int batt_pct_step(int shown, int target)
-{
-    if (shown < 0 || target < 0) return target;
-    return shown + (target > shown) - (target < shown);
-}
-
 /* DJI's percentage, 0..100; -1 when unknown or too old to show. */
 static int batt_pct(const batt_state *b, uint64_t now)
 {
     if (!batt_mv(b, now)) return -1;
-    return HUD_BATT_FROM_MV ? batt_pct_from_mv(b->mv) : b->pct;
+    return HUD_BATT_FROM_MV ? b->vpct : b->pct;
 }
 
 /* ---- the signal trend after the dB ----

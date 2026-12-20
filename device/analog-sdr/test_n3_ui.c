@@ -616,6 +616,17 @@ static void suite_readings(void)
     CHECK(batt_pct_from_mv(6000) == 0 && batt_pct_from_mv(0) == -1 && batt_pct_from_mv(7600) == 60);
     CHECK(batt_pct_step(80, 70) == 79 && batt_pct_step(80, 80) == 80 && batt_pct_step(70, 80) == 71);
     CHECK(batt_pct_step(-1, 70) == 70 && batt_pct_step(70, -1) == -1);
+    /* the backup moves 1 % a new log line, from the first reading on */
+    b = (batt_state){ 0 };
+    feed(&b, VOLC("10.000", "50"), 10 * S);
+    feed(&b, "12-14 23:05:12.000  1036  1036 I DUSS7F : cur_vol:8000,capacity:50,\n", 12 * S);
+    CHECK(b.vpct == 85);
+    feed(&b, "12-14 23:05:14.000  1036  1036 I DUSS7F : cur_vol:7600,capacity:50,\n", 14 * S);
+    CHECK(b.vpct == 84);
+    feed(&b, "12-14 23:05:14.000  1036  1036 I DUSS7F : cur_vol:7600,capacity:50,\n", 15 * S);
+    CHECK(b.vpct == 84); /* the same line again is no new reading */
+    feed(&b, "12-14 23:05:16.000  1036  1036 I DUSS7F : cur_vol:7600,capacity:50,\n", 16 * S);
+    CHECK(b.vpct == 83 && batt_pct(&b, 16 * S) == (HUD_BATT_FROM_MV ? 83 : 50));
 
     /* the antenna the receiver runs, and what the corner calls it */
     char ant[12] = "";
@@ -669,6 +680,15 @@ static void suite_readings(void)
     int top = 0;
     for (int i = 0; i < SCAN_HITS; i++) top += h[i].level > 13900 - 100 * SCAN_HITS;
     CHECK(top == SCAN_HITS);
+
+    /* the channel page's dots: grid channels only, bit band * 8 + ch */
+    CHECK(scan_hits(SCAN_A1, h) == 5);
+    uint64_t bits = scan_hit_bits(h, 5);
+    CHECK(bits & 1ULL << (4 * 8 + 0)); /* A1 */
+    CHECK(bits & 1ULL << (3 * 8 + 7)); /* B8 */
+    CHECK(!(bits >> 40) && scan_hit_bits(h, 0) == 0);
+    scan_hit odd[] = { { "H1", 5000, 9 }, { "R9", 5000, 9 }, { "X1", 5000, 9 }, { "R", 5000, 9 }, { "R1", 5658, 9 } };
+    CHECK(scan_hit_bits(odd, 5) == 1ULL);
 
     CHECK(status_sync("fps=60\nhsync_on_time=90\n") == 90 && status_sync("hsync_on_time=0\n") == 0);
     CHECK(status_sync("link=1\n") == 0 && status_sync("hsync_on_time=250\n") == 0);

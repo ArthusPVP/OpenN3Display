@@ -753,6 +753,8 @@ typedef struct {
     n3_menu menu;
     chan_state chan;      /* channel on now; may be one outside the grid, such as H3 */
     hud_state hud;
+    hud_trend trend;      /* the signal's last 2 s, for the arrow after the dB */
+    hud_left left;        /* smart hide of the bottom left corner */
     ui_readings read;
 } input_ctl_t;
 
@@ -1274,10 +1276,17 @@ static void run_action(input_ctl_t *ic, menu_action a)
     switch (a.act) {
     case ACT_NONE:
         break;
-    case ACT_TUNE:
+    case ACT_TUNE: {
         channel_set_grid(ic, a.band, a.ch, now);
         send_tune(ic, ic->chan.name, ic->chan.mhz);
+        /* Picked in the goggles: say where it went, unless a failure is still on screen. */
+        if (!(dvr_notice_text() && dvr_notice_bad)) {
+            char now_on[16];
+            snprintf(now_on, sizeof now_on, "Now on %s", ic->chan.name);
+            dvr_notify("menu tune", 0, now_on);
+        }
         break;
+    }
     case ACT_SCAN:
         chan_scan(&ic->chan, &ic->read, now);
         send_analog_cmd(ic->cmd_path, "search common\n");
@@ -1395,17 +1404,16 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     static const char *const fmt[3] = { "MP4 clean", "AVI", "MP4 + HUD" };
     static const char *const sharp[SHARPNESS_MAX + 1] = { "Off", "Low", "Medium", "High" };
     static hud_view hud;
-    static char sat[8], trying[32], bright[8], contr[8], gam[8];
+    static char sat[8], trying[32], bright[8], contr[8], gam[8], ant_label[8], left_key[32];
+    static const char *names[3];
     /* Bandwidth: the one running now, or the one picked for the next start */
     const int wide_now = ic->read.wide_radio, wide_next = ic->rf_bw == 5;
     const char *const rf_bw = wide_next == wide_now ? (wide_now ? "20 MHz" : "10 MHz")
                             : wide_next ? "20 MHz next start" : "10 MHz next start";
     const char *notice = dvr_notice_text();
     const int scanning = shm->mode == 2u && frame_age < SCAN_STEP_US, searching = scanning || ic->chan.n_tries;
-    if (ic->chan.n_tries && !notice) {
+    if (ic->chan.n_tries)
         snprintf(trying, sizeof trying, "Trying %s, %u MHz", ic->chan.tried.name, ic->chan.tried.mhz);
-        notice = trying;
-    }
     if (searching) {
         /* The search card or the channel being tried is on screen. */
         hud_tuned(&ic->hud, now);
@@ -1413,6 +1421,17 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     } else {
         hud = hud_update(&ic->hud, shm->hsync_score, shm->signal_db, frame_age, notice != NULL, now);
     }
+    /* The arrow after the dB compares readings of one picture: none while there is none. */
+    const int picture = hud.bars > 0 && !hud.gone && !hud.card && !searching;
+    if (!picture) ic->trend.n = 0;
+    const int trend = picture ? hud_trend_step(&ic->trend, shm->signal_db, now) : 0;
+    const int waves = menu_ant_label(ic->ant_mode, ic->read.ant_active, ant_label);
+    snprintf(left_key, sizeof left_key, "%s|%d|%d|%d", ic->chan.name, ic->ant_mode, wide_now, waves);
+    const int left_shown = hud_left_shown(&ic->left, left_key, ic->menu.page != MP_CLOSED, hud.bars <= 1, now);
+    /* The clips page: up to 3 names; without any, why (recording, reading the SD), or none yet. */
+    int clip_pick = 0;
+    const unsigned n_clips = clip_window(names, &clip_pick);
+    const char *clip_note = n_clips ? NULL : clip_text();
     snprintf(sat, sizeof sat, "%d %%", ic->saturation);
     picture_adj_text(bright, sizeof bright, ic->brightness);
     picture_adj_text(contr, sizeof contr, ic->contrast);
@@ -1423,8 +1442,16 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
         .rec_s = worker ? (int)((now - started) / 1000000u)
                : shm->hud_meta & (1u << 10) ? (int)((shm->hud_meta >> 11) & 0x1fffu) : -1,
         .goggles_mv = ic->read.goggles_mv, .status_line = ic->show_osd && !searching,
-        .notice = notice, .notice_bad = notice && notice != trying && dvr_notice_bad,
-        .clip_note = clip_text(), .batt_pct = -1, /* the rest of the new view: Task 7 */
+        .notice = notice, .notice_bad = notice && dvr_notice_bad,
+        .clip_name = { n_clips > 0 ? names[0] : NULL, n_clips > 1 ? names[1] : NULL, n_clips > 2 ? names[2] : NULL },
+        .clip_pick = clip_pick, .clip_note = clip_note,
+        .tall = !ic->aspect_16_9,
+        .picture_adjusted = ic->brightness || ic->contrast || ic->gamma || ic->sharpness || ic->fast_bw,
+        .filters_on = !!ic->despike + !!ic->mono_comb + !!ic->chroma_smooth + !!ic->weak_adapt,
+        .hits = scan_hit_bits(ic->read.hits, ic->read.n_hits),
+        .batt_pct = ic->read.goggles_pct, .trend = trend, .left_shown = left_shown,
+        .ant_label = ant_label, .ant_waves = waves, .wide = wide_now,
+        .trying = !scanning && ic->chan.n_tries ? trying : NULL,
         .value = {
             [SET_ASPECT] = ic->aspect_16_9 ? "16:9" : "4:3", [SET_SATURATION] = sat,
             [SET_BW] = ic->fast_bw ? "On" : "Off", [SET_STANDARD] = std[ic->std_mode],

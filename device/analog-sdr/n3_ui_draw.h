@@ -369,11 +369,6 @@ static void ui_compose(uint8_t *out, int y, int chroma, const void *context)
 
 /* ---- menu panel ---- */
 
-static void ui_time(char out[16], int s)
-{
-    snprintf(out, 16, "%02d:%02d", s / 60 % 100, s % 60);
-}
-
 /* The helper line of More and its groups: what the selected tile does, for the value it has now. */
 static const char *ui_help(int tile, const char *value, int recording)
 {

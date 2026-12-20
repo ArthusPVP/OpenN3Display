@@ -19,7 +19,13 @@ display, multiplied by 1,000 / 240.
 | --- | ---: | ---: |
 | Conventional analog receiver | 11 | 45.8 ms |
 | OpenN3Display v0.5.0 on Goggles N3 | 16 and 19 | 66.7 and 79.2 ms |
-| Sync holdover branch on Goggles N3 | 16–18 | 66.7–75.0 ms |
+| Sync holdover before the v0.6.1 rebase | 16–18 | 66.7–75.0 ms |
+| v0.6.1 + sync holdover on Goggles N3 | 17–18 | 70.8–75.0 ms |
+
+The tester reported 17 to 18 camera frames after the v0.6.1 rebase.
+This falls within the earlier holdover range. No worsening was observed
+after rebasing. There is no paired stock v0.6.1 measurement to isolate
+the effect of holdover on that release.
 
 The baseline and branch readings overlap at the approximately one-frame
 resolution of the measurement. This comparison found no clear increase in

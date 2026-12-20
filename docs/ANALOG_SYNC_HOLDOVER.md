@@ -87,3 +87,16 @@ and recover. Repeat with the same channel, transmitter and antenna settings.
   Reference for the technique and the measured failure modes. No code was copied.
 - [SDRangel ATV demodulator](https://github.com/f4exb/sdrangel/blob/master/plugins/channelrx/demodatv/readme.md).
   Reference for luma-only and automatic loss-of-color handling.
+## Engineering basis
+
+| Reference | Relationship to this change |
+| --- | --- |
+| [TI TVP5150AM1 video decoder](https://www.ti.com/lit/ds/symlink/tvp5150am1.pdf) | The device uses a line-locked sampling PLL, describes weak-signal acquisition and exposes horizontal, vertical and color lock separately. This supports separating line-period confidence, field origin and color decisions. |
+| [TI LM1881 sync separator, section 8](https://www.ti.com/lit/ds/symlink/lm1881.pdf#page=8) | The separator exposes back-porch and field timing as different signals and integrates broad vertical pulses. Its default vertical pulse covers an unusually long input sync pulse without serrations. The software likewise treats VBI and repeated tip/porch structure as distinct evidence. |
+| [Analog Devices ADV7180, features and Color Kill Enable](https://www.analog.com/media/en/technical-documentation/data-sheets/adv7180.pdf#page=38) | Its mini time-base corrector tracks line length, and the color killer uses consecutive observations before enabling or suppressing chroma. This gives hardware precedent for timing recovery and useful monochrome output. The persistence rule is also a reference for investigating flashes. |
+| [vhs-decode technical breakdown](https://github.com/oyvindln/vhs-decode/wiki/technical-breakdowns#time-base-correction) | The offline decoder separates field timing and resampling from chroma decoding and can estimate sync from earlier fields. The N3 applies a causal version with bounded corrections while it receives new samples. |
+
+These references motivate the architecture. The ±100 ppm learning gate,
+acceptance windows, field counts and unbounded COAST duration are local design
+choices. The cited devices do not validate those values or show that picture
+detail survives when the received samples contain no usable video.

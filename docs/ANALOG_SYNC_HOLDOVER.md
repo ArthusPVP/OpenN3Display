@@ -1,0 +1,89 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# Analog CVBS sync through weak signal
+
+Status: experimental. Live observations are from one DJI Goggles N3
+(`e3t_zv300`, firmware `01.00.0900`) and one NTSC camera on A1 (5865 MHz).
+PAL and longer fades were exercised with synthetic samples. The phone clips
+document visible behavior. They do not provide a glass-to-glass latency
+measurement.
+
+## What the decoder does
+
+- Follow accepted H-sync edges while the signal is clean. Learn a separate
+  long-term line period from well-supported fits with low residual error.
+  Observed offsets outside ±100 ppm of the standard are excluded from that
+  estimate. The measured offset is relative to the receiver's sample clock.
+- Keep the predicted horizontal and vertical timing through a fade. In weak
+  strips, render live luma from the predicted active part of each line. Rows
+  crossing transport holes use the existing concealment. H-sync coverage is
+  still measured from accepted pulses.
+- Confirm an alternate grid in independent sample windows using H timing and
+  recognizable VBI before replacing it. A verified vertical shift can move
+  the field origin and parity without resetting the horizontal clock.
+- Use a repeated sync-tip and porch pattern over multiple lines to recenter
+  the picture. Apply the correction between fields. A strong, distant
+  candidate can use a larger step after three consistent field observations.
+- Keep the grid without a wall-clock timeout while the sample stream stays
+  continuous. A confirmed replacement, stream change, or invalid sample
+  history can still reset it. Without usable picture samples the output can
+  still be noise.
+
+## Bench history
+
+| Experiment | Result |
+| --- | --- |
+| Initial 30-second holdover | The native menu still ran the older installed daemon. The PC session showed dropouts and reacquisitions, so neither negative visual result isolated the new path. Later tests used the PC launch path and verified the running diagnostic version. |
+| HSYNC2, diagnostics on the display and in the log | PROVEN on N3: the recording showed bands in `COAST STATIC` while the H period was still valid. That output used raw samples at a fixed spacing. Separately, eight vertical checks reset the horizontal grid. In the first visible event, full acquisition took about 2.26 s after the reset. |
+| HSYNC3, independent vertical realignment | PROVEN on N3: 13 vertical corrections retained the horizontal grid. Seven separate `new_grid` resets remained. One discarded the reference after 11.42 s without accepted H pulses. The tester still found the overall picture poor. |
+| HSYNC4, clock diagnostics | Synthetic +50 ppm verified the independent observed and applied estimates. This version was built locally. The clock diagnostics were first used on hardware with HSYNC5. |
+| HSYNC5, confirmed alternate grid and live luma in COAST | PROVEN on N3: recognizable picture survived in monochrome during fades. A gray startup with about −30 dB was traced to a disconnected camera. A later valid test showed sideways drift and wrap before reset. Logs showed the last weak fit moving from roughly −11 ppm to −24 ppm and an explicit timeout at about 30 s. |
+| HSYNC6, stable clock, blanking correction and no timeout | The tester reported much better weak-signal behavior. The phone clip showed a horizontal band with parts of the scene at different heights. The log showed vertical corrections as large as 114 lines without a corresponding H reset. |
+| HSYNC7, hold vertical on poor H coverage and defer lateral correction to field boundaries | The tester reported the new desync was resolved. The log located the blanking interval with an error of 29.8 µs, close to half an NTSC line, but applied just 0.75 µs per correction. |
+| HSYNC8, quicker recentering | Synthetic tests passed with a blanking interval offset by ±28 µs. High-confidence candidates far from the edge can use a 2.5 µs step. The build was installed on one N3 and the tester reported a favorable overall result. Recovery time and false detection rate at range remain unmeasured. |
+
+One remaining symptom is a flash at intermediate signal strength. An HSYNC7
+log showed consecutive fields about 16 ms apart switching between zero and
+240 predicted luma rows without a reset. Different contrast or color behavior,
+and RF gain changes, remain possible contributors. Field-level hysteresis and
+consistent luma levels are follow-up work. One PC-launched DVR session also
+reported `REC ERROR:NO ACCESS`. The session log does not identify which
+storage operation failed.
+
+## Troubleshooting build
+
+Use the usual Android NDK and build script. The switch produces a separate
+userspace build under `build/analog-troubleshoot`. The normal packaged
+binaries and their manifests are untouched by this command.
+
+```powershell
+./device/analog-sdr/build_userspace.ps1 -SyncTroubleshooting
+```
+
+Use the diagnostic daemon in a development installation of Analog. After
+reproducing a fade, capture the session log before starting Analog again.
+
+```powershell
+adb pull /data/local/tmp/odji/sdr_daemon.log
+```
+
+- `[hsync]` reports acquisition, grid/reset transitions and recovery
+  decisions, including pulse counts, phase, applied correction and period.
+  Repeated rejections are sampled about every 200 ms.
+- `[hsync-clock]` samples observed and applied offsets, fit residual,
+  accepted observations and the trusted estimate. Divide ppb by 1,000 for ppm.
+- `[hsync-probe]` reports alternate-grid votes and VBI evidence.
+- `[hsync-coast]` reports use of the stable clock and blanking corrections.
+- `[hsync-field]` samples abnormal fields with predicted start/end sample
+  positions, the renderer sequence, parity, luma rows and close reason.
+
+The shipping build omits these new logs. Both builds retain the project's
+existing operational logs. Neither build adds a sync HUD to live video or
+recordings. Start with a clean NTSC picture for 10 s, then fade progressively
+and recover. Repeat with the same channel, transmitter and antenna settings.
+
+## References
+
+- [Tinkerglass sync measurements](https://github.com/tinkerglass-org/tinkerglass/blob/main/mods/analog/SYNC.md).
+  Reference for the technique and the measured failure modes. No code was copied.
+- [SDRangel ATV demodulator](https://github.com/f4exb/sdrangel/blob/master/plugins/channelrx/demodatv/readme.md).
+  Reference for luma-only and automatic loss-of-color handling.

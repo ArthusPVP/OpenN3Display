@@ -66,6 +66,8 @@ void cvbs_grid_fit(cvbs_t *d)
     int64_t ln = d->eh_lam[0];
     for (int i = 1; i < d->eh_n; i++) if (d->eh_lam[i] > ln) ln = d->eh_lam[i];
     double c0 = 0.0, c1 = 0.0, lim = 1e9;
+    double residual_msq = 0.0, span = 0.0;
+    int inliers = 0, have_slope = 0;
     for (int pass = 0; pass < 2; pass++) {
         double sx = 0, sy = 0, sxx = 0, sxy = 0, ss = 0, xmin = 0;
         int n = 0;
@@ -79,22 +81,79 @@ void cvbs_grid_fit(cvbs_t *d)
         }
         if (n < 3) return;
         double den = n * sxx - sx * sx;
-        if (n >= 24 && xmin < -60.0 && den > 0.0) {
+        have_slope = n >= 24 && xmin < -60.0 && den > 0.0;
+        if (have_slope) {
             c1 = (n * sxy - sx * sy) / den;
             c0 = (sy - c1 * sx) / n;
         } else {
             c1 = 0.0;
             c0 = sy / n;
         }
+        inliers = n;
+        span = -xmin;
+        residual_msq = (ss - c0 * sy - c1 * sxy) / n;
         double var = ss / n - (sy / n) * (sy / n);
         lim = 3.0 * m_sqrtf((float)(var > 0.0 ? var : 0.0)) + 0.6;
         if (lim > 3.0) lim = 3.0;
     }
     double a = cvbs_gt(d, ln) + 0.5 * c0;
     double b = crystal_period(d->gb + 0.25 * c1, d->L_nom);
+    if (have_slope) {
+        cvbs_clock_fit_t *fit = &d->clock_fit;
+        fit->sequence++;
+        fit->inliers = (uint32_t)inliers;
+        fit->span_lines = (uint32_t)span;
+        fit->observed_ppb = (int32_t)(((d->gb + c1) / d->L_nom - 1.0) * 1e9);
+        fit->applied_ppb = (int32_t)((b / d->L_nom - 1.0) * 1e9);
+        fit->phase_ns = (int32_t)(c0 * 1000.0 / d->spu);
+        fit->residual_rms_ns = (uint32_t)(m_sqrtf((float)(residual_msq > 0.0 ? residual_msq : 0.0))
+                                          * 1000.0 / d->spu);
+        /* Independent line spans, both enough support and low residual.
+         * Trust clock offsets only within 100 ppm of the video standard. */
+        if (fit->observed_ppb >= -100000 && fit->observed_ppb <= 100000 &&
+            fit->inliers >= 140 && fit->span_lines >= 150 && fit->residual_rms_ns <= 100 &&
+            (!d->clock_anchor_count || ln - d->trusted_fit_line >= 200)) {
+            const double observed = d->gb + c1;
+            if (d->clock_anchor_count)
+                d->trusted_period += 0.01 * (observed - d->trusted_period);
+            else
+                d->trusted_period = observed;
+            d->clock_anchor_count++;
+            d->trusted_fit_line = ln;
+        }
+    }
     d->gl = ln;
     d->ga = a;
     d->gb = b;
+}
+
+/* After a fade, correct phase without interpreting the jump as clock drift.
+ * Require a cluster within +/-0.2 us. Keep the old period and leave a fifth
+ * of the offset (at most 0.6 us) for the normal +/-1 us tracker. */
+int cvbs_grid_resume(cvbs_t *d, float *errors, int n, int tried)
+{
+    cvbs_resume_t *r = &d->resume;
+    r->sequence++;
+    r->tried = (uint32_t)tried;
+    r->detected = (uint32_t)n;
+    r->coherent = r->used = 0;
+    r->accepted = 0;
+    r->phase_ns = r->correction_ns = 0;
+    r->previous_period_ns = (uint32_t)(d->gb * 1000.0 / d->spu + 0.5);
+    r->measured_period_ns = 0;
+    if (n == 0) return 0;
+    const float center = median_f(errors, n);
+    r->phase_ns = (int32_t)(center * 1000.0 / d->spu);
+    int good = 0;
+    for (int i = 0; i < n; i++)
+        if (m_fabsf(errors[i] - center) <= 0.2 * d->spu) good++;
+    r->coherent = (uint32_t)good;
+    if (n < 6 || n * 6 < tried || good < 6 || good * 6 < tried || good * 2 <= n) return 0;
+    r->accepted = 1;
+    r->correction_ns = (int32_t)(0.8 * center * 1000.0 / d->spu);
+    d->ga += 0.8 * center;
+    d->eh_n = d->eh_w = 0;
+    return 1;
 }
 
 /* ---------------------------------------------------------------- one H edge */
@@ -273,7 +332,7 @@ static void acq_smooth(int8_t *restrict a, int n)
 
 /* Lock onto the newest ~1.3 fields: levels, standard, line grid of the newest contiguous stretch, newest V-sync.
  * On success the field after that V-sync is the next to build and 1 is returned. */
-int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v)
+int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v, int probe)
 {
     static double e[4096], ea[4096];
     static int64_t el[4096];
@@ -354,7 +413,8 @@ int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v)
         if (k > bestc) { bestc = k; stdp = cand[c]; L0 = k ? median_f(dl, k) : Ln; }
     }
     if (!stdp || bestc < 35) { DBG("acq: fail at line %d\n", __LINE__); return 0; }
-    cvbs_set_std(d, stdp);
+    /* During holdover first verify a line train anywhere in phase. Leave the
+     * live grid and standard untouched until the full fit succeeds. */
 
     /* newest contiguous stretch on one grid: walk back from the newest edge, stop at 16 off-grid in a row */
     int m = 0, off = 0;
@@ -389,8 +449,57 @@ int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v)
             lim = 1.5;
         }
     }
-    if (m_fabs(b / d->L_nom - 1.0) > 0.01) { DBG("acq: fail at line %d\n", __LINE__); return 0; }
+    if (m_fabs(b / ((double)d->cfg.fs / stdp->fh) - 1.0) > 0.01) { DBG("acq: fail at line %d\n", __LINE__); return 0; }
 
+    if (probe) {
+        /* Validate VBI against the candidate only. Restore the live clock,
+         * levels and standard before deciding whether to replace it. */
+        const double ga = d->ga, gb = d->gb;
+        const int64_t gl = d->gl;
+        const cvbs_std_t *old_std = d->std;
+        const float old_tip = d->tip, old_sync = d->sync_h;
+        const double anchor = (double)s + a;
+        d->ga = anchor;
+        d->gb = b;
+        d->gl = 0;
+        d->std = stdp;
+        d->tip = tip;
+        d->sync_h = blank - tip;
+        int64_t field;
+        int par;
+        const int valid = cvbs_vsync(d, v, 0, (int)(2 * el[m - 1]) + 2,
+                                     -6, -6, &field, &par);
+        const double vbi = valid ? cvbs_gt(d, field) - 0.5 * par * b : 0.0;
+        d->ga = ga;
+        d->gb = gb;
+        d->gl = gl;
+        d->std = old_std;
+        d->tip = old_tip;
+        d->sync_h = old_sync;
+        d->probe_vbi = valid;
+        if (!valid) return 0;
+
+        double phase = 0.0;
+        int agrees = 0;
+        if (d->probe_votes) {
+            const double lines = (anchor - d->probe_anchor) / d->probe_period;
+            phase = (lines - m_round(lines)) * d->probe_period;
+            const double field_lines = (vbi - d->probe_vbi_at) / d->probe_period;
+            const double fields = m_round(field_lines / (stdp->field_lines + 0.5));
+            agrees = d->probe_std == stdp->id && fields >= 1 &&
+                     m_fabs(field_lines - fields * (stdp->field_lines + 0.5)) <= fields * 0.6 &&
+                     m_fabs(b - d->probe_period) <= b * 0.0001 &&
+                     m_fabs(phase) <= 2.0 * spu;
+        }
+        d->probe_phase_ns = (int32_t)(phase * 1000.0 / spu);
+        d->probe_votes = agrees ? d->probe_votes + 1 : 1;
+        d->probe_anchor = anchor;
+        d->probe_period = b;
+        d->probe_vbi_at = vbi;
+        d->probe_std = stdp->id;
+        return 1;
+    }
+    cvbs_set_std(d, stdp);
     d->gl = 0;
     d->ga = (double)s + a;
     d->gb = crystal_period(b, d->L_nom);

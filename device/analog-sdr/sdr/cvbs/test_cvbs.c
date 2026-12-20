@@ -581,7 +581,7 @@ static void test_carrier(void)
 /* The stream can miss a piece without a mark (a short radio dropout, a capture). The old line grid then fits by
  * chance: half a line off it still meets the equalizing pulses, a whole number of lines off it meets every line,
  * but the picture is shifted. Both have to end. */
-typedef struct { const gen_t *g; double off; int on, fields, back; } gap_t;
+typedef struct { const gen_t *g; double off; int on, fields, back; uint32_t vertical, resets; } gap_t;
 static void see_gap(const cvbs_t *d, int idx, void *ctx)
 {
     gap_t *c = (gap_t *)ctx;
@@ -592,9 +592,38 @@ static void see_gap(const cvbs_t *d, int idx, void *ctx)
     const double h = ((t / c->g->fs + 3e-3) * c->g->S->fh + g_gap) * 2.0 - (d->par ? nl + 1 : 0);
     (void)idx;
     c->fields++;
+    c->vertical = d->vertical_realigns;
+    c->resets = d->resets;
     c->off = remainder(h, 2.0 * nl);
     c->on = 100 * d->active_h_edges / d->rows;
     if (fabs(c->off) > 0.3 || c->on < 90) c->back = c->fields;      /* the last field that was wrong */
+}
+
+static double h_fade(double t)
+{
+    return t >= 0.130 && t < 0.150 ? -60.0 : 36.0;
+}
+
+/* A phase step of two microseconds puts sync outside the tracking window.
+ * Recover on the existing grid without waiting for a full reacquisition. */
+static void test_h_return(void)
+{
+    for (int pal = 0; pal < 2; pal++) {
+        gen_t g = { pal ? &CVBS_STD_PAL_BG : &CVBS_STD_NTSC_M, 15.36e6, 0, 0.6, 0, 0 };
+        for (int sign = -1; sign <= 1; sign++) {
+            /* Also test a 20 ms loss with an unchanged transmitter clock. */
+            g_cnr_at = sign == 0 ? h_fade : NULL;
+            gap_t c = { &g, 0.0, 0, 0, 0 };
+            g_gap = sign * 2e-6 * g.S->fh;
+            run(&g, (long)(0.35 * g.fs), see_gap, &c);
+            g_cnr_at = NULL;
+            printf("%s H step %+d us: %d affected fields, %d%% final sync\n",
+                   pal ? "PAL" : "NTSC", sign * 2, c.back, c.on);
+            CHECK(c.fields >= 8 && c.back <= 2 && c.on >= 95 && fabs(c.off) < 0.005,
+                  "H recovery pal=%d sign=%d fields=%d last_bad=%d offset=%g", pal, sign, c.fields, c.back, c.off);
+        }
+    }
+    g_gap = 0.0;
 }
 
 static void test_gaps(void)
@@ -607,7 +636,10 @@ static void test_gaps(void)
             gap_t c = { &g, 0.0, 0, 0, 0 };
             g_gap = gaps[i];
             run(&g, (long)(0.5 * g.fs), see_gap, &c);
-            printf("%s gap of %.2f lines: right after %d fields\n", s ? "PAL" : "NTSC", gaps[i], c.back);
+            printf("%s gap of %.2f lines: right after %d fields, V realign=%u H resets=%u\n",
+                   s ? "PAL" : "NTSC", gaps[i], c.back, c.vertical, c.resets);
+            if (gaps[i] == 12.0 || gaps[i] == 100.0)
+                CHECK(c.vertical == 1 && c.resets == 1, "whole-line gap must retain the H grid");
             CHECK(c.fields > 8 && c.on >= 90, "%s, gap of %.2f lines: %d%% of the lines in sync", s ? "PAL" : "NTSC", gaps[i], c.on);
             CHECK(fabs(c.off) < 0.3, "%s, gap of %.2f lines: picture off by %.1f half lines", s ? "PAL" : "NTSC", gaps[i], c.off);
         }
@@ -1352,8 +1384,29 @@ static void test_phase1a(void)
     bars = BARS;
 }
 
+static void test_clock_fit_telemetry(void)
+{
+    cvbs_t *d = calloc(1, cvbs_sizeof());
+    CHECK(d, "clock fit test allocation");
+    cvbs_cfg_t cfg = {.fs = 15360000, .std = CVBS_NTSC};
+    cvbs_init(d, &cfg);
+    d->gb = d->L_nom;
+    d->ga = 1000.0;
+    for (int i = 0; i < 160; i++)
+        cvbs_grid_add(d, i, 1000.0 + (double)i * d->L_nom * 1.00005);
+    cvbs_grid_fit(d);
+    const cvbs_clock_fit_t f = cvbs_timing(d).clock_fit;
+    CHECK(f.sequence == 1 && f.inliers >= 120 && f.span_lines >= 120,
+          "clean clock fit must report its support");
+    CHECK(f.observed_ppb >= 49998 && f.observed_ppb <= 50002 &&
+          f.applied_ppb >= 12498 && f.applied_ppb <= 12502 && f.residual_rms_ns < 2,
+          "clock fit must distinguish the measured 50 ppm from the applied 12.5 ppm");
+    free(d);
+}
+
 int main(int argc, char **argv)
 {
+    test_clock_fit_telemetry();
     n3_video_lock video = {0};
     for (uint64_t t = 20000; t < 3000000; t += 20000)
         n3_video_lock_field(&video, t, 0, 50);
@@ -1375,11 +1428,25 @@ int main(int argc, char **argv)
         cvbs_grain_row(simd, before);
         CHECK(!memcmp(scalar, simd, sizeof scalar), "grain parity %d", i);
     }
-    /* Feed an erased raster until the H flywheel expires. */
+    /* Feed an erased raster beyond the former 30-second limit. */
     cvbs_t *d = calloc(1, cvbs_sizeof());
     cvbs_cfg_t cfg = {.fs = 15360000, .std = CVBS_NTSC};
     cvbs_init(d, &cfg);
     d->gb = d->L_nom;
+    d->ga = 1000;
+    float scattered[] = { -42, -32, -22, -12, 12, 22, 32, 42 };
+    CHECK(!cvbs_grid_resume(d, scattered, 8, 32) && d->ga == 1000 && d->gb == d->L_nom,
+          "scattered pulses must not steer H timing");
+    cvbs_resume_t attempt = cvbs_timing(d).resume;
+    CHECK(attempt.detected == 8 && attempt.tried == 32 && attempt.coherent < 6 &&
+          !attempt.accepted && attempt.correction_ns == 0 && attempt.measured_period_ns == 0,
+          "rejected H timing diagnostics");
+    float aligned[] = {15, 15, 15, 15, 15, 15, 15, 15};
+    CHECK(cvbs_grid_resume(d, aligned, 8, 32), "coherent H pulses recover");
+    attempt = cvbs_timing(d).resume;
+    CHECK(attempt.accepted && attempt.coherent == 8 && attempt.phase_ns > 900 &&
+          attempt.correction_ns > 700 && attempt.correction_ns < attempt.phase_ns,
+          "accepted H timing diagnostics");
     d->ga = 1000;
     d->tip = -51;
     d->blank = -29;
@@ -1387,13 +1454,21 @@ int main(int argc, char **argv)
     d->have_grid = d->locked = d->vs_done = 1;
     d->step[0] = 262;
     cvbs_view_t view = {ring, RING-1, 0, 0, NULL, 0};
-    for (int i = 0; i < 80 && d->have_grid; ++i) {
+    for (int i = 0; i < 11000 && d->have_grid && view.wr < 35ULL * cfg.fs; ++i) {
         cvbs_out_t o;
         if (cvbs_need(d)) view.wr = cvbs_need(d);
         cvbs_step(d, &view, &o);
-        if (view.wr < 2000 * d->L_nom) CHECK(d->locked, "premature unlock");
+        CHECK(d->have_grid, "continuous erased samples must preserve the H grid");
+        if (view.wr > cfg.fs) {
+            CHECK(!o.locked, "false lock on erased raster");
+            if (o.field_done) {
+                CHECK(o.mono_rows > 0 && o.hsync_on_time == 0, "COAST emits predicted mono without asserting sync");
+                CHECK(o.field_end_sample > o.field_start_sample, "predicted field boundaries");
+            }
+        }
     }
-    CHECK(!d->have_grid && view.wr < 2100 * d->L_nom, "missing H timeout");
+    CHECK(d->have_grid && view.wr >= 35ULL * cfg.fs, "COAST must continue past 30 seconds");
+    CHECK(d->blanking_corrections == 0, "flat input must not steer horizontal phase");
     cvbs_reset(d);
     d->hist_n = 1;
     d->hist_par[d->hh] = 0;
@@ -1458,6 +1533,7 @@ int main(int argc, char **argv)
         CHECK(fc.gain < 1.05f && fc.black < 0.02f, "auto-level passthrough full contrast (g=%.2f b=%.2f)", fc.gain, fc.black);
     }
     test_gaps();
+    test_h_return();
     test_level_drift();
     test_carrier();
     test_phase1a();

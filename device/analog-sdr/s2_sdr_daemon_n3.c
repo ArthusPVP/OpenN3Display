@@ -1850,6 +1850,164 @@ static void draw_osd_640(u32 *dst, int cvbs_ok, const char *band_lbl, u32 ch_num
 
 /* DVR copies the already-rendered SHM3 rows (~0.15-0.3 ms) and wakes the low-priority
  * worker thread so floating-point scaling & JPEG compression never delay demod or OLED. */
+#ifdef N3_CVBS_SYNC_DIAGNOSTICS
+/* Recovery can be attempted every strip. Sample repeated rejections while
+ * preserving every acceptance, reset, and acquisition in the log. */
+static void log_hsync_step(u64 now, u32 epoch, u32 freq, u32 ant, u64 wr, u64 need, int err)
+{
+    static u32 last_resume, last_reset, last_acq, last_epoch, last_vertical, last_probe;
+    static u64 last_reject_us, last_clock_us, last_blanking_us;
+    static u32 last_blanking;
+    static int last_stable_clock;
+    static u32 last_fit;
+    static int last_grid;
+    const cvbs_timing_t timing = cvbs_timing(g_cv);
+    const cvbs_resume_t *r = &timing.resume;
+    const u32 acq = cvbs_stats(g_cv)->reacq;
+    const int transition = timing.resets != last_reset || acq != last_acq ||
+                           epoch != last_epoch || timing.has_grid != last_grid;
+    const int attempted = r->sequence != last_resume;
+    const int realigned = timing.vertical_realigns != last_vertical;
+    if (transition || realigned || (attempted && (r->accepted || now - last_reject_us >= 200000ULL))) {
+        char log[640], *p = log;
+        p = buf_str(p, "[hsync] us="); p = buf_u64(p, now);
+        p = buf_str(p, " epoch="); p = buf_u64(p, epoch);
+        p = buf_str(p, " mhz="); p = buf_u64(p, freq);
+        p = buf_str(p, " ant="); p = buf_u64(p, ant);
+        p = buf_str(p, " grid="); p = buf_u64(p, timing.has_grid);
+        p = buf_str(p, " period_ns="); p = buf_u64(p, timing.line_period_ns);
+        p = buf_str(p, " reset="); p = buf_u64(p, timing.resets);
+        if (timing.resets != last_reset) {
+            static const char *const reason[] = {"external", "new_grid", "ring"};
+            p = buf_str(p, " cause="); p = buf_str(p, reason[timing.reset_reason]);
+        }
+        p = buf_str(p, " acq="); p = buf_u64(p, acq);
+        p = buf_str(p, " err="); p = buf_u64(p, (u32)err);
+        p = buf_str(p, " wr="); p = buf_u64(p, wr);
+        p = buf_str(p, " need="); p = buf_u64(p, need);
+        if (realigned) {
+            p = buf_str(p, " vertical_realign="); p = buf_u64(p, timing.vertical_realigns);
+            p = buf_str(p, " shift_lines="); p = buf_s64(p, timing.vertical_shift_lines);
+            p = buf_str(p, " parity="); p = buf_u64(p, timing.vertical_parity);
+        }
+        if (attempted) {
+            p = buf_str(p, " attempt="); p = buf_u64(p, r->sequence);
+            p = buf_str(p, r->accepted ? " accepted" : " rejected");
+            p = buf_str(p, " missing_ms="); p = buf_u64(p, r->missing_ms);
+            p = buf_str(p, " tried="); p = buf_u64(p, r->tried);
+            p = buf_str(p, " detected="); p = buf_u64(p, r->detected);
+            p = buf_str(p, " coherent="); p = buf_u64(p, r->coherent);
+            p = buf_str(p, " used="); p = buf_u64(p, r->used);
+            if (r->detected) {
+                p = buf_str(p, " phase_ns="); p = buf_s64(p, r->phase_ns);
+                p = buf_str(p, " correction_ns="); p = buf_s64(p, r->correction_ns);
+            }
+            p = buf_str(p, " old_period_ns="); p = buf_u64(p, r->previous_period_ns);
+            if (r->measured_period_ns) {
+                p = buf_str(p, " edge_period_ns="); p = buf_u64(p, r->measured_period_ns);
+                p = buf_str(p, " delta_ns="); p = buf_s64(p, (s64)r->measured_period_ns - r->previous_period_ns);
+            }
+            if (!r->accepted) last_reject_us = now;
+        }
+        *p++ = '\n';
+        *p = 0;
+        out_str(log);
+    }
+    const cvbs_clock_fit_t *fit = &timing.clock_fit;
+    if (timing.has_grid && fit->inliers && fit->sequence != last_fit &&
+        now - last_clock_us >= 1000000ULL) {
+        char log[320], *p = log;
+        p = buf_str(p, "[hsync-clock] us="); p = buf_u64(p, now);
+        p = buf_str(p, " epoch="); p = buf_u64(p, epoch);
+        p = buf_str(p, " reset="); p = buf_u64(p, timing.resets);
+        p = buf_str(p, " H_ms="); p = buf_u64(p, timing.missing_h_ms);
+        p = buf_str(p, " fit="); p = buf_u64(p, fit->sequence);
+        p = buf_str(p, " inliers="); p = buf_u64(p, fit->inliers);
+        p = buf_str(p, " span_lines="); p = buf_u64(p, fit->span_lines);
+        p = buf_str(p, " observed_ppb="); p = buf_s64(p, fit->observed_ppb);
+        p = buf_str(p, " applied_ppb="); p = buf_s64(p, fit->applied_ppb);
+        p = buf_str(p, " phase_ns="); p = buf_s64(p, fit->phase_ns);
+        p = buf_str(p, " residual_rms_ns="); p = buf_u64(p, fit->residual_rms_ns);
+        p = buf_str(p, " trusted_ppb="); p = buf_s64(p, timing.trusted_ppb);
+        p = buf_str(p, " trusted_fits="); p = buf_u64(p, timing.clock_anchor_count);
+        *p++ = '\n';
+        *p = 0;
+        out_str(log);
+        last_clock_us = now;
+        last_fit = fit->sequence;
+    }
+    if (timing.probe_sequence != last_probe && (timing.probe_vbi || timing.probe_votes)) {
+        char log[224], *p = log;
+        p = buf_str(p, "[hsync-probe] us="); p = buf_u64(p, now);
+        p = buf_str(p, " epoch="); p = buf_u64(p, epoch);
+        p = buf_str(p, " wr="); p = buf_u64(p, wr);
+        p = buf_str(p, " attempt="); p = buf_u64(p, timing.probe_sequence);
+        p = buf_str(p, " vbi="); p = buf_u64(p, timing.probe_vbi);
+        p = buf_str(p, " votes="); p = buf_u64(p, timing.probe_votes);
+        p = buf_str(p, " phase_ns="); p = buf_s64(p, timing.probe_phase_ns);
+        *p++ = '\n'; *p = 0;
+        out_str(log);
+    }
+    if (timing.stable_clock_used != last_stable_clock ||
+        (timing.blanking_corrections != last_blanking && now - last_blanking_us >= 100000ULL)) {
+        char log[256], *p = log;
+        const int steered = timing.blanking_corrections != last_blanking;
+        p = buf_str(p, "[hsync-coast] us="); p = buf_u64(p, now);
+        p = buf_str(p, " stable_clock="); p = buf_u64(p, timing.stable_clock_used);
+        p = buf_str(p, " trusted_ppb="); p = buf_s64(p, timing.trusted_ppb);
+        p = buf_str(p, " trusted_fits="); p = buf_u64(p, timing.clock_anchor_count);
+        p = buf_str(p, " bar_total="); p = buf_u64(p, timing.blanking_corrections);
+        if (steered) {
+            p = buf_str(p, " bar_phase_ns="); p = buf_s64(p, timing.blanking_phase_ns);
+            p = buf_str(p, " bar_delta_ns="); p = buf_s64(p, timing.blanking_delta_ns);
+        }
+        *p++ = '\n'; *p = 0;
+        out_str(log);
+        last_stable_clock = timing.stable_clock_used;
+        if (steered) {
+            last_blanking = timing.blanking_corrections;
+            last_blanking_us = now;
+        }
+    }
+    last_probe = timing.probe_sequence;
+    last_resume = r->sequence;
+    last_reset = timing.resets;
+    last_acq = acq;
+    last_epoch = epoch;
+    last_grid = timing.has_grid;
+    last_vertical = timing.vertical_realigns;
+}
+
+static void log_abnormal_field(const cvbs_out_t *o, u64 now, u32 epoch,
+                               u32 seq, u64 wr, u32 poor, int late)
+{
+    static u64 last_report;
+    static unsigned last_flags;
+    const unsigned flags = (o->mono_rows ? 1u : 0u) | (late ? 2u : 0u) |
+                           (poor ? 4u : 0u) | (o->hsync_on_time < 70 ? 8u : 0u);
+    if (flags && (flags != last_flags || now - last_report >= 200000ULL)) {
+        char log[320], *p = log;
+        p = buf_str(p, "[hsync-field] us="); p = buf_u64(p, now);
+        p = buf_str(p, " epoch="); p = buf_u64(p, epoch);
+        p = buf_str(p, " display_seq="); p = buf_u64(p, seq);
+        p = buf_str(p, " start_sample="); p = buf_u64(p, o->field_start_sample);
+        p = buf_str(p, " end_sample="); p = buf_u64(p, o->field_end_sample);
+        p = buf_str(p, " duration_samples="); p = buf_u64(p, o->field_end_sample - o->field_start_sample);
+        p = buf_str(p, " wr="); p = buf_u64(p, wr);
+        p = buf_str(p, " parity="); p = buf_u64(p, o->field_parity);
+        p = buf_str(p, " H_pct="); p = buf_u64(p, o->hsync_on_time);
+        p = buf_str(p, " mono_rows="); p = buf_u64(p, o->mono_rows);
+        p = buf_str(p, " weak_strips="); p = buf_u64(p, poor);
+        p = buf_str(p, " close="); p = buf_str(p, late ? "deadline" : "normal");
+        *p++ = '\n'; *p = 0;
+        out_str(log);
+        last_report = now;
+    }
+    last_flags = flags;
+}
+
+#endif /* N3_CVBS_SYNC_DIAGNOSTICS */
+
 static void dvr_submit_shm_video(const void *src_pixels, u32 rows, u32 src_fmt,
                                  int cvbs_ok, const char *band_lbl, u32 ch_num,
                                  u32 freq_mhz, s32 sig_db, u32 ant_sel,
@@ -4449,6 +4607,9 @@ static void demod_worker_main(void)
         n3_freeze_max(&fz.dec, t1 - t0);
         p_steps++;
         p_err[o.err & 7]++;
+#ifdef N3_CVBS_SYNC_DIAGNOSTICS
+        log_hsync_step(t1, cur_epoch, cur_freq, cur_ant, wr_at_step, need, o.err);
+#endif
         if (o.err == CVBS_E_WEAK || o.err == CVBS_E_SLIP) field_poor++;
         const cvbs_stats_t *st = cvbs_stats(g_cv);
 
@@ -4480,6 +4641,10 @@ static void demod_worker_main(void)
             g_last_pk_iq = cur_pk;
             __atomic_store_n(&g_pipe_click_x1000, clk, __ATOMIC_RELAXED);
             g_on_time_ref = !late;
+#ifdef N3_CVBS_SYNC_DIAGNOSTICS
+            log_abnormal_field(&o, t1, cur_epoch, g_shm_seq_counter + 1, wr_at_step,
+                               field_poor, late);
+#endif
             const u32 fnum = ++g_pipe_frames;
             /* field's last samples in: stamped on the slot (lat_us=) and timed below (arr2buf_us=) */
             const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;
@@ -4613,7 +4778,8 @@ static void demod_worker_main(void)
                     }
                 }
             }
-            if (lost_us > 120000ULL && !n3_video_lock_recent(&video_lock, t1) &&
+            if (lost_us > 120000ULL && !cvbs_timing(g_cv).has_grid &&
+                !n3_video_lock_recent(&video_lock, t1) &&
                 t1 - snow_us >= 33000ULL) {   /* ~30 FPS static keeps the E3T cool */
                 __atomic_store_n(&g_st_on_time, 0u, __ATOMIC_RELAXED);
                 snow_us = t1;

@@ -109,6 +109,17 @@ static void ae_finalize(cvbs_t *d)
 
 void cvbs_reset(cvbs_t *d)
 {
+    d->resets++;
+    d->reset_reason = CVBS_RESET_EXTERNAL;
+    d->clock_fit.inliers = 0;
+    d->clock_anchor_count = 0;
+    d->trusted_period = 0.0;
+    d->stable_clock_used = d->blanking_votes = d->blanking_strong_votes = 0;
+    d->blanking_pending = 0.0;
+    d->previous_h_edges = 0;
+    d->probe_wr = 0;
+    d->probe_votes = 0;
+    d->mono_rows = 0;
     if (d->pushed) d->fb = d->spare;
     d->hist_n = 0;
     m_zero(d->held, sizeof d->held);
@@ -158,6 +169,37 @@ void cvbs_config(cvbs_t *d, const cvbs_cfg_t *cfg)
     if (cfg->std) cvbs_set_std(d, cfg->std == CVBS_PAL ? &CVBS_STD_PAL_BG : &CVBS_STD_NTSC_M);
     cvbs_line_init(d);
     cvbs_reset(d);
+}
+
+cvbs_timing_t cvbs_timing(const cvbs_t *d)
+{
+    cvbs_timing_t timing = {
+        .has_grid = d->have_grid,
+        .resets = d->resets,
+        .vertical_realigns = d->vertical_realigns,
+        .vertical_shift_lines = d->vertical_shift_lines,
+        .vertical_parity = d->par,
+        .probe_sequence = d->probe_sequence,
+        .clock_anchor_count = d->clock_anchor_count,
+        .trusted_ppb = d->clock_anchor_count && d->L_nom > 0.0
+                     ? (int32_t)((d->trusted_period / d->L_nom - 1.0) * 1e9) : 0,
+        .stable_clock_used = d->stable_clock_used,
+        .blanking_corrections = d->blanking_corrections,
+        .blanking_phase_ns = d->blanking_phase_ns,
+        .blanking_delta_ns = d->blanking_delta_ns,
+        .probe_votes = d->probe_votes,
+        .probe_vbi = d->probe_vbi,
+        .probe_phase_ns = d->probe_phase_ns,
+        .reset_reason = d->reset_reason,
+        .resume = d->resume,
+        .clock_fit = d->clock_fit
+    };
+    if (d->have_grid && d->spu > 0.0)
+        timing.line_period_ns = (uint32_t)(d->gb * 1000.0 / d->spu + 0.5);
+    if (d->have_grid && d->lam_meas > d->last_h && d->spu > 0.0)
+        timing.missing_h_ms = (uint32_t)((d->lam_meas - d->last_h - 1) *
+                                        d->gb / (d->spu * 1000.0));
+    return timing;
 }
 
 const cvbs_stats_t *cvbs_stats(const cvbs_t *d) { return &d->st; }
@@ -214,8 +256,18 @@ static void field_advance(cvbs_t *d)
     if (d->il_score >= 2) d->par ^= 1;
     d->strip = 0;
     d->n_str = d->n_str_req;
+    d->previous_h_edges = d->active_h_edges;
     d->active_h_edges = 0;
+    d->mono_rows = 0;
     d->vs_done = 0;
+    if (d->blanking_pending != 0.0) {
+        d->ga += d->blanking_pending;
+        /* Keep the next comparison in the newly corrected coordinates. */
+        d->blanking_candidate -= d->blanking_pending;
+        d->blanking_corrections++;
+        d->blanking_delta_ns = (int32_t)(d->blanking_pending * 1000.0 / d->spu);
+        d->blanking_pending = 0.0;
+    }
     for (int y = 0; y < d->rows; y++) d->row_ok[y] = 0;
 }
 
@@ -238,6 +290,12 @@ static void close_field(cvbs_t *d, cvbs_out_t *o)
     if (d->clk_s) d->st.click_rate = 0.7f * d->st.click_rate + 0.3f * (float)d->clk_n / (float)d->clk_s;
     d->clk_n = d->clk_s = 0;
     o->field_done = 1;
+    const double start = cvbs_gt(d, d->lam0);
+    const double end = cvbs_gt(d, d->lam0 + d->step[d->par]);
+    o->field_start_sample = start > 0.0 ? (uint64_t)start : 0;
+    o->field_end_sample = end > 0.0 ? (uint64_t)end : 0;
+    o->field_parity = d->par;
+    o->mono_rows = d->mono_rows;
     o->hsync_on_time = d->rows ? 100 * d->active_h_edges / d->rows : 0;
     d->strip = d->n_str;
     d->adv_pending = 1;             /* advance on the next call: the caller may still render this field */
@@ -249,6 +307,108 @@ void cvbs_close_field(cvbs_t *d, cvbs_out_t *o)
     o->locked = d->locked;
     if (!d->have_grid || d->adv_pending) return;
     close_field(d, o);
+}
+
+/* Fold several active lines around the predicted period. Look for the
+ * repeatable sync tip between the front and back porches, rather than a
+ * dark patch inside the picture. This is phase-only evidence. */
+static void coast_blanking(cvbs_t *d, const cvbs_view_t *v, int first, int end)
+{
+    enum { BINS = 128 };
+    float fold[BINS] = {0};
+    int count = 0;
+    const double dx = d->gb / BINS;
+    for (int y = first; y < end; y += 3) {
+        const double start = cvbs_gt(d, row_lam(d, y)) - 0.5 * d->gb;
+        if (start < (double)v->floor || start + d->gb >= (double)v->wr ||
+            cvbs_in_hole(v, start, start + d->gb)) continue;
+        for (int j = 0; j < BINS; j++)
+            fold[j] += cvbs_vget(d, v, (uint64_t)(start + j * dx));
+        count++;
+    }
+    if (d->blanking_votes && (d->lam0 < d->blanking_field ||
+        d->lam0 - d->blanking_field > 2 * (d->std->field_lines + 2))) {
+        d->blanking_votes = d->blanking_strong_votes = 0;
+    }
+    if (count < 12) return;
+    float score[BINS];
+    int best = 0;
+    for (int j = 0; j < BINS; j++) {
+        const float tip = (fold[(j+2)&127] + fold[(j+4)&127] + fold[(j+6)&127]) / 3.0f;
+        const float front = (fold[(j-1)&127] + fold[(j-2)&127]) * 0.5f;
+        const float back = (fold[(j+10)&127] + fold[(j+15)&127]) * 0.5f;
+        /* The porches should be near the learned blank level, and the wide
+         * low part should resemble the measured sync tip, even in noise. */
+        const float porch = (front + back) * 0.5f / count;
+        const float depth = (porch - tip / count);
+        score[j] = m_fabsf(porch - d->blank) <= 0.65f * d->sync_h &&
+                   m_fabsf(front - back) <= count * 0.65f * d->sync_h &&
+                   depth <= 1.60f * d->sync_h
+                 ? (front < back ? front : back) - tip : 0.0f;
+        if (score[j] > score[best]) best = j;
+    }
+    float other = 0.0f;
+    for (int j = 0; j < BINS; j++) {
+        int distance = (j - best + BINS) & 127;
+        if (distance > 5 && distance < BINS - 5 && score[j] > other) other = score[j];
+    }
+    if (score[best] < count * 0.28f * d->sync_h || score[best] < 1.35f * other)
+        return;
+    if (d->blanking_votes && d->blanking_field == d->lam0) return;
+    const double phase = (best - BINS / 2) * dx;
+    double difference = phase - d->blanking_candidate;
+    difference -= m_round(difference / d->gb) * d->gb;
+    if (m_fabs(difference) > 1.5 * d->spu)
+        d->blanking_votes = d->blanking_strong_votes = 0;
+    d->blanking_candidate = phase;
+    d->blanking_field = d->lam0;
+    if (d->blanking_votes < 3) d->blanking_votes++;
+    if (score[best] >= count * 0.40f * d->sync_h && score[best] >= 1.60f * other) {
+        if (d->blanking_strong_votes < 3) d->blanking_strong_votes++;
+    } else {
+        d->blanking_strong_votes = 0;
+    }
+    if (d->blanking_votes < 2) return;
+    const double correction = phase * 0.25;
+    if (m_fabs(correction) < 0.10 * d->spu) return;
+    /* A far, unambiguous bar can move faster, still only at field boundaries. */
+    const int fast = d->stable_clock_used && d->blanking_strong_votes == 3 &&
+                     m_fabs(phase) >= 8.0 * d->spu;
+    const double limit = (fast ? 2.5 : 0.75) * d->spu;
+    d->blanking_pending = correction > limit ? limit : correction < -limit ? -limit : correction;
+    d->blanking_phase_ns = (int32_t)(phase * 1000.0 / d->spu);
+}
+
+/* Render the samples at the predicted active-picture position. Rows that
+ * intersect a transport hole remain available to the usual concealment. */
+static void coast_luma(cvbs_t *d, const cvbs_view_t *v, int first, int end)
+{
+    const double dx = d->std->act_us * d->spu / CVBS_W;
+    const double active = d->std->act_us0 * d->spu + 0.5 * dx;
+    const float gain = 219.0f / (d->depth_f > 12.0f ? d->depth_f : 12.0f);
+    for (int y = first; y < end; y++) {
+        double x = cvbs_gt(d, d->lam0 + d->std->first_active + y) + active;
+        const double finish = x + (CVBS_W - 1) * dx + 3.0;
+        if (x < (double)v->floor + 2.0 || finish >= (double)v->wr ||
+            cvbs_in_hole(v, x - 2.0, finish)) continue;
+        uint32_t *rgb = d->fb + y * CVBS_W;
+        uint8_t *yuv = (uint8_t *)d->fb + y * CVBS_YUV_ROW;
+        for (int i = 0; i < CVBS_W; i++, x += dx) {
+            const uint64_t s = (uint64_t)(x + 0.5);
+            const float luma = (cvbs_vget(d, v, s - 1) + 2.0f * cvbs_vget(d, v, s) +
+                                cvbs_vget(d, v, s + 1)) * 0.25f;
+            const int gray = clampi((int)(16.0f + (luma - d->black) * gain), 0, 255);
+            if (d->yuv) {
+                yuv[i] = (uint8_t)gray;
+                yuv[CVBS_W + i] = 128;
+            } else {
+                const uint32_t full = (uint32_t)clampi((gray - 16) * 255 / 219, 0, 255);
+                rgb[i] = 0xff000000u | (full * 0x010101u);
+            }
+        }
+        d->row_ok[y] = 2; /* predicted geometry, excluded from clean-line history */
+        d->mono_rows++;
+    }
 }
 
 /* ---------------------------------------------------------------- one strip */
@@ -273,6 +433,7 @@ static void load_slice(int i0, int i1, int sl, void *ctx)
 #define MEAS_MAX 128                 /* lines measured per strip (a strip + comb look-ahead + 10) */
 typedef struct {
     cvbs_t *d; const cvbs_view_t *v; int64_t lo;
+    double win;
     double e[MEAS_MAX]; float tp[MEAS_MAX], bl[MEAS_MAX]; signed char st[MEAS_MAX];   /* -1 in a hole, 0, 1 found */
 } meas_job_t;
 
@@ -283,7 +444,7 @@ static void meas_slice(int i0, int i1, int sl, void *ctx)
     for (int i = i0; i < i1; i++) {
         double pred = cvbs_gt(d, j->lo + i);
         if (cvbs_in_hole(j->v, pred - 2.0 * d->spu, pred + 10.0 * d->spu)) { j->st[i] = -1; continue; }
-        j->st[i] = (signed char)cvbs_measure(d, j->v, pred, d->spu, &j->e[i], &j->tp[i], &j->bl[i],
+        j->st[i] = (signed char)cvbs_measure(d, j->v, pred, j->win, &j->e[i], &j->tp[i], &j->bl[i],
                                              d->scr[sl & (NSL - 1)].raw);
     }
 }
@@ -326,7 +487,7 @@ static void run_slices(cvbs_t *d, int n, cvbs_slice_fn fn, void *ctx)
 
 static int acquire(cvbs_t *d, const cvbs_view_t *v)
 {
-    if (!cvbs_acquire(d, v)) return 0;
+    if (!cvbs_acquire(d, v, 0)) return 0;
     drop_lines(d);
     for (int y = 0; y < CVBS_H_MAX; y++) d->row_ok[y] = 0;
     d->vs_done = 1;                  /* acquisition just measured this field's V-sync */
@@ -336,24 +497,66 @@ static int acquire(cvbs_t *d, const cvbs_view_t *v)
 }
 
 /* After a gap of whole lines every H edge still fits and only the picture is shifted. V_MISS fields in a row
- * without a V-sync in its place, and one somewhere else in the last field: the origin is wrong. Without one
- * anywhere (weak signal) the flywheel goes on. */
+ * without a V-sync in its place trigger a wider search on the existing H grid.
+ * Require a second VBI one field earlier before moving the origin. */
 #define V_MISS 8
-static int vsync_moved(cvbs_t *d, const cvbs_view_t *v)
+static void vsync_search(cvbs_t *d, const cvbs_view_t *v)
 {
-    const int j = 2 * d->std->vs_line + d->std->broad_n + 8, fl = 2 * d->std->field_lines;
-    int64_t nl;
-    int np;
-    return ++d->v_miss >= V_MISS && cvbs_vsync(d, v, d->lam0, j - fl - 2 * d->std->broad_n - 10, j, j, &nl, &np);
+    if (d->v_miss < V_MISS) d->v_miss++;
+    if (d->v_miss < V_MISS) return;
+    const int fl = d->std->field_lines, bn = d->std->broad_n;
+    const int j = 2 * d->std->vs_line + bn + 8;
+    int64_t nl, previous;
+    int np, previous_par;
+    if (!cvbs_vsync(d, v, d->lam0, j - 2 * fl - 2 * bn - 10, j, j, &nl, &np))
+        return;
+    const int prior = 2 * (d->std->vs_line - fl) - np;
+    if (!cvbs_vsync(d, v, nl, prior - 5, prior + bn + 5, prior, &previous, &previous_par))
+        return;
+    const int period = 2 * (int)(nl - previous) + previous_par - np;
+    if (period < 2 * fl - 2 || period > 2 * fl + 4) return;
+
+    const int interlaced = np != previous_par;
+    if (nl < d->lam0 - fl / 2) {
+        /* The last confirmed VBI is from the previous field. Project its
+         * successor so the renderer does not replay an old field. */
+        const int next = interlaced ? np ^ 1 : np;
+        nl += (period - np + next) / 2;
+        np = next;
+    }
+    if (nl == d->lam0 && np == d->par) return;
+
+    d->vertical_shift_lines = (int32_t)(nl - d->lam0);
+    d->vertical_realigns++;
+    d->st.vsync_fix++;
+    d->lam0 = nl;
+    d->par = np;
+    d->il_score = interlaced ? 2 : 0;
+    d->step[0] = (period + interlaced) / 2;
+    d->step[1] = (period - interlaced) / 2;
+    d->v_period = period;
+    d->v_matches = 1;
+    d->v_miss = d->vs_prev_ok = 0;
+    d->hist_n = 0;
+    d->yh_ok[0] = d->yh_ok[1] = 0;
+    d->color_on = 0;
+    m_zero(d->held, sizeof d->held);
+    drop_lines(d);
 }
 
-/* V-sync of the field being built (its VBI precedes strip 0); corrects origin / parity, learns field steps.
- * Returns 1 if the field origin is wrong and the lock has to go. */
-static int vsync_check(cvbs_t *d, const cvbs_view_t *v)
+/* V-sync of the field being built (its VBI precedes strip 0). */
+static void vsync_check(cvbs_t *d, const cvbs_view_t *v)
 {
     const int jexp = 2 * d->std->vs_line - d->par, bn = d->std->broad_n;
     int64_t nl;
     int np;
+    /* On weak video, broad dark bands can look like a VBI at the wrong
+     * row. Keep the predicted origin and parity until normal horizontal
+     * sync is present across a substantial part of a field again. */
+    if (d->previous_h_edges * 5 < d->rows * 2) {
+        d->vs_prev_ok = 0;
+        return;
+    }
     /* field_advance already synthesized this field. A bad VBI must
      * neither change the learned cadence nor feed back a bogus parity. */
     const int locked = d->v_matches == 2;
@@ -361,21 +564,25 @@ static int vsync_check(cvbs_t *d, const cvbs_view_t *v)
     if (!cvbs_vsync(d, v, d->lam0, jexp - radius - 1, jexp + bn + radius, jexp, &nl, &np)) {
         d->vs_prev_ok = 0;
         if (!locked) d->v_matches = 0;
-        return vsync_moved(d, v);
+        vsync_search(d, v);
+        return;
     }
     if (locked) {
         /* Half-line glitches within the window cannot change field length.
          * Only a whole-line correction with the predicted parity is usable. */
-        if (np != d->par) return vsync_moved(d, v);
+        if (np != d->par) {
+            vsync_search(d, v);
+            return;
+        }
         if (nl != d->lam0) d->st.vsync_fix++;
         d->lam0 = nl;
         d->v_miss = 0;
-        return 0;
+        return;
     }
     d->v_miss = 0;
     if (d->vs_prev_ok && (nl - d->lam0 > 2 || d->lam0 - nl > 2)) {
         d->vs_prev_ok = d->v_matches = 0;
-        return 0;
+        return;
     }
     if (nl != d->lam0 || np != d->par) d->st.vsync_fix++;
     if (d->vs_prev_ok) {
@@ -397,12 +604,12 @@ static int vsync_check(cvbs_t *d, const cvbs_view_t *v)
     d->vs_prev_ok = 1;
     d->vs_prev_lam0 = nl;
     d->vs_prev_par = np;
-    return 0;
 }
 
-static void drop_lock(cvbs_t *d, cvbs_out_t *o)
+static void drop_lock(cvbs_t *d, cvbs_out_t *o, cvbs_reset_reason_t reason)
 {
     cvbs_reset(d);
+    d->reset_reason = reason;
     d->st.slips++;
     o->err = CVBS_E_LOST;
 }
@@ -434,9 +641,8 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         if (v->wr < strip_need(d, 0)) return;
         if (!d->vs_done) {
             PROF_T(tv);
-            const int moved = vsync_check(d, v);
+            vsync_check(d, v);
             PROF_ADD(0, tv);
-            if (moved) { drop_lock(d, o); return; }
             d->vs_done = 1;
         }
     }
@@ -447,6 +653,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     double first = cvbs_gt(d, row_lam(d, r0) - cd - 1);
     if (first < (double)v->floor || (double)v->wr - first > 0.9 * (double)v->mask) {
         cvbs_reset(d);
+        d->reset_reason = CVBS_RESET_RING;
         o->err = CVBS_E_LATE;
         d->st.late++;
         d->need = v->wr;
@@ -462,17 +669,74 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     PROF_T(tm);
     if (hi - lo + 1 > MEAS_MAX) lo = hi + 1 - MEAS_MAX;
     meas_job_t mj;                                       /* no initializer: the daemon has no memset */
+    const int recovering = lo - d->last_h >= 64;
+    if (recovering && !d->stable_clock_used && d->clock_anchor_count >= 32) {
+        d->ga = cvbs_gt(d, lo);
+        d->gl = lo;
+        d->gb = d->trusted_period;
+        d->stable_clock_used = 1;
+    }
     mj.d = d; mj.v = v; mj.lo = lo;
+    mj.win = (recovering ? 3.0 : 1.0) * d->spu;
     run_slices(d, (int)(hi - lo + 1), meas_slice, &mj);    /* measure in parallel, feed the grid in order */
-    for (int64_t lam = lo; lam <= hi; lam++) {
-        const int i = (int)(lam - lo);
-        d->lost[lam & (NAL - 1)] = mj.st[i] != 1;
-        d->black_at[lam & (NAL - 1)] = d->black;
+    /* A few false pulses must not steer the flywheel or extend its timeout. */
+    float errors[MEAS_MAX];
+    for (int i = 0; i <= hi - lo; i++) {
         if (mj.st[i] < 0) continue;
         tried++;
         if (!mj.st[i]) continue;
+        if (recovering) errors[found] = (float)(mj.e[i] - cvbs_gt(d, lo + i));
+        found++;
+    }
+    const int track = recovering ? cvbs_grid_resume(d, errors, found, tried)
+                                 : found >= 3 && found * 6 >= tried;
+    if (recovering)
+        d->resume.missing_ms = (uint32_t)((lo - d->last_h) * d->gb /
+                                         (d->spu * 1000.0));
+    /* Keep the old grid while independent 27 ms windows are checked for a
+     * replacement. Nearby coherent pulses still take the fast phase path. */
+    if (!track && k == 0 && hi - d->last_h >= 2 * S->field_lines) {
+        if (!d->probe_wr || v->wr - d->probe_wr >= (uint64_t)(0.027 * d->cfg.fs)) {
+            d->probe_wr = v->wr;
+            d->probe_sequence++;
+            d->probe_vbi = 0;
+            d->probe_phase_ns = 0;
+            if (!cvbs_acquire(d, v, 1)) d->probe_votes = 0;
+            if (d->probe_votes >= 2) {
+                drop_lock(d, o, CVBS_RESET_NEW_GRID);
+                d->probe_votes = 2; /* keep confirmation count for the reset log */
+                return;
+            }
+        }
+    }
+    if (track) {
+        d->stable_clock_used = 0;
+        d->blanking_votes = d->blanking_strong_votes = 0;
+        d->blanking_pending = 0.0;
+        d->locked = 1;
+        d->probe_votes = 0;
+    } else if (hi - d->last_h >= 2000) {
+        d->locked = 0;
+    }
+    found = 0;
+    int64_t first_used = lo;
+    double first_edge = 0.0, last_edge = 0.0;
+    for (int64_t lam = lo; lam <= hi; lam++) {
+        const int i = (int)(lam - lo);
+        const int valid = track && mj.st[i] == 1 &&
+            (!recovering || m_fabs(mj.e[i] - cvbs_gt(d, lam)) <= d->spu);
+        d->lost[lam & (NAL - 1)] = !valid;
+        d->black_at[lam & (NAL - 1)] = d->black;
+        if (!valid) continue;
         if (lam >= row_lam(d, 0) && lam < row_lam(d, d->rows))
             d->active_h_edges++;
+        if (recovering) {
+            if (found == 0) {
+                first_used = lam;
+                first_edge = mj.e[i];
+            }
+            last_edge = mj.e[i];
+        }
         cvbs_grid_add(d, lam, mj.e[i]);
         last = lam;
         /* The porch and tip are already medians. Reject large, isolated
@@ -488,10 +752,22 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         }
         found++;
     }
+    if (recovering && track) {
+        d->resume.used = (uint32_t)found;
+        if (found >= 2)
+            d->resume.measured_period_ns = (uint32_t)(
+                (last_edge - first_edge) * 1000.0 / ((last - first_used) * d->spu) + 0.5);
+    }
     if (hi + 1 > d->lam_meas) d->lam_meas = hi + 1;
     PROF_ADD(1, tm);
     PROF_T(tf);
-    if (found >= 3) cvbs_grid_fit(d);
+    /* A noisy strip may still be useful to show, but must not teach the clock
+     * a new period. Rebuild the fit from fresh edges after a weak strip. */
+    if (!recovering && tried >= 12 && found * 4 >= tried * 3) {
+        cvbs_grid_fit(d);
+    } else if (!recovering) {
+        d->eh_n = d->eh_w = 0;
+    }
     PROF_ADD(2, tf);
     if (k == 0) d->depth_f = d->depth;
     if (k == 0) d->nz_f = d->nz;
@@ -506,8 +782,23 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     /* Half a line off, the grid still meets the 5 or 6 equalizing pulses of every field: a few edges are no lock.
      * A weak picture has more: 20 of 60 lines and up in recordings at -61 dB. */
     if (found * 6 >= tried) d->last_h = last;
-    if (hi - d->last_h >= 2000) { drop_lock(d, o); return; }
 
+    if (!track && recovering) {
+        coast_blanking(d, v, r0, r1);
+        d->color_on = 0;
+        coast_luma(d, v, r0, r1);
+        hold_lost_lines(d, r0, r1);
+        o->rows_from = r0;
+        o->rows_to = r1;
+        o->locked = d->locked;
+        d->st.strips++;
+        d->strip = k + 1;
+        if (d->strip == d->n_str) {
+            close_field(d, o);
+            o->rows_from = r0;
+        }
+        return;
+    }
     /* render: load the strip's lines (parallel), burst PLL per row (sequential), rows (parallel) */
     strip_job_t job = { d, v, row_lam(d, r0) - cd, r0, 256, 256, 0 };
     cvbs_cs_job_t csj;

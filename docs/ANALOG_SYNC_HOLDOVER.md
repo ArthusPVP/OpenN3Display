@@ -67,9 +67,7 @@ One remaining symptom is a flash at intermediate signal strength. An HSYNC7
 log showed consecutive fields about 16 ms apart switching between zero and
 240 predicted luma rows without a reset. Different contrast or color behavior,
 and RF gain changes, remain possible contributors. Field-level hysteresis and
-consistent luma levels are follow-up work. One PC-launched DVR session also
-reported `REC ERROR:NO ACCESS`. The session log does not identify which
-storage operation failed.
+consistent luma levels are follow-up work.
 
 ## Troubleshooting build
 

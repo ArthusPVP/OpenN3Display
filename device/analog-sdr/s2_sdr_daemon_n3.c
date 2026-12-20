@@ -3902,7 +3902,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
 
 static s32 compute_rssi_dbm(u32 pk_iq)
 {
-    s32 gain_atten_db = n3_gain_atten_db(g_rf_gain_idx);
+    s32 gain_atten_db = n3_gain_atten_db(g_rf_gain_idx, g_gain_v2);   /* measured steps, ANALOG_RESEARCH 34.7 */
     s32 dbm = -112 + approx_20log10(pk_iq * 6u + 1u) - 10 + gain_atten_db;
     if (dbm < -115) dbm = -115;
     if (dbm > -20)  dbm = -20;

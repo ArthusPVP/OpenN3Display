@@ -8,7 +8,8 @@
  * Steps. Measured on the goggles at 5.8 GHz: only the fine part changes the level, 2 to 3 dB per code (0x14,
  * 0x34 and 0x54 are the same gain). The shipped steps jump from 0x08 to 0x0e, 15 to 17 dB. These move two
  * codes at a time, 4 to 6 dB, and one code at a time at the top; 0, 12 and 13 are unchanged. The index keeps
- * its meaning for the gain loop, the menu and the config file. The display keeps counting 2 dB per step.
+ * its meaning for the gain loop, the menu and the config file. The display counts the measured dB of each code
+ * (n3_gain_atten_db).
  *
  * Delivery. The gain travels in a2 of CMD_IQ_FIELD_FM, with every request, and the hook acts when it changes.
  * An older hook reads a2 only as bandwidth 4 or 5 and ignores it; the daemon still sends it only to a hook
@@ -34,8 +35,31 @@ static inline uint32_t n3_gain_code(int idx)
     return code[idx < 0 ? 0 : idx > 13 ? 13 : idx];
 }
 
-/* Displayed RSSI only: attenuation against index 12, as the status line always counted it. */
-static inline int n3_gain_atten_db(int idx) { return idx >= 13 ? -5 : (12 - idx) * 2; }
+/* The index -> code table of hooks without ODJI_CAP_GAIN_V2, which get the bare index in CMD_SET_RX_GAIN
+ * (s2_ap_hook.c g_g3_gain_r25). */
+static inline uint32_t n3_gain_code_legacy(int idx)
+{
+    static const uint8_t code[14] = { 0x00, 0x02, 0x04, 0x06, 0x08, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x16, 0x17 };
+    return code[idx < 0 ? 0 : idx > 13 ? 13 : idx];
+}
+
+/* Displayed RSSI only: attenuation of a code in 0.1 dB against 0x16 (index 12), from the steps measured on a quiet
+ * channel in ANALOG_RESEARCH 34.7 (the display used to count 2 dB per index, up to 25 dB off at low gain). The odd
+ * codes 0x0f, 0x11 and 0x13 (old hooks only) and the codes no table uses were not measured: midpoint of their
+ * neighbours. */
+static inline int n3_gain_code_atten_tenths(uint32_t code)
+{
+    static const int16_t t[24] = { 490, 470, 451, 430, 410, 396, 381, 363, 345, 315, 285, 260,
+                                   236, 207, 179, 153, 127, 107,  86,  64,  41,  21,   0, -23 };
+    return code < 24u ? t[code] : -23;
+}
+
+/* Displayed RSSI only: whole dB against index 12, for the code the hook really uses (in_band = ODJI_CAP_GAIN_V2). */
+static inline int n3_gain_atten_db(int idx, int in_band)
+{
+    const int t = n3_gain_code_atten_tenths(in_band ? n3_gain_code(idx) : n3_gain_code_legacy(idx));
+    return t >= 0 ? (t + 5) / 10 : -((5 - t) / 10);
+}
 
 /* Low half: the code and its complement, so that a stray word cannot pass for a gain. */
 static inline uint32_t n3_gain_pack(int idx)

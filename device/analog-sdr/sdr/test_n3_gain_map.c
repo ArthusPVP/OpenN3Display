@@ -22,12 +22,39 @@ static void test_steps(void)
         /* On the goggles only bits 4:0 change the level, 2 to 3 dB per code: 0x14, 0x34 and 0x54 are the same gain. */
         CHECK(n3_gain_code(i) < 0x20u, "step %d uses bits that do nothing", i);
         CHECK(d == 1 || d == 2, "step %d -> %d moves %d codes", i - 1, i, d);
-        CHECK(n3_gain_atten_db(i - 1) > n3_gain_atten_db(i), "attenuation not monotonic at %d", i);
+        CHECK(n3_gain_atten_db(i - 1, 1) > n3_gain_atten_db(i, 1), "attenuation not monotonic at %d", i);
+        CHECK(n3_gain_atten_db(i - 1, 0) > n3_gain_atten_db(i, 0), "legacy attenuation not monotonic at %d", i);
         if (shipped[i] - shipped[i - 1] > worst) worst = shipped[i] - shipped[i - 1];
     }
-    CHECK(n3_gain_atten_db(12) == 0 && n3_gain_atten_db(13) < 0, "reference");
+    CHECK(n3_gain_atten_db(12, 1) == 0 && n3_gain_atten_db(13, 1) < 0, "reference");
+    CHECK(n3_gain_atten_db(12, 0) == 0 && n3_gain_atten_db(13, 0) < 0, "legacy reference");
     CHECK(n3_gain_code(-5) == n3_gain_code(0) && n3_gain_code(99) == n3_gain_code(13), "clamp");
     CHECK(worst == 6, "premise: the shipped table jumps %d codes", worst);   /* 0x08 -> 0x0e, about 15 dB */
+}
+
+/* Displayed RSSI (audit 2026-12-20): the attenuation must follow the steps measured in ANALOG_RESEARCH 34.7, not
+ * 2 dB per index. Steps idx-1 -> idx for 1..13, on a quiet channel with the in-band codes 00 02 .. 16 17. */
+static void test_display_atten(void)
+{
+    static const double step[14] = { 0, 3.9, 4.1, 2.9, 3.6, 6.0, 4.9, 5.7, 5.2, 4.1, 4.5, 2.0, 2.1, 2.3 };
+    for (int i = 0; i <= 13; i++) {
+        double want = 0.0;   /* against index 12 */
+        for (int k = i + 1; k <= 12; k++) want += step[k];
+        if (i == 13) want = -step[13];
+        const int got = n3_gain_atten_db(i, 1);
+        CHECK(got >= want - 0.5 && got <= want + 0.5, "in-band index %d: %d dB, measured %.1f dB", i, got, want);
+    }
+    CHECK(n3_gain_atten_db(0, 1) == 49, "index 0 was shown 25 dB too strong");
+    /* Older hooks map the bare index to their own codes (s2_ap_hook.c g_g3_gain_r25); measured codes must agree */
+    static const uint8_t legacy[14] = { 0x00, 0x02, 0x04, 0x06, 0x08, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x16, 0x17 };
+    for (int i = 0; i <= 13; i++) {
+        CHECK(n3_gain_code_legacy(i) == legacy[i], "legacy code %d", i);
+        for (int j = 0; j <= 13; j++)
+            if (n3_gain_code(j) == legacy[i])
+                CHECK(n3_gain_atten_db(i, 0) == n3_gain_atten_db(j, 1), "same code 0x%02x, different dB", legacy[i]);
+    }
+    CHECK(n3_gain_atten_db(5, 0) == 18 && n3_gain_atten_db(5, 1) == 29, "index 5: code 0x0e vs 0x0a");
+    CHECK(n3_gain_atten_db(-3, 1) == n3_gain_atten_db(0, 1) && n3_gain_atten_db(40, 0) == n3_gain_atten_db(13, 0), "clamp");
 }
 
 static void test_word(void)
@@ -162,6 +189,7 @@ static void test_agc_delay(void)
 int main(void)
 {
     test_steps();
+    test_display_atten();
     test_word();
     test_templates();
     test_sweep_pieces();

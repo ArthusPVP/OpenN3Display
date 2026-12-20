@@ -267,7 +267,8 @@ static void int_rules(void)
     out("scan_slot", "sweep", h, 0);
     h = FNV0;
     for (int idx = -3; idx < 20; idx++) {          /* n3_gain_map.h */
-        const uint32_t v[5] = { n3_gain_code(idx), (uint32_t)n3_gain_atten_db(idx), n3_gain_pack(idx),
+        /* audit fix b: the displayed attenuation follows the measured steps; old hooks use their own codes */
+        const uint32_t v[5] = { n3_gain_code(idx), (uint32_t)n3_gain_atten_db(idx, 1) ^ ((uint32_t)n3_gain_atten_db(idx, 0) << 16), n3_gain_pack(idx),
                                 n3_gain_unpack(n3_gain_pack(idx)), n3_gain_usb_arg(idx) };
         h = fnv(h, v, sizeof v);
     }

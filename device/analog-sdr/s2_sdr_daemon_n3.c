@@ -37,6 +37,7 @@ static int fast_fault, fast_active;
 #include "dvr_mjpeg.h"
 #include "sdr_gain.h"
 #include "n3_gain_map.h"
+#include "n3_mem_guard.h"   /* readmem/w32 never touch L1C ITCM */
 #include "video_lock.h"
 #include "n3_agc_step.h"
 #include "n3_rt_budget.h"
@@ -5252,7 +5253,11 @@ int c_main(int argc, char **argv)
                             while (*ap && *ap != ' ') ap++;
                             while (*ap == ' ') ap++;
                             u32 wval = parse_hex(ap);
-                            int wrc = (fd >= 0) ? s2_cmd(fd, CMD_W32, waddr, wval, 0, 0, &rsp, &wrb, 4u, 2000) : -1;
+                            /* Never L1C ITCM (a store there faults the radio, CLAUDE.md section 2 rule 7), the TX
+                             * registers, or the dump-base pointer that would aim the hook's own DMA arm at them */
+                            const int wbad = n3_w32_forbidden(waddr);
+                            if (wbad) out_str("[w32] REFUSED: L1C ITCM, TX registers or the dump-base pointer\n");
+                            int wrc = (fd >= 0 && !wbad) ? s2_cmd(fd, CMD_W32, waddr, wval, 0, 0, &rsp, &wrb, 4u, 2000) : -1;
                             char wb[96], *wp = wb;
                             wp = buf_str(wp, "[w32] 0x"); wp = buf_hex16(wp, waddr >> 16); wp = buf_hex16(wp, waddr);
                             wp = buf_str(wp, " <- 0x");   wp = buf_hex16(wp, wval >> 16);  wp = buf_hex16(wp, wval);
@@ -5270,7 +5275,7 @@ int c_main(int argc, char **argv)
                             while (*ap && *ap != ' ') ap++;
                             while (*ap == ' ') ap++;
                             u32 mlen = (parse_hex(ap) + 3u) & ~3u, mdone = 0u;
-                            if (maddr < 0x71200000u && maddr + mlen > 0x71000000u) mlen = 0u; /* L1C ITCM: kills the radio */
+                            if (n3_l1c_itcm_overlaps(maddr, mlen)) mlen = 0u; /* L1C ITCM: kills the radio */
                             char mpath[96], *mp = mpath;
                             mp = buf_str(mp, ODJI_DIR "/mem_");
                             mp = buf_hex16(mp, maddr >> 16); mp = buf_hex16(mp, maddr);

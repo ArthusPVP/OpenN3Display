@@ -206,7 +206,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2", "cmd_reader"])
+@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2", "cmd_reader", "mem_guard"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -251,6 +251,8 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [ROOT / "test_bw5_v2.c"]
     elif suite == "cmd_reader":  # analog.cmd journal reader (sdr_command_reader.h)
         sources = [sdr / "test_sdr_command_reader.c"]
+    elif suite == "mem_guard":  # L1C ITCM range refused by the daemon's readmem and w32 (n3_mem_guard.h)
+        sources = [sdr / "test_n3_mem_guard.c"]
     exe = tmp_path / f"test_{suite}.exe"
     # CI sets N3_TEST_CFLAGS (e.g. ASan/UBSan) on top of the default -O3.
     extra = os.environ.get("N3_TEST_CFLAGS", "").split()
@@ -260,6 +262,19 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
     # full CVBS synthetic replay suite (~29s native -> ~100-120s instrumented).
     subprocess.run([exe], cwd=tmp_path, check=True, timeout=300 if extra else 120)
 
+
+
+def test_debug_memory_commands_never_touch_l1c_itcm() -> None:
+    # CLAUDE.md section 2 rule 7: a load or store in L1C ITCM faults the radio. The hook filters only the TX
+    # registers, so both debug commands of the daemon must check the range themselves; w32 also refuses the TX
+    # registers and the dump-base pointer that would aim the hook's DMA arm at them (audit 2026-12-20).
+    daemon = (ROOT / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8")
+    w32 = daemon[daemon.index('starts_with(line, "w32 ")'):daemon.index('starts_with(line, "readmem ")')]
+    readmem = daemon[daemon.index('starts_with(line, "readmem ")'):]
+    readmem = readmem[:readmem.index("sys_open(mpath")]
+    assert "n3_w32_forbidden(waddr)" in w32
+    assert w32.index("n3_w32_forbidden") < w32.index("CMD_W32") and "!wbad" in w32
+    assert "n3_l1c_itcm_overlaps(maddr, mlen)" in readmem
 
 def test_guard_requires_matching_ack_and_releases(tmp_path: Path) -> None:
     launcher = (ROOT / "n3_analog_launcher.sh").read_text(encoding="utf-8")

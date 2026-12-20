@@ -94,12 +94,14 @@ static int avc_ring_push(avc_ring *r, const uint8_t *p, uint32_t n, const uint8_
                          int64_t ts, uint32_t flags) {
     const unsigned tail = atomic_load(&r->tail);
     const uint32_t gap = m ? ((n + 3u) & ~3u) - n : 0, total = n + gap + m;
-    const uint32_t skip = total > AVC_RING_BYTES - r->at ? AVC_RING_BYTES - r->at : 0;
+    /* wrap when the chunk does not fit before the end, also when the last one ended exactly there (skip 0) */
+    const int wrap = total > AVC_RING_BYTES - r->at;
+    const uint32_t skip = wrap ? AVC_RING_BYTES - r->at : 0;
     const uint32_t used = atomic_load(&r->used);
     if (tail - atomic_load(&r->head) >= AVC_RING_N || total > AVC_RING_BYTES - used ||
         skip > AVC_RING_BYTES - used - total)
         return 0;
-    const uint32_t at = skip ? 0 : r->at;
+    const uint32_t at = wrap ? 0 : r->at;
     memcpy(r->data + at, p, n);
     if (m) {
         memset(r->data + at + n, 0, gap);

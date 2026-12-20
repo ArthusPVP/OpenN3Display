@@ -161,6 +161,25 @@ static void ring_test(void) {
     /* extra data follows the frame at the next 4-byte boundary, where the encoder puts it */
     assert(avc_ring_push(&ring, payload, 5, payload + 50, 9, 3, 0x40) && avc_ring_peek(&ring, &c));
     assert(c.len == 5 && c.total == 17 && !memcmp(c.p + 8, payload + 50, 9));
+
+    /* A chunk that ends exactly at the end of the buffer: the next one wraps to the start (audit 2026-12-20,
+     * F-R1: it used to read the zero-byte skip as "no wrap" and copy to data + AVC_RING_BYTES). */
+    memset(&ring, 0, sizeof ring);
+    static uint8_t mib[1u << 20];
+    for (unsigned i = 0; i < sizeof mib; i++) mib[i] = (uint8_t)(i * 7u + 1u);
+    for (unsigned k = 0; k < AVC_RING_BYTES / sizeof mib; k++) {
+        assert(avc_ring_push(&ring, mib, sizeof mib, NULL, 0, k, 0));
+        assert(avc_ring_peek(&ring, &c));
+        avc_ring_pop(&ring);
+    }
+    assert(ring.at == AVC_RING_BYTES && ring.used == 0);
+    for (unsigned k = 0; k < 3; k++) {
+        assert(avc_ring_push(&ring, payload, 100, NULL, 0, 100 + k, 0) && avc_ring_peek(&ring, &c));
+        assert(c.p >= ring.data && c.p + c.len <= ring.data + AVC_RING_BYTES);
+        assert(c.ts == 100 + (int64_t)k && !memcmp(c.p, payload, 100));
+        avc_ring_pop(&ring);
+        assert(ring.at <= AVC_RING_BYTES && ring.used == 0);
+    }
 }
 
 /* ---- 3. File thread ---- */

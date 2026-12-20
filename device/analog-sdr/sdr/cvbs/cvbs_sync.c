@@ -249,7 +249,7 @@ int cvbs_vsync_at_level(cvbs_t *d, const cvbs_view_t *v, int64_t lam0,
                         int jlo, int jhi, int jexp, int coast, float sync_level,
                         int64_t *lam0_new, int *par)
 {
-    const double anchor = d->ga + (coast == 2 ? d->raw_blanking_phase : coast ? d->blanking_candidate : 0.0);
+    const double anchor = d->ga + (coast == VSYNC_RAW_BLANKING ? d->raw_blanking_phase : coast ? d->blanking_candidate : 0.0);
     return vsync_on_grid(d, v, d->std, anchor, d->gb, d->tip + sync_level * d->sync_h, d->gl, lam0,
                          jlo, jhi, jexp, coast ? 0.65f : 0.5f, lam0_new, par);
 }

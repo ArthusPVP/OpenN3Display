@@ -1851,68 +1851,58 @@ static void draw_osd_640(u32 *dst, int cvbs_ok, const char *band_lbl, u32 ch_num
 /* DVR copies the already-rendered SHM3 rows (~0.15-0.3 ms) and wakes the low-priority
  * worker thread so floating-point scaling & JPEG compression never delay demod or OLED. */
 #if N3_CVBS_SYNC_DIAGNOSTICS
+static void sync_log_end(char *log, char *p)
+{
+    *p++ = '\n';
+    *p = 0;
+    out_str(log);
+}
+
 static void log_hsync_step(u64 now, u32 epoch)
 {
-    static u32 last_resume, last_reset, last_acq, last_vertical, last_bar, last_fit;
-    static u64 last_resume_us, last_bar_us, last_clock_us;
+    static u32 last_reset, last_acq, last_vertical, last_bar, last_fit;
+    static u64 last_bar_us, last_clock_us;
     const cvbs_timing_t timing = cvbs_timing(g_cv);
-    const cvbs_resume_t *r = &timing.resume;
     const u32 acq = cvbs_stats(g_cv)->reacq;
     const int reset = timing.resets != last_reset;
     const int vertical = timing.vertical_realigns != last_vertical;
     const int bar = timing.blanking_corrections != last_bar && now - last_bar_us >= 500000ULL;
-    const int resume = r->sequence != last_resume &&
-        (r->accepted || r->detected >= 6) &&
-        now - last_resume_us >= (r->accepted ? 500000ULL : 1000000ULL);
-    if (reset || acq != last_acq || vertical || bar || resume) {
+    if (reset || acq != last_acq || vertical || bar) {
         char log[384], *p = log;
-        p = buf_str(p, "[hsync] us="); p = buf_u64(p, now);
-        p = buf_str(p, " epoch="); p = buf_u64(p, epoch);
-        p = buf_str(p, " acq="); p = buf_u64(p, acq);
-        p = buf_str(p, " reset="); p = buf_u64(p, timing.resets);
+        p = buf_u64(buf_str(p, "[hsync] us="), now);
+        p = buf_u64(buf_str(p, " epoch="), epoch);
+        p = buf_u64(buf_str(p, " acq="), acq);
+        p = buf_u64(buf_str(p, " reset="), timing.resets);
         if (reset) {
             static const char *const reason[] = {"external", "new_grid", "ring"};
             p = buf_str(p, " cause="); p = buf_str(p, reason[timing.reset_reason]);
         }
         if (vertical) {
-            p = buf_str(p, " V_shift_lines="); p = buf_s64(p, timing.vertical_shift_lines);
-        }
-        if (resume) {
-            p = buf_str(p, r->accepted ? " resumed" : " rejected");
-            p = buf_str(p, " missing_ms="); p = buf_u64(p, r->missing_ms);
-            p = buf_str(p, " H_coherent="); p = buf_u64(p, r->coherent);
-            *p++ = '/'; p = buf_u64(p, r->detected);
-            *p++ = '/'; p = buf_u64(p, r->tried);
-            p = buf_str(p, " phase_ns="); p = buf_s64(p, r->phase_ns);
-            p = buf_str(p, " correction_ns="); p = buf_s64(p, r->correction_ns);
-            last_resume_us = now;
+            p = buf_s64(buf_str(p, " V_shift_lines="), timing.vertical_shift_lines);
         }
         if (bar) {
-            p = buf_str(p, " bar_phase_ns="); p = buf_s64(p, timing.blanking_phase_ns);
-            p = buf_str(p, " bar_delta_ns="); p = buf_s64(p, timing.blanking_delta_ns);
-            p = buf_str(p, " coast_clock="); p = buf_u64(p, timing.stable_clock_used);
+            p = buf_s64(buf_str(p, " bar_phase_ns="), timing.blanking_phase_ns);
+            p = buf_s64(buf_str(p, " bar_delta_ns="), timing.blanking_delta_ns);
+            p = buf_u64(buf_str(p, " coast_clock="), timing.stable_clock_used);
             last_bar = timing.blanking_corrections;
             last_bar_us = now;
         }
-        *p++ = '\n'; *p = 0;
-        out_str(log);
+        sync_log_end(log, p);
     }
     const cvbs_clock_fit_t *fit = &timing.clock_fit;
     if (timing.has_grid && fit->inliers && fit->sequence != last_fit &&
         now - last_clock_us >= 2000000ULL) {
         char log[208], *p = log;
-        p = buf_str(p, "[hsync-clock] us="); p = buf_u64(p, now);
-        p = buf_str(p, " epoch="); p = buf_u64(p, epoch);
-        p = buf_str(p, " observed_ppb="); p = buf_s64(p, fit->observed_ppb);
-        p = buf_str(p, " applied_ppb="); p = buf_s64(p, fit->applied_ppb);
-        p = buf_str(p, " trusted_ppb="); p = buf_s64(p, timing.trusted_ppb);
-        p = buf_str(p, " residual_rms_ns="); p = buf_u64(p, fit->residual_rms_ns);
-        *p++ = '\n'; *p = 0;
-        out_str(log);
+        p = buf_u64(buf_str(p, "[hsync-clock] us="), now);
+        p = buf_u64(buf_str(p, " epoch="), epoch);
+        p = buf_s64(buf_str(p, " observed_ppb="), fit->observed_ppb);
+        p = buf_s64(buf_str(p, " applied_ppb="), fit->applied_ppb);
+        p = buf_s64(buf_str(p, " trusted_ppb="), timing.trusted_ppb);
+        p = buf_u64(buf_str(p, " residual_rms_ns="), fit->residual_rms_ns);
+        sync_log_end(log, p);
         last_clock_us = now;
         last_fit = fit->sequence;
     }
-    last_resume = r->sequence;
     last_reset = timing.resets;
     last_acq = acq;
     last_vertical = timing.vertical_realigns;
@@ -1928,17 +1918,16 @@ static void log_abnormal_field(const cvbs_out_t *o, u64 now, u32 epoch, u32 seq,
         (!close_changed && now - last_report < 500000ULL))
         return;
     char log[320], *p = log;
-    p = buf_str(p, "[hsync-field] us="); p = buf_u64(p, now);
-    p = buf_str(p, " epoch="); p = buf_u64(p, epoch);
-    p = buf_str(p, " display_seq="); p = buf_u64(p, seq);
-    p = buf_str(p, " start_sample="); p = buf_u64(p, o->field_start_sample);
-    p = buf_str(p, " end_sample="); p = buf_u64(p, o->field_end_sample);
-    p = buf_str(p, " parity="); p = buf_u64(p, o->field_parity);
-    p = buf_str(p, " H_pct="); p = buf_u64(p, o->hsync_on_time);
-    p = buf_str(p, " mono_rows="); p = buf_u64(p, o->mono_rows);
+    p = buf_u64(buf_str(p, "[hsync-field] us="), now);
+    p = buf_u64(buf_str(p, " epoch="), epoch);
+    p = buf_u64(buf_str(p, " display_seq="), seq);
+    p = buf_u64(buf_str(p, " start_sample="), o->field_start_sample);
+    p = buf_u64(buf_str(p, " end_sample="), o->field_end_sample);
+    p = buf_u64(buf_str(p, " parity="), o->field_parity);
+    p = buf_u64(buf_str(p, " H_pct="), o->hsync_on_time);
+    p = buf_u64(buf_str(p, " mono_rows="), o->mono_rows);
     if (late) p = buf_str(p, " deadline");
-    *p++ = '\n'; *p = 0;
-    out_str(log);
+    sync_log_end(log, p);
     last_report = now;
 }
 #endif /* N3_CVBS_SYNC_DIAGNOSTICS */

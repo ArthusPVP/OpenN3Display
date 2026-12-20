@@ -181,6 +181,7 @@ int    cvbs_grid_resume(cvbs_t *d, float *errors, int n, int tried);
 int    cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank,
                     float *x);   /* x: LRAW scratch */
 void   cvbs_vsync_check(cvbs_t *d, const cvbs_view_t *v);
+enum { VSYNC_GRID, VSYNC_BLANKING, VSYNC_RAW_BLANKING };
 int    cvbs_vsync_at_level(cvbs_t *d, const cvbs_view_t *v, int64_t lam0,
                           int jlo, int jhi, int jexp, int coast, float sync_level,
                           int64_t *lam0_new, int *par);

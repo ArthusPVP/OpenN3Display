@@ -145,19 +145,62 @@ gave +31.28 us / -15 lines and +22.84 us / +128 lines on the two captures.
 Flat input, noise and a repeating horizontal profile without vertical
 blanking produced no correction in the bench controls. The tester confirmed
 recovery on N3 before the v0.6.1 rebase. Both replay results survived the
-rebase. The rebased build failed the subsequent live test.
+rebase.
 
-### Open regression after rebasing onto v0.6.1
+### Reproducing the simultaneous H/V slip
 
-On the same N3 with unchanged transmitter settings, the receiver reported
-0% H-sync in all 141 display log samples, including 139 on A1 (5865 MHz)
-at roughly -30 dB and around 16 displayed frames/s. The running daemon
-hash matched the rebased release build. The only available raw dump
-matched the earlier capture byte for byte, so it cannot explain this run.
+The default host suite models both offsets above with a dark porch,
+22 blank lines and no broad pulses. At slice midpoints -35, -30 and -25
+it checks both axes (within 1 us horizontally, exact line vertically),
+one realignment and unchanged line and field periods. A repeated band
+with zero or one vertical interval must earn horizontal votes without
+moving the grid. These models contain no camera imagery.
 
-The CVBS and picture-quality suites passed. The two replays exercise
-recovery from a reconstructed grid and do not verify initial acquisition
-or the live receiver path. The cause remains open. Repeat a cold start
-with the known-good pre-rebase bundle and the rebased bundle under the
-same conditions, then compare against unmodified v0.6.1 and collect
-fresh baseband samples before attributing the failure to a component.
+To run those checks and replay the original local BBD1 captures on a
+little-endian host, use the following commands from the repository root.
+The captures are not distributed. Their SHA-256 prefixes in argument
+order are `b7a3489188cff6e5` and `afca5aff93141671`.
+
+```sh
+cd device/analog-sdr/sdr/cvbs
+cc -O2 test_cvbs.c cvbs.c cvbs_sync.c cvbs_line.c cvbs_field.c cvbs_yuv.c -lm -o test_cvbs
+./test_cvbs --raw /path/to/backdump-run.bin /path/to/run1502.bin
+```
+
+Both captures passed at all three levels. Disabling the blanking fallback
+in a temporary build broke both positive models and the second capture
+at every level. The first capture still recovered. This replay assumes
+a previously locked grid and exercises the sync routines directly.
+
+### Initial acquisition on v0.6.1
+
+One live start failed with unchanged transmitter settings. All 141 display
+log samples showed 0% H-sync, including 139 on A1 at roughly -30 dB and
+16 displayed frames/s. The daemon hash matched the rebased build. The
+only dump was from an earlier session, so the cause remains unknown.
+
+Subsequent live starts on stock v0.6.1 and the rebased build both reached
+100% H-sync and about 59.9 fps. In a further weak-signal test on the
+rebased build, the tester reported stable recovery and usable video at
+a greater distance than before. Distance was not measured and the test
+did not isolate the effect of the v0.6.1 receiver changes.
+
+### Decoder replay on the two successful starts
+
+Each run supplied a 12 MiB baseband capture at 15.36 MS/s. Replay each
+capture through both decoders from a cold start with automatic standard
+and level detection, HYBRID preset and 4096-sample input increments.
+For the dropout test replace the middle third (~273 ms) with zeros, then
+repeat with pseudorandom noise. Measure sample time to the first completed
+field with at least 90% on-time horizontal sync, starting at sample zero
+or at the end of the injected dropout.
+
+| Capture | Cold start, both | Recovery, stock | Recovery, holdover |
+| --- | ---: | ---: | ---: |
+| Stock v0.6.1 | 54 ms | 42 ms | 25 ms |
+| Rebased holdover | 46 ms | 34 ms | 17 ms |
+
+Both dropout patterns gave the same times on these captures. All runs
+ended at 100% H-sync. These measurements describe horizontal recovery
+in the sample stream. They cannot establish vertical registration,
+glass-to-glass latency or the cause of the failed live start.

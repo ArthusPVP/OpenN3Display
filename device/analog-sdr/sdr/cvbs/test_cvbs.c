@@ -618,7 +618,7 @@ static void test_h_return(void)
         for (int sign = -1; sign <= 1; sign++) {
             /* Also test a 20 ms loss with an unchanged transmitter clock. */
             g_cnr_at = sign == 0 ? h_fade : NULL;
-            gap_t c = { &g, 0.0, 0, 0, 0 };
+            gap_t c = { .g = &g };
             g_gap = sign * 2e-6 * g.S->fh;
             run(&g, (long)(0.35 * g.fs), see_gap, &c);
             g_cnr_at = NULL;
@@ -638,7 +638,7 @@ static void test_gaps(void)
     for (int s = 0; s < 2; s++)
         for (unsigned i = 0; i < sizeof gaps / sizeof *gaps; i++) {
             gen_t g = { std[s], 15.36e6, 0, 0.6, 0, 0 };
-            gap_t c = { &g, 0.0, 0, 0, 0 };
+            gap_t c = { .g = &g };
             g_gap = gaps[i];
             run(&g, (long)(0.5 * g.fs), see_gap, &c);
             printf("%s gap of %.2f lines: right after %d fields, V realign=%u H resets=%u\n",
@@ -1425,7 +1425,7 @@ static void test_blanking_recenter(void)
         return;
     }
     const cvbs_cfg_t cfg = {.fs = 15360000u, .std = CVBS_NTSC};
-    const cvbs_view_t view = {.buf = samples, .mask = size - 1, .wr = size};
+    const cvbs_view_t view = {.buf = (const uint8_t *)samples, .mask = size - 1, .wr = size};
     for (int sign = -1; sign <= 1; sign += 2) {
         cvbs_init(d, &cfg);
         d->gb = d->L_nom;
@@ -1487,7 +1487,7 @@ static void test_coast_vertical_realign(void)
 
     const cvbs_cfg_t cfg = {.fs = 15360000u, .std = CVBS_NTSC};
     const gen_t g = {&CVBS_STD_NTSC_M, cfg.fs, 0, 0, 0, 0};
-    const cvbs_view_t view = {.buf = samples, .mask = size - 1, .wr = size};
+    const cvbs_view_t view = {.buf = (const uint8_t *)samples, .mask = size - 1, .wr = size};
     cvbs_init(d, &cfg);
     d->gb = d->L_nom;
     d->blank = -20;
@@ -1544,8 +1544,95 @@ static void test_coast_vertical_realign(void)
     free(samples);
 }
 
+/* Reconstruct the locked NTSC grid from two N3 captures. By default
+ * synthesize just the dark porch and 22-line blanking interval, without
+ * broad pulses. Optional BBD1 input exercises the identical checks. */
+static void test_raw_grid(int second, const char *path, int intervals)
+{
+    const int size = 1 << 22, start = second ? 4 : 9;
+    const double anchor = second ? -960760 : -2062543;
+    const double period = 255765.0 / 262, phase = second ? 22.84 : 31.28;
+    const int shift = second ? 128 : -15;
+    uint8_t *data = malloc(size);
+    if (!data) abort();
+    if (path) {
+        FILE *f = fopen(path, "rb");
+        uint32_t h[10];
+        int ok = f && fread(h, sizeof h, 1, f) == 1 && h[0] == 0x31444242 &&
+                 h[2] == (unsigned)size && h[4] == (second ? 2443231232u : 1627832320u) &&
+                 h[6] <= 4096 && !fseek(f, 24L * h[6], SEEK_CUR) &&
+                 fread(data, 1, size, f) == size;
+        if (f) fclose(f);
+        CHECK(ok, "invalid N3 capture: %s", path);
+        if (!ok) { free(data); return; }
+    } else {
+        /* Put the ideal step 0.5 us before the measured bin.
+         * This keeps the +31 us case on the positive side of half a line. */
+        const double edge = (phase - 0.5) * 15.36;
+        for (int i = 0; i < size; i++) {
+            double x = (i - anchor - edge) / period;
+            int line = (int)x - shift;
+            int field = (2 * line + 1) / 525;
+            int dark = field >= start + 2 && field < start + 2 + intervals &&
+                       line - field * 525 / 2 < 22;
+            data[i] = dark || x - floor(x) < 0.15 ? -10 : 35;
+        }
+    }
+    for (int level = -35; level <= -25; level += 5) {
+        cvbs_t *d = calloc(1, cvbs_sizeof());
+        cvbs_cfg_t cfg = {.fs = 15360000, .std = CVBS_NTSC};
+        cvbs_init(d, &cfg);
+        d->ga = anchor;
+        d->gb = period;
+        d->blank = level + 20;
+        d->tip = level - 20;
+        d->sync_h = 40;
+        d->v_matches = 2;
+        d->v_period = 525;
+        d->il_score = 2;
+        d->step[0] = 263;
+        d->step[1] = 262;
+        cvbs_view_t v = {.buf = data, .mask = size - 1};
+        for (int k = start; ; k++) {
+            d->lam0 = k * 525 / 2;
+            d->par = 1 ^ (k & 1);
+            v.wr = (uint64_t)(anchor + (d->lam0 + 100) * period);
+            if (v.wr > (unsigned)size) break;
+            cvbs_vsync_check(d, &v);
+            if (d->ga != anchor) break;
+            v.wr = (uint64_t)(anchor + (d->lam0 + 261) * period);
+            if (v.wr > (unsigned)size) break;
+            cvbs_coast_blanking(d, &v, 0, d->rows);
+        }
+        double us = (d->ga - anchor) / d->spu;
+        if (intervals >= 2) {
+            CHECK(fabs(us - phase) < 1 && d->vertical_shift_lines == shift &&
+                  d->vertical_realigns == 1 && d->blanking_corrections == 1 &&
+                  d->v_period == 525 && d->gb == period,
+                  "%s case %d level %d: %.2f us / %d lines", path ? path : "model", second, level, us, d->vertical_shift_lines);
+        } else {
+            CHECK(d->raw_blanking_votes == 2 && us == 0 && !d->vertical_realigns,
+                  "repeated H band with %d VBI must not shift grid", intervals);
+        }
+        free(d);
+    }
+    free(data);
+}
+
 int main(int argc, char **argv)
 {
+    for (int i = 0; i < 2; i++) {
+        test_raw_grid(i, NULL, 0);
+        test_raw_grid(i, NULL, 1);
+        test_raw_grid(i, NULL, 20);
+    }
+    if (argc > 1 && !strcmp(argv[1], "--raw")) {
+        if (argc != 4) return 2;
+        test_raw_grid(0, argv[2], 20);
+        test_raw_grid(1, argv[3], 20);
+        if (!fails) puts("N3 grid models and BBD1 replays: PASS");
+        return fails != 0;
+    }
     test_clock_fit_telemetry();
     test_blanking_recenter();
     test_coast_vertical_realign();

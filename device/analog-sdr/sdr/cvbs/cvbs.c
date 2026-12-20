@@ -565,7 +565,7 @@ static void vsync_search(cvbs_t *d, const cvbs_view_t *v, int coast)
     /* A fade can shift signal levels relative to the learned midpoint.
      * Both VBI detections must agree at the same threshold. */
     const float levels[] = {0.50f, 0.375f, 0.625f, 0.25f};
-    const int tries = coast == 2 ? 4 : 1;
+    const int tries = coast == VSYNC_RAW_BLANKING ? 4 : 1;
     int confirmed = 0;
     for (int i = 0; i < tries; i++) {
         if (!cvbs_vsync_at_level(d, v, d->lam0, j - 2 * fl - 2 * bn - 10, j, j,
@@ -580,7 +580,7 @@ static void vsync_search(cvbs_t *d, const cvbs_view_t *v, int coast)
         confirmed = 1;
         break;
     }
-    if (!confirmed && coast == 2 && cadence_locked && d->v_period == 525 &&
+    if (!confirmed && coast == VSYNC_RAW_BLANKING && cadence_locked && d->v_period == 525 &&
         d->std->id == CVBS_NTSC && d->il_score >= 2 && d->sync_h > 0) {
         /* First picture line is 22 lines after the NTSC field origin
          * on this source. Alternating 262/263 steps determine parity. */
@@ -607,7 +607,7 @@ static void vsync_search(cvbs_t *d, const cvbs_view_t *v, int coast)
         nl += (period - np + next) / 2;
         np = next;
     }
-    if (coast == 2) {
+    if (coast == VSYNC_RAW_BLANKING) {
         d->ga += d->raw_blanking_phase;
         d->blanking_phase_ns = d->blanking_delta_ns =
             (int32_t)(d->raw_blanking_phase * 1000.0 / d->spu);
@@ -644,15 +644,15 @@ void cvbs_vsync_check(cvbs_t *d, const cvbs_view_t *v)
     int np;
     if (d->previous_h_edges * 5 < d->rows * 2) {
         d->vs_prev_ok = 0;
-        /* Search on the independently confirmed H phase. The wider V
-         * search still needs two broad pulse trains at field cadence. */
+        /* Search on the independently confirmed H phase. Require VBI
+         * evidence in two fields, including the NTSC blanking fallback. */
         if (d->raw_blanking_votes == 2 && d->v_matches == 2 &&
             d->lam0 > d->raw_blanking_field &&
             d->lam0 - d->raw_blanking_field <= d->std->field_lines + 2) {
-            vsync_search(d, v, 2);
+            vsync_search(d, v, VSYNC_RAW_BLANKING);
         } else if (d->blanking_strong_votes == 3 && d->lam0 > d->blanking_field &&
             d->lam0 - d->blanking_field <= d->std->field_lines + 2)
-            vsync_search(d, v, 1);
+            vsync_search(d, v, VSYNC_BLANKING);
         return;
     }
     /* field_advance already synthesized this field. A bad VBI must
@@ -662,14 +662,14 @@ void cvbs_vsync_check(cvbs_t *d, const cvbs_view_t *v)
     if (!cvbs_vsync(d, v, d->lam0, jexp - radius - 1, jexp + bn + radius, jexp, 0, &nl, &np)) {
         d->vs_prev_ok = 0;
         if (!locked) d->v_matches = 0;
-        vsync_search(d, v, 0);
+        vsync_search(d, v, VSYNC_GRID);
         return;
     }
     if (locked) {
         /* Half-line glitches within the window cannot change field length.
          * Only a whole-line correction with the predicted parity is usable. */
         if (np != d->par) {
-            vsync_search(d, v, 0);
+            vsync_search(d, v, VSYNC_GRID);
             return;
         }
         if (nl != d->lam0) d->st.vsync_fix++;

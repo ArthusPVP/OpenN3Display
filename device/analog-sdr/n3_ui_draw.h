@@ -46,6 +46,20 @@ enum { UI_LABEL, UI_STATUS, UI_BODY, UI_VALUE, UI_TITLE, UI_FONTS };
 #define UI_KEY_ON 0xFF3D4A57u
 #define UI_HIT   0xFF69C3FFu                              /* stood out in the last search */
 #define UI_HIT_ON 0xFF0B6FC0u
+#define UI_AMBER 0xFFFFC14Du
+#define UI_SHADE 0xFF05080Bu                              /* the outline under corner texts and icons */
+#define UI_BAR_OFF 0xFF59636Eu
+#define UI_AMBER_OFF 0xFF6E5A33u
+#define UI_RED_DIM 0xFF5A2A28u                            /* the recording dot between blinks */
+/* The corners at the bottom: one line in 16:9; in 4:3 each stacks in its black side bar (0: one line there too). */
+#ifndef UI_CORNERS_STACK_43
+#define UI_CORNERS_STACK_43 1
+#endif
+#define UI_EDGE 12
+#define UI_BASE 351                                       /* the corners' baseline, the lowest in 4:3 */
+#define UI_LINE_STEP 18
+#define UI_MSG_Y 310                                      /* messages, above the corners */
+#define UI_MSG_Y_TALL 278
 
 #define UI_PANEL_X 20
 #define UI_PANEL_Y 34
@@ -73,6 +87,12 @@ typedef struct {
     int tall;                                             /* the picture is 4:3 */
     int picture_adjusted, filters_on;                     /* More: any picture setting changed; filters on, 0..4 */
     uint64_t hits;                                        /* stood out in the last search: bit band * 8 + ch */
+    int batt_pct;                                         /* DJI's battery percentage; -1: no reading */
+    int trend;                                            /* the signal rose (1) or fell (-1) by 3 dB lately */
+    int left_shown;                                       /* smart hide: draw the bottom left corner */
+    const char *ant_label; int ant_waves;                 /* the antenna that runs: "Quad", 2 */
+    int wide;                                             /* the receiver runs at 20 MHz */
+    const char *trying;                                   /* "Trying R5, 5806 MHz" while a search tries channels */
     unsigned anim_ms;
 } ui_view;
 
@@ -579,104 +599,229 @@ static void ui_wait_page(ui_list *l, const ui_view *v)
     ui_help_tile(l, UI_TILE_Y + UI_TILE_H + UI_TILE_GAP, "Change channels in the PC app");
 }
 
-static void ui_card(ui_list *l, const ui_view *v)
+/* A tile at the top left while the panel is closed: a title, a line under it and a note on the right. */
+static void ui_info_tile(ui_list *l, const char *title, const char *line, const char *note)
 {
-    const int w = 300, h = 124, x = ((int)CANVAS_W - w) / 2, y = ((int)CANVAS_H - h) / 2, tx = x + 18;
-    char line[64];
-    ui_area(l, x, y, w, h);
-    ui_round(l, x, y, w, h, UI_CARD);
-    snprintf(line, sizeof line, "No signal on %s", v->channel);
-    ui_text(l, tx, y + 34, UI_TITLE, line, UI_FG);
-    ui_text(l, tx, y + 60, UI_BODY, v->mhz ? "Is your drone on, and set to" : "Is your drone on?", UI_MUTED);
-    if (v->mhz) {
-        snprintf(line, sizeof line, "%s, %u MHz?", v->channel, v->mhz);
-        ui_text(l, tx, y + 80, UI_BODY, line, UI_MUTED);
-    }
-    ui_text(l, tx, y + 108, UI_BODY, "OK", UI_FG);
-    ui_text(l, tx + ui_text_width(UI_BODY, "OK") + 8, y + 108, UI_BODY, "menu or scan", UI_MUTED);
+    const int h = line ? 42 : UI_TILE_H;
+    ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, h);
+    ui_rounded(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, h, 4, UI_PANEL);
+    char fit[64];
+    ui_fit(fit, sizeof fit, UI_VALUE, title, UI_TILE_W - 20 - (note ? ui_text_width(UI_BODY, note) + 8 : 0));
+    ui_text(l, UI_TILE_X + 10, UI_TILE_Y + (line ? 17 : 23), UI_VALUE, fit, UI_WHITE);
+    if (note) ui_text_right(l, UI_TILE_X + UI_TILE_W - 10, UI_TILE_Y + (line ? 17 : 23), UI_BODY, note, UI_KEY);
+    if (!line) return;
+    ui_fit(fit, sizeof fit, UI_LABEL, line, UI_TILE_W - 20);
+    ui_text(l, UI_TILE_X + 10, UI_TILE_Y + 33, UI_LABEL, fit, UI_KEY);
 }
 
-/* Centred in what the panel leaves free. */
-static void ui_warning(ui_list *l, const char *s, uint32_t fg, uint32_t bg, int panel_right)
+/* Centred in what the panel leaves free, above the corners. */
+static void ui_warning(ui_list *l, const char *s, uint32_t fg, uint32_t bg, int panel_right, int y)
 {
-    const int lo = panel_right ? panel_right + 10 : 20, pad = 12, max = UI_RIGHT - lo - 2 * pad;
+    const int lo = panel_right ? panel_right + 10 : UI_EDGE, hi = (int)CANVAS_W - UI_EDGE, pad = 12;
+    const int max = hi - lo - 2 * pad;
     const int size = ui_text_width(UI_BODY, s) <= max ? UI_BODY : UI_LABEL;
     char fit[96];
     ui_fit(fit, sizeof fit, size, s, max);
     int w = ui_text_width(size, fit) + 2 * pad;
     w += w & 1;
-    const int x = (lo + UI_RIGHT - w) / 2;
-    ui_area(l, x, UI_WARN_Y, w, UI_WARN_H);
-    ui_round(l, x, UI_WARN_Y, w, UI_WARN_H, bg);
-    ui_text(l, x + pad, UI_WARN_Y + (size == UI_BODY ? 17 : 15), size, fit, fg);
+    const int x = (lo + hi - w) / 2;
+    ui_area(l, x, y, w, UI_WARN_H);
+    ui_round(l, x, y, w, UI_WARN_H, bg);
+    ui_text(l, x + pad, y + (size == UI_BODY ? 17 : 15), size, fit, fg);
 }
 
+/* ---- the corners ---- */
+
+/* The last item again, 2 display pixels right and down in the dark and under it: its outline. */
+static void ui_shade_last(ui_list *l)
+{
+    if (!l->count || l->count >= UI_ITEMS) return;
+    ui_item *it = &l->item[l->count - 1];
+    l->item[l->count++] = *it;
+    it->x = (short)(it->x + 2);
+    it->y = (short)(it->y + 2);
+    it->color = overlay_px_of(UI_SHADE);
+}
+
+/* One thing on a corner line. */
+typedef enum { UB_TEXT, UB_ICON, UB_BARS, UB_BATT, UB_DOT } ui_bit_kind;
+typedef struct { ui_bit_kind kind; int icon, gap; uint32_t color; const char *s; } ui_bit;
+#define UI_LINE_BITS 4
+
+static int ui_bit_w(const ui_bit *b)
+{
+    switch (b->kind) {
+    case UB_TEXT: return ui_text_width(UI_STATUS, b->s);
+    case UB_ICON: return ui_icon_w(b->icon);
+    case UB_BARS: return 15;
+    case UB_BATT: return ui_icon_w(UI_IC_BATTERY);
+    case UB_DOT: return 6;
+    }
+    return 0;
+}
+
+static int ui_line_w(const ui_bit *b, int n)
+{
+    int w = 0;
+    for (int i = 0; i < n; i++) w += b[i].gap + ui_bit_w(&b[i]);
+    return w;
+}
+
+/* A line of bits from x on the baseline; returns where it ends. */
+static int ui_line_at(ui_list *l, const ui_bit *b, int n, int x, int base, const ui_view *v)
+{
+    const int cy = base - 4;   /* the middle of a capital */
+    for (int i = 0; i < n; i++) {
+        x += b[i].gap;
+        switch (b[i].kind) {
+        case UB_TEXT:
+            ui_text(l, x, base, UI_STATUS, b[i].s, b[i].color);
+            ui_shade_last(l);
+            break;
+        case UB_ICON:
+            ui_icon_at(l, x, cy, b[i].icon, b[i].color);
+            ui_shade_last(l);
+            break;
+        case UB_BARS: {
+            const hud_view *h = v->hud;
+            const int none = h->gone || h->card || h->warn == WARN_NO_SIGNAL;
+            const int amber = !none && (h->bars <= 1 || h->weak || h->warn == WARN_WEAK);
+            for (int k = 0; k < 4; k++) {
+                const int lit = !none && k < h->bars, bh = 3 + 3 * k;
+                ui_rounded(l, x + 4 * k, base - bh, 3, bh, 1, lit ? (amber ? UI_AMBER : UI_WHITE)
+                                                         : amber || none ? UI_AMBER_OFF : UI_BAR_OFF);
+                if (lit) ui_shade_last(l);
+            }
+            if (none) {
+                ui_icon_at(l, x, base - 6, UI_IC_SLASH, UI_AMBER);
+                ui_shade_last(l);
+            }
+            break;
+        }
+        case UB_BATT: {
+            const uint32_t color = v->batt_pct < 20 ? UI_AMBER : UI_WHITE;
+            ui_icon_at(l, x, cy, UI_IC_BATTERY, color);
+            ui_shade_last(l);
+            /* the level, inside the outline: 34 display pixels for 100 % */
+            const int fill = (34 * v->batt_pct + 99) / 100;
+            if (fill > 0) ui_add(l, x * UI_SCALE + 7, cy * UI_SCALE + ui_icon[UI_IC_BATTERY].y + 7, fill, 13, color);
+            break;
+        }
+        case UB_DOT:
+            ui_rounded(l, x, cy - 3, 6, 6, 3, b[i].color);
+            break;
+        }
+        x += ui_bit_w(&b[i]);
+    }
+    return x;
+}
+
+/* Bottom right: signal, trend; battery; recording. Bottom left: antenna; MHz; bandwidth. */
 static void ui_corners(ui_list *l, const ui_view *v)
 {
-    const int y = UI_HUD_Y, base = y + 18, gap = 10;
-    char mhz[16] = "", rec[16] = "", volts[16] = "";
-    int chan_w = 0, rec_w = 0, volt_w = 0;
-    const int show_volts = v->status_line && v->goggles_mv > 0;
-    if (v->status_line) {
-        if (v->mhz) snprintf(mhz, sizeof mhz, "%u", v->mhz);
-        chan_w = 9 + 19 + 8 + ui_text_width(UI_BODY, v->channel) + (v->mhz ? 7 : 0) + ui_text_width(UI_LABEL, mhz) + 10;
+    if (!v->status_line) return;
+    const hud_view *h = v->hud;
+    const int none = h->gone || h->card || h->warn == WARN_NO_SIGNAL;
+    const int amber = !none && (h->bars <= 1 || h->weak || h->warn == WARN_WEAK);
+    char db[16], pct[16], rec[16], mhz[16];
+    ui_bit right[3][UI_LINE_BITS], left[3][UI_LINE_BITS];
+    int rn[3] = { 0 }, ln[3] = { 0 }, rl = 0, ll = 0;
+
+    snprintf(db, sizeof db, "%d dB", v->db);
+    right[rl][rn[rl]++] = (ui_bit){ UB_BARS, 0, 0, 0, NULL };
+    right[rl][rn[rl]++] = (ui_bit){ UB_TEXT, 0, 4, none || amber ? UI_AMBER : UI_WHITE, none ? "No signal" : db };
+    if (v->trend && !none)
+        right[rl][rn[rl]++] = (ui_bit){ UB_ICON, v->trend > 0 ? UI_IC_UP : UI_IC_DOWN, 3,
+                                        v->trend > 0 ? UI_WHITE : UI_AMBER, NULL };
+    rl++;
+    if (v->batt_pct >= 0) {
+        snprintf(pct, sizeof pct, "%d %%", v->batt_pct);
+        right[rl][rn[rl]++] = (ui_bit){ UB_BATT, 0, 0, 0, NULL };
+        right[rl][rn[rl]++] = (ui_bit){ UB_TEXT, 0, 3, v->batt_pct < 20 ? UI_AMBER : UI_WHITE, pct };
+        rl++;
     }
     if (v->rec_s >= 0) {
-        ui_time(rec, v->rec_s);
-        rec_w = 10 + 8 + 6 + ui_text_width(UI_BODY, rec) + 10;
+        snprintf(rec, sizeof rec, "%d:%02d", v->rec_s / 60, v->rec_s % 60);
+        right[rl][rn[rl]++] = (ui_bit){ UB_DOT, 0, 0, v->anim_ms / 1000 % 2 ? UI_RED_DIM : UI_RED, NULL };
+        right[rl][rn[rl]++] = (ui_bit){ UB_TEXT, 0, 3, UI_WHITE, rec };
+        rl++;
     }
-    if (show_volts) {
-        snprintf(volts, sizeof volts, "%d.%d V", v->goggles_mv / 1000, v->goggles_mv / 100 % 10);
-        volt_w = 10 + ui_text_width(UI_LABEL, "Goggles") + 7 + ui_text_width(UI_BODY, volts) + 10;
+    if (v->left_shown) {
+        left[ll][ln[ll]++] = (ui_bit){ UB_ICON, v->ant_waves >= 2 ? UI_IC_ANT2 : v->ant_waves ? UI_IC_ANT1 : UI_IC_ANT0,
+                                       0, UI_WHITE, NULL };
+        left[ll][ln[ll]++] = (ui_bit){ UB_TEXT, 0, 3, UI_WHITE, v->ant_label ? v->ant_label : "" };
+        ll++;
+        if (v->mhz) {
+            snprintf(mhz, sizeof mhz, "%u", v->mhz);
+            left[ll][ln[ll]++] = (ui_bit){ UB_ICON, UI_IC_WAVE, 0, UI_WHITE, NULL };
+            left[ll][ln[ll]++] = (ui_bit){ UB_TEXT, 0, 3, UI_WHITE, mhz };
+            ll++;
+        }
+        left[ll][ln[ll]++] = (ui_bit){ UB_ICON, v->wide ? UI_IC_BW_LONG : UI_IC_BW_SHORT, 0, UI_WHITE, NULL };
+        left[ll][ln[ll]++] = (ui_bit){ UB_TEXT, 0, 3, UI_WHITE, v->wide ? "20 MHz" : "10 MHz" };
+        ll++;
     }
-    if (!chan_w && !rec_w && !volt_w) return;
-    const int rec_x = UI_PANEL_X + (chan_w ? chan_w + gap : 0);
-    const int right = volt_w ? UI_RIGHT : rec_w ? rec_x + rec_w : UI_PANEL_X + chan_w;
-    ui_area(l, UI_PANEL_X, y, right - UI_PANEL_X, UI_HUD_H);
-    if (chan_w) {
-        int x = UI_PANEL_X;
-        ui_round(l, x, y, chan_w, UI_HUD_H, UI_PANEL);
-        x += 9;
-        for (int i = 0; i < 4; i++)
-            ui_fill(l, x + i * 5, base - 4 - 3 * i, 4, 4 + 3 * i,
-                    i >= v->hud->bars ? 0xFF3A444Fu : v->hud->bars == 1 ? UI_PICK : UI_FG);
-        x += 19 + 8;
-        ui_text(l, x, base, UI_BODY, v->channel, UI_FG);
-        if (v->mhz) ui_text(l, x + ui_text_width(UI_BODY, v->channel) + 7, base, UI_LABEL, mhz, UI_MUTED);
-    }
-    if (rec_w) {
-        ui_round(l, rec_x, y, rec_w, UI_HUD_H, UI_PANEL);
-        ui_rounded(l, rec_x + 10, y + 8, 8, 8, 4, UI_RED);
-        ui_text(l, rec_x + 24, base, UI_BODY, rec, UI_FG);
-    }
-    if (volt_w) {
-        const int x = UI_RIGHT - volt_w;
-        ui_round(l, x, y, volt_w, UI_HUD_H, UI_PANEL);
-        ui_text(l, x + 10, base, UI_LABEL, "Goggles", UI_MUTED);
-        ui_text_right(l, UI_RIGHT - 10, base, UI_BODY, volts, UI_FG);
-    }
-}
 
-/* While the receiver searches. */
-static void ui_search_card(ui_list *l, const ui_view *v)
-{
-    const int w = 300, h = 88, x = ((int)CANVAS_W - w) / 2, y = ((int)CANVAS_H - h) / 2;
-    char line[32];
-    ui_area(l, x, y, w, h);
-    ui_round(l, x, y, w, h, UI_CARD);
-    ui_text(l, x + 18, y + 36, UI_TITLE, "Finding your channel", UI_FG);
-    snprintf(line, sizeof line, "Checking %u MHz", v->searching);
-    ui_text(l, x + 18, y + 64, UI_BODY, line, UI_MUTED);
+    const int stack = v->tall && UI_CORNERS_STACK_43, lines = stack ? (rl > ll ? rl : ll) : 1;
+    const int top = UI_BASE - (lines - 1) * UI_LINE_STEP - 11, right_edge = (int)CANVAS_W - UI_EDGE;
+    int lo = right_edge, hi = UI_EDGE;
+    /* the widths first, for the area */
+    if (stack) {
+        for (int i = 0; i < rl; i++) {
+            const int w = ui_line_w(right[i], rn[i]);
+            if (right_edge - w < lo) lo = right_edge - w;
+            hi = right_edge;
+        }
+        for (int i = 0; i < ll; i++) {
+            const int w = ui_line_w(left[i], ln[i]);
+            lo = UI_EDGE;
+            if (UI_EDGE + w > hi) hi = UI_EDGE + w;
+        }
+    } else {
+        int w = 0;
+        for (int i = 0; i < rl; i++) w += ui_line_w(right[i], rn[i]) + (i ? 10 : 0);
+        lo = right_edge - w;
+        hi = right_edge;
+        if (ll) {
+            lo = UI_EDGE;
+            int lw = 0;
+            for (int i = 0; i < ll; i++) lw += ui_line_w(left[i], ln[i]) + (i ? 10 : 0);
+            if (UI_EDGE + lw > hi) hi = UI_EDGE + lw;
+        }
+    }
+    ui_area(l, lo, top, hi + 1 - lo, UI_BASE + 4 - top);
+    if (stack) {
+        for (int i = 0; i < rl; i++)
+            ui_line_at(l, right[i], rn[i], right_edge - ui_line_w(right[i], rn[i]), UI_BASE - (rl - 1 - i) * UI_LINE_STEP, v);
+        for (int i = 0; i < ll; i++)
+            ui_line_at(l, left[i], ln[i], UI_EDGE, UI_BASE - (ll - 1 - i) * UI_LINE_STEP, v);
+        return;
+    }
+    int rx = right_edge;
+    for (int i = 0; i < rl; i++) rx -= ui_line_w(right[i], rn[i]) + (i ? 10 : 0);
+    for (int i = 0; i < rl; i++) rx = ui_line_at(l, right[i], rn[i], rx + (i ? 10 : 0), UI_BASE, v);
+    int lx = UI_EDGE;
+    for (int i = 0; i < ll; i++) lx = ui_line_at(l, left[i], ln[i], lx + (i ? 10 : 0), UI_BASE, v);
 }
 
 static void ui_draw(ui_list *l, const ui_view *v)
 {
     const menu_page_t page = v->menu->page;
+    char line[64], note[16];
     l->areas = l->count = 0;
     switch (page) {
     case MP_CLOSED:
-        if (v->searching) ui_search_card(l, v);
-        else if (v->hud->card) ui_card(l, v);
+        if (v->searching) {
+            snprintf(note, sizeof note, "%u MHz", v->searching);
+            ui_info_tile(l, "Searching", NULL, note);
+        } else if (v->trying) {
+            ui_info_tile(l, v->trying, NULL, NULL);
+        } else if (v->hud->card) {
+            char title[32];
+            snprintf(title, sizeof title, "No signal on %s", v->channel);
+            if (v->mhz) snprintf(line, sizeof line, "Is your drone on, and set to %u MHz?", v->mhz);
+            ui_info_tile(l, title, v->mhz ? line : "Is your drone on?", NULL);
+        }
         break;
     case MP_MAIN: case MP_MORE: case MP_PICTURE: case MP_FILTERS: case MP_RECEIVER: ui_tile_page(l, v); break;
     case MP_CHANNEL: ui_channel_page(l, v); break;
@@ -684,13 +829,12 @@ static void ui_draw(ui_list *l, const ui_view *v)
     case MP_ASK_SCAN: case MP_ASK_LEAVE: ui_ask_page(l, v); break;
     case MP_LOADING: case MP_NOSTICK: ui_wait_page(l, v); break;
     }
-    const int panel_right = page == MP_CLOSED ? 0 : (int)l->area[0].right;
-    hud_warn warn = v->hud->warn;
-    if (warn == WARN_NONE && v->hud->card && page != MP_CLOSED) warn = WARN_NO_SIGNAL;
-    if (warn == WARN_NOTICE && v->notice)
-        ui_warning(l, v->notice, v->notice_bad ? UI_DARK : UI_FG, v->notice_bad ? UI_RED : UI_PANEL, panel_right);
-    else if (warn == WARN_NO_SIGNAL) ui_warning(l, "No signal", UI_DARK, UI_RED, panel_right);
-    else if (warn == WARN_WEAK) ui_warning(l, "Weak signal", UI_DARK, UI_PICK, panel_right);
+    /* The panel's right edge; the tiles of a closed page leave the whole width to messages. */
+    const int panel_right = page == MP_CLOSED || !l->areas ? 0 : (int)l->area[0].right;
+    const int stack = v->tall && UI_CORNERS_STACK_43 && v->status_line;
+    if (v->hud->warn == WARN_NOTICE && v->notice)
+        ui_warning(l, v->notice, v->notice_bad ? UI_DARK : UI_FG, v->notice_bad ? UI_RED : UI_PANEL, panel_right,
+                   stack ? UI_MSG_Y_TALL : UI_MSG_Y);
     ui_corners(l, v);
 }
 

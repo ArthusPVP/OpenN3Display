@@ -515,8 +515,11 @@ static void suite_hud(void)
     CHECK(hud_update(&h, 0, -80, 0, 0, 31 * S).warn == WARN_NONE);
     CHECK(hud_update(&h, 0, -80, 0, 0, 31 * S + 999 * MS).warn == WARN_NONE);
     hud_view v = hud_update(&h, 0, -80, 0, 0, 32 * S);
-    CHECK(v.warn == WARN_NO_SIGNAL && !v.card && v.bars == 0);
-    CHECK(hud_update(&h, 0, -80, 0, 1, 32 * S).warn == WARN_NOTICE);
+    CHECK(v.warn == WARN_NO_SIGNAL && !v.card && v.bars == 0 && v.gone && !v.weak);
+    CHECK(!hud_update(&h, 0, -80, 0, 0, 31 * S + 999 * MS).gone);
+    /* a message covers the label; the corner still knows the picture is gone */
+    v = hud_update(&h, 0, -80, 0, 1, 32 * S);
+    CHECK(v.warn == WARN_NOTICE && v.gone);
     CHECK(hud_update(&h, 100, -40, 0, 1, 33 * S).warn == WARN_NOTICE);
     /* a minute of static after a lock: the static stays visible */
     h = tuned_at(10 * S);
@@ -1026,9 +1029,10 @@ static ui_view view(menu_page_t page)
     } else if (page != MP_CLOSED) {
         g_m = at_page(page);
     }
-    g_hud = (hud_view){ 3, WARN_NONE, 0 };
+    g_hud = (hud_view){ .bars = 3, .warn = WARN_NONE, .card = 0 };
     return (ui_view){ .menu = &g_m, .hud = &g_hud, .channel = "A1", .mhz = 5865, .db = -44, .rec_s = -1,
                       .goggles_mv = 7945, .status_line = 1, .clip_name = { "DJI_0005.MP4" }, .filters_on = 4,
+                      .batt_pct = 82, .ant_label = "Quad", .ant_waves = 2, .left_shown = 1,
                       .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Quality", "Off", "Quad", "+1",
                                  "-20", "+20", "Medium", "-20", "Off", "Off", "20 MHz next start", "Off", "Off" } };
 }
@@ -1148,8 +1152,10 @@ static void draw_pages(void)
           drew("20 MHz next start") && drew("Joins all 4 antenna inputs"));
 
     v = view(MP_LOADING);
+    v.batt_pct = -1; /* the bar moves; it shows no made-up progress */
     draw_checked(&v, r);
     CHECK(drew("Loading menu") && !drew_part("%"));
+    v.batt_pct = 82;
     third = screen;
     v.anim_ms = 400;
     draw_checked(&v, r);
@@ -1255,46 +1261,131 @@ static void draw_help(void)
     CHECK(!drew("Back to the first page") && !drew("Back to More"));
 }
 
+/* Amber or red anywhere there: their Cr is about 160 and more. White, grey or the dark outline blended
+   over the picture (Cr PICTURE) never gets above 128. */
+static int coloured(const shown *s, int x0, int y0, int x1, int y1)
+{
+    for (int y = 3 * y0; y < 3 * y1; y += 2)
+        for (int x = 3 * x0 & ~1; x < 3 * x1; x += 2)
+            if (s->uv[y / 2][x + 1] > 145) return 1;
+    return 0;
+}
+
 static void draw_hud(void)
 {
     overlay_rect r[3] = { { 0 } };
     ui_view v = view(MP_CLOSED);
-    CHECK(draw_checked(&v, r) == 1 && r[0].first == 326);
-    CHECK(drew("A1") && drew("5865") && drew("Goggles") && drew("7.9 V") && !drew_part(":"));
-    CHECK(!touched(&screen, 0, 0, 640, 326));
-    v.goggles_mv = 7950;
-    draw_checked(&v, r);
-    CHECK(drew("7.9 V")); /* never shown higher than it is */
-    v.goggles_mv = 8058;
-    draw_checked(&v, r);
-    CHECK(drew("8.0 V"));
-    v.goggles_mv = 0;
-    draw_checked(&v, r);
-    CHECK(!drew("Goggles") && !touched(&screen, 320, 0, 640, 360));
+    CHECK(draw_checked(&v, r) == 1 && r[0].first >= 336 && r[0].end <= 360);
+    CHECK(drew("-44 dB") && drew("82 %") && drew("Quad") && drew("5865") && drew("10 MHz") && !drew_part(":"));
+    CHECK(!touched(&screen, 0, 0, 640, 336) && !coloured(&screen, 0, 300, 640, 360));
+    /* 12 units from the edges */
+    CHECK(touched(&screen, 600, 336, 628, 360) && touched(&screen, 12, 336, 40, 360));
+    CHECK(!touched(&screen, 630, 0, 640, 360) && !touched(&screen, 0, 0, 11, 360));
 
-    for (int b = 0; b <= 4; b++) { /* every number of bars looks different */
+    /* battery: DJI's percent; none without a reading; amber below 20 */
+    v.batt_pct = -1;
+    draw_checked(&v, r);
+    CHECK(!drew_part("%") && drew("-44 dB"));
+    v.batt_pct = 100;
+    draw_checked(&v, r);
+    CHECK(drew("100 %") && !coloured(&screen, 300, 330, 640, 360));
+    v.batt_pct = 19;
+    draw_checked(&v, r);
+    CHECK(drew("19 %") && coloured(&screen, 300, 330, 640, 360));
+    v.batt_pct = 20;
+    draw_checked(&v, r);
+    CHECK(!coloured(&screen, 300, 330, 640, 360));
+    v.batt_pct = 0;
+    draw_checked(&v, r);
+    CHECK(drew("0 %"));
+
+    /* recording: minutes and seconds, a red dot that blinks once a second */
+    static const struct { int s; const char *text; } times[] = { { 0, "0:00" }, { 59, "0:59" }, { 60, "1:00" },
+                                                                  { 135, "2:15" }, { 3600, "60:00" } };
+    v = view(MP_CLOSED);
+    for (unsigned i = 0; i < sizeof times / sizeof times[0]; i++) {
+        v.rec_s = times[i].s;
+        draw_checked(&v, r);
+        CHECK(drew(times[i].text) && coloured(&screen, 300, 330, 640, 360));
+    }
+    v.anim_ms = 0;
+    draw_checked(&v, r);
+    second = screen;
+    v.anim_ms = 1000;
+    draw_checked(&v, r);
+    CHECK(memcmp(&second, &screen, sizeof screen));
+    v.anim_ms = 2000;
+    draw_checked(&v, r);
+    CHECK(!memcmp(&second, &screen, sizeof screen));
+
+    /* the trend: an arrow after the dB, the falling one amber */
+    v = view(MP_CLOSED);
+    draw_checked(&v, r);
+    const unsigned steady = list.count;
+    v.trend = 1;
+    draw_checked(&v, r);
+    CHECK(list.count > steady && !coloured(&screen, 300, 330, 640, 360));
+    v.trend = -1;
+    draw_checked(&v, r);
+    CHECK(list.count > steady && coloured(&screen, 300, 330, 640, 360));
+
+    /* every number of bars looks different; one bar is amber */
+    v = view(MP_CLOSED);
+    for (int b = 0; b <= 4; b++) {
         static shown seen[5];
         g_hud.bars = b;
         draw_checked(&v, r);
         seen[b] = screen;
         for (int o = 0; o < b; o++) CHECK(memcmp(&seen[o], &seen[b], sizeof screen));
+        CHECK(coloured(&screen, 300, 330, 640, 360) == (b <= 1));
     }
+    g_hud.bars = 3;
+    g_hud.weak = 1;
+    draw_checked(&v, r);
+    CHECK(coloured(&screen, 300, 330, 640, 360) && drew("-44 dB"));
+    /* no picture for a second: crossed out, "No signal" in place of the dB */
+    g_hud = (hud_view){ .bars = 0, .warn = WARN_NONE, .card = 0 };
+    g_hud.gone = 1;
+    draw_checked(&v, r);
+    CHECK(drew("No signal") && !drew("-44 dB") && coloured(&screen, 300, 330, 640, 360));
+    g_hud = (hud_view){ .bars = 0, .warn = WARN_NO_SIGNAL, .card = 0 };
+    CHECK(draw_checked(&v, r) == 1 && drew("No signal")); /* the label above went: the corner says it */
+    g_hud = (hud_view){ .bars = 3, .warn = WARN_WEAK, .card = 0 };
+    CHECK(draw_checked(&v, r) == 1 && !drew("Weak signal"));
 
+    /* the left corner: what runs, its waves; hidden by smart hide */
+    v = view(MP_CLOSED);
+    v.ant_label = "Auto 2";
+    v.ant_waves = 0;
+    v.wide = 1;
+    draw_checked(&v, r);
+    CHECK(drew("Auto 2") && drew("20 MHz") && !drew("10 MHz"));
+    second = screen;
+    v.ant_waves = 2;
+    draw_checked(&v, r);
+    CHECK(memcmp(&second, &screen, sizeof screen));
+    v.left_shown = 0;
+    draw_checked(&v, r);
+    CHECK(!drew("Auto 2") && !drew("5865") && !touched(&screen, 0, 0, 300, 360) && drew("-44 dB"));
+
+    /* Status off: no corners, messages still */
     v = view(MP_CLOSED);
     v.status_line = 0;
+    v.rec_s = 10;
     CHECK(draw_checked(&v, r) == 0);
-    v.rec_s = 0;
-    CHECK(draw_checked(&v, r) == 1 && drew("00:00") && !drew("A1") && !drew("Goggles"));
-    g_hud.warn = WARN_WEAK;
-    CHECK(draw_checked(&v, r) == 2 && drew("Weak signal") && drew("00:00"));
-
-    v = view(MP_CLOSED);
-    g_hud.warn = WARN_NO_SIGNAL;
-    CHECK(draw_checked(&v, r) == 2 && drew("No signal") && r[0].first == 298 && r[0].end == 320);
-    CHECK(r[0].left + r[0].right == 640); /* centred */
     g_hud.warn = WARN_NOTICE;
     v.notice = "Saved DJI_0005";
-    CHECK(draw_checked(&v, r) == 2 && drew("Saved DJI_0005") && !drew("No signal"));
+    CHECK(draw_checked(&v, r) == 1 && drew("Saved DJI_0005") && r[0].left + r[0].right == 640 && r[0].end <= 336);
+
+    /* messages: centred above the corners */
+    v = view(MP_CLOSED);
+    g_hud.warn = WARN_NOTICE;
+    v.notice = "Saved DJI_0005";
+    CHECK(draw_checked(&v, r) == 2 && drew("Saved DJI_0005") && r[0].end <= r[1].first);
+    CHECK(r[0].left + r[0].right == 640); /* centred */
+    v.notice_bad = 1;
+    draw_checked(&v, r);
+    CHECK(coloured(&screen, 200, 290, 440, 336));
 
     /* with the menu open: to the right of the panel, and short enough */
     static const menu_page_t pages[] = { MP_MAIN, MP_CHANNEL, MP_LOADING };
@@ -1304,15 +1395,44 @@ static void draw_hud(void)
         v.notice = NOTICE40;
         CHECK(sizeof NOTICE40 == 41);
         CHECK(draw_checked(&v, r) == 3 && drew(NOTICE40));
-        CHECK(r[1].first == 298 && r[1].left > r[0].right && r[1].right <= 620);
+        CHECK(r[1].left > r[0].right && r[1].right <= 628 && r[1].end <= r[2].first);
     }
     v = view(MP_CHANNEL);
     g_hud.warn = WARN_NOTICE;
     v.notice = "A notice so long that it can not fit next to the open menu in any way at all, not even in Barlow, now that the panel of tiles is narrower than the list was";
     draw_checked(&v, r);
     CHECK(drew_part("...") && drew_part("A notice so"));
+    /* the picture went while the panel is open: the corner says so, in full, beside the panel */
+    v = view(MP_MAIN);
+    g_hud = (hud_view){ .bars = 0, .warn = WARN_NO_SIGNAL, .card = 0 };
+    g_hud.gone = 1;
+    CHECK(draw_checked(&v, r) == 2 && drew("No signal") && !drew_part("..."));
+
+    /* 4:3: each corner stacks in its black side bar */
+    static const menu_page_t tall_pages[] = { MP_CLOSED, MP_MAIN, MP_CHANNEL, MP_RECEIVER, MP_ASK_LEAVE };
+    for (unsigned i = 0; i < sizeof tall_pages / sizeof tall_pages[0]; i++) {
+        v = view(tall_pages[i]);
+        v.tall = 1;
+        v.rec_s = 3599;
+        v.trend = -1;
+        v.ant_label = "Auto 3";
+        v.wide = 1;
+        draw_checked(&v, r);
+        CHECK(drew("Auto 3") && drew("5865") && drew("20 MHz") && drew("-44 dB") && drew("82 %") && drew("59:59"));
+#if UI_CORNERS_STACK_43
+        /* the 4:3 picture is 80..560; the bars either side are black */
+        CHECK(!touched(&screen, 80, 241, 560, 360) && touched(&screen, 8, 290, 80, 360) && touched(&screen, 560, 290, 632, 360));
+#else
+        CHECK(!touched(&screen, 0, 241, 640, 336)); /* the one line of 16:9 */
+#endif
+        g_hud.warn = WARN_NOTICE;
+        v.notice = "Saved DJI_0005";
+        draw_checked(&v, r);
+        CHECK(drew("Saved DJI_0005"));
+    }
 }
 
+/* No picture at all: a tile at the top left instead of the card in the middle. */
 static void draw_card(void)
 {
     overlay_rect r[3] = { { 0 } };
@@ -1320,30 +1440,57 @@ static void draw_card(void)
     g_hud.card = 1;
     g_hud.bars = 0;
     CHECK(draw_checked(&v, r) == 2);
-    CHECK(drew("No signal on A1") && drew("A1, 5865 MHz?") && touched(&screen, 300, 170, 340, 190));
-    CHECK(r[0].left + r[0].right == 640 && r[0].end <= 298);
+    CHECK(drew("No signal on A1") && drew("Is your drone on, and set to 5865 MHz?"));
+    CHECK(r[0].left == UI_TILE_X && r[0].first == UI_TILE_Y && r[0].end <= 240 && !touched(&screen, 210, 0, 640, 300));
     v.channel = "H3";
     v.mhz = 0;
     draw_checked(&v, r);
-    CHECK(drew("No signal on H3") && !drew_part("MHz"));
-    /* The menu is more important than the card; the label takes over. */
+    CHECK(drew("No signal on H3") && drew("Is your drone on?") && !drew_part("MHz?"));
+    /* the panel is more important: the tile is hidden */
     v = view(MP_MAIN);
     g_hud.card = 1;
-    CHECK(draw_checked(&v, r) == 3 && drew("No signal") && !drew("No signal on A1"));
+    CHECK(draw_checked(&v, r) == 2 && !drew("No signal on A1"));
 }
 
-/* A search: the receiver's own page is replaced, then each channel is tried with the picture on. */
+/* A search: a tile at the top left says what happens; the corners are off then (status_line 0). */
 static void draw_search(void)
 {
     overlay_rect r[3] = { { 0 } };
     ui_view v = view(MP_CLOSED);
     v.searching = 5771;
     v.status_line = 0;
-    CHECK(draw_checked(&v, r) == 1 && drew("Finding your channel") && drew("Checking 5771 MHz"));
-    CHECK(r[0].left + r[0].right == 640 && r[0].end <= 298);
+    CHECK(draw_checked(&v, r) == 1 && drew("Searching") && drew("5771 MHz"));
+    CHECK(r[0].left == UI_TILE_X && r[0].first == UI_TILE_Y);
     g_hud.warn = WARN_NOTICE;
     v.notice = "Still searching";
     CHECK(draw_checked(&v, r) == 2 && drew("Still searching"));
+    v = view(MP_CLOSED);
+    v.status_line = 0;
+    v.trying = "Trying R5, 5806 MHz";
+    CHECK(draw_checked(&v, r) == 1 && drew("Trying R5, 5806 MHz") && r[0].left == UI_TILE_X);
+}
+
+/* The most there can be at once: 4:3, the channel page, both corners full, recording, a red message. */
+static void draw_busiest(void)
+{
+    overlay_rect r[3] = { { 0 } };
+    for (int tall = 0; tall < 2; tall++) {
+        ui_view v = view(MP_CHANNEL);
+        v.tall = tall;
+        v.rec_s = 3599;
+        v.trend = -1;
+        v.wide = 1;
+        v.ant_label = "Auto 3";
+        v.hits = 0xFFFULL << 8;
+        g_m.cur_band = 1;
+        g_m.cur_ch = 2;
+        g_hud.warn = WARN_NOTICE;
+        g_hud.weak = 1;
+        v.notice = NOTICE40;
+        v.notice_bad = 1;
+        CHECK(draw_checked(&v, r) == 3 && list.count < UI_ITEMS);
+        CHECK(drew(NOTICE40) && drew("59:59") && drew("Auto 3"));
+    }
 }
 
 static int blocks(const shown *s, int x0, int y0, int x1, int y1)
@@ -1451,7 +1598,7 @@ static int icon_ink(int icon, int *first, int *last)
 }
 static void draw_icons(void)
 {
-    static const int height[UI_ICONS] = { 14, 14, 14, 14, 14, 14, 14, 14, 12, 12, 12, 8, 8, 8, 9, 6, 6 };
+    static const int height[UI_ICONS] = { 14, 14, 14, 14, 14, 14, 14, 14, 12, 12, 12, 8, 8, 8, 9, 6, 6, 12 };
     for (int i = 0; i < UI_ICONS; i++) {
         list = (ui_list){ 0 };
         ui_area(&list, 0, 0, 640, 360);
@@ -1507,6 +1654,7 @@ static void suite_draw(void)
     draw_hud();
     draw_card();
     draw_search();
+    draw_busiest();
     draw_sharp();
     draw_rows_alone();
 }

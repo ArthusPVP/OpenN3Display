@@ -1409,7 +1409,7 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     if (searching) {
         /* The search card or the channel being tried is on screen. */
         hud_tuned(&ic->hud, now);
-        hud = (hud_view){ 0, notice ? WARN_NOTICE : WARN_NONE, 0 };
+        hud = (hud_view){ .warn = notice ? WARN_NOTICE : WARN_NONE };
     } else {
         hud = hud_update(&ic->hud, shm->hsync_score, shm->signal_db, frame_age, notice != NULL, now);
     }
@@ -1424,7 +1424,7 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
                : shm->hud_meta & (1u << 10) ? (int)((shm->hud_meta >> 11) & 0x1fffu) : -1,
         .goggles_mv = ic->read.goggles_mv, .status_line = ic->show_osd && !searching,
         .notice = notice, .notice_bad = notice && notice != trying && dvr_notice_bad,
-        .clip = clip_text(),
+        .clip_note = clip_text(), .batt_pct = -1, /* the rest of the new view: Task 7 */
         .value = {
             [SET_ASPECT] = ic->aspect_16_9 ? "16:9" : "4:3", [SET_SATURATION] = sat,
             [SET_BW] = ic->fast_bw ? "On" : "Off", [SET_STANDARD] = std[ic->std_mode],

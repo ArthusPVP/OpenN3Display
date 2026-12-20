@@ -42,6 +42,18 @@ def test_native(ui_test: Path, tmp_path: Path, suite: str) -> None:
     assert out.returncode == 0, out.stdout + out.stderr
 
 
+def test_corners_fall_back_to_one_line_in_4_3(tmp_path: Path) -> None:
+    """UI_CORNERS_STACK_43 0 is the one flag the spec allows if 4:3 stacking costs too much time."""
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("Host C compiler unavailable")
+    exe = tmp_path / "ui_flat.exe"
+    subprocess.run([compiler, "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-DUI_CORNERS_STACK_43=0",
+                    ROOT / "test_n3_ui.c", "-o", exe], check=True, timeout=90)
+    out = subprocess.run([exe, "draw"], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stdout + out.stderr
+
+
 # ---------------------------------------------------------------- Settings > Analog
 
 def test_settings_rows_in_order() -> None:

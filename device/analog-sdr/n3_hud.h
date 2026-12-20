@@ -16,7 +16,8 @@ typedef struct {
     uint64_t tuned_at;
     int weak;
 } hud_state;
-typedef struct { int bars; hud_warn warn; int card; } hud_view;
+/* gone: no picture for HUD_NO_SIGNAL_US; weak: the picture breaks up. Both also while a notice shows. */
+typedef struct { int bars; hud_warn warn; int card, gone, weak; } hud_view;
 
 /* Levels: first guesses from saved logs, to be set on a real drone signal. The only
  * place they are written. Lock is the decoder's hsync_score, 0..100. */
@@ -63,7 +64,7 @@ static hud_view hud_update(hud_state *h, uint32_t lock, int db, uint64_t frame_a
     if (hud_for(h->bad_since, now, HUD_WEAK_US)) h->weak = 1;
     if (hud_for(h->good_since, now, HUD_GOOD_US)) h->weak = 0;
 
-    hud_view v = { 0, WARN_NONE, 0 };
+    hud_view v = { 0, WARN_NONE, 0, gone, h->weak };
     for (int i = 0; locked && i < 4; i++) v.bars += db >= k_hud_bars_db[i];
     v.card = frozen || (!h->locked_once &&
                         now - h->tuned_at >= (db >= k_hud_bars_db[0] ? HUD_CARD_STRONG_US : HUD_CARD_US));

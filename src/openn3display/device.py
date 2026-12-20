@@ -980,6 +980,13 @@ class DeviceController:
                 return False, "The goggles' UI is running, but n3_video0_rx did not terminate cleanly"
             self._log("The DJI screen is back, with Settings > Analog.")
             return True, "The DJI screen is back, with Settings > Analog"
+        r_lock = self.shell(
+            'b=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null); '
+            'l=$(cat /data/local/tmp/odji/rf-switch.lock/boot_id 2>/dev/null); '
+            '[ -n "$b" ] && [ "$b" = "$l" ] && echo LOCKED || echo FREE'
+        )
+        if r_lock.returncode == 0 and "LOCKED" in (r_lock.stdout or ""):
+            return False, "Radio reset is still running; refusing to start dji_glasses"
         r_set = self.shell("setprop dji.glasses_service 1")
         if r_set.returncode != 0:
             return False, f"setprop dji.glasses_service 1 failed (rc={r_set.returncode}): {(r_set.stderr or r_set.stdout).strip()}"

@@ -82,8 +82,8 @@ def test_bw5_bench_flag_stays_unguarded_and_the_menu_choice_is_for_the_next_star
     disp = _read("n3_analog_disp.c")
     assert '#define PATH_MENU_CONF        "/data/dji/analog/analog.conf"' in daemon
     assert '#define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"' in disp
-    assert re.search(r"^#define MENU_CONF_VERSION     (\d+)", daemon, re.M)[1] == \
-        re.search(r"^#define ANALOG_CONF_VERSION (\d+)", disp, re.M)[1]
+    assert int(re.search(r"^#define MENU_CONF_VERSION     (\d+)", daemon, re.M)[1]) <= \
+        int(re.search(r"^#define ANALOG_CONF_VERSION (\d+)", disp, re.M)[1])
     # The renderer saves the choice and sends set-bw only from the menu row, never at its start.
     load = _c_func(disp, "static void load_and_apply_analog_conf(")
     assert "rf_bw=%d" in _c_func(disp, "static void save_analog_conf(")
@@ -668,9 +668,9 @@ def test_guard_resolves_lazily_and_uses_renderer_lock() -> None:
 def test_hybrid_default_with_one_time_migration_and_full_height_quality_mp4() -> None:
     disp = _read("n3_analog_disp.c")
     assert "ic->preset = 1;" in disp
-    assert "#define ANALOG_CONF_VERSION 2" in disp
+    assert "#define ANALOG_CONF_VERSION 3" in disp
     load = _c_func(disp, "static void load_and_apply_analog_conf(")
-    assert "if (saved_preset >= 0 && conf_v >= ANALOG_CONF_VERSION) ic->preset = saved_preset;" in load
+    assert "if (saved_preset >= 0 && conf_v >= 2) ic->preset = saved_preset;" in load
     # Decoder preferences reach the daemon even without a conf file.
     assert "while (fp && fgets(" in load and "if (!fp) return;" not in load
     assert "conf_v=%d" in _c_func(disp, "static void save_analog_conf(")

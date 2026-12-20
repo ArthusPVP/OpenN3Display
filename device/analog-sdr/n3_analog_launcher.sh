@@ -755,6 +755,7 @@ wait_glasses_settled() {
 }
 
 wait_glasses_stopped() {
+    rm -f "$RUN_DIR/glasses_start"   # a pending UI request must not undo this stop
     wait_glasses_settled
     setprop dji.glasses_service 0
     # If custom LD_PRELOAD dji_glasses is running (via helper or cold-boot supervisor), signal stop!
@@ -795,7 +796,7 @@ glasses_up_menu() {
             boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
             now="$(date +%s 2>/dev/null || echo 0)"
             if (set -C; echo "$boot $now" > "$LAUNCH_LOCK") 2>/dev/null; then
-                if [ "$(grep -c 0x1c00 /proc/net/unix)" = 0 ]; then
+                if [ "$(grep -c 0x1c00 /proc/net/unix)" = 0 ] && wait_rf_switch_lock; then
                     setprop dji.glasses_service 0
                     LD_PRELOAD=/vendor/mod_n3_menu.so /system/bin/dji_glasses -g -f \
                         >/data/dji/glasses_menu.log 2>&1 </dev/null &
@@ -983,7 +984,12 @@ do_recover() {
     # before anything that can fail or take long, so no exit path leaves
     # them paused.
     bg_services_restore
-    wait_rf_switch_lock
+    if ! wait_rf_switch_lock; then
+        echo "WARN: a radio switch is still running; DJI UI left stopped" >&2
+        gfsk_restore || true
+        flock -u 9
+        return 1
+    fi
     # A successful 'restore' command can leave the RAM image responding to ping.
     if [ "$force_revert" -eq 1 ] || hook_live; then
         # Never reset Sparrow2 under a live dji_glasses (AGENT_KT rule 6).
@@ -1104,6 +1110,7 @@ case "$cmd" in
             exit 1
         fi
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop"
+        echo "$$" > "$RUN_DIR/session.gen"
         start_daemon_and_tune bg "$BAND" "$CH" "$FREQ"
         if [ "$DUR" -gt 0 ] 2>/dev/null; then
             trap 'trap "" INT TERM HUP; do_stop; exit 130' INT TERM HUP
@@ -1116,8 +1123,8 @@ case "$cmd" in
             do_stop
         else
             # Supervised background session with all stdio detached so `adb shell` returns immediately!
-            nohup /system/bin/sh -c '"$1" --shm "$2" --band "$3" --ch "$4" >"$5" 2>&1 & echo "$!" > "$7"; wait "$!"; /system/bin/sh "$6" stop --after-exit >/dev/null 2>&1' _ \
-                "$DISP_BIN" "$RUN_DIR/sdr-shm.bin" "$BAND" "$CH" "$RUN_DIR/analog_disp.log" "$ANALOG_HOME/n3_analog_launcher.sh" "$DISP_PID" \
+            nohup /system/bin/sh -c '"$1" --shm "$2" --band "$3" --ch "$4" >"$5" 2>&1 & echo "$!" > "$7"; wait "$!"; /system/bin/sh "$6" stop --after-exit "$8" >/dev/null 2>&1' _ \
+                "$DISP_BIN" "$RUN_DIR/sdr-shm.bin" "$BAND" "$CH" "$RUN_DIR/analog_disp.log" "$ANALOG_HOME/n3_analog_launcher.sh" "$DISP_PID" "$$" \
                 </dev/null >/dev/null 2>&1 &
             attach_guard_async
             start_lock_release
@@ -1176,6 +1183,7 @@ case "$cmd" in
             exit 1
         fi
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop"
+        echo "$$" > "$RUN_DIR/session.gen"
         start_daemon_and_tune fg "$BAND" "$CH" "$FREQ"
         attach_guard_async
         start_lock_release
@@ -1196,13 +1204,15 @@ case "$cmd" in
             echo "ANALOG_STOPPED"
         elif [ "$ended" = 2 ]; then
             echo "ANALOG_RESTARTED"
-        elif [ "${1:-}" = --after-exit ] && [ -d "$START_LOCK" ] && [ ! -e "$START_LOCK/stop" ]; then
-            # Clean-up after our own renderer, and a new start is already doing it.
-            echo "ANALOG_RESTARTED"
         else
             trap 'start_lock_release' EXIT
             start_lock_wait stop || echo "WARN: another start or stop is still running; recovering anyway" >&2
-            do_stop
+            if [ "${1:-}" = --after-exit ] && [ -n "${2:-}" ] &&
+               [ "$(cat "$RUN_DIR/session.gen" 2>/dev/null)" != "$2" ]; then
+                echo "ANALOG_RESTARTED"   # a newer start owns radio and UI (34.6)
+            else
+                do_stop
+            fi
         fi
         ;;
     recover)

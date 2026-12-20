@@ -351,6 +351,10 @@ popup_dwell() {
 }
 
 pulse_gpio0_reset() {
+    # Last check before the radio leaves the bus; every reset path goes through here (CLAUDE.md 2.6).
+    if refuse_if_ui_bound gpio0-reset; then
+        return 3
+    fi
     if [ ! -e /sys/class/gpio/gpio0/value ]; then
         echo 0 > /sys/class/gpio/export 2>/dev/null || true
         echo out > /sys/class/gpio/gpio0/direction 2>/dev/null || true
@@ -445,7 +449,9 @@ cmd_status() {
 # crash collectors; on 2026-12-13 that ended in a ddr_trace_0 kernel panic.
 # Every path that pulses gpio0 or reloads the radio must refuse here.
 ui_bound() {
-    [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != 0 ]
+    [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != 0 ] && return 0
+    case "$(getprop init.svc.dji_glasses 2>/dev/null)" in running|restarting) return 0 ;; esac
+    return 1
 }
 
 refuse_if_ui_bound() {

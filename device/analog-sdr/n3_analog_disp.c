@@ -58,9 +58,8 @@
 #define WAIT_LAST_WORD_US 2000000ULL    /* how long the reason for leaving stays on screen */
 #define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"
 #define CHOICE_CONF_PATH "/data/dji/analog/choice.conf" /* Settings > Analog: channel of the next start */
-/* 2: HYBRID default. rf_bw (the menu's Bandwidth for the next start) is read only from a conf_v >= 2 conf: older
- * confs saved the bandwidth of the moment, which is no choice. The receiver reads rf_bw from this file itself. */
-#define ANALOG_CONF_VERSION 2
+/* 2: HYBRID default + rf_bw choice. 3: chroma_smooth is a choice (v0.6.0 saved its old default, 1, under conf_v=2). */
+#define ANALOG_CONF_VERSION 3
 #define BW5_ACTIVE_PATH "/data/local/tmp/odji/bw5_active" /* written by the daemon */
 #define STATUS_PATH "/data/local/tmp/odji/analog.status"
 #define SCAN_RESULTS_PATH "/data/local/tmp/odji/scan-results.txt"
@@ -1078,7 +1077,7 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
     send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
     FILE *fp = fopen(ANALOG_CONF_PATH, "r");
     const int have_conf = fp != NULL;
-    int conf_v = 0, saved_preset = -1, saved_rf_bw = 0;
+    int conf_v = 0, saved_preset = -1, saved_rf_bw = 0, saved_chroma = -1;
     char line[64];
     while (fp && fgets(line, sizeof line, fp)) {
         char *eq = strchr(line, '=');
@@ -1134,16 +1133,17 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
         } else if (strcmp(k, "mono_comb") == 0) {
             ic->mono_comb = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "chroma_smooth") == 0) {
-            ic->chroma_smooth = atoi(v) ? 1 : 0;
+            saved_chroma = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "weak_adapt") == 0) {
             ic->weak_adapt = atoi(v) ? 1 : 0;
         }
     }
     if (fp) fclose(fp);
     /* Confs written before conf_v=2 saved the old QUALITY default, not a choice:
-     * move them to HYBRID once; the next save records conf_v=2. */
-    if (saved_preset >= 0 && conf_v >= ANALOG_CONF_VERSION) ic->preset = saved_preset;
-    if (conf_v >= ANALOG_CONF_VERSION && (saved_rf_bw == 4 || saved_rf_bw == 5)) ic->rf_bw = saved_rf_bw;
+     * move them to HYBRID once; conf_v=2 saved chroma_smooth=1 as v0.6.0's default. */
+    if (saved_preset >= 0 && conf_v >= 2) ic->preset = saved_preset;
+    if (conf_v >= 2 && (saved_rf_bw == 4 || saved_rf_bw == 5)) ic->rf_bw = saved_rf_bw;
+    if (saved_chroma >= 0 && conf_v >= ANALOG_CONF_VERSION) ic->chroma_smooth = saved_chroma;
     /* Always push the decoder preferences (defaults when there is no conf), so the
      * daemon and this renderer agree from the first frame. Never set-bw here: the
      * receiver has read rf_bw itself before its first bandwidth write. */

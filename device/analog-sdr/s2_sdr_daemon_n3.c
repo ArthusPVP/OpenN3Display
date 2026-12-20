@@ -2417,7 +2417,9 @@ static u32 ant_in_use(u32 ant)
 {
     if (ant == ANT_QUAD) {
         if (g_dual_fallback || g_rf_bw == 5u) return 0u;
-        if (!(g_hook_caps & ODJI_CAP_QUAD)) return ANT_DUAL;
+        /* The hook streams QUAD only through the CP at full rate: 0xe0000006 for B/W FAST or without the CP. */
+        if (!(g_hook_caps & ODJI_CAP_QUAD) || g_video_mode == 1 || !__atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE))
+            return ANT_DUAL;
         return ANT_QUAD;
     }
     return (ant >= ANT_DUAL && (g_dual_fallback || g_rf_bw == 5u)) ? 0u : ant;
@@ -5621,7 +5623,7 @@ int c_main(int argc, char **argv)
                     }
                     int site5 = (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u);
                     int q_frozen = (site5 && !site5_reclock) ? l1c_c001_queue_frozen(fd) : 0;
-                    if (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000006u) {
+                    if (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000006u && g_rf_bw == 5u) {
                         /* The hook measured a ring rate at bw=5 that it cannot decode and did not start.
                          * Back to 10 MHz through a full radio reset, not a live bandwidth switch. */
                         out_str("[sdr] 20 MHz: ring rate not decodable -> Sparrow2 reset, back to 10 MHz\n");

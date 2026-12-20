@@ -232,7 +232,7 @@ def test_push_and_recycle_are_counted() -> None:
 
 
 def test_new_settings_defaults_and_conf_version_stays() -> None:
-    assert "#define ANALOG_CONF_VERSION 2" in DISP
+    assert "#define ANALOG_CONF_VERSION 3" in DISP
     init = _function(DISP, "input_init")
     assert "ic->brightness = ic->contrast = ic->gamma = 0;" in init and "ic->sharpness = 0;" in init
     assert "ic->despike = MENU_DESPIKE_DEFAULT;" in init and "ic->mono_comb = MENU_MONO_COMB_DEFAULT;" in init
@@ -253,7 +253,7 @@ static int test_rename(const char *from, const char *to) { remove(to); return (r
 #define rename(a, b) test_rename(a, b)
 #endif
 #define ANALOG_CONF_PATH "analog.conf"
-#define ANALOG_CONF_VERSION 2
+#define ANALOG_CONF_VERSION 3
 @DEFINES@
 enum { ANT_MODES = 5, ANT_DUAL = 3, ANT_QUAD = 4 };
 static const char k_band_names[5] = { 'R', 'F', 'E', 'B', 'A' };
@@ -341,14 +341,19 @@ int main(void)
     CHECK(ic.despike == 1 && ic.mono_comb == 0);
     CHECK(strstr(sent, "set-contrast 15\n") && !strstr(sent, "set-brightness") && !strstr(sent, "set-despike"));
     CHECK(strstr(sent, "set-mono-comb 0\n") != NULL);
-    /* The weak-signal filters: weak_adapt on, chroma_smooth off by default; non-default saved values are sent. */
+    /* The weak-signal filters: conf_v=2 chroma_smooth=1 migrates to off (v0.6.0 default); conf_v=3 keeps choice. */
     ic = fresh();
     put("conf_v=2\nchroma_smooth=1\nweak_adapt=1\nrf_bw=5\n");
+    load_and_apply_analog_conf(&ic, 0, 0);
+    CHECK(ic.chroma_smooth == 0 && ic.weak_adapt == 1 && ic.rf_bw == 5);
+    CHECK(!strstr(sent, "set-chroma-smooth") && !strstr(sent, "set-weak-adapt") && !strstr(sent, "set-bw"));
+    ic = fresh();
+    put("conf_v=3\nchroma_smooth=1\nweak_adapt=1\nrf_bw=5\n");
     load_and_apply_analog_conf(&ic, 0, 0);
     CHECK(ic.chroma_smooth == 1 && ic.weak_adapt == 1 && ic.rf_bw == 5);
     CHECK(strstr(sent, "set-chroma-smooth 1\n") && !strstr(sent, "set-weak-adapt") && !strstr(sent, "set-bw"));
     ic = fresh();
-    put("conf_v=2\nchroma_smooth=0\nweak_adapt=0\nrf_bw=4\n");
+    put("conf_v=3\nchroma_smooth=0\nweak_adapt=0\nrf_bw=4\n");
     load_and_apply_analog_conf(&ic, 0, 0);
     CHECK(ic.chroma_smooth == 0 && ic.weak_adapt == 0 && ic.rf_bw == 4);
     CHECK(strstr(sent, "set-weak-adapt 0\n") && !strstr(sent, "set-chroma-smooth"));
@@ -384,7 +389,7 @@ int main(void)
     char text[1024] = { 0 };
     CHECK(f && fread(text, 1, sizeof text - 1, f) > 0);
     if (f) fclose(f);
-    CHECK(strncmp(text, "conf_v=2\n", 9) == 0);
+    CHECK(strncmp(text, "conf_v=3\n", 9) == 0);
     /* One menu step, round at the ends; the text the menu shows */
     CHECK(picture_adj_step(0, 1) == 5 && picture_adj_step(0, -1) == -5);
     CHECK(picture_adj_step(20, 1) == -20 && picture_adj_step(-20, -1) == 20);

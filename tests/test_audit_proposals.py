@@ -15,7 +15,6 @@ import pytest
 from test_analog_native import ROOT, _posix_shell
 
 
-@pytest.mark.xfail(strict=True, reason="audit F-S1 (P0): fail_and_revert pulses gpio0 after ui_bound; proposal only")
 def test_no_gpio_reset_after_ui_binds_during_setup(tmp_path: Path) -> None:
     # stage_radio: the native loader failed and dji_glasses bound 0x1c00 while the radio sat in LK. The script
     # logs "no second radio reset", then fail_and_revert -> do_hw_revert pulses gpio0 anyway (CLAUDE.md 2.6).
@@ -52,7 +51,6 @@ echo "gpio0 value file after setup: '$(cat gpio_value)'"
     assert r.returncode == 0, f"gpio0 pulsed while dji_glasses was bound\n{r.stdout.decode()}{r.stderr.decode()}{log}"
 
 
-@pytest.mark.xfail(strict=True, reason="audit F-S3 (P1): stop --after-exit ends a newer session (AR 34.6); proposal only")
 def test_after_exit_stop_does_not_end_a_newer_session(tmp_path: Path) -> None:
     # A PC stop S1 holds start.lock with its stop mark and kills renderer A; A's wrapper runs `stop --after-exit`
     # (S2), which checks the lock once, then waits for it. S1 releases, start B takes the lock and launches; S2 then
@@ -101,7 +99,6 @@ def _daemon_quad_requests() -> tuple[str, str]:
     return ant, flags
 
 
-@pytest.mark.xfail(strict=True, reason="audit F-D1 (P1): QUAD + B/W FAST (or no CP) -> 0xe0000006 reset loop; proposal only")
 def test_quad_request_is_never_refused_at_10_mhz(tmp_path: Path) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:

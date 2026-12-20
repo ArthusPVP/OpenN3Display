@@ -1262,6 +1262,15 @@ static void draw_help(void)
                     CHECK(!drew_part("..."));
                 }
             }
+    /* the Recording tile while a recording runs: its value stays, the line says why */
+    ui_view v = view(MP_MORE);
+    g_m.row = 1;
+    g_m.col = 1;
+    CHECK(menu_tile(MP_MORE, 1, 1) == SET_FORMAT);
+    v.value[SET_FORMAT] = "AVI";
+    v.rec_s = 30;
+    draw_checked(&v, r);
+    CHECK(drew("Stop recording first") && drew("AVI"));
     CHECK(!strcmp(ui_help(SET_FORMAT, "AVI", 1), "Stop recording first"));
     CHECK(!strcmp(ui_help(SET_FORMAT, "AVI", 0), "Bigger files, simple format"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad", 0), "Joins all 4 antenna inputs"));
@@ -1276,7 +1285,7 @@ static void draw_help(void)
     CHECK(!strcmp(ui_help(TILE_BACK, "", 0), "Back to More"));
     CHECK(ui_help(TILE_CHANNEL, "", 0) == NULL && ui_help(SET_ASPECT, "16:9", 0) == NULL);
     /* the first page and the questions draw no helper line */
-    ui_view v = view(MP_MAIN);
+    v = view(MP_MAIN);
     draw_checked(&v, r);
     CHECK(!drew("Back to the first page") && !drew("Back to More"));
 }

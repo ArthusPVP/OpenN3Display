@@ -91,18 +91,62 @@ jobs:
           $got = (Get-FileHash -Path $zadig -Algorithm SHA256).Hash.ToUpperInvariant()
           if ($got -ne $want) { throw "Zadig SHA-256 mismatch: expected $want, got $got" }
 
+          # Clone MIT OpenDJI at pinned commit for /vendor transactional menu install (vendor_push.py + duml/)
+          $odjiDir = Join-Path $env:RUNNER_TEMP "OpenDJI"
+          if (Test-Path $odjiDir) { Remove-Item $odjiDir -Recurse -Force }
+          git clone --no-checkout https://github.com/LAP87/OpenDJI.git $odjiDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to clone OpenDJI" }
+          git -C $odjiDir checkout df7329008bcc5aa7f85f3a077b347ce949a42c9b
+          if ($LASTEXITCODE -ne 0) { throw "Failed to checkout pinned OpenDJI commit" }
+          if (-not (Test-Path (Join-Path $odjiDir "tools\root\vendor_push.py"))) {
+            throw "vendor_push.py missing from OpenDJI checkout"
+          }
+          Write-Host "Staged OpenDJI (df73290) at $odjiDir"
+
       - name: Build SingleExe and Portable Windows ZIPs + SHA256SUMS.txt
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          .\build_exe.ps1
-          .\build_exe.ps1 -Portable
+          $odjiDir = Join-Path $env:RUNNER_TEMP "OpenDJI"
+          .\build_exe.ps1 -StrictRelease -OpenDjiRoot $odjiDir
+          .\build_exe.ps1 -Portable -StrictRelease -OpenDjiRoot $odjiDir
           foreach ($f in @(
             "dist\OpenN3Display-Portable-Windows-x64.zip",
             "dist\OpenN3Display-SingleExe-Windows-x64.zip",
             "dist\SHA256SUMS.txt"
           )) {
             if (-not (Test-Path $f)) { throw "Missing release artifact: $f" }
+          }
+          # Verify required runtime files are actually inside the Portable ZIP
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path "dist\OpenN3Display-Portable-Windows-x64.zip"))
+          try {
+            $entries = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($e in $zip.Entries) { [void]$entries.Add($e.FullName.Replace('\', '/')) }
+            $required = @(
+              "OpenN3Display/OpenN3Display.exe",
+              "OpenN3Display/FILES.sha256",
+              "OpenN3Display/bin/ffmpeg.exe",
+              "OpenN3Display/bin/adb.exe",
+              "OpenN3Display/bin/AdbWinApi.dll",
+              "OpenN3Display/bin/n3_dxgi_nvenc.exe",
+              "OpenN3Display/bin/zadig-2.9.exe",
+              "OpenN3Display/opendji/tools/root/vendor_push.py",
+              "OpenN3Display/opendji/tools/duml/duml/__init__.py",
+              "OpenN3Display/source/pyproject.toml",
+              "OpenN3Display/_internal/device/prebuilt/analog/s2_ap_hook.bin",
+              "OpenN3Display/_internal/device/prebuilt/analog/s2_cp_hook_n3.bin",
+              "OpenN3Display/_internal/device/prebuilt/analog/n3_lk_load",
+              "OpenN3Display/_internal/device/prebuilt/analog/s2_sdr_daemon",
+              "OpenN3Display/_internal/device/prebuilt/analog/n3_analog_disp"
+            )
+            $missing = @($required | Where-Object { -not $entries.Contains($_) })
+            if ($missing.Count -gt 0) {
+              throw ("Portable ZIP is missing required files: " + ($missing -join ", "))
+            }
+            Write-Host "Verified all $($required.Count) required files inside Portable ZIP."
+          } finally {
+            $zip.Dispose()
           }
           Get-Content "dist\SHA256SUMS.txt"
 

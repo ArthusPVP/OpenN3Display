@@ -87,6 +87,32 @@ try {
         $ExtraData += @("--add-data", "host\dxgi-nvenc-sender\n3_dxgi_nvenc.exe;bin")
     }
 
+    # Resolve MIT OpenDJI vendor_push.py + duml package early so both SingleExe and Portable can bundle it
+    if (-not $OpenDjiRoot) {
+        if ($env:OPENDJI_ROOT) {
+            $OpenDjiRoot = $env:OPENDJI_ROOT
+        } else {
+            $SiblingOpenDji = Join-Path (Split-Path -Parent $Root) "OpenDJI"
+            if (Test-Path $SiblingOpenDji) { $OpenDjiRoot = $SiblingOpenDji }
+        }
+    }
+    $OdjiRootSrc = if ($OpenDjiRoot) { Join-Path $OpenDjiRoot "tools\root\vendor_push.py" } else { "" }
+    $OdjiDumlSrc = if ($OpenDjiRoot) { Join-Path $OpenDjiRoot "tools\duml\duml" } else { "" }
+    $HasOpenDji  = ($OdjiRootSrc -and (Test-Path $OdjiRootSrc) -and (Test-Path $OdjiDumlSrc))
+    if (-not $HasOpenDji) {
+        if ($StrictRelease) {
+            throw "-StrictRelease: OpenDJI (tools\root\vendor_push.py and tools\duml\duml) was not found. Pass -OpenDjiRoot or set OPENDJI_ROOT."
+        }
+        Write-Host "Note: OpenDJI not found locally; skipping optional /vendor push helper."
+    } elseif (-not $OneDir) {
+        $OdjiStage = Join-Path $Root "build\opendji_stage"
+        if (Test-Path $OdjiStage) { Remove-Item $OdjiStage -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path (Join-Path $OdjiStage "tools\root"), (Join-Path $OdjiStage "tools\duml\duml") | Out-Null
+        Copy-Item $OdjiRootSrc (Join-Path $OdjiStage "tools\root\vendor_push.py") -Force
+        Copy-Item (Join-Path $OdjiDumlSrc "*.py") (Join-Path $OdjiStage "tools\duml\duml") -Force
+        $ExtraData += @("--add-data", "$OdjiStage;opendji")
+    }
+
     $DistRoot = Join-Path $Root "dist"
     $StageDist = $DistRoot
     $UsedStage = $false
@@ -207,27 +233,13 @@ try {
             }
         }
 
-        # Optionally bundle MIT OpenDJI vendor_push.py + duml package if present locally
-        if (-not $OpenDjiRoot) {
-            if ($env:OPENDJI_ROOT) {
-                $OpenDjiRoot = $env:OPENDJI_ROOT
-            } else {
-                $SiblingOpenDji = Join-Path (Split-Path -Parent $Root) "OpenDJI"
-                if (Test-Path $SiblingOpenDji) { $OpenDjiRoot = $SiblingOpenDji }
-            }
-        }
-        $OdjiRootSrc = if ($OpenDjiRoot) { Join-Path $OpenDjiRoot "tools\root\vendor_push.py" } else { "" }
-        $OdjiDumlSrc = if ($OpenDjiRoot) { Join-Path $OpenDjiRoot "tools\duml\duml" } else { "" }
-        if ($OdjiRootSrc -and (Test-Path $OdjiRootSrc) -and (Test-Path $OdjiDumlSrc)) {
+        # Bundle MIT OpenDJI vendor_push.py + duml package in portable folder
+        if ($HasOpenDji) {
             $OdjiRootDst = Join-Path $DistDir "opendji\tools\root"
             $OdjiDumlDst = Join-Path $DistDir "opendji\tools\duml\duml"
             New-Item -ItemType Directory -Force -Path $OdjiRootDst, $OdjiDumlDst | Out-Null
             Copy-Item $OdjiRootSrc (Join-Path $OdjiRootDst "vendor_push.py") -Force
             Copy-Item (Join-Path $OdjiDumlSrc "*.py") $OdjiDumlDst -Force
-        } elseif ($StrictRelease) {
-            throw "-StrictRelease: OpenDJI (tools\root\vendor_push.py and tools\duml\duml) was not found. Pass -OpenDjiRoot or set OPENDJI_ROOT."
-        } else {
-            Write-Host "Note: OpenDJI not found locally; skipping optional legacy /vendor push helper (not needed for default VIDEO0 mode)."
         }
 
         # Copy README, LICENSE, and THIRD_PARTY_NOTICES into portable folder

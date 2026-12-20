@@ -147,8 +147,9 @@ def test_loader_carries_the_same_words_as_the_shell_path() -> None:
     assert len(writes) >= 28
     stub = 0x73068000
     qstub = 0x73068040
+    qlen = 4 * 15     # the 4R stub with its request-word gate and literal
     for addr, value in writes:
-        if stub <= addr < stub + 48 or qstub <= addr < qstub + 48:
+        if stub <= addr < stub + 48 or qstub <= addr < qstub + qlen:
             assert value in words, hex(addr)      # body table, addresses are computed
         else:
             assert addr in words and (value in words or value == 0), hex(addr)
@@ -156,10 +157,51 @@ def test_loader_carries_the_same_words_as_the_shell_path() -> None:
     assert body
     assert [int(w, 16) for w in re.findall(r"0x([0-9a-f]{8})u", body[1])] == \
         [v for a, v in writes if stub <= a < stub + 48]
-    qbody = re.search(r"LK_QUAD_BODY\[12\] = \{(.*?)\}", header, re.S)
-    assert qbody
-    assert [int(w, 16) for w in re.findall(r"0x([0-9a-f]{8})u", qbody[1])] == \
-        [v for a, v in writes if qstub <= a < qstub + 48]
+    qbody = re.search(r"LK_QUAD_BODY\[LK_QUAD_WORDS\] = \{(.*?)\}", header, re.S)
+    assert qbody and "#define LK_QUAD_WORDS    15u" in header
+    qwords = [int(w, 16) for w in re.findall(r"0x([0-9a-f]{8})u", qbody[1])]
+    assert qwords == [v for a, v in writes if qstub <= a < qstub + qlen]
+    assert [a for a, v in writes if qstub <= a < qstub + qlen] == [qstub + 4 * k for k in range(15)]
+    assert qwords[-1] == 0x2004FFF4                     # the literal: L1C's view of the request word
+    # The shell clears the request word (AP 0x7124fff4) before any stub word goes in, as the loader does.
+    order = [a for a, _ in writes]
+    assert (0x7124FFF4, 0) in writes and order.index(0x7124FFF4) < order.index(qstub)
+    assert "#define LK_QUAD_FLAG     0x7124fff4u" in header
+
+
+def _thumb(words: list[int]) -> list[int]:
+    return [h for w in words for h in (w & 0xFFFF, w >> 16)]
+
+
+def test_quad_stub_is_gated_on_the_request_word() -> None:
+    """Decodes the 4R stub by hand: the RX/5.8 GHz checks as before, then the request word decides, and r0 and
+    phy_ant are written only after it. Every path ends in the stock veneer to map_rx_ant_to_rxdfe (0x000264fd)."""
+    header = HEADER.read_text(encoding="utf-8")
+    qbody = re.search(r"LK_QUAD_BODY\[LK_QUAD_WORDS\] = \{(.*?)\}", header, re.S)
+    h = _thumb([int(w, 16) for w in re.findall(r"0x([0-9a-f]{8})u", qbody[1])])
+    base = 0x73068040
+    at = lambda a: (a - base) // 2                      # noqa: E731
+
+    def b_target(addr: int, hw: int) -> int:           # 16-bit conditional branch (T1)
+        off = hw & 0xFF
+        return addr + 4 + 2 * (off - 256 if off & 0x80 else off)
+
+    assert h[at(0x73068040)] == 0x2B02                  # cmp r3, #2
+    assert h[at(0x73068042)] & 0xFF00 == 0xD100 and b_target(0x73068042, h[at(0x73068042)]) == 0x7306806C
+    assert h[at(0x73068044):at(0x73068048)] == [0xF5B2, 0x6F00]   # cmp.w r2, #0x800
+    assert h[at(0x73068048)] & 0xFF00 == 0xD300 and b_target(0x73068048, h[at(0x73068048)]) == 0x7306806C
+    assert h[at(0x7306804A)] == 0xB430                  # push {r4, r5}
+    ldr = h[at(0x7306804C)]                             # ldr r4, [pc, #imm8*4]
+    assert ldr & 0xFF00 == 0x4C00 and ((0x7306804C + 4) & ~3) + 4 * (ldr & 0xFF) == 0x73068078
+    assert h[at(0x7306804E)] == 0x6824                  # ldr r4, [r4]
+    cbz = h[at(0x73068050)]                             # cbz r4, done
+    assert cbz & 0xFD07 == 0xB104
+    assert 0x73068050 + 4 + 2 * ((cbz >> 3) & 0x1F) + 64 * ((cbz >> 9) & 1) == 0x7306806A
+    assert h[at(0x73068052)] == 0x9C02 and h[at(0x73068054)] == 0x2004   # ldr r4, [sp, #8]; movs r0, #4
+    assert h[at(0x7306806A)] == 0xBC30                  # pop {r4, r5}
+    assert h[at(0x7306806C):at(0x73068076)] == [0xF246, 0x4CFD, 0xF2C0, 0x0C02, 0x4760]   # ip = 0x000264fd; bx ip
+    # nothing writes r0 or memory before the gate
+    assert all(x not in h[:at(0x73068052)] for x in (0x2004, 0xF804))
 
 
 def test_loader_stages_the_same_images_in_the_same_order() -> None:

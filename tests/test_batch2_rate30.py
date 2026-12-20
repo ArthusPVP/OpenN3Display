@@ -47,7 +47,7 @@ def _kernel(if_filter: bool = True) -> Kernel:
     labels: dict[str, list[int]] = {}
     for line in text.split("\n"):
         line = line.strip()
-        if not line:
+        if not line or line.startswith("."):      # assembler directives (.p2align) emit no executed work
             continue
         if re.fullmatch(r"\d+:", line):
             labels.setdefault(line[:-1], []).append(len(code))
@@ -184,6 +184,18 @@ def run_kernel(words: list[int], groups: int, state: list[int], mode: int,
                 st(addr, r[t])
             if len(a) > 2:
                 r[REGS[m[1]]] += int(a[2][1:])
+        elif base in ("ldrd", "strd"):
+            m = re.fullmatch(r"\[(\w+)(?:,\s*#(-?\d+))?\]", a[2])
+            addr = r[REGS[m[1]]] + (int(m[2]) if m[2] else 0)
+            t, t2 = REGS[a[0]], REGS[a[1]]
+            assert t != t2 and REGS[m[1]] not in (t, t2) and addr % 4 == 0
+            if base == "ldrd":
+                r[t], r[t2] = ld(addr), ld(addr + 4)
+            else:
+                st(addr, r[t])
+                st(addr + 4, r[t2])
+            if len(a) > 3:                                   # post-index
+                r[REGS[m[1]]] += int(a[3][1:])
         elif base in ("ldmia", "stmia"):
             regs = [REGS[x.strip()] for x in a[1].strip("{}").split(",")]
             p = REGS[a[0].rstrip("!")]
@@ -216,6 +228,18 @@ def run_kernel(words: list[int], groups: int, state: list[int], mode: int,
             b0 = (v & 0xFF) - (256 if v & 0x80 else 0)
             b2 = ((v >> 16) & 0xFF) - (256 if (v >> 16) & 0x80 else 0)
             r[REGS[a[0]]] = pack(b0, b2)
+        elif base == "sxtab16":
+            # Rd = Rn + sign-extended bytes 0 and 2 of (Rm ror n), per 16-bit lane, modulo 2^16
+            v = r[REGS[a[2]]]
+            if len(a) > 3:
+                kind, amt = a[3].split()
+                assert kind == "ror" and amt in ("#8", "#16", "#24")
+                n = int(amt[1:])
+                v = ((v >> n) | (v << (32 - n))) & M32
+            b0 = (v & 0xFF) - (256 if v & 0x80 else 0)
+            b2 = ((v >> 16) & 0xFF) - (256 if (v >> 16) & 0x80 else 0)
+            lo, hi = lanes(r[REGS[a[1]]])
+            r[REGS[a[0]]] = pack(lo + b0, hi + b2)
         elif base in ("smuad", "smusdx", "smlad", "smlsdx", "smusd", "smlsd"):
             x, y = lanes(r[REGS[a[1]]]), lanes(r[REGS[a[2]]])
             if base in ("smuad", "smlad"):
@@ -236,9 +260,13 @@ def run_kernel(words: list[int], groups: int, state: list[int], mode: int,
         elif base == "asr" and a[2][0] != "#":
             n = r[REGS[a[2]]] & 0xFF
             r[REGS[a[0]]] = (s32(r[REGS[a[1]]]) >> min(n, 31)) & M32
+        elif base == "subs":
+            x, y = r[REGS[a[1]]], val(a[2:])
+            r[REGS[a[0]]] = (x - y) & M32
+            lt, eq = x < y, x == y
         else:
             x, y = r[REGS[a[1]]], val(a[2:])
-            r[REGS[a[0]]] = {"add": x + y, "sub": x - y, "rsb": y - x, "lsl": x << (y & 31),
+            r[REGS[a[0]]] = {"add": x + y, "adds": x + y, "sub": x - y, "rsb": y - x, "lsl": x << (y & 31),
                              "eor": x ^ y, "orr": x | y, "and": x & y}[base] & M32
 
 
@@ -362,8 +390,9 @@ def test_preload_changes_no_result() -> None:
     two = [w for k, s in enumerate(raw) for w in (s, raw[k - 3])]        # two antennas, 8 B per sample
     state = list(RESET)
     state[3], state[4], state[5] = pack(40, -25), pack(38, -20), 2000
-    for mode, groups in ((0, 64), (1, 64), (6, 128)):
-        words = two if mode == 1 else ring(raw)
+    quad = i8x4_words(quad_signal(256, *QUAD_CASES["bench_dc"], 4))
+    for mode, groups in ((0, 64), (1, 64), (6, 128), (7, 128)):
+        words = two if mode == 1 else quad if mode == 7 else ring(raw)
         got, want = run_kernel(words, groups, state, mode), run_kernel(words, groups, state, mode, plain)
         assert got[:2] == want[:2] and len(got[0]) == 256
 
@@ -407,7 +436,8 @@ def _c_func(src: str, sig: str) -> str:
 def test_cp_hook_advertises_30m_before_ready() -> None:
     hook = _read("s2_cp_hook_n3.c")
     idle = hook[hook.index("void cp_hook_idle(void)"):]
-    assert (idle.index("c->bench[i] = 0u") < idle.index("c->bench[CP_CAPS_WORD] = CP_CAPS_30M")
+    assert "for (uint32_t i = 0u; i < 13u; i++) z[i] = 0u;" in idle         # done_seq .. bench[7]
+    assert (idle.index("z[i] = 0u") < idle.index("c->bench[CP_CAPS_WORD] = CP_CAPS_30M")
             < idle.index("c->cp_ready        = CP_READY_MAGIC"))
     assert "#ifdef CP_WITH_BENCH" in hook
     assert "CP_WITH_BENCH" not in _read("build_hooks.ps1")
@@ -421,7 +451,7 @@ def test_ap_hook_uses_the_bandwidth_ring_everywhere() -> None:
         line = hook[hook.rindex("\n", 0, m.start()) + 1:hook.index("\n", m.start())]
         guard = [g for g in re.findall(r"^#(?:ifdef TARGET_G3_1400|ifndef TARGET_G3_1400|else|endif).*$",
                                        hook[:m.start()], flags=re.M)]
-        ok = ("#define" in line or "iq_bw5() ?" in line or "if (len > IQ_DUMP_MAX) len = IQ_DUMP_MAX;" in line
+        ok = ("#define" in line or "iq_ring_hi() ?" in line or "if (len > IQ_DUMP_MAX) len = IQ_DUMP_MAX;" in line
               or guard[-1] == "#ifdef TARGET_G3_1400")
         assert ok, line
 
@@ -475,37 +505,299 @@ def test_capability_bit_matches_in_hook_and_daemon() -> None:
     assert "send_rsp(opened, CMD_PING, hook_caps(), info" in hook
 
 
-def test_quad_i8x4_modes_7_and_8_match_reference() -> None:
-    """Bit-exact check of Mode 7 (10 MHz 4-antenna 16-bit QuadFusion) in cp_demod_asm."""
-    rng = random.Random(4242)
-    n_out = 64
-    dc = [pack(-40, 35), pack(25, -1100), pack(18, 50), pack(-12, -45)]
-    words: list[int] = []
-    for _ in range(n_out):
-        for m in range(4):
-            di, dq = lanes(dc[m])
-            words.append(pack(rng.randint(-1500, 1500) + di, rng.randint(-1500, 1500) + dq))
+# ---- QUAD (mode 7): 4 chains of int8 I/Q in bytes 0..7 of a 16 B slot per sample (RXDFE_CFG_I8X4) ----
 
-    pz = [(0, 0)] * 4
-    out_b = bytearray()
-    for k in range(n_out):
-        re_v = im_v = 0
-        for m in range(4):
-            ci, cq = lanes(words[4 * k + m])
-            di, dq = lanes(dc[m])
-            si, sq = (ci - di) >> 1, (cq - dq) >> 1
-            pi, pq = pz[m]
-            re_v += si * pi + sq * pq
-            im_v += pi * sq - pq * si
-            pz[m] = (si, sq)
-        ar = re_v ^ (re_v >> 31)
-        ai = im_v ^ (im_v >> 31)
-        mag = (ar | ai) & M32
+def s8(v: int) -> int:
+    v &= 0xFF
+    return v - 0x100 if v & 0x80 else v
+
+
+QW = 4   # ring words per QUAD sample: 16 B, the lag-0 aligned 4 x int8 I/Q in bytes 8..15
+
+
+def i8x4_words(samples: list[list[tuple[int, int]]], junk: int = 0x5A) -> list[int]:
+    """samples[n][c] = (I, Q) of chain c (RX0, RX1, ANT2, ANT3) -> the ring, 16 B a sample: words 0 and 1 = bytes
+    0..7 (junk that changes, never read), word 2 = [I0 Q0 I1 Q1], word 3 = [I2 Q2 I3 Q3] (bytes 8..15)."""
+    out = []
+    for n, chains in enumerate(samples):
+        b = [x & 0xFF for i, q in chains for x in (i, q)]
+        j = (junk * 0x01010101 ^ n * 0x9E3779B1) & M32
+        out += [j, ~j & M32, b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24, b[4] | b[5] << 8 | b[6] << 16 | b[7] << 24]
+    return out
+
+
+def neg_dc_words(dc: list[tuple[int, int]]) -> list[int]:
+    """quad_dc_probe's out_dc for per-chain DC (dcI, dcQ): -(I0, I1), -(Q0, Q1), -(I2, I3), -(Q2, Q3) as int16 lanes."""
+    return [pack(-dc[0][0], -dc[1][0]), pack(-dc[0][1], -dc[1][1]), pack(-dc[2][0], -dc[3][0]), pack(-dc[2][1], -dc[3][1])]
+
+
+def quad_reference(words: list[int], ndc: list[int], prev: list[int]) -> tuple[bytes, list[int]]:
+    """What mode 7 means, written as complex arithmetic: y[n] = sum over the 4 chains of z_c[n] * conj(z_c[n-1]),
+    z_c = (I - dcI) + j(Q - dcQ) exactly, then the shared CLZ normalization and g_lut64 (no click hold).
+    prev / the returned state = the previous sample's DC-free lanes (pI01, pQ01, pI23, pQ23)."""
+    dci = [-lanes(ndc[0])[0], -lanes(ndc[0])[1], -lanes(ndc[2])[0], -lanes(ndc[2])[1]]
+    dcq = [-lanes(ndc[1])[0], -lanes(ndc[1])[1], -lanes(ndc[3])[0], -lanes(ndc[3])[1]]
+    pi01, pq01, pi23, pq23 = (lanes(w) for w in prev)
+    pz = [complex(pi01[0], pq01[0]), complex(pi01[1], pq01[1]), complex(pi23[0], pq23[0]), complex(pi23[1], pq23[1])]
+    out = bytearray()
+    for n in range(len(words) // QW):
+        b = [s8(words[QW * n + 2 + (k >> 2)] >> (8 * (k & 3))) for k in range(8)]
+        z = [complex(b[2 * c] - dci[c], b[2 * c + 1] - dcq[c]) for c in range(4)]
+        y = sum((zc * pc.conjugate() for zc, pc in zip(z, pz)), 0j)
+        re_v, im_v = int(y.real), int(y.imag)
+        mag = (re_v ^ (re_v >> 31)) | (im_v ^ (im_v >> 31))
         sh = 27 - (32 - (mag | 16).bit_length())
-        idx = ((re_v >> sh) & 63) | (((im_v >> sh) & 63) << 6)
-        out_b.append(LUT[idx] & 0xFF)
+        out.append(LUT[((re_v >> sh) & 63) | (((im_v >> sh) & 63) << 6)] & 0xFF)
+        pz = z
+    st = [pack(int(pz[0].real), int(pz[1].real)), pack(int(pz[0].imag), int(pz[1].imag)),
+          pack(int(pz[2].real), int(pz[3].real)), pack(int(pz[2].imag), int(pz[3].imag))]
+    return bytes(out), st
 
-    k_if = _kernel(True)
-    st = [0, 0, 0, 0, dc[0], dc[1], dc[2], dc[3]]
-    got, _, _ = run_kernel(words, n_out // 2, st, 7, k_if)
-    assert got == bytes(out_b)
+
+def quad_signal(n: int, amps: list[int], dc: list[tuple[int, int]], seed: int) -> list[list[tuple[int, int]]]:
+    """One FM signal on four chains (own gain, carrier phase and DC each), noise, rounded and clipped to int8."""
+    import math
+    rng, ph, res = random.Random(seed), 0.0, []
+    theta = [rng.uniform(-math.pi, math.pi) for _ in range(4)]
+
+    def clip(v: float) -> int:
+        return max(-128, min(127, int(round(v))))
+
+    for k in range(n):
+        ph += 0.25 * math.sin(k / 37) + 0.1 * math.sin(k / 5)
+        res.append([(clip(a * math.cos(ph + t) + rng.gauss(0, 3) + d[0]), clip(a * math.sin(ph + t) + rng.gauss(0, 3) + d[1]))
+                    if a else (clip(rng.gauss(0, 3) + d[0]) if d != (0, 0) else 0,
+                               clip(rng.gauss(0, 3) + d[1]) if d != (0, 0) else 0)
+                    for a, t, d in zip(amps, theta, dc)])
+    return res
+
+
+QUAD_CASES = {
+    # the bench's chains (AR 37.5): RX1's Q sits at -73, so its samples clip at -128 and reach +127 - (-73) = 200
+    "bench_dc": ([117, 90, 115, 121], [(-3, 3), (2, -73), (2, 4), (-1, -4)]),
+    "dead_rx0_rx1": ([0, 0, 70, 56], [(0, 0), (0, 0), (2, 4), (-1, -4)]),   # stock 2R: lanes 0/1 all zero
+    "full_scale": ([127, 127, 127, 127], [(0, 0), (-90, 90), (60, -60), (0, 0)]),
+    "noise_only": ([0, 0, 0, 0], [(5, -5), (0, 0), (-9, 9), (1, 1)]),
+}
+
+
+@pytest.mark.parametrize("case", sorted(QUAD_CASES))
+def test_quad_mode7_is_the_4_chain_differential_detector(case: str) -> None:
+    """Bit-exact: the assembled mode 7 text against the complex-arithmetic reference, with the exact DC per chain."""
+    amps, dc = QUAD_CASES[case]
+    words = i8x4_words(quad_signal(256, amps, dc, len(case)))
+    ndc = neg_dc_words(dc)
+    st = [1, 1, 0, 0, *ndc]                       # RESET's prev words; [4..7] = the DC words the CP copies in
+    want, want_prev = quad_reference(words, ndc, st[:4])
+    got, got_st, steps = run_kernel(words, 256 // 2, st, 7)
+    assert len(got) == 256 and got == want
+    assert got_st[:4] == want_prev and got_st[4:] == ndc     # prev carried over, DC words untouched
+    assert steps / 256 < 31.5                                 # 62 instructions per two samples, all four chains
+    # bytes 8..15 of each slot are never used
+    assert run_kernel(i8x4_words(quad_signal(256, amps, dc, len(case)), junk=0xC3), 256 // 2, st, 7)[0] == got
+
+
+def test_quad_mode7_dc_subtraction_is_exact_where_int8_would_wrap() -> None:
+    """Q = +127 with DC -73 is +200: ssub8 would wrap it to -56 and qsub8 would clip it to +127, both a wrong angle."""
+    import math
+    dc = [(0, 0), (0, -73), (0, 0), (0, 0)]
+    samples = [[(0, 0), (round(100 * math.cos(0.4 * k)), max(-128, min(127, round(200 * math.sin(0.4 * k)) - 73))),
+                (0, 0), (0, 0)] for k in range(32)]
+    words = i8x4_words(samples)
+    ndc = neg_dc_words(dc)
+    got, _, _ = run_kernel(words, len(samples) // 2, [1, 1, 0, 0, *ndc], 7)
+    assert got == quad_reference(words, ndc, [1, 1, 0, 0])[0]
+    assert any(q + 73 > 127 for ch in samples for i, q in ch[1:2])                     # the case really occurs
+    wrapped = [[(i, s8(q + 73)) for i, q in ch] for ch in samples]                    # what ssub8 would leave
+    assert got != quad_reference(i8x4_words(wrapped), neg_dc_words([(0, 0)] * 4), [1, 1, 0, 0])[0]
+
+
+@pytest.mark.parametrize("chain", range(4))
+def test_quad_mode7_lane_pairing(chain: int) -> None:
+    """A tone on one chain alone comes out as its phase step: sxtab16 order (I0, I1) / ror 8 (Q0, Q1) is right."""
+    import math
+    for step in (0.3, -0.5):
+        samples = [[(0, 0)] * 4 for _ in range(64)]
+        for k, ch in enumerate(samples):
+            ch[chain] = (round(100 * math.cos(step * k)), round(100 * math.sin(step * k)))
+        out = run_kernel(i8x4_words(samples), 32, [1, 1, 0, 0, 0, 0, 0, 0], 7)[0]
+        vals = [v - 256 if v > 127 else v for v in out[2:]]
+        assert all(abs(v - step * 128 / math.pi) <= 2.5 for v in vals), (chain, step, vals[:6])
+        # I and Q swapped (the wrong pairing) turns the step around
+        swapped = [[(q, i) for i, q in ch] for ch in samples]
+        sv = [v - 256 if v > 127 else v for v in run_kernel(i8x4_words(swapped), 32, [1, 1, 0, 0, 0, 0, 0, 0], 7)[0][2:]]
+        assert all(abs(v + step * 128 / math.pi) <= 2.5 for v in sv)
+
+
+def test_quad_mode7_state_is_continuous_across_jobs() -> None:
+    amps, dc = QUAD_CASES["bench_dc"]
+    words = i8x4_words(quad_signal(384, amps, dc, 9))
+    st = [1, 1, 0, 0, *neg_dc_words(dc)]
+    whole, st_whole, _ = run_kernel(words, 192, st, 7)
+    a, mid, _ = run_kernel(words[:QW * 136], 68, st, 7)
+    b, st_split, _ = run_kernel(words[QW * 136:], 124, mid, 7)
+    assert a + b == whole and st_split == st_whole
+    # the shortest job (4 samples, two turns) and a job that ends exactly at the end of the ring words:
+    # run_kernel's memory raises on any read past the job, so neither reads ahead
+    four, st4, _ = run_kernel(words[:QW * 4], 2, st, 7)
+    assert four == whole[:4] and len(run_kernel(words[:QW * 4], 2, st, 7)[0]) == 4
+    assert run_kernel(words[QW * 4:QW * 8], 2, st4, 7)[0] == whole[4:8]
+
+
+def test_quad_mode7_loop_reads_bytes_0_to_7_of_each_16() -> None:
+    """Two samples a turn: one ldrd of bytes 0..7 per 16 B slot, one PLD per 32 B line, no register copies."""
+    loop = _loop("71")
+    ops = [op for op, _ in loop]
+    assert [a for op, a in loop if op == "pld"] == [["[r0, #256]"]]             # 16 samples ahead
+    raw = [a for op, a in loop if op == "ldrd" and a[2] == "[r0]"]
+    assert len(raw) == 2 and all(a[3] == "#16" for a in raw)                    # bytes 0..7, then the next slot
+    assert not any(op in ("ldr", "ldrb") and "[r0" in " ".join(a) for op, a in loop)   # the ring only via ldrd
+    assert ops.count("sxtab16") == 8 and "sxtb16" not in ops and "shsub16" not in ops
+    assert sum(op in ("smuad", "smlad") for op in ops) == 16 and ops.count("sub") == 2
+    assert not any(op in ("ssub8", "qsub8", "smusdx", "smlsdx", "mov", "ldmia", "it") for op in ops)
+    assert [op for op in ops if op.startswith("str")] == ["strb", "strb"]       # one byte per sample, nothing else
+    assert ops[-1] == "bne.n" and ops.count("cmp") == 1
+
+
+def test_cp_block_reads_quad_at_16_bytes_a_sample() -> None:
+    blk = _c_func(_read("s2_cp_hook_n3.c"), "static __attribute__((noinline)) uint32_t cp_demod_block(")
+    assert "const uint32_t word_stride = 2u << (dup2 | in30 | is_quad);" in blk   # 4 words for QUAD
+    assert "const int dup2      = (dual_mrc && (flags & CP_FLG_DUP2)) ? 1 : 0;" in blk   # no MRC pairing for QUAD
+    assert "const uint32_t grp_shift   = 2u - (uint32_t)(in30 | is_quad);" in blk      # one output byte per sample
+    assert "const uint32_t mode        = is_quad ? 7u : (in30 ? 6u : (uint32_t)(dual_mrc + dup2 + 3 * bw_decim2));" in blk
+
+
+QPROBE_MAIN = r"""
+int main(int argc, char **argv)
+{
+    /* argv: n_samps, then cold (0/1) per call; (n_samps * 4) words per call on stdin */
+    static uint32_t w[1 << 18];
+    unsigned n = 0;
+    while (n < (1u << 18) && scanf("%x", &w[n]) == 1) n++;
+    const uint32_t ns = (uint32_t)strtoul(argv[1], 0, 0);
+    for (int i = 2; i < argc; i++) {
+        uint32_t dc[4], ma;
+        quad_dc_probe(w + (uint32_t)(i - 2) * (ns * 4u), ns, atoi(argv[i]), dc, &ma);
+        printf("%08x %08x %08x %08x %u\n", dc[0], dc[1], dc[2], dc[3], ma);
+    }
+    return 0;
+}
+"""
+
+
+def _quad_probe_harness(tmp_path: Path) -> Path:
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("no host C compiler")
+    hook = _read("s2_ap_hook.c")
+    a = hook.index("static struct {\n    int32_t  dc_q10[8];")
+    fn = hook[a:hook.index("\n}\n", hook.index("void quad_dc_probe(", a)) + 3]
+    src = tmp_path / "qprobe.c"
+    src.write_text('#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include "s2_dcf.h"\n'
+                   + fn + QPROBE_MAIN, encoding="utf-8")
+    exe = tmp_path / "qprobe.exe"
+    subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-attributes",
+                    "-Wno-unused-function", "-I", str(ROOT / "sdr"), str(src), "-o", str(exe)],
+                   check=True, timeout=90)
+    return exe
+
+
+def quad_probe_reference(calls: list[tuple[list[int], int]], n_samps: int) -> list[tuple[list[int], int]]:
+    q10, gma, res = [0] * 8, 0, []
+    for words, cold in calls:
+        step = (n_samps >> 4) * QW or QW
+        buf = [words[(k >> 1) * step + 2 + (k & 1)] for k in range(32)]
+        v = [s8(buf[k >> 2] >> (8 * (k & 3))) for k in range(128)]
+        dc = []
+        ma = 0
+        for c in range(8):
+            m = sum(v[c::8]) >> 4
+            q10[c] = m << 10 if cold else q10[c] + (((m << 10) - q10[c]) >> 4)
+            dc_c = q10[c] >> 10
+            dc.append(dc_c)
+            es = sum(abs(v[k] - dc_c) for k in range(c, 128, 8))
+            if es > ma:
+                ma = es
+        out = [pack(-dc[4 * (w >> 1) + (w & 1)], -dc[4 * (w >> 1) + (w & 1) + 2]) for w in range(4)]
+        gma = ma if cold or gma == 0 else (gma * 7 + ma) >> 3
+        res.append((out, gma))
+    return res
+
+
+def _probe(exe: Path, calls: list[tuple[list[int], int]], n_samps: int) -> list[tuple[list[int], int]]:
+    stdin = "\n".join(f"{w:08x}" for words, _ in calls for w in words)
+    out = subprocess.run([str(exe), str(n_samps), *[str(c) for _, c in calls]], input=stdin, capture_output=True,
+                         text=True, check=True, timeout=60).stdout.split("\n")
+    return [([int(x, 16) for x in line.split()[:4]], int(line.split()[4])) for line in out if line]
+
+
+def test_ap_quad_dc_probe_reads_i8x4_and_scales_the_level_by_16(tmp_path: Path) -> None:
+    """quad_dc_probe (s2_ap_hook.c, compiled for the host with s2_dcf.h): reads lag-0 bytes 8..15, fits all 4
+    chains' circle DC (including RX1 -73), packs negated DC in mode 7's lane order, and reports max-chain
+    mean_abs on the 16x i16x2 scale."""
+    exe = _quad_probe_harness(tmp_path)
+    amps, dc = [60, 50, 70, 55], [(-3, 3), (2, -73), (2, 4), (-1, -4)]
+    ns = 1024
+    sig = quad_signal(ns * 4, amps, dc, 3)
+    calls = [(i8x4_words(sig[ns * i:ns * (i + 1)]), cold) for i, cold in enumerate((1, 0, 0, 0))]
+    got = _probe(exe, calls, ns)
+    ndc, ma = got[-1]
+    found = [(-lanes(ndc[0])[0], -lanes(ndc[1])[0]), (-lanes(ndc[0])[1], -lanes(ndc[1])[1]),
+             (-lanes(ndc[2])[0], -lanes(ndc[3])[0]), (-lanes(ndc[2])[1], -lanes(ndc[3])[1])]
+    assert all(abs(f[0] - d[0]) <= 3 and abs(f[1] - d[1]) <= 3 for f, d in zip(found, dc)), found
+    assert 16 * 25 < ma < 16 * 80                        # max-chain int8 x 16 (i16x2 scale)
+    # Dead RX0/RX1 (stock 2R) get DC 0 and do not poison ANT2/ANT3
+    amps2, dc2 = QUAD_CASES["dead_rx0_rx1"]
+    ndc2, ma2 = _probe(exe, [(i8x4_words(quad_signal(ns, amps2, dc2, 7)), 1)], ns)[0]
+    assert ndc2[0] == 0 and ndc2[1] == 0 and 16 * 20 < ma2 < 16 * 90
+
+
+def test_ap_quad_probe_into_mode7_end_to_end(tmp_path: Path) -> None:
+    """The AP's DC words drive the CP kernel: same bytes as the reference fed with the probe's DC."""
+    exe = _quad_probe_harness(tmp_path)
+    amps, dc = QUAD_CASES["bench_dc"]
+    words = i8x4_words(quad_signal(512, amps, dc, 21))
+    ndc = _probe(exe, [(words, 1)], 512)[0][0]
+    got = run_kernel(words, 256, [1, 1, 0, 0, *ndc], 7)[0]
+    assert got == quad_reference(words, ndc, [1, 1, 0, 0])[0]
+
+
+def test_ap_hook_streams_quad_as_i8x4_on_the_high_ring() -> None:
+    hook = _read("s2_ap_hook.c")
+    assert "#define RXDFE_CFG_I8X4     0x00103100u" in hook
+    fn = hook[hook.rindex("void run_iq_field_fm("):]
+    fn = fn[:fn.index("\n}\n")]
+    assert "rxdfe_arm_dma_wait(base, ring_base, ring_len, quad_mrc ? RXDFE_CFG_I8X4 : 0x00103100u," in fn
+    # 16 B a sample (bytes 0..7 used): dup2 = 1 sets the ring stride, the DC probe follows the quad branch
+    quad = fn[fn.index("if (quad_mrc) {"):fn.index("} else if (dual_mrc) {")]
+    assert quad.index("dup2 = 1;") < quad.index("quad_dc_probe(psrc, 256u, 1, qdc, &qma);")
+    assert "quad_dc_probe(chunk_src, take, (int)g_cp_need_reseed, qdc, &qma);" in fn
+    assert "if (quad_mrc && (bw5 || !use_cp || decim2_bw || !(hook_caps() & ODJI_CAP_QUAD))) {" in fn
+    assert "CP_OP_DEMOD_30M_QUAD" not in fn
+    # The ring follows L1C's buffer footprint: high at 20 MHz and while L1C may run 4 chains.
+    assert "static __attribute__((noinline)) int iq_ring_hi(void) { return iq_bw5() || g_l1c_4r; }" in hook
+    assert "const uint32_t ring_base = iq_ring_base();" in fn
+    # 16 B ring bytes per QUAD sample through the same wide stride as DUAL dup2
+    assert "const int      wide           = dup2 | x2;" in fn
+
+
+def test_ap_hook_writes_the_4r_request_before_the_tune() -> None:
+    hook = _read("s2_ap_hook.c")
+    assert "#define N3_QUAD4R_FLAG_ADDR  0x7124fff4u" in hook
+    tune = hook[hook.index("case CMD_TUNE_5G: {"):]
+    tune = tune[:tune.index("case CMD_SET_BW: {")]
+    order = ["const uint32_t q4 = ((req->a1 & ODJI_TUNE_QUAD4R) && !iq_bw5()) ? 1u : 0u;",
+             "n3_request_4r(q4);", "tune_5g_sync(nf, &ms);", "if (cur == nf && ms > 0u) g_l1c_4r = (uint8_t)q4;"]
+    pos = [tune.index(t) for t in order]
+    assert pos == sorted(pos)
+    req = _c_func(hook, "static inline void n3_request_4r(uint32_t q4)")
+    assert req.index("REG32(N3_QUAD4R_FLAG_ADDR) = q4;") < req.index('"dsb sy') < req.index("g_l1c_4r |= (uint8_t)q4;")
+    restore = _c_func(hook, "static void restore_digital_stock(void)")
+    assert "n3_request_4r(0u);" in restore
+    assert hook.count("REG32(N3_QUAD4R_FLAG_ADDR) =") == 1 and hook.count("n3_request_4r(") == 3
+    assert "static uint8_t  g_l1c_4r;" in hook
+
+
+def test_tune_flag_bit_matches_in_hook_header_and_daemon() -> None:
+    pat = r"#define ODJI_TUNE_QUAD4R\s+\((1u << \d+)\)"
+    assert re.search(pat, _read("sdr/s2_cp_offload.h"))[1] == re.search(pat, _read("s2_sdr_daemon_n3.c"))[1] == "1u << 1"

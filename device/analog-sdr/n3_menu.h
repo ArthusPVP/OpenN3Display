@@ -38,9 +38,10 @@ typedef struct {
  * (ANALOG_RESEARCH.md section 36). Brightness, contrast, gamma and sharpness start at 0. */
 #define MENU_DESPIKE_DEFAULT 1
 #define MENU_MONO_COMB_DEFAULT 1
-/* Chroma smooth and Weak-signal adapt start on, as the receiver's g_chroma_smooth / g_weak_adapt do.
- * Bandwidth starts at 10 MHz (bw code 4); 20 MHz (5) is picked for the next start, never changed while streaming. */
-#define MENU_CHROMA_SMOOTH_DEFAULT 1
+/* Weak-signal adapt starts on (g_weak_adapt=1); Chroma smooth starts off (g_chroma_smooth=0) to preserve CPU
+ * headroom at 60 fps and can be toggled on in Advanced. Bandwidth starts at 10 MHz (bw code 4); 20 MHz (5) is
+ * picked for the next start, never changed while streaming. */
+#define MENU_CHROMA_SMOOTH_DEFAULT 0
 #define MENU_WEAK_ADAPT_DEFAULT 1
 #define MENU_RF_BW_DEFAULT 4
 /* Rows a settings page shows at once: the panel ends above the HUD (n3_ui_draw.h, UI_ROW_H). Longer pages scroll. */

@@ -96,13 +96,20 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define L1C_RXDFE_DUMP_CTL 0x71202e64u
 #define IQ_DUMP_DST        0x73240000u
 #define IQ_DUMP_MAX        0x000cc000u  /* 835,584 B (0x73240000..0x7330bfff: 100% clear of 0x73202000..0x7323bfff & 0x7330d000+!) */
-/* At bw=5 the stock RXDFE buffers (redirected to 0x73200000 by the zero-seize stub) are twice as
- * long and end at 0x73277fff, inside the 10 MHz ring. The 20 MHz ring starts above them and ends
- * at 0x73309fff. 565,248 B = 46 x 12 KiB: a multiple of 4 KiB and of RING_SNAP_ALIGN. */
+/* The high ring. At bw=5, and at 10 MHz while L1C runs 4 RX chains (the 4R stub, QUAD), the stock RXDFE
+ * buffers (redirected to 0x73200000 by the zero-seize stub) are twice as long and end at 0x73277fff,
+ * inside the 10 MHz ring (live, 4R at 10 MHz: 4 KiB blocks of 0x73240000..0x7324ffff overwritten,
+ * 0x73280000..0x7328ffff clean). This ring starts above them and ends at 0x73309fff.
+ * 565,248 B = 46 x 12 KiB: a multiple of 4 KiB and of RING_SNAP_ALIGN; 4.6 ms of QUAD i8x4. */
 #define IQ_BW5_DST         0x73280000u
 #define IQ_BW5_MAX         0x0008a000u
 #endif
 #define IQ_DUMP_FALLBACK   0x50020000u
+/* RXDFE dump format of the QUAD stream (mask 0x0f): 4 x int8 (I, Q) in bytes 0..7 of a 16 B slot per
+ * 15.36 MSPS sample (bytes 8..15 unused; bench, AR 37). 0x00103100 is the post-filter RXDFE tap used by
+ * streamraw and all other modes. Reading those bytes as int16 inflated QUAD's DC/level probe
+ * ~256x and drove the RFIC gain to idx 0. */
+#define RXDFE_CFG_I8X4     0x00103100u
 
 /* Binary USB 3.0 protocol */
 #define ODJI_MAGIC        0x494a444fu  /* "ODJI" little-endian */
@@ -278,9 +285,23 @@ static inline int      iq_bw5(void)       { return 0; }
 static inline uint32_t iq_ring_base(void) { return IQ_DUMP_DST; }
 static inline uint32_t iq_ring_max(void)  { return IQ_DUMP_MAX; }
 #else
+/* 4R request word (L1C DTCM 0x2004fff4 == AP 0x7124fff4, cleared by the LK stage). The 4R wakeup stub at
+ * 0x73068040 (n3_lk_load.h) reads it when L1C maps its RX chains, i.e. at a tune: not 0 = all 4 chains on
+ * 5.8 GHz (QUAD at 10 MHz), 0 = stock 2R. CMD_TUNE_5G writes it before every tune (ODJI_TUNE_QUAD4R).
+ * g_l1c_4r: L1C may still run 4R. Set with every 4R request, cleared only by a 2R tune that saw a real
+ * channel switch (a tune to the channel in use maps nothing). While set, captures use the high ring. */
+#define N3_QUAD4R_FLAG_ADDR  0x7124fff4u
+static uint8_t  g_l1c_4r;
 static int      iq_bw5(void)       { return (REG32(L1C_SCAN_BW) >> 16) == 5u; }
-static uint32_t iq_ring_base(void) { return iq_bw5() ? IQ_BW5_DST : IQ_DUMP_DST; }
-static uint32_t iq_ring_max(void)  { return iq_bw5() ? IQ_BW5_MAX : IQ_DUMP_MAX; }
+static __attribute__((noinline)) int iq_ring_hi(void) { return iq_bw5() || g_l1c_4r; }
+static uint32_t iq_ring_base(void) { return iq_ring_hi() ? IQ_BW5_DST : IQ_DUMP_DST; }
+static uint32_t iq_ring_max(void)  { return iq_ring_hi() ? IQ_BW5_MAX : IQ_DUMP_MAX; }
+static inline void n3_request_4r(uint32_t q4)
+{
+    REG32(N3_QUAD4R_FLAG_ADDR) = q4;
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+    g_l1c_4r |= (uint8_t)q4;
+}
 #endif
 
 static __attribute__((noinline)) void rxdfe_stop_dma(uint32_t base)
@@ -939,6 +960,7 @@ static void restore_digital_stock(void)
     REG32(G3_SCAN_SLOT1_B)  = 0x00050856u;
 #else
     n3_set_seize_suppress(0);
+    n3_request_4r(0u);   /* 4R request off: DJI's next tune maps its stock 2 chains */
     path_align_restore(&g_path_align); /* DJI's own antenna delays back before its next switch */
     set_bw_code(5u);
     REG32(L1C_SCAN_SLOT0) = 0x0a000200u;
@@ -2103,46 +2125,58 @@ static __attribute__((noinline)) uint32_t iq_probe_rate(uint32_t base, uint32_t 
 }
 #endif
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
-static int32_t  g_quad_dc_q10[8];
-static uint32_t g_quad_ma_i8;
+static struct {
+    int32_t  dc_q10[8];
+    uint32_t ma[4];
+    uint32_t idle[4];
+} g_qdc;
 
-static __attribute__((noinline, minsize)) void quad_dc_probe(const uint32_t *src, uint32_t word_stride, uint32_t n_samps,
+/* QUAD i8x4 ring (dma_cfg RXDFE_CFG_I8X4): 16 B per sample, int8 each; bytes 8..15 (words 2..3) are the
+ * lag-0 aligned 4-chain slot: word 2 = [I0 Q0 I1 Q1] (RX0, RX1), word 3 = [I2 Q2 I3 Q3] (ANT2, ANT3).
+ * Runs the same chord/circle DC fit (dcf_fit) as DUAL across all 4 chains using one 64-bit ldrd per probe
+ * (DCF_LEAN stride, <= 40 probes per 512-sample chunk = ~16 us, hidden under the CP's ~24 us Mode 7 job).
+ * Each int8 is scaled << 4 into int16 so dcf_fit() and the AGC (*out_ma = max_c mean_abs) run on the exact
+ * 16x i16x2 scale, tracking Sparrow2's 1 ms subframe DC jumps in 33 us while preventing int8 clipping. */
+static __attribute__((noinline)) void quad_dc_probe(const uint32_t *src, uint32_t n_samps,
                           int cold_seed, uint32_t out_dc[4], uint32_t *out_ma)
 {
-    uint32_t step = (n_samps >> 4) * word_stride;
-    if (step == 0u) step = word_stride;
-    uint32_t buf[64];
-    int32_t sum[8];
-    for (uint32_t c = 0u; c < 8u; c++) sum[c] = 0;
-    for (uint32_t k = 0u; k < 16u; k++) {
-        for (uint32_t a = 0u; a < 4u; a++) {
-            uint32_t w = src[k * step + a];
-            buf[4u * k + a] = w;
-            sum[2u * a]      += (int16_t)(w & 0xffffu);
-            sum[2u * a + 1u] += (int16_t)(w >> 16);
+    uint32_t z[4][24];
+    uint32_t n = dcf_count(n_samps, 80u);
+    if (n > 24u) n = 24u;
+    if (cold_seed) {
+        uint32_t *zp = (uint32_t *)&g_qdc;
+        for (uint32_t i = 0u; i < sizeof(g_qdc) / 4u; i++) zp[i] = 0u;
+    }
+    const uint32_t *p = src + 2u;   /* bytes 8..15 */
+    uint32_t step = DCF_SHORT * 4u;
+    for (uint32_t k = 0u; k < n; k++) {
+        uint32_t ww[2];
+#if defined(__ARM_FEATURE_DSP)
+        __asm__("ldrd %0, %1, [%2]" : "=r"(ww[0]), "=r"(ww[1]) : "r"(p), "m"(*(const uint32_t (*)[2])p));
+#else
+        ww[0] = p[0]; ww[1] = p[1];
+#endif
+        const int8_t *b = (const int8_t *)ww;
+        for (uint32_t c = 0u; c < 4u; c++) {
+            z[c][k] = ((uint32_t)(uint16_t)(b[2u * c] << 4)) | ((uint32_t)(uint16_t)(b[2u * c + 1u] << 4) << 16);
         }
+        p += step;
+        step = (80u * 4u) - step;
     }
     int32_t dc[8];
-    for (uint32_t c = 0u; c < 8u; c++) {
-        int32_t m = sum[c] >> 4;
-        if (cold_seed) g_quad_dc_q10[c] = m << 10;
-        else           g_quad_dc_q10[c] += ((m << 10) - g_quad_dc_q10[c]) >> 4;
-        dc[c] = g_quad_dc_q10[c] >> 10;
+    uint32_t max_ma = 0u;
+    for (uint32_t c = 0u; c < 4u; c++) {
+        const uint32_t d = dcf_fit(z[c], n, &g_qdc.dc_q10[2u * c], &g_qdc.dc_q10[2u * c + 1u],
+                                   &g_qdc.ma[c], &g_qdc.idle[c]);
+        dc[2u * c]      = ((int16_t)(d & 0xffffu) + 8) >> 4;
+        dc[2u * c + 1u] = (((int32_t)d >> 16) + 8) >> 4;
+        if (g_qdc.ma[c] > max_ma) max_ma = g_qdc.ma[c];
     }
-    for (uint32_t a = 0u; a < 4u; a++)
-        out_dc[a] = ((uint32_t)(uint16_t)(int16_t)dc[2u * a]) | ((uint32_t)(uint16_t)(int16_t)dc[2u * a + 1u] << 16);
-    uint32_t es = 0u;
-    for (uint32_t k = 0u; k < 16u; k++) {
-        for (uint32_t a = 0u; a < 4u; a++) {
-            uint32_t w = buf[4u * k + a];
-            int32_t di = (int16_t)(w & 0xffffu) - dc[2u * a];
-            int32_t dq = (int16_t)(w >> 16)     - dc[2u * a + 1u];
-            es += (uint32_t)(di < 0 ? -di : di) + (uint32_t)(dq < 0 ? -dq : dq);
-        }
+    for (uint32_t w = 0u; w < 4u; w++) {
+        const uint32_t c = 4u * (w >> 1) + (w & 1u);
+        out_dc[w] = (uint32_t)(uint16_t)(-dc[c]) | ((uint32_t)(uint16_t)(-dc[c + 2u]) << 16);
     }
-    uint32_t ma = es >> 7;
-    g_quad_ma_i8 = (cold_seed || g_quad_ma_i8 == 0u) ? ma : ((g_quad_ma_i8 * 7u + ma) >> 3);
-    *out_ma = g_quad_ma_i8;
+    *out_ma = max_ma;
 }
 #endif
 
@@ -2167,8 +2201,8 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     total_out_bytes &= ~31u;
     if (total_out_bytes < 1024u) total_out_bytes = 1024u;
 
-    /* s2_bw5_v2.h, opt-in (FM flag 0x10000): only at bw=5, where the short ring is in use */
-    const int      v2_req     = (flags & BW5V2_FM_FLAG) && iq_bw5();
+    /* s2_bw5_v2.h (FM flag 0x10000): active whenever the 2.3 ms short ring is in use (bw=5 or QUAD 16 B/sample) */
+    const int      v2_req     = (flags & BW5V2_FM_FLAG) != 0u;
     uint32_t       sweep_left = 0u;                  /* v2: template words still to sweep in this request */
 #ifdef TARGET_G3_1400
     if (bw_code == 4u || bw_code == 5u) (void)set_bw_code(bw_code);
@@ -2252,7 +2286,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             start_lag_b = lag;
             rd_off    = g_warm_rd_off;
             dma_total = lag;
-            /* The 20 MHz ring (2.3 ms) and 10 MHz QUAD4R ring (3.4 ms at 16 B/sample) are shorter than
+            /* The 20 MHz ring (2.3 ms) and the 10 MHz QUAD4R high ring (2.3 ms at 16 B/sample) are shorter than
              * the +2-tick coarse bound above, so time the gap with the cycle counter for both. */
             const int lapped = (el > 31u) || ((bw5 || quad_mrc)
                 ? rate_ring_lapped(end_lag, rate_bytes(DWT_CYCCNT_REG - g_warm_gf[4], g_warm_gf[6]), ring_len)
@@ -2289,7 +2323,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         n3_set_seize_suppress(0);
 #endif
         uint32_t start_wr = 0u;
-        if (!rxdfe_arm_dma_wait(base, ring_base, ring_len, 0x00103100u,
+        if (!rxdfe_arm_dma_wait(base, ring_base, ring_len, quad_mrc ? RXDFE_CFG_I8X4 : 0x00103100u,
                                 expected_ctl, 0x00040000u, &start_wr)) {
             rxdfe_stop_dma(base);
             send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000005u, NULL, 0u);
@@ -2336,7 +2370,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 return;
             }
         }
-        if (quad_mrc && (!use_cp || decim2_bw || !(hook_caps() & ODJI_CAP_QUAD))) {
+        if (quad_mrc && (bw5 || !use_cp || decim2_bw || !(hook_caps() & ODJI_CAP_QUAD))) {
             rxdfe_stop_dma(base);
             n3_set_seize_suppress(0);
             send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000006u, NULL, 0u);
@@ -2399,9 +2433,10 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 const uint32_t *psrc = (const uint32_t *)(uintptr_t)(ring_base + probe_off);
                 if (quad_mrc) {
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
-                    dup2 = 1; /* 0x00103100 + 0x0f packs 4 x int16 I/Q = 16 B/sample (245.76 MB/s) */
+                    /* 0x00103100 + 0x0f packs 4 x int8 I/Q in bytes 0..7 of each 16 B/sample slot (245.76 MB/s) */
+                    dup2 = 1;
                     uint32_t qdc[4], qma;
-                    quad_dc_probe(psrc, 4u, 256u, 1, qdc, &qma);
+                    quad_dc_probe(psrc, 256u, 1, qdc, &qma);
                     init_mean_abs = qma;
 #endif
                 } else if (dual_mrc) {
@@ -2459,9 +2494,10 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const int      wide           = dup2 | x2;          /* 16 ring bytes per output sample */
     const uint32_t samp_shift     = wide ? 4u : 3u;
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
-    const uint32_t cp_op          = quad_mrc ? (x2 ? CP_OP_DEMOD_30M_QUAD : CP_OP_DEMOD_QUAD)
+    const uint32_t cp_op          = quad_mrc ? CP_OP_DEMOD_QUAD   /* QUAD is refused at bw=5, so never x2 */
                                              : (decim2_bw ? CP_OP_DEMOD_7M_BW : (x2 ? CP_OP_DEMOD_30M : CP_OP_DEMOD_15M));
-    if (x2 || quad_mrc) dc_fit = 0;   /* the fit's segments are per 16-bit raw sample */
+    if (x2) dc_fit = 0;           /* 20 MHz lag-2 ring has no per-segment DC fit */
+    else if (quad_mrc) dc_fit = 1;/* QUAD4R always uses pipelined 4-chain chord DC fit */
 #endif
     const uint32_t need_dma_bytes = need_samps << samp_shift;
     g_diag[3] = t_field0;
@@ -2481,7 +2517,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     uint32_t last_adv_c = cyc0, flow_bytes = 0u, flow_cyc = 0u;
     uint32_t fill_pending = 0u, fill_at_total = 0u;
     /* snap above 6 ms + 4096 samples (latency cap), never past the 2.1 ms lap margin */
-    const int      short_ring = bw5 && wide;   /* 2.3 ms deep: smaller chunks, tighter margin */
+    /* 2.3 ms deep: smaller chunks, tighter margin. The high ring at 16 B/sample: 20 MHz, or a 10 MHz DUAL
+     * start while L1C may still run 4 chains (a 4R tune that did not switch keeps the ring up). */
+    const int      short_ring = wide && ring_len == IQ_BW5_MAX;
     const int      bw5v2      = v2_req && short_ring;   /* s2_bw5_v2.h rules 1, 2 and 4 */
     const uint32_t snap_at = short_ring ? (bw5v2 ? ring_snap_short_v2(ring_len) : ring_snap_short(ring_len))
                                         : ring_snap_threshold(ring_len, samp_shift);
@@ -2671,7 +2709,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         } else {
         take = avail_samps;
         if (take > rem_samps) take = rem_samps;
-        uint32_t max_take = use_cp ? (short_ring ? RING_SHORT_CHUNK : 8192u) : 8184u;
+        uint32_t max_take = use_cp ? ((quad_mrc && dc_fit) ? 2048u : (short_ring ? RING_SHORT_CHUNK : 8192u)) : 8184u;
         if (take > max_take) take = max_take;
         {
             uint32_t slot_rem_out = tx_target - tx_fill;
@@ -2726,6 +2764,20 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 /* DC per ~512-sample segment from the chord fit, fitted while the CP still demodulates the
                  * previous chunk */
                 const uint32_t fit_c0 = DWT_CYCCNT_REG;
+#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
+                if (quad_mrc) {
+                    uint32_t qdc[4], qma;
+                    quad_dc_probe(chunk_src, take, (int)g_cp_need_reseed, qdc, &qma);
+                    if (!cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs)) { dma_frozen = 1; break; }
+                    cpc->param0    = qdc[0];
+                    cpc->param1    = qdc[1];
+                    cpc->seg[0][0] = qdc[2];
+                    cpc->seg[0][1] = qdc[3];
+                    cpc->seg_ma    = qma;
+                    cpc->n_seg     = 0u;
+                } else
+#endif
+                {
                 const uint32_t ws = dup2 ? 4u : 2u, b_off = dup2 ? 3u : 1u;
                 /* behind by more than DCF_LEAN_LAG: half the probes until it has caught up */
                 const uint32_t lng = avail_samps > DCF_LEAN_LAG ? DCF_LEAN : DCF_LONG;
@@ -2761,6 +2813,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 cpc->n_seg  = ns;
                 cpc->param0 = fc;   /* DIAG (readmem 611ff074 8): AP fit cycles, last job / stream max */
                 if (fc > cpc->param1 || produced == 0u) cpc->param1 = fc;
+                }
                 cp_inflight = cp_submit_job(cp_op,
                                             cpf, (uint32_t)(uintptr_t)chunk_src,
                                             (uint32_t)(uintptr_t)out_ptr32, take, 1u);
@@ -2768,18 +2821,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 g_cp_need_reseed = 0u;
             } else {
                 uint32_t cp_ma = live_mean_abs;
-                cpc->n_seg = 0u;   /* CP's own mean-based DC tracker, or AP quad_dc_probe */
-#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
-                if (quad_mrc && (g_cp_need_reseed || (produced & 0xffffu) == 0u)) {
-                    uint32_t qdc[4], qma;
-                    quad_dc_probe(chunk_src, 4u, take, (int)g_cp_need_reseed, qdc, &qma);
-                    cpc->param0    = qdc[0];
-                    cpc->param1    = qdc[1];
-                    cpc->seg[0][0] = qdc[2];
-                    cpc->seg[0][1] = qdc[3];
-                    cpc->seg_ma    = qma;
-                }
-#endif
+                cpc->n_seg = 0u;   /* CP's own mean-based DC tracker */
                 if (!cp_exec_job(cp_op,
                                  cpf, (uint32_t)(uintptr_t)chunk_src,
                                  (uint32_t)(uintptr_t)out_ptr32, take, 1u, &cp_ma)) {
@@ -3436,8 +3478,16 @@ static void odji_sdr_task(void *arg)
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)   /* the builds that report ODJI_CAP_PA_PREARM */
             /* exp_pa_prearm (host: DUAL at 10 MHz only): armed here, applied inside the tune like the shipped heal */
             if (req->a1 & ODJI_TUNE_PA_PREARM) path_align_arm(&g_path_align);
+            /* 4R for this tune only on request and never at 20 MHz, where 4 chains would put L1C's buffers
+             * over the high ring too. Written before the tune maps the chains; the daemon's CMD_SET_BW
+             * (set_bw_code) has already stopped a warm DMA. */
+            const uint32_t q4 = ((req->a1 & ODJI_TUNE_QUAD4R) && !iq_bw5()) ? 1u : 0u;
+            n3_request_4r(q4);
 #endif
             uint32_t cur = tune_5g_sync(nf, &ms);
+#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
+            if (cur == nf && ms > 0u) g_l1c_4r = (uint8_t)q4;   /* a real switch: L1C mapped q4's chains */
+#endif
             uint32_t res[2] = { cur, ms };
             send_rsp(opened, CMD_TUNE_5G, (cur == nf) ? 0u : 0xe0000003u, res, sizeof(res));
             break;

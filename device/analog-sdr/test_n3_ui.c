@@ -204,7 +204,7 @@ static void menu_back_and_rows(void)
     /* Chroma smooth, Weak-signal adapt, Antenna, Bandwidth, NTSC V-sign: every row changes something. */
     CHECK(k_menu_advanced[5] == SET_CHROMA_SMOOTH && k_menu_advanced[6] == SET_WEAK_ADAPT);
     CHECK(k_menu_advanced[7] == SET_ANTENNA && k_menu_advanced[8] == SET_RF_BW && k_menu_advanced[9] == SET_VSIGN);
-    CHECK(MENU_CHROMA_SMOOTH_DEFAULT == 1 && MENU_WEAK_ADAPT_DEFAULT == 1 && MENU_RF_BW_DEFAULT == 4);
+    CHECK(MENU_CHROMA_SMOOTH_DEFAULT == 0 && MENU_WEAK_ADAPT_DEFAULT == 1 && MENU_RF_BW_DEFAULT == 4);
     CHECK(ANT_DEFAULT == ANT_QUAD);
     /* Longer pages scroll: the selected row is always in the window of MENU_PAGE_ROWS. */
     CHECK(MENU_PAGE_ROWS == 8 && menu_row_count(MP_PICTURE) <= MENU_PAGE_ROWS);

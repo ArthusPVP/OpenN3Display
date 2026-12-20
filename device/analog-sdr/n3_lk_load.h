@@ -100,6 +100,8 @@ struct lk_job {
 #define LK_QUAD_STUB     0x73068040u
 #define LK_QUAD_TRAMP    0x7305b41cu
 #define LK_QUAD_STOCK    0xf2464760u
+#define LK_QUAD_FLAG     0x7124fff4u   /* L1C DTCM 0x2004fff4: the AP hook's 4R request, read by the stub */
+#define LK_QUAD_WORDS    15u
 
 struct lk_mw { uint32_t addr, val; };
 static const struct lk_mw LK_BAND[] = {
@@ -115,12 +117,15 @@ static const uint32_t LK_STUB_BODY[12] = {
     0x61c24a04u, 0x62426202u, 0xf7f36282u, 0xbf00bde9u, 0x2004fff0u, 0x73200000u,
 };
 static const struct lk_mw LK_STUB_BRANCH[2] = { { 0x73052e1cu, 0xf0154620u }, { 0x73052e20u, 0xb015f8efu } };
-/* 48B N3 4R 5.8 GHz wakeup stub (0x73068040..0x7306806f) hooked via L1C2 trampoline 0x7305b41e -> 0x73068041.
- * When mode==2 (RX) and nf>=0x0800 (5.8 GHz), sets num_rx_ant=4 and phy_ant={0,1,2,3} before tail-jumping
- * to stock map_rx_ant_to_rxdfe (0x710264fd), waking all 4 RX chains (RXDFE0-3 + RFIC CH0 & CH1) simultaneously. */
-static const uint32_t LK_QUAD_BODY[12] = {
-    0xd1102b02u, 0x6f00f5b2u, 0xb430d30du, 0x20049c02u, 0x0c02f804u, 0x70252500u,
-    0x70652501u, 0x70a52502u, 0x70e52503u, 0xf246bc30u, 0xf2c04cfdu, 0x47600c02u,
+/* 60B N3 4R 5.8 GHz wakeup stub (0x73068040..0x7306807b) hooked via L1C2 trampoline 0x7305b41e -> 0x73068041.
+ * When mode==2 (RX), nf>=0x0800 (5.8 GHz) AND the AP hook's request word at L1C DTCM 0x2004fff4 (AP 0x7124fff4,
+ * written by CMD_TUNE_5G) is not 0, sets num_rx_ant=4 and phy_ant={0,1,2,3} before tail-jumping to stock
+ * map_rx_ant_to_rxdfe (0x710264fd), waking all 4 RX chains (RXDFE0-3 + RFIC CH0 & CH1). With the word at 0
+ * (boot, DUAL, AUTO, one antenna, 20 MHz) L1C stays stock 2R, so its RXDFE buffers stay at 0x73200000..0x7323bfff
+ * (10 MHz) / ..0x73277fff (20 MHz). Takes effect at the next tune. The last word is the literal 0x2004fff4. */
+static const uint32_t LK_QUAD_BODY[LK_QUAD_WORDS] = {
+    0xd1132b02u, 0x6f00f5b2u, 0xb430d310u, 0x68244c0au, 0x9c02b15cu, 0xf8042004u, 0x25000c02u, 0x25017025u,
+    0x25027065u, 0x250370a5u, 0xbc3070e5u, 0x4cfdf246u, 0x0c02f2c0u, 0xbf004760u, 0x2004fff4u,
 };
 static const struct lk_mw LK_QUAD_BRANCH[3] = {
     { 0x7305b41cu, 0xf2484760u }, { 0x7305b420u, 0xf2c70c41u }, { 0x7305b424u, 0x47603c06u },
@@ -593,19 +598,28 @@ static int lk_zero_seize(struct lk *l)
 
 static int lk_quad_4r(struct lk *l)
 {
-    uint32_t stub, tramp, v[12];
-    LK_TRY(lk_dw(l, LK_QUAD_STUB, &stub, 1));
+    uint32_t stub[LK_QUAD_WORDS], tramp, v[LK_QUAD_WORDS];
+    LK_TRY(lk_dw(l, LK_QUAD_STUB, stub, LK_QUAD_WORDS));
     LK_TRY(lk_dw(l, LK_QUAD_TRAMP, &tramp, 1));
-    if (stub != 0u || tramp != LK_QUAD_STOCK) {
-        lk_log(l, "WARN: 4R wakeup stub not applied (0x73068040=%08x 0x7305b41c=%08x)", stub, tramp);
+    /* The first word, as before, and the three past the old 48 B stub must be free. */
+    if (stub[0] != 0u || stub[12] != 0u || stub[13] != 0u || stub[14] != 0u || tramp != LK_QUAD_STOCK) {
+        lk_log(l, "WARN: 4R wakeup stub not applied (0x73068040=%08x 0x73068070=%08x 0x73068074=%08x "
+                  "0x73068078=%08x 0x7305b41c=%08x)", stub[0], stub[12], stub[13], stub[14], tramp);
         return LK_OK;
     }
-    for (uint32_t i = 0; i < 12; i++) LK_TRY(lk_mw(l, LK_QUAD_STUB + 4u * i, LK_QUAD_BODY[i]));
-    LK_TRY(lk_dw(l, LK_QUAD_STUB, v, 12));
+    /* Request off before the stub can run: L1C stays 2R until the AP hook asks for 4R. */
+    LK_TRY(lk_mw(l, LK_QUAD_FLAG, 0u));
+    LK_TRY(lk_dw(l, LK_QUAD_FLAG, &tramp, 1));
+    if (tramp != 0u) {
+        lk_log(l, "WARN: 4R request word 0x%08x holds %08x after clearing; 4R wakeup stub not applied", LK_QUAD_FLAG, tramp);
+        return LK_OK;
+    }
+    for (uint32_t i = 0; i < LK_QUAD_WORDS; i++) LK_TRY(lk_mw(l, LK_QUAD_STUB + 4u * i, LK_QUAD_BODY[i]));
+    LK_TRY(lk_dw(l, LK_QUAD_STUB, v, LK_QUAD_WORDS));
     if (memcmp(v, LK_QUAD_BODY, sizeof(v))) return lk_fail(l, LK_E_READBACK, "4R wakeup stub differs after writing");
     for (int i = 0; i < 3; i++) LK_TRY(lk_mw(l, LK_QUAD_BRANCH[i].addr, LK_QUAD_BRANCH[i].val));
     for (int i = 0; i < 3; i++) LK_TRY(lk_expect(l, LK_QUAD_BRANCH[i].addr, LK_QUAD_BRANCH[i].val, "4R wakeup trampoline"));
-    lk_log(l, "N3 L1C2 4R 5.8 GHz wakeup stub applied (0x7305b41e->0x73068040, RXDFE0-3 + CH0/CH1)");
+    lk_log(l, "N3 L1C2 4R 5.8 GHz wakeup stub applied (0x7305b41e->0x73068040, gated by 0x7124fff4)");
     return LK_OK;
 }
 

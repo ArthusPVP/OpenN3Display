@@ -94,6 +94,9 @@ static void fake_wr(uint32_t a, uint32_t v) { writes++; mem[(a - MEM_BASE) / 4u]
 #include "s2_cp_offload.h"
 #define ENABLE_CP_OFFLOAD 1
 struct odji_req { uint32_t cmd, a0, a1, a2, a3; };
+static uint32_t quad4r_word = 0xffu, g_l1c_4r;  /* the 4R request: every tune writes it */
+static void n3_request_4r(uint32_t q4) { quad4r_word = q4; g_l1c_4r |= q4; }
+static int iq_bw5(void) { return 0; }
 static path_align_t g_path_align;
 static uint32_t tune_5g_sync(uint32_t nf, uint32_t *ms) { path_align_apply(&g_path_align); *ms = 1u; return nf; }
 static void put(uint32_t ant, uint32_t mode, int f0, int f1, int f2, int f3)
@@ -163,7 +166,8 @@ def test_daemon_flag_is_on_by_default_with_an_opt_out() -> None:
 
 def test_daemon_sends_the_flag_only_with_the_first_tune() -> None:
     tune = _function(DAEMON, "n3_tune_and_clock")
-    assert "const u32 ta1 = g_tune_prearm ? ODJI_TUNE_PA_PREARM : 0u;" in tune
+    assert ("const u32 ta1 = (g_tune_prearm ? ODJI_TUNE_PA_PREARM : 0u) | (quad4r_wanted() ? ODJI_TUNE_QUAD4R : 0u);"
+            in tune)
     sends = re.findall(r"s2_cmd\(fd, CMD_TUNE_5G, (\w+), (\w+), 0, 0,", tune)
     assert sends == [("aux", "ta1"), ("nf", "ta1")]
     # every other CMD_TUNE_5G keeps a1 = 0 (scan mode, older paths)

@@ -55,6 +55,9 @@ typedef unsigned long long u64; typedef long long s64;
 #define CMD_TUNE_5G 9u
 #define CMD_SET_BW 10u
 #define ODJI_TUNE_PA_PREARM (1u << 0)
+#define ODJI_TUNE_QUAD4R (1u << 1)
+static unsigned quad4r;                      /* QUAD at 10 MHz: the daemon asks for 4 chains */
+static unsigned quad4r_wanted(void) { return quad4r; }
 struct odji_rsp { u32 magic, cmd, status, len; };
 static u32 g_rf_bw = 4u;
 static u64 t_ms = 1600;
@@ -392,7 +395,7 @@ def test_other_tunes_are_ordinary_retunes() -> None:
     """Channel changes, fine tuning, set-nf and the DUAL heal tune a radio that is already up:
     no wait, both hops, as verified in AR section 20.3."""
     assert DAEMON.count("g_first_tune = ") == 4             # set and cleared around the two first tunes
-    assert DAEMON.count("n3_tune_and_clock(") == 8          # the definition and 7 calls
+    assert DAEMON.count("n3_tune_and_clock(") == 9          # the definition and 8 calls (incl. the QUAD switch)
     assert "static u32 first_tune_no(void) { return g_start_tries ? g_start_tries : 1u; }" in DAEMON
 
 

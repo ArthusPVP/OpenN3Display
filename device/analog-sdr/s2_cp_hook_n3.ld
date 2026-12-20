@@ -26,6 +26,8 @@ SECTIONS
         *(COMMON)
         __cp_bss_end = .;
     } > CP_RAM
+    /* cp_reset_state() is the only .bss clear and covers g_st alone */
+    ASSERT(__cp_bss_end - __cp_bss_start == 0x3c, "CP .bss must be g_st alone (cp_reset_state clears it)")
 
     /DISCARD/ : {
         *(.ARM.exidx*)

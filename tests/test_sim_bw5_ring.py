@@ -93,15 +93,16 @@ def test_opt_in_wiring() -> None:
     offload = (SDR / "sdr" / "s2_cp_offload.h").read_text(encoding="utf-8")
     assert "#define ODJI_CAP_BW5_V2     (1u << 3)" in offload
     assert "#define ODJI_CAP_BW5_V2      (1u << 3)" in daemon
-    # the hook acts only on the flag, and only at bw=5 on the short ring
-    assert "const int      v2_req     = (flags & BW5V2_FM_FLAG) && iq_bw5();" in hook
+    # the hook acts only on the flag, and only on the short ring (20 MHz, or the QUAD4R ring at 16 B a sample)
+    assert "const int      v2_req     = (flags & BW5V2_FM_FLAG) != 0u;" in hook
     assert "const int      bw5v2      = v2_req && short_ring;" in hook
-    # the daemon: on by default since v0.6.0 (off with no_bw5_v2 or set-bw5-v2 0), sent only at 20 MHz to a hook
-    # that reports the bit
+    # the daemon: on by default since v0.6.0 (off with no_bw5_v2 or set-bw5-v2 0), sent at 20 MHz or for QUAD,
+    # only to a hook that reports the bit
     assert "static volatile u32 g_bw5_v2 = 1u;" in daemon
     assert "g_bw5_v2 = path_exists(PATH_NO_BW5_V2) ? 0u : 1u;" in daemon
     assert "return g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && g_rf_bw == 5u ? 1 : 0;" in daemon
-    assert "if (cp_on && bw5_v2_on())   fm_flags |= FM_FLAG_BW5_V2;" in daemon
+    assert ("if (cp_on && (bw5_v2_on() || (g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && sel_ant == ANT_QUAD)))"
+            " fm_flags |= FM_FLAG_BW5_V2;") in daemon
     assert 'PATH_NO_BW5_V2 ODJI_DIR "/no_bw5_v2"' in daemon and 'starts_with(line, "set-bw5-v2 ")' in daemon
     assert "exp_bw5_v2" not in daemon
     # shipped yield path unchanged for everything else

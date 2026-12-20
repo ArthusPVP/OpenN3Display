@@ -824,34 +824,56 @@ lk_stage_shell() {
                 lk_send_cmd "mw 0x73052e20 0xb015f8ef" 60000 >/dev/null
                 log_msg "N3 L1C2 zero-seize + ring-isolation stub applied (0x73052e1e->0x73068000, flag 0x7124fff0)"
             fi
-            # Install 48B 4R 5.8 GHz wakeup stub (0x73068040) + L1C2 trampoline (0x7305b41e->0x73068041):
-            # Wakes all 4 RX chains (RXDFE0-3 + RFIC CH0 & CH1) simultaneously on 5.8 GHz (kill switch: no_quad4r).
+            # Install 60B 4R 5.8 GHz wakeup stub (0x73068040..0x7306807b) + L1C2 trampoline (0x7305b41e->0x73068041):
+            # wakes all 4 RX chains (RXDFE0-3 + RFIC CH0 & CH1) on 5.8 GHz only while the AP hook's request word
+            # 0x7124fff4 (L1C DTCM 0x2004fff4, set by CMD_TUNE_5G for QUAD at 10 MHz) is not 0. With it at 0 L1C stays
+            # stock 2R, so its RXDFE buffers stay below the capture rings. Same words as LK_QUAD_BODY in n3_lk_load.h.
+            # Opt-out: /data/local/tmp/odji/no_quad4r.
             if [ ! -f /data/local/tmp/odji/no_quad4r ]; then
                 pre_qstub="$(lk_send_cmd "dw 0x73068040 1" 250000)"
                 if ! printf '%s' "$pre_qstub" | grep -qi "00000000"; then
                     pre_qstub="$(lk_send_cmd "dw 0x73068040 1" 250000)"
                 fi
+                # the three words past the old 48 B stub must be free as well
+                pre_qtail=1
+                for qa in 0x73068070 0x73068074 0x73068078; do
+                    if ! lk_send_cmd "dw $qa 1" 250000 | grep -qi "00000000"; then
+                        lk_send_cmd "dw $qa 1" 250000 | grep -qi "00000000" || pre_qtail=0
+                    fi
+                done
                 pre_qtramp="$(lk_send_cmd "dw 0x7305b41c 1" 250000)"
                 if ! printf '%s' "$pre_qtramp" | grep -qi "f2464760"; then
                     pre_qtramp="$(lk_send_cmd "dw 0x7305b41c 1" 250000)"
                 fi
-                if printf '%s' "$pre_qstub" | grep -qi "00000000" && printf '%s' "$pre_qtramp" | grep -qi "f2464760"; then
-                    lk_send_cmd "mw 0x73068040 0xd1102b02" 60000 >/dev/null
-                    lk_send_cmd "mw 0x73068044 0x6f00f5b2" 60000 >/dev/null
-                    lk_send_cmd "mw 0x73068048 0xb430d30d" 60000 >/dev/null
-                    lk_send_cmd "mw 0x7306804c 0x20049c02" 60000 >/dev/null
-                    lk_send_cmd "mw 0x73068050 0x0c02f804" 60000 >/dev/null
-                    lk_send_cmd "mw 0x73068054 0x70252500" 60000 >/dev/null
-                    lk_send_cmd "mw 0x73068058 0x70652501" 60000 >/dev/null
-                    lk_send_cmd "mw 0x7306805c 0x70a52502" 60000 >/dev/null
-                    lk_send_cmd "mw 0x73068060 0x70e52503" 60000 >/dev/null
-                    lk_send_cmd "mw 0x73068064 0xf246bc30" 60000 >/dev/null
-                    lk_send_cmd "mw 0x73068068 0xf2c04cfd" 60000 >/dev/null
-                    lk_send_cmd "mw 0x7306806c 0x47600c02" 60000 >/dev/null
-                    lk_send_cmd "mw 0x7305b41c 0xf2484760" 60000 >/dev/null
-                    lk_send_cmd "mw 0x7305b420 0xf2c70c41" 60000 >/dev/null
-                    lk_send_cmd "mw 0x7305b424 0x47603c06" 60000 >/dev/null
-                    log_msg "N3 L1C2 4R 5.8 GHz wakeup stub applied (0x7305b41e->0x73068040, RXDFE0-3 + CH0/CH1)"
+                if printf '%s' "$pre_qstub" | grep -qi "00000000" && [ "$pre_qtail" = 1 ] && \
+                   printf '%s' "$pre_qtramp" | grep -qi "f2464760"; then
+                    # request off before the stub can run: L1C stays 2R until the AP hook asks for 4R
+                    lk_send_cmd "mw 0x7124fff4 0x00000000" 60000 >/dev/null
+                    if lk_send_cmd "dw 0x7124fff4 1" 250000 | grep -qi "00000000"; then
+                        lk_send_cmd "mw 0x73068040 0xd1132b02" 60000 >/dev/null
+                        lk_send_cmd "mw 0x73068044 0x6f00f5b2" 60000 >/dev/null
+                        lk_send_cmd "mw 0x73068048 0xb430d310" 60000 >/dev/null
+                        lk_send_cmd "mw 0x7306804c 0x68244c0a" 60000 >/dev/null
+                        lk_send_cmd "mw 0x73068050 0x9c02b15c" 60000 >/dev/null
+                        lk_send_cmd "mw 0x73068054 0xf8042004" 60000 >/dev/null
+                        lk_send_cmd "mw 0x73068058 0x25000c02" 60000 >/dev/null
+                        lk_send_cmd "mw 0x7306805c 0x25017025" 60000 >/dev/null
+                        lk_send_cmd "mw 0x73068060 0x25027065" 60000 >/dev/null
+                        lk_send_cmd "mw 0x73068064 0x250370a5" 60000 >/dev/null
+                        lk_send_cmd "mw 0x73068068 0xbc3070e5" 60000 >/dev/null
+                        lk_send_cmd "mw 0x7306806c 0x4cfdf246" 60000 >/dev/null
+                        lk_send_cmd "mw 0x73068070 0x0c02f2c0" 60000 >/dev/null
+                        lk_send_cmd "mw 0x73068074 0xbf004760" 60000 >/dev/null
+                        lk_send_cmd "mw 0x73068078 0x2004fff4" 60000 >/dev/null
+                        lk_send_cmd "mw 0x7305b41c 0xf2484760" 60000 >/dev/null
+                        lk_send_cmd "mw 0x7305b420 0xf2c70c41" 60000 >/dev/null
+                        lk_send_cmd "mw 0x7305b424 0x47603c06" 60000 >/dev/null
+                        log_msg "N3 L1C2 4R 5.8 GHz wakeup stub applied (0x7305b41e->0x73068040, gated by 0x7124fff4)"
+                    else
+                        log_msg "WARN: 4R request word 0x7124fff4 did not clear; 4R wakeup stub not applied"
+                    fi
+                else
+                    log_msg "WARN: 4R wakeup stub not applied (0x73068040..0x7306807b or 0x7305b41c not stock)"
                 fi
             fi
             # Optional verified N3 l1c_bllk 6 ms seize-gate patch (generated by n3_lk_probe.py)

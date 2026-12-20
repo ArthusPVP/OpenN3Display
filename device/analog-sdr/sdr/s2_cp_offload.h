@@ -35,14 +35,14 @@
 #define CP_OP_RESET_STATE   4u  /* Reset CP continuous discriminator / IF / DC state               */
 #define CP_OP_DEMOD_30M     5u  /* 30.72 MSPS 1-antenna ring, lag-2 discriminator to 15.36 MSPS.
                                  * n_samps counts 15.36 MSPS outputs (16 ring bytes each)          */
-#define CP_OP_DEMOD_QUAD    6u  /* 15.36 MSPS 4-antenna i8x4 (8 B/sample) differential MRC         */
-#define CP_OP_DEMOD_30M_QUAD 7u /* 30.72 MSPS 4-antenna i8x4 lag-2 to 15.36 MSPS (16 B/output)     */
+#define CP_OP_DEMOD_QUAD    6u  /* 15.36 MSPS 4-antenna i8x4 (bytes 0..7 of 16 B/sample) diff. MRC */
+#define CP_OP_DEMOD_30M_QUAD 7u /* reserved: the AP refuses QUAD at bw=5 (L1C runs 2 chains there)  */
 
 /* Feature words: the CP hook sets bench[CP_CAPS_WORD] and bench[CP_CAPS2_WORD] before cp_ready. */
 #define CP_CAPS_WORD        7u
 #define CP_CAPS_30M         0x4d303343u   /* 'C30M' - CP_OP_DEMOD_30M present */
 #define CP_CAPS2_WORD       6u
-#define CP_CAPS_QUAD        0x44415551u   /* 'QUAD' - CP_OP_DEMOD_QUAD + CP_OP_DEMOD_30M_QUAD present */
+#define CP_CAPS_QUAD        0x44415551u   /* 'QUAD' - CP_OP_DEMOD_QUAD (i8x4, 16 B/sample) present */
 
 /* CMD_PING status bits from the AP hook (older hooks answer 0). */
 #define ODJI_CAP_BW5        (1u << 0)     /* 20 MHz: separate ring, rate check, 30.72 -> 15.36 MSPS */
@@ -54,6 +54,8 @@
 
 /* CMD_TUNE_5G a1 flags (older hooks ignore a1; the host sends a flag only to a hook that reports its cap). */
 #define ODJI_TUNE_PA_PREARM (1u << 0)     /* exp_pa_prearm: path_align_arm() before the tune (DUAL, 10 MHz) */
+#define ODJI_TUNE_QUAD4R    (1u << 1)     /* QUAD at 10 MHz: 4R request word 0x7124fff4 = 1 for this tune (else 0);
+                                           * L1C maps all 4 RX chains at the switch (n3_lk_load.h stub) */
 
 /* Job flags (bitmask) */
 #define CP_FLG_DUAL_MRC     (1u << 0)  /* 2-antenna instantaneous 360-deg coherent MRC (ANT2+ANT3) */

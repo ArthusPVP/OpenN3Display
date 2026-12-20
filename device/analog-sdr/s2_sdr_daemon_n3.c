@@ -194,6 +194,7 @@ struct linux_dirent64 {
 #define ODJI_CAP_PA_PREARM   (1u << 4)    /* ... and CMD_TUNE_5G a1 ODJI_TUNE_PA_PREARM (no_pa_prearm) */
 #define ODJI_CAP_QUAD        (1u << 5)    /* ... and 4-antenna i8x4 QuadFusion (mask 0x0f) */
 #define ODJI_TUNE_PA_PREARM  (1u << 0)    /* CMD_TUNE_5G a1: arm the DUAL path alignment before the tune */
+#define ODJI_TUNE_QUAD4R     (1u << 1)    /* CMD_TUNE_5G a1: L1C maps all 4 RX chains at this tune (QUAD, 10 MHz) */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
 
 struct __attribute__((packed)) odji_req {
@@ -972,6 +973,11 @@ static u32 g_first_tune;
 /* 1: this n3_tune_and_clock call sends ODJI_TUNE_PA_PREARM with its tunes (the caller sets it with g_first_tune,
  * from pa_prearm_on()). */
 static u32 g_tune_prearm;
+/* The antenna setting (cur_ant in c_main), for the 4R request below. */
+static u32 g_ant_set;
+/* 1: the last n3_tune_and_clock asked the hook for L1C's 4 RX chains (ODJI_TUNE_QUAD4R). */
+static u32 g_tune_quad4r;
+static u32 quad4r_wanted(void);
 
 /* Wait on the radio's own clock until the hold may open (above). Each wait is checked again
  * against a fresh PING, so a late wake-up on Android moves on to the next window. */
@@ -1042,9 +1048,12 @@ static int n3_tune_and_clock(int fd, u32 nf)
     int switched = 0;
     int halted = 0;
     const int first = g_first_tune != 0u;
-    const u32 ta1 = g_tune_prearm ? ODJI_TUNE_PA_PREARM : 0u;   /* pa_prearm: 0 unless DUAL at 10 MHz */
+    /* pa_prearm: 0 unless DUAL at 10 MHz. QUAD4R on every tune while QUAD runs, off on every other: L1C maps its
+     * chains at the switch, and the hook writes the request word before it (and keeps its ring above L1C's). */
+    const u32 ta1 = (g_tune_prearm ? ODJI_TUNE_PA_PREARM : 0u) | (quad4r_wanted() ? ODJI_TUNE_QUAD4R : 0u);
+    g_tune_quad4r = (ta1 & ODJI_TUNE_QUAD4R) ? 1u : 0u;
     if (first) first_tune_gate(fd);
-    if (ta1) out_str("[sdr] exp_pa_prearm: path alignment armed with the first tune (DUAL, 10 MHz)\n");
+    if (ta1 & ODJI_TUNE_PA_PREARM) out_str("[sdr] exp_pa_prearm: path alignment armed with the first tune (DUAL, 10 MHz)\n");
     start_trace(fd, "before tune");
     n3_set_slot_hold(fd, 0);
     start_trace(fd, "hold released");
@@ -1218,16 +1227,17 @@ static int g_contrast   = 0;          /* analog.cmd set-contrast -20..20 (percen
 static int g_brightness = 0;          /* analog.cmd set-brightness -20..20 (video-range codes) */
 static int g_gamma      = 0;          /* analog.cmd set-gamma -20..20 (HYBRID native rows) */
 static int g_sharpness  = 0;          /* analog.cmd set-sharpness 0..3: 0 = [1 4 1] / 6 soften, 1..3 = peaking */
-/* Weak-signal filters (overnight Goal 4; ANALOG_RESEARCH.md section 37.4): on by default. Off for this session:
- * analog.cmd set-weak-adapt 0 / set-chroma-smooth 0 (the goggles menu's Advanced rows); off for good: the file
- * no_weak_adapt / no_chroma_smooth. weak_adapt: ADAPTIVE motion test, grain filter and comb match follow the
- * measured picture noise. chroma_smooth: vertical chroma average and noise-power coring on weak colour (HYBRID).
+/* Weak-signal filters (overnight Goal 4; ANALOG_RESEARCH.md section 37.4): weak_adapt is on by default (opt-out
+ * via no_weak_adapt or set-weak-adapt 0); chroma_smooth is off by default to preserve A55 decode headroom at
+ * 60 fps (opt-in via exp_chroma_smooth, set-chroma-smooth 1, or the goggles menu's Advanced row).
+ * weak_adapt: ADAPTIVE motion test, grain filter and comb match follow the measured picture noise.
+ * chroma_smooth: vertical chroma average and noise-power coring on weak colour (HYBRID).
  * The decoder library's own default stays off (cvbs_cfg_t), and with both off its output is byte-identical
  * (test_cvbs_quality.c). */
-#define PATH_NO_WEAK_ADAPT    ODJI_DIR "/no_weak_adapt"
-#define PATH_NO_CHROMA_SMOOTH ODJI_DIR "/no_chroma_smooth"
+#define PATH_NO_WEAK_ADAPT     ODJI_DIR "/no_weak_adapt"
+#define PATH_EXP_CHROMA_SMOOTH ODJI_DIR "/exp_chroma_smooth"
 static int g_weak_adapt    = 1;       /* analog.cmd set-weak-adapt 0|1 */
-static int g_chroma_smooth = 1;       /* analog.cmd set-chroma-smooth 0|1 */
+static int g_chroma_smooth = 0;       /* analog.cmd set-chroma-smooth 0|1 */
 /* L2 epoch pipelining on the sync N3 path: on by default (section 36, m7lag_us 1250-2000 -> 250-1000). Off for
  * this session: set-pipe-epoch 0; off for good: the file no_pipe_epoch. A failed read turns it off until the
  * link reopens (pipe_epoch_fallback). */
@@ -2410,6 +2420,15 @@ static u32 ant_in_use(u32 ant)
         return ANT_QUAD;
     }
     return (ant >= ANT_DUAL && (g_dual_fallback || g_rf_bw == 5u)) ? 0u : ant;
+}
+/* QUAD at 10 MHz asks for L1C's 4 RX chains. Once L1C is in 4R during a 10 MHz session, keep 4R latched on:
+ * live-verified on N3 that tearing down 4R -> 2R on a mid-session retune halts L1C (0xc001 stops). Keeping 4R
+ * latched keeps the AP hook's g_l1c_4r ring at 0x73280000..0x73309fff (above L1C's 4R buffers 0x73200000..0x73277fff),
+ * so QUAD, DUAL and AUTO all run with zero SHARERAM overlap and instant switching. 20 MHz (bw=5) always returns 0. */
+static u32 quad4r_wanted(void)
+{
+    if (g_rf_bw != 4u || !(g_hook_caps & ODJI_CAP_QUAD)) return 0u;
+    return (g_tune_quad4r || ant_in_use(g_ant_set) == ANT_QUAD) ? 1u : 0u;
 }
 static volatile u32 g_ant_probe_idx = 0u;
 
@@ -4599,11 +4618,11 @@ int c_main(int argc, char **argv)
     /* Path-alignment pre-arm: on unless the opt-out file exists (set-pa-prearm can change it later). */
     g_pa_prearm = path_exists(PATH_NO_PA_PREARM) ? 0u : 1u;
     if (!g_pa_prearm) out_str("[sdr] " PATH_NO_PA_PREARM ": path-alignment pre-arm off\n");
-    /* Weak-signal filters: on unless the opt-out file exists (set-weak-adapt / set-chroma-smooth can change them). */
+    /* Weak-signal filters: weak_adapt on unless opt-out; chroma_smooth off unless opt-in (set-* can change later). */
     g_weak_adapt = path_exists(PATH_NO_WEAK_ADAPT) ? 0 : 1;
-    g_chroma_smooth = path_exists(PATH_NO_CHROMA_SMOOTH) ? 0 : 1;
+    g_chroma_smooth = path_exists(PATH_EXP_CHROMA_SMOOTH) ? 1 : 0;
     if (!g_weak_adapt) out_str("[sdr] " PATH_NO_WEAK_ADAPT ": noise-adaptive deinterlace / grain / comb thresholds off\n");
-    if (!g_chroma_smooth) out_str("[sdr] " PATH_NO_CHROMA_SMOOTH ": vertical chroma smoothing and coring off\n");
+    if (g_chroma_smooth) out_str("[sdr] " PATH_EXP_CHROMA_SMOOTH ": vertical chroma smoothing and coring on\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
     sdr_cmd_cursor cmd_cur = { 0, 0 };
@@ -4667,6 +4686,7 @@ int c_main(int argc, char **argv)
     u32 cur_band = 4u;
     u32 cur_ch   = 5u;
     u32 cur_ant  = ANT_DEFAULT;
+    g_ant_set = cur_ant;
     u32 last_tuned_nf = 0u;
     s32 cur_dbm  = -105;
     u32 frames   = 0u;
@@ -5005,6 +5025,19 @@ int c_main(int argc, char **argv)
                                 if (cur_ant == 0u) {
                                     g_ant_probe_idx = 0u;
                                     g_ant_probe_rem = 1u;
+                                }
+                            }
+                            g_ant_set = cur_ant;
+                            /* Into or out of QUAD: L1C changes between 4 and 2 RX chains only at a tune, so retune
+                             * to the channel in use (through the neighbour, a real switch) before the next epoch. */
+                            if (cur_mode == 1 && fd >= 0 && last_tuned_nf && quad4r_wanted() != g_tune_quad4r) {
+                                int trc = n3_tune_and_clock(fd, last_tuned_nf);
+                                if (trc == -2) trc = 0; /* hold left released; stream on */
+                                pipe_pending_reset = 1;
+                                if (trc != 0) { /* link state unknown: recovery re-tunes to last_tuned_nf */
+                                    close_sparrow2_bulk10(fd);
+                                    fd = -1;
+                                    g_usb_2k_framing = 0;
                                 }
                             }
                         } else if (starts_with(line, "set-gain ")) {
@@ -5354,7 +5387,7 @@ int c_main(int argc, char **argv)
             if (!is_probe && g_gapfill) fm_flags |= FM_FLAG_GAP_FILL;
             if (!is_probe && cp_on && dcfit_on()) fm_flags |= FM_FLAG_DC_FIT;
             if (g_bigreq)               fm_flags |= FM_FLAG_BIGREQ;
-            if (cp_on && bw5_v2_on())   fm_flags |= FM_FLAG_BW5_V2;
+            if (cp_on && (bw5_v2_on() || (g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && sel_ant == ANT_QUAD))) fm_flags |= FM_FLAG_BW5_V2;
             if (is_probe && now_us() < g_div_stale_until_us) {
                 g_ant_probe_rem = 0u; /* frozen-scan cooldown: don't burn worker on stale probes */
             } else if (worker_ok && is_probe) {

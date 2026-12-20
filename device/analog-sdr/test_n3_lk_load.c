@@ -218,7 +218,9 @@ static void check_patched(void)
     CHECK(rd(0x73029d94u) == 0x22022217u && rd(0x73029db0u) == 0x7320e040u);
     CHECK(rd(0x73068000u) == 0xc024f8dfu && rd(0x7306802cu) == 0x73200000u);
     CHECK(rd(0x73052e1cu) == 0xf0154620u && rd(0x73052e20u) == 0xb015f8efu);
-    CHECK(rd(0x73068040u) == 0xd1102b02u && rd(0x7306806cu) == 0x47600c02u);
+    CHECK(rd(0x73068040u) == 0xd1132b02u && rd(0x73068074u) == 0xbf004760u && rd(0x73068078u) == 0x2004fff4u);
+    for (uint32_t i = 0; i < LK_QUAD_WORDS; i++) CHECK(rd(LK_QUAD_STUB + 4u * i) == LK_QUAD_BODY[i]);
+    CHECK(rd(LK_QUAD_FLAG) == 0u);   /* 4R stays off until the AP hook asks for it */
     CHECK(rd(0x7305b41cu) == 0xf2484760u && rd(0x7305b420u) == 0xf2c70c41u && rd(0x7305b424u) == 0x47603c06u);
     CHECK(rd(0x70003bc4u) == 0xf06aff2bu && rd(0x70003bc8u) == 0x0000bc9bu);
     /* Only the seven table bytes changed; their neighbours kept their value. */
@@ -295,6 +297,19 @@ static void test_prechecks(void)
     CHECK(run() == LK_OK && rd(LK_SEIZE) == LK_SEIZE_STOCK && rd(0x73068000u) == 5u);
     reset(); *cell(0x73068040u) = 5u;
     CHECK(run() == LK_OK && rd(LK_QUAD_TRAMP) == LK_QUAD_STOCK && rd(0x73068040u) == 5u);
+    /* The three words past the old 48 B stub must be free as well; the request word is cleared before the
+     * stub goes in, even if something left it set. */
+    for (uint32_t a = 0x73068070u; a <= 0x73068078u; a += 4u) {
+        reset(); *cell(a) = 5u;
+        CHECK(run() == LK_OK && rd(LK_QUAD_TRAMP) == LK_QUAD_STOCK && rd(0x73068040u) == 0u && rd(a) == 5u);
+        CHECK(strstr(D.log, "4R wakeup stub not applied") != NULL);
+    }
+    reset(); *cell(LK_QUAD_FLAG) = 1u;
+    CHECK(run() == LK_OK && rd(LK_QUAD_FLAG) == 0u && rd(LK_QUAD_TRAMP) == 0xf2484760u);
+    /* A request word that will not clear could leave 4R on: no stub then, L1C stays stock 2R. */
+    reset(); D.flip = LK_QUAD_FLAG;
+    CHECK(run() == LK_OK && D.booted && rd(LK_QUAD_TRAMP) == LK_QUAD_STOCK && rd(0x73068040u) == 0u);
+    CHECK(strstr(D.log, "4R request word") != NULL);
     reset(); J.no_quad4r = 1;
     CHECK(run() == LK_OK && rd(LK_QUAD_TRAMP) == LK_QUAD_STOCK && rd(0x73068040u) == 0u);
     reset(); *cell(0x70003bc8u) = 5u;
@@ -313,7 +328,7 @@ static void test_readbacks(void)
 {
     static const uint32_t bad[] = {
         0x890u, 0x51000u, 0x51000u + 4u * ((20915u / 4u / 2u) & ~3u), 0x71047e40u, 0x7104b068u, 0x73068014u,
-        0x73052e1cu, 0x73052e20u, 0x73068054u, 0x7305b41cu, 0x7305b424u, 0x7006e500u, 0x70003bc4u, 0x70003bc8u,
+        0x73052e1cu, 0x73052e20u, 0x73068054u, 0x73068078u, 0x7305b41cu, 0x7305b424u, 0x7006e500u, 0x70003bc4u, 0x70003bc8u,
     };
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         for (int flip = 0; flip < 2; flip++) {

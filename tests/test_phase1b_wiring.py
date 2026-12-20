@@ -293,11 +293,11 @@ static void put(const char *text)
     fputs(text, f);
     fclose(f);
 }
-/* The receiver's defaults: levels neutral, both filters on. */
+/* The receiver's defaults: levels neutral, despike/mono_comb/weak_adapt on, chroma_smooth off. */
 static int neutral(const input_ctl_t *ic)
 {
     return !ic->brightness && !ic->contrast && !ic->gamma && !ic->sharpness && ic->despike == 1 &&
-           ic->mono_comb == 1 && ic->chroma_smooth == 1 && ic->weak_adapt == 1;
+           ic->mono_comb == 1 && ic->chroma_smooth == 0 && ic->weak_adapt == 1;
 }
 static int sent_tuning(void)
 {
@@ -341,16 +341,16 @@ int main(void)
     CHECK(ic.despike == 1 && ic.mono_comb == 0);
     CHECK(strstr(sent, "set-contrast 15\n") && !strstr(sent, "set-brightness") && !strstr(sent, "set-despike"));
     CHECK(strstr(sent, "set-mono-comb 0\n") != NULL);
-    /* The weak-signal filters: on unless saved off; a saved off is sent, and never set-bw at the start. */
+    /* The weak-signal filters: weak_adapt on, chroma_smooth off by default; non-default saved values are sent. */
     ic = fresh();
-    put("conf_v=2\nchroma_smooth=0\nweak_adapt=1\nrf_bw=5\n");
+    put("conf_v=2\nchroma_smooth=1\nweak_adapt=1\nrf_bw=5\n");
     load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.chroma_smooth == 0 && ic.weak_adapt == 1 && ic.rf_bw == 5);
-    CHECK(strstr(sent, "set-chroma-smooth 0\n") && !strstr(sent, "set-weak-adapt") && !strstr(sent, "set-bw"));
+    CHECK(ic.chroma_smooth == 1 && ic.weak_adapt == 1 && ic.rf_bw == 5);
+    CHECK(strstr(sent, "set-chroma-smooth 1\n") && !strstr(sent, "set-weak-adapt") && !strstr(sent, "set-bw"));
     ic = fresh();
-    put("conf_v=2\nchroma_smooth=1\nweak_adapt=0\nrf_bw=4\n");
+    put("conf_v=2\nchroma_smooth=0\nweak_adapt=0\nrf_bw=4\n");
     load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.chroma_smooth == 1 && ic.weak_adapt == 0 && ic.rf_bw == 4);
+    CHECK(ic.chroma_smooth == 0 && ic.weak_adapt == 0 && ic.rf_bw == 4);
     CHECK(strstr(sent, "set-weak-adapt 0\n") && !strstr(sent, "set-chroma-smooth"));
     /* rf_bw is a choice only in a conf_v >= 2 conf (older ones saved the bandwidth of the moment), and only 4 or 5. */
     ic = fresh();

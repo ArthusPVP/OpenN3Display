@@ -66,7 +66,8 @@ def test_bw_toggle_removed_and_tune_reports_confirmed_switch_only() -> None:
     assert tune.index("n3_set_slot_hold(fd, 1)") < tune.index("return 0;")
     assert "return trc != 0 ? -1 : -2;" in tune and "slot hold left released" in tune
     # Callers keep the USB fd unless the radio really failed.
-    assert daemon.count("if (trc == -2) trc = 0;") == 2
+    # (the first tune, fine tuning, and the retune into or out of QUAD)
+    assert daemon.count("if (trc == -2) trc = 0;") == 3
 
 
 def test_bw5_bench_flag_stays_unguarded_and_the_menu_choice_is_for_the_next_start() -> None:

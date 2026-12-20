@@ -264,3 +264,84 @@ int main(void)
     return 0;
 }}''')
     assert out == "ANT2 ANT3 ANT2"
+
+
+# ---- 4R request (ODJI_TUNE_QUAD4R): L1C runs 4 RX chains only for QUAD at 10 MHz (AR section 37.6) ----
+
+def test_4r_is_requested_only_for_quad_as_it_runs(tmp_path: Path) -> None:
+    defines = "\n".join(re.findall(r"^#define ANT_\w+.*$", DAEMON, re.M))
+    code = (STATE + defines + "\nstatic u32 g_ant_set, g_tune_quad4r;\n" + _between(DAEMON, "static u32 ant_in_use(u32 ant)", "\n}\n")
+            + "\n" + _between(DAEMON, "static u32 quad4r_wanted(void)\n{", "\n}\n") + r'''
+int main(void)
+{
+    int on = 0, total = 0;
+    for (u32 caps = 0; caps < 2; caps++)
+    for (u32 bw = 4; bw <= 5; bw++)
+    for (int fb = 0; fb < 2; fb++)
+    for (u32 ant = 0; ant <= ANT_QUAD; ant++) {
+        g_hook_caps = caps ? ODJI_CAP_QUAD : 0u; g_rf_bw = bw; g_dual_fallback = fb; g_ant_set = ant; g_tune_quad4r = 0u;
+        total++;
+        if (quad4r_wanted()) { on++; printf("caps=%u bw=%u fb=%d ant=%u\n", caps, bw, fb, ant); }
+    }
+    printf("%d of %d\n", on, total);
+    /* Once latched in 4R at 10 MHz, 4R stays on for DUAL/AUTO (never tears down 4R->2R mid-session), but bw=5 stays 0. */
+    g_hook_caps = ODJI_CAP_QUAD; g_tune_quad4r = 1u; g_ant_set = ANT_DUAL;
+    g_rf_bw = 4u; u32 latched10 = quad4r_wanted();
+    g_rf_bw = 5u; u32 latched20 = quad4r_wanted();
+    printf("latched10=%u latched20=%u\n", latched10, latched20);
+    return 0;
+}''')
+    assert _run(tmp_path, code).splitlines() == ["caps=1 bw=4 fb=0 ant=6", "1 of 56", "latched10=1 latched20=0"]
+
+
+def test_every_tune_carries_the_4r_request_of_the_moment() -> None:
+    tune = _between(DAEMON, "static int n3_tune_and_clock(int fd, u32 nf)", "\n}\n")
+    assert ("const u32 ta1 = (g_tune_prearm ? ODJI_TUNE_PA_PREARM : 0u) | (quad4r_wanted() ? ODJI_TUNE_QUAD4R : 0u);"
+            in tune)
+    assert "g_tune_quad4r = (ta1 & ODJI_TUNE_QUAD4R) ? 1u : 0u;" in tune
+    # both tunes of the hop carry it: the neighbour and the channel
+    assert re.findall(r"s2_cmd\(fd, CMD_TUNE_5G, (\w+), (\w+), 0, 0,", tune) == [("aux", "ta1"), ("nf", "ta1")]
+    # g_ant_set follows the setting from the start
+    assert re.search(r"^    u32 cur_ant  = ANT_DEFAULT;\n    g_ant_set = cur_ant;$", DAEMON, re.M)
+
+
+def test_switching_into_or_out_of_quad_retunes_at_once(tmp_path: Path) -> None:
+    """Switching from 2R into QUAD retunes once to wake 4R; once in 4R at 10 MHz, 4R stays latched across
+    DUAL/AUTO/QUAD switches (tearing down 4R->2R mid-session halts L1C). 20 MHz never asks for 4R."""
+    handler = _between(DAEMON, '} else if (starts_with(line, "set-antenna ")) {', "\n                        } else if")
+    handler = handler[len("} else if (starts_with(line, \"set-antenna \")) {"):-len("\n                        } else if")]
+    defines = "\n".join(re.findall(r"^#define ANT_\w+.*$", DAEMON, re.M))
+    code = (STATE.replace("static int n3_tune_and_clock(int fd, u32 nf) { (void)fd; (void)nf; tunes++; dup = dup_after_tune; return 0; }\n", "")
+            + defines + "\n#include <string.h>\n#include <stdlib.h>\n"
+            "static u32 g_ant_set, g_tune_quad4r, cur_ant = ANT_DUAL, last_tuned_nf = 0x0a00u;\n"
+            "typedef int32_t s32;\nstatic int cur_mode = 1, fd = 3, pipe_pending_reset, g_usb_2k_framing, retuned_to;\n"
+            "static int starts_with(const char *s, const char *p) { return strncmp(s, p, strlen(p)) == 0; }\n"
+            "static int parse_dec(const char *s) { return atoi(s); }\n"
+            "static void close_sparrow2_bulk10(int f) { (void)f; }\n"
+            + _between(DAEMON, "static u32 ant_in_use(u32 ant)", "\n}\n") + "\n"
+            + _between(DAEMON, "static u32 quad4r_wanted(void)\n{", "\n}\n") + r'''
+static int n3_tune_and_clock(int f, u32 nf) { (void)f; tunes++; retuned_to = (int)nf; g_tune_quad4r = quad4r_wanted(); return 0; }
+static void cmd(const char *line)
+{
+''' + handler + r'''
+}
+int main(void)
+{
+    g_ant_set = cur_ant; g_tune_quad4r = quad4r_wanted();          /* started on DUAL (2R) */
+    const char *seq[] = { "set-antenna dual", "set-antenna quad", "set-antenna dual", "set-antenna ant2",
+                          "set-antenna auto", "set-antenna quad", "set-antenna 6", "set-antenna ant3" };
+    for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+        const int t = tunes;
+        cmd(seq[i] + 0);
+        printf("%s:%d:%u ", seq[i] + 12, tunes - t, g_tune_quad4r);
+    }
+    printf("nf=%x\n", retuned_to);
+    g_rf_bw = 5u; g_tune_quad4r = 0u; tunes = 0;       /* 20 MHz fresh start: QUAD runs as AUTO, never 4R, no retune */
+    cmd("set-antenna dual"); cmd("set-antenna quad"); cmd("set-antenna ant2");
+    cur_mode = 0; g_rf_bw = 4u;                         /* not streaming: the next start tunes with the request */
+    cmd("set-antenna quad");
+    printf("bw5:%d %u idle:%u\n", tunes, g_tune_quad4r, quad4r_wanted());
+    return 0;
+}''')
+    out = _run(tmp_path, code).splitlines()
+    assert out == ["dual:0:0 quad:1:1 dual:0:1 ant2:0:1 auto:0:1 quad:0:1 6:0:1 ant3:0:1 nf=a00", "bw5:0 0 idle:1"]

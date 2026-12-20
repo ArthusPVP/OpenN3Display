@@ -285,6 +285,7 @@ static void cp_init_mpu_dwt(void)
     REG32(DWT_CTRL)      |= 1u;
 }
 
+/* Also the boot-time .bss clear: g_st is the only .bss object (s2_cp_hook_n3.ld asserts it). */
 static void cp_reset_state(void)
 {
     uint32_t *p = (uint32_t *)&g_st;
@@ -380,7 +381,9 @@ static __attribute__((noinline)) uint32_t cp_update_dc(
  *           n_groups4 = outputs / 2, even). In the FM domain that is the sum of the two 30.72M steps,
  *           so the odd samples drop out and no I/Q average or IF filter runs (djAI, MIT, has the same
  *           idea on the AP core). Equals mode 0 without the IF filter on every second sample
- *           (tests/test_batch2_rate30.py). */
+ *           (tests/test_batch2_rate30.py).
+ *       7 = 4-ant i8x4 QuadFusion (16 B/s, 4 x int8 I/Q in bytes 0..7; one output byte per sample;
+ *           n_groups4 = outputs / 2, even). */
 static __attribute__((naked, noinline)) void cp_demod_asm(
     const uint32_t *src, void *dst, uint32_t n_groups4,
     cp_dsp_state_t *st, const int8_t *lut64, uint32_t mode)
@@ -583,30 +586,80 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "str     r7,  [sp, #0]\n\t" "str r8, [sp, #8]\n\t"
         "b.n     90f\n\t"
 
-        /* ==== MODE 7: 4-ANT 16-BIT QUADFUSION (RX0+RX1+ANT2+ANT3, 16 B/sample = 4 x int16 I/Q!) ==== */
+        /* ==== MODE 7: 4-ANT i8x4 QUADFUSION (RX0+RX1+ANT2+ANT3, 4 x int8 I/Q in bytes 0..7 of each 16 B) ====
+         * Word 0 = [I0 Q0 I1 Q1], word 1 = [I2 Q2 I3 Q3]; bytes 8..15 of the slot are not read. sxtab16 takes
+         * bytes 0 and 2 (with ror #8: 1 and 3) into two int16 lanes and adds the negated DC the AP put in
+         * [sp,#16..#28] (quad_dc_probe): I01 = (I0 - dcI0, I1 - dcI1), Q01 = (Q0 - dcQ0, Q1 - dcQ1), I23, Q23
+         * likewise. Exact: no 8-bit wrap or clip on a chain with a large DC. With the previous sample's lanes
+         * pI01, pQ01, pI23, pQ23:
+         *   re = sum I*pI + Q*pQ = smuad(I01,pI01) + smlad(Q01,pQ01) + smlad(I23,pI23) + smlad(Q23,pQ23)
+         *   im = sum Q*pI - I*pQ = [smuad(Q01,pI01) + smlad(Q23,pI23)] - [smuad(I01,pQ01) + smlad(I23,pQ23)]
+         * the same differential detector sum as modes 0..2, over four chains; one output byte per sample.
+         *
+         * Two samples per turn (n_samps is a multiple of 4): sample A reads the previous lanes in r5..r8 and
+         * leaves its own in r3, r4, r9, r10; sample B reads those and leaves its lanes in r5..r8 again, so no
+         * register copies. One 32 B line holds two samples: one PLD per turn, 16 samples ahead. B's loads and
+         * unpacking run under A's CLZ/LUT step, and the order below is a list schedule for the M7's dual issue
+         * (llvm-mca -mcpu=cortex-m7: 46 cycles a turn, 23 a sample; the one-sample loop it replaces was 33).
+         * [sp,#32] = end of dst - 1: the test sits between A's and B's store. The loop head is 8 B aligned so
+         * the first fetch after the taken branch is a whole 64-bit ITCM word (not modelled by llvm-mca). */
         "70:\n\t"
-        /* Entry ldmia already loaded prev_z0..z3 into r5..r8 and dc0..dc3 into [sp,#16..#28]! */
+        "adds    r0,  r0,  #8\n\t"              /* bytes 8..15 of each 16 B slot: all 4 chains at lag=0 */
+        "subs    r2,  r2,  #1\n\t"
+        "str     r2,  [sp, #32]\n\t"
+        ".p2align 3\n\t"
         "71:\n\t"
         "pld     [r0, #256]\n\t"
-        "ldmia   r0!, {r3, r4, r9, r10}\n\t"
-        "ldr     r14, [sp, #16]\n\t"
-        "shsub16 r3,  r3,  r14\n\t"
-        "ldr     r14, [sp, #20]\n\t"
-        "shsub16 r4,  r4,  r14\n\t"
-        "ldr     r14, [sp, #24]\n\t"
-        "shsub16 r9,  r9,  r14\n\t"
-        "ldr     r14, [sp, #28]\n\t"
-        "shsub16 r10, r10, r14\n\t"
-        "smuad   r2,  r3,  r5\n\t"  "smusdx r12, r5,  r3\n\t"
-        "smlad   r2,  r4,  r6,  r2\n\t" "smlsdx r12, r6,  r4,  r12\n\t"
-        "smlad   r2,  r9,  r7,  r2\n\t" "smlsdx r12, r7,  r9,  r12\n\t"
-        "smlad   r2,  r10, r8,  r2\n\t" "smlsdx r12, r8,  r10, r12\n\t"
-        "mov     r5,  r3\n\t"
-        "mov     r6,  r4\n\t"
-        "mov     r7,  r9\n\t"
-        "mov     r8,  r10\n\t"
+        "ldrd    r4,  r10, [r0], #16\n\t"       /* A: raw words */
+        "ldrd    r2,  r12, [sp, #16]\n\t"
+        "sxtab16 r3,  r2,  r4\n\t"              /* A: I01 */
+        "sxtab16 r4,  r12, r4, ror #8\n\t"      /* A: Q01 */
+        "smuad   r14, r3,  r6\n\t"              /* A: im- */
+        "ldrd    r2,  r12, [sp, #24]\n\t"
+        "sxtab16 r9,  r2,  r10\n\t"             /* A: I23 */
+        "smuad   r2,  r3,  r5\n\t"              /* A: re */
+        "sxtab16 r10, r12, r10, ror #8\n\t"     /* A: Q23 */
+        "smuad   r12, r4,  r5\n\t"              /* A: im+ */
+        "smlad   r2,  r4,  r6,  r2\n\t"
+        "smlad   r12, r10, r7,  r12\n\t"
+        "smlad   r14, r9,  r8,  r14\n\t"
+        "smlad   r2,  r9,  r7,  r2\n\t"
+        "sub     r12, r12, r14\n\t"             /* A: im */
+        "smlad   r2,  r10, r8,  r2\n\t"         /* A: re; r5..r8 are free */
+        "ldrd    r6,  r8,  [r0], #16\n\t"       /* B: raw words */
+        "ldr     r5,  [sp, #16]\n\t"
+        "eor.w   r7,  r12, r12, asr #31\n\t"
         "eor.w   r14, r2,  r2,  asr #31\n\t"
+        "sxtab16 r5,  r5,  r6\n\t"              /* B: I01 */
+        "orr.w   r14, r14, r7\n\t"
+        "orr.w   r14, r14, #16\n\t"
+        "ldr     r7,  [sp, #20]\n\t"
+        "clz     r14, r14\n\t"
+        "sxtab16 r6,  r7,  r6, ror #8\n\t"      /* B: Q01 */
+        "rsb.w   r14, r14, #27\n\t"
+        "asr.w   r2,  r2,  r14\n\t"
+        "ldr     r7,  [sp, #24]\n\t"
+        "asr.w   r12, r12, r14\n\t"
+        "ldr     r14, [sp, #28]\n\t"
+        "sxtab16 r7,  r7,  r8\n\t"              /* B: I23 */
+        "and.w   r2,  r2,  #63\n\t"
+        "bfi     r2,  r12, #6, #6\n\t"
+        "smuad   r12, r6,  r3\n\t"              /* B: im+ */
+        "sxtab16 r8,  r14, r8, ror #8\n\t"      /* B: Q23 */
+        "smuad   r14, r5,  r4\n\t"              /* B: im- */
+        "ldrb.w  r2,  [r11, r2]\n\t"
+        "smlad   r12, r8,  r9,  r12\n\t"
+        "smlad   r14, r7,  r10, r14\n\t"
+        "strb    r2,  [r1], #1\n\t"             /* A out */
+        "smuad   r2,  r5,  r3\n\t"              /* B: re */
+        "sub     r12, r12, r14\n\t"             /* B: im */
+        "smlad   r2,  r6,  r4,  r2\n\t"
+        "smlad   r2,  r7,  r9,  r2\n\t"
+        "smlad   r2,  r8,  r10, r2\n\t"         /* B: re; r3, r4, r9, r10 are free */
         "eor.w   r3,  r12, r12, asr #31\n\t"
+        "ldr     r4,  [sp, #32]\n\t"
+        "eor.w   r14, r2,  r2,  asr #31\n\t"
+        "cmp     r1,  r4\n\t"
         "orr.w   r14, r14, r3\n\t"
         "orr.w   r14, r14, #16\n\t"
         "clz     r14, r14\n\t"
@@ -616,14 +669,9 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
         "and.w   r2,  r2,  #63\n\t"
         "bfi     r2,  r12, #6, #6\n\t"
         "ldrb.w  r2,  [r11, r2]\n\t"
-        "strb    r2,  [r1], #1\n\t"
-        "ldr     r2,  [sp, #36]\n\t"
-        "cmp     r1,  r2\n\t"
+        "strb    r2,  [r1], #1\n\t"             /* B out */
         "bne.n   71b\n\t"
-        "str     r5,  [sp, #0]\n\t"
-        "str     r6,  [sp, #4]\n\t"
-        "str     r7,  [sp, #8]\n\t"
-        "str     r8,  [sp, #12]\n\t"
+        "stmia.w sp,  {r5, r6, r7, r8}\n\t"     /* B's lanes are the next job's previous sample */
 
         "90:\n\t"
         "ldr     r3, [sp, #40]\n\t"
@@ -643,29 +691,29 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
     const int is_quad   = (op == CP_OP_DEMOD_QUAD || op == CP_OP_DEMOD_30M_QUAD) ? 1 : 0;
     const int in30      = (op == CP_OP_DEMOD_30M || op == CP_OP_DEMOD_30M_QUAD) ? 1 : 0;
     const int dual_mrc  = (!in30 && !is_quad && (flags & CP_FLG_DUAL_MRC)) ? 1 : 0;
-    const int dup2      = ((dual_mrc || is_quad) && (flags & CP_FLG_DUP2)) ? 1 : 0;
+    const int dup2      = (dual_mrc && (flags & CP_FLG_DUP2)) ? 1 : 0;
     const int do_click  = (flags & CP_FLG_CLICK_BLANK) ? 1 : 0;
     const int cold_seed = ((flags & CP_FLG_SEED_DC) || !g_st.seeded) ? 1 : 0;
 
     n_samps &= ~3u;
     if (n_samps == 0u) return 0u;
 
-    const uint32_t word_stride = (dup2 | in30 | is_quad) ? 4u : 2u;
-    const uint32_t grp_shift   = (in30 | is_quad) ? 1u : 2u;
-    const uint32_t mode        = is_quad ? 7u
-                                         : (in30 ? 6u : ((!dual_mrc ? 0u : (dup2 ? 2u : 1u)) + (bw_decim2 ? 3u : 0u)));
-    const uint32_t b_off       = dup2 ? 3u : 1u;
+    /* Written as arithmetic to keep ITCM free (dup2 implies dual_mrc): */
+    const uint32_t word_stride = 2u << (dup2 | in30 | is_quad);   /* 4 words: QUAD i8x4 uses bytes 0..7 of 16 */
+    const uint32_t grp_shift   = 2u - (uint32_t)(in30 | is_quad);
+    const uint32_t mode        = is_quad ? 7u : (in30 ? 6u : (uint32_t)(dual_mrc + dup2 + 3 * bw_decim2));
+    const uint32_t b_off       = 1u + 2u * (uint32_t)dup2;
 
     cp_mpu_r10_set(1);
     cp_dcache_invalidate((uintptr_t)src, n_samps * (word_stride * 4u));
 
     const uint32_t n_seg = !is_quad ? seg->n_seg : 0u;
     uint32_t ma_c;
-    if (is_quad) {
-        g_st.dc_b       = seg->param0;    /* [sp,#16] = dc0 (RX0) */
-        g_st.click_thr  = seg->param1;    /* [sp,#20] = dc1 (RX1) */
-        g_st.raw_prev_a = seg->seg[0][0]; /* [sp,#24] = dc2 (ANT2) */
-        g_st.raw_prev_b = seg->seg[0][1]; /* [sp,#28] = dc3 (ANT3) */
+    if (is_quad) {   /* negated DC as int16 lanes from the AP's quad_dc_probe */
+        g_st.dc_b       = seg->param0;    /* [sp,#16] = -(dcI0, dcI1) (RX0, RX1) */
+        g_st.click_thr  = seg->param1;    /* [sp,#20] = -(dcQ0, dcQ1) */
+        g_st.raw_prev_a = seg->seg[0][0]; /* [sp,#24] = -(dcI2, dcI3) (ANT2, ANT3) */
+        g_st.raw_prev_b = seg->seg[0][1]; /* [sp,#28] = -(dcQ2, dcQ3) */
         ma_c            = seg->seg_ma;
         g_st.ma_a       = ma_c;
         g_st.ma_b       = ma_c;
@@ -703,12 +751,12 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
             g_st.dc_a = seg->seg[i][1];
             g_st.dc_b = dual_mrc ? seg->seg[i][2] : 0u;
         }
-        cp_demod_asm(src + done * word_stride, d + (bw_decim2 ? (done >> 1) : done), len >> grp_shift,
+        cp_demod_asm(src + done * word_stride, d + (done >> bw_decim2), len >> grp_shift,
                      &g_st, g_lut64, mode);
         done += len;
     } while (++i < n_seg && i < CP_MAX_SEG);
     cp_mpu_r10_set(0);
-    return bw_decim2 ? (done >> 1) : done;
+    return done >> bw_decim2;
 }
 
 #ifdef CP_WITH_BENCH   /* nothing submits CP_OP_BENCH; left out so the 6,912 B ITCM budget fits mode 6 */
@@ -736,9 +784,6 @@ static __attribute__((noinline)) void cp_run_bench(cp_ctrl_t *c)
 __attribute__((section(".text.entry"), noreturn, used))
 void cp_hook_idle(void)
 {
-    extern uint32_t __cp_bss_start, __cp_bss_end;
-    for (uint32_t *p = &__cp_bss_start; p < &__cp_bss_end; p++) *p = 0u;
-
     cp_init_mpu_dwt();
     cp_reset_state();
 
@@ -749,8 +794,7 @@ void cp_hook_idle(void)
     c->cp_cpacr        = REG32(SCB_CPACR);
     c->cp_systick_load = REG32(SYST_RVR);
     volatile uint32_t *z = &c->done_seq;
-    for (uint32_t i = 0u; i < 5u; i++) z[i] = 0u;
-    for (uint32_t i = 0u; i < 8u; i++) c->bench[i] = 0u;
+    for (uint32_t i = 0u; i < 13u; i++) z[i] = 0u;   /* done_seq .. out_mrc_diag, then bench[0..7] */
     c->bench[CP_CAPS_WORD] = CP_CAPS_30M;
     c->bench[CP_CAPS2_WORD] = CP_CAPS_QUAD;
     c->cp_heartbeat    = 1u;

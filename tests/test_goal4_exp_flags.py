@@ -26,16 +26,16 @@ DAEMON = (ROOT / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8").replace("\r\n
 MENU = (ROOT / "n3_menu.h").read_text(encoding="utf-8").replace("\r\n", "\n")
 DISP = (ROOT / "n3_analog_disp.c").read_text(encoding="utf-8").replace("\r\n", "\n")
 
-FLAGS = {  # analog.cmd prefix: (global, opt-out file)
-    "set-weak-adapt ": ("g_weak_adapt", "no_weak_adapt"),
-    "set-chroma-smooth ": ("g_chroma_smooth", "no_chroma_smooth"),
+FLAGS = {  # analog.cmd prefix: (global, flag_file, default_on)
+    "set-weak-adapt ": ("g_weak_adapt", "no_weak_adapt", True),
+    "set-chroma-smooth ": ("g_chroma_smooth", "exp_chroma_smooth", False),
 }
-# All four default-on features: global, opt-out file, analog.cmd prefix, the value type's "on" literal
-DEFAULT_ON = (
-    ("g_weak_adapt", "no_weak_adapt", "set-weak-adapt ", "1"),
-    ("g_chroma_smooth", "no_chroma_smooth", "set-chroma-smooth ", "1"),
-    ("g_pa_prearm", "no_pa_prearm", "set-pa-prearm ", "1u"),
-    ("g_bw5_v2", "no_bw5_v2", "set-bw5-v2 ", "1u"),
+# All four startup-flag features: (global, flag_file, analog.cmd prefix, default literal, default_on)
+STARTUP_FLAGS = (
+    ("g_weak_adapt", "no_weak_adapt", "set-weak-adapt ", "1", True),
+    ("g_chroma_smooth", "exp_chroma_smooth", "set-chroma-smooth ", "0", False),
+    ("g_pa_prearm", "no_pa_prearm", "set-pa-prearm ", "1u", True),
+    ("g_bw5_v2", "no_bw5_v2", "set-bw5-v2 ", "1u", True),
 )
 
 
@@ -47,14 +47,14 @@ def _function(src: str, name: str) -> str:
 
 @pytest.mark.parametrize("prefix", sorted(FLAGS))
 def test_flag_is_on_by_default_with_an_opt_out(prefix: str) -> None:
-    var, opt_out = FLAGS[prefix]
-    path = "PATH_" + opt_out.upper()
-    assert f'#define {path}' in DAEMON and f'ODJI_DIR "/{opt_out}"' in DAEMON
-    assert re.search(rf"^static int {var}\s*= 1;", DAEMON, re.M), var
+    var, flag_file, default_on = FLAGS[prefix]
+    path = "PATH_" + flag_file.upper()
+    assert f'#define {path}' in DAEMON and f'ODJI_DIR "/{flag_file}"' in DAEMON
+    lit = "1" if default_on else "0"
+    assert re.search(rf"^static int {var}\s*= {lit};", DAEMON, re.M), var
     main = _function(DAEMON, "c_main")
-    assert f"{var} = path_exists({path}) ? 0 : 1;" in main
-    # the old opt-in files are gone: nothing turns a filter on that is already on
-    assert f'"/exp_{opt_out[len("no_"):]}"' not in DAEMON
+    expr = f"{var} = path_exists({path}) ? 0 : 1;" if default_on else f"{var} = path_exists({path}) ? 1 : 0;"
+    assert expr in main
     # the analog.cmd handler: its own offset, 0|1 only, next to the other decoder commands
     m = re.search(rf'starts_with\(line, "{re.escape(prefix)}"\)\) \{{\s*{var} = parse_dec\(line \+ (\d+)\) \? 1 : 0;', DAEMON)
     assert m and int(m[1]) == len(prefix), prefix
@@ -63,27 +63,27 @@ def test_flag_is_on_by_default_with_an_opt_out(prefix: str) -> None:
 
 
 def test_daemon_startup_defaults_and_opt_out_files(tmp_path: Path) -> None:
-    """c_main's own lines for the four features, run for every combination of opt-out files."""
+    """c_main's own lines for the four features, run for every combination of flag files."""
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
         pytest.skip("Host C compiler unavailable")
     main = _function(DAEMON, "c_main")
     lines, defines, globals_ = [], [], []
-    for var, opt_out, prefix, on in DEFAULT_ON:
-        path = "PATH_" + opt_out.upper()
+    for var, flag_file, prefix, lit, _ in STARTUP_FLAGS:
+        path = "PATH_" + flag_file.upper()
         defines.append(re.search(rf"^#define {path} .*$", DAEMON, re.M)[0])
         decl = re.search(rf"^static (?:volatile )?(?:int|u32) {var}\s*= (\w+);", DAEMON, re.M)
-        assert decl and decl[1] == on, var                  # on before main runs, too
+        assert decl and decl[1] == lit, var
         globals_.append(decl[0])
         start = main.index(f"    {var} = path_exists({path})")
         lines.append(main[start:main.index(";", start) + 1])
         # the session command: its own offset, any non-zero is on
         m = re.search(rf'starts_with\(line, "{re.escape(prefix)}"\)\) \{{\s*{var} = \(?parse_dec\(line \+ (\d+)\)', DAEMON)
         assert m and int(m[1]) == len(prefix), prefix
-    names = [v for v, *_ in DEFAULT_ON]
+    names = [v for v, *_ in STARTUP_FLAGS]
     code = ("#include <stdio.h>\n#include <string.h>\n#include <stdint.h>\ntypedef uint32_t u32;\n"
             '#define ODJI_DIR "/data/local/tmp/odji"\n' + "\n".join(defines) + "\n" + "\n".join(globals_) + r'''
-static unsigned present;   /* bit i: opt-out file i exists */
+static unsigned present;   /* bit i: flag file i exists */
 static const char *const files[] = { @FILES@ };
 static int path_exists(const char *p)
 {
@@ -99,7 +99,7 @@ int main(void)
     }
     return 0;
 }''')
-    code = (code.replace("@FILES@", ", ".join("PATH_" + o.upper() for _, o, *_ in DEFAULT_ON))
+    code = (code.replace("@FILES@", ", ".join("PATH_" + o.upper() for _, o, *_ in STARTUP_FLAGS))
                 .replace("@LINES@", "\n".join(lines))
                 .replace("@V0@", names[0]).replace("@V1@", names[1]).replace("@V2@", names[2]).replace("@V3@", names[3]))
     src, exe = tmp_path / "flags.c", tmp_path / "flags.exe"
@@ -107,14 +107,21 @@ int main(void)
     subprocess.run([compiler, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(src), "-o", str(exe)],
                    check=True, timeout=90)
     out = subprocess.run([str(exe)], capture_output=True, text=True, check=True, timeout=30).stdout.split()
-    # each file turns off exactly its own feature, and nothing turns one on
-    assert out == ["".join("0" if (p >> i) & 1 else "1" for i in range(4)) for p in range(16)]
+    # each file flips exactly its own feature from its default
+    want = [
+        "".join(
+            ("0" if (p >> i) & 1 else "1") if default_on else ("1" if (p >> i) & 1 else "0")
+            for i, (*_, default_on) in enumerate(STARTUP_FLAGS)
+        )
+        for p in range(16)
+    ]
+    assert out == want
 
 
 def test_menu_defaults_match_the_receiver() -> None:
-    """The menu starts both filters on, as the receiver does, and sends them at start only when the saved choice is
-    off: a session started with an opt-out file is not turned back on by a conf that never changed them."""
-    assert "#define MENU_CHROMA_SMOOTH_DEFAULT 1" in MENU and "#define MENU_WEAK_ADAPT_DEFAULT 1" in MENU
+    """The menu matches the receiver defaults (weak_adapt on, chroma_smooth off), and sends them at start only when
+    the saved choice differs from the default."""
+    assert "#define MENU_CHROMA_SMOOTH_DEFAULT 0" in MENU and "#define MENU_WEAK_ADAPT_DEFAULT 1" in MENU
     tuning = _function(DISP, "send_picture_tuning")
     assert "if (ic->chroma_smooth != MENU_CHROMA_SMOOTH_DEFAULT)" in tuning
     assert "if (ic->weak_adapt != MENU_WEAK_ADAPT_DEFAULT)" in tuning

@@ -26,6 +26,8 @@ typedef struct {
     scan_hit hits[SCAN_HITS];
     int goggles_mv;               /* 0: unknown */
     int wide_radio;               /* the receiver runs at 20 MHz (bw5_active) */
+    int goggles_pct;              /* DJI's battery percentage; -1: unknown */
+    char ant_active[12];          /* ant_active= of the status: QUAD4R, DUAL2+3, ANT2...; "": unknown */
 } ui_readings;
 
 typedef enum {

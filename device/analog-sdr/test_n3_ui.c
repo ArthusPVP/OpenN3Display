@@ -354,6 +354,44 @@ static int bars(uint32_t lock, int db)
 }
 static void suite_hud(void)
 {
+    /* the trend after the dB: 3 dB or more over about 2 s */
+    hud_trend t = { 0 };
+    CHECK(hud_trend_step(&t, -50, 0) == 0);
+    for (uint64_t at = 0; at <= 3 * S; at += S / 10) CHECK(hud_trend_step(&t, -50, at) == 0);
+    t = (hud_trend){ 0 };
+    for (uint64_t at = 0; at < 2 * S; at += S / 10) hud_trend_step(&t, -50, at);
+    CHECK(hud_trend_step(&t, -47, 2 * S) == 1);
+    t = (hud_trend){ 0 };
+    for (uint64_t at = 0; at < 2 * S; at += S / 10) hud_trend_step(&t, -50, at);
+    CHECK(hud_trend_step(&t, -53, 2 * S) == -1);
+    t = (hud_trend){ 0 };
+    for (uint64_t at = 0; at < 2 * S; at += S / 10) hud_trend_step(&t, -50, at);
+    CHECK(hud_trend_step(&t, -48, 2 * S) == 0);
+    t = (hud_trend){ 0 };
+    hud_trend_step(&t, -50, 0);
+    CHECK(hud_trend_step(&t, -40, S) == 0); /* too soon to call it */
+    t = (hud_trend){ 0 };  /* a rise long ago is no trend now */
+    for (uint64_t at = 0; at < 2 * S; at += S / 10) hud_trend_step(&t, -50, at);
+    for (uint64_t at = 2 * S; at < 6 * S; at += S / 10) hud_trend_step(&t, -40, at);
+    CHECK(hud_trend_step(&t, -40, 6 * S) == 0);
+
+    /* the left corner: 6 s after anything it shows changes, and while it matters */
+    hud_left left = { 0 };
+    CHECK(hud_left_shown(&left, "R5|4|0|2", 0, 0, 1 * S));
+    CHECK(hud_left_shown(&left, "R5|4|0|2", 0, 0, 1 * S + 5900000ULL));
+    CHECK(!hud_left_shown(&left, "R5|4|0|2", 0, 0, 1 * S + 6100000ULL));
+    CHECK(hud_left_shown(&left, "R5|4|0|2", 1, 0, 9 * S) && hud_left_shown(&left, "R5|4|0|2", 0, 1, 9 * S));
+    CHECK(!hud_left_shown(&left, "R5|4|0|2", 0, 0, 9 * S));
+    CHECK(hud_left_shown(&left, "R6|4|0|2", 0, 0, 10 * S) && hud_left_shown(&left, "R6|4|0|2", 0, 0, 15900000ULL));
+    CHECK(!hud_left_shown(&left, "R6|4|0|2", 0, 0, 16100000ULL));
+    /* Auto hopping between antennas changes the label, never the key: no coming back every second */
+    left = (hud_left){ 0 };
+    for (uint64_t at = 0; at <= 8 * S; at += S) {
+        char key[32], label[8];
+        const int waves = menu_ant_label(ANT_AUTO, (at / S) & 1 ? "ANT3" : "ANT2", label);
+        snprintf(key, sizeof key, "%s|%d|%d|%d", "R5", ANT_AUTO, 0, waves);
+        CHECK(hud_left_shown(&left, key, 0, 0, at) == (at < 6 * S));
+    }
     /* A drone that is on can need 8 s to lock (logs of 2026-12-14, -35 to -30 dB): ask later then. */
     hud_state slow = { 0 };
     hud_tuned(&slow, 10 * S);
@@ -479,6 +517,51 @@ static void suite_readings(void)
     feed(&b, VOL("16.217", "8058"), 10 * S);
     feed(&b, VOL("18.256", "7945") "12-14 23:05:20.000   992 I DUSS7F  : cur_vol:79", 15 * S);
     CHECK(batt_mv(&b, 15 * S) == 7945); /* the last line is still being written: use the one before */
+
+    /* DJI's own percentage, from the same line */
+#define VOLC(stamp, cap) "12-14 23:05:" stamp "  1036  1036 I DUSS7F : cur_vol:8314,soc_warning:0,capacity:" cap ",bat_charge:2\n"
+    b = (batt_state){ 0 };
+    CHECK(batt_pct(&b, 10 * S) == -1);
+    feed(&b, VOLC("10.000", "96"), 10 * S);
+    CHECK(batt_pct(&b, 10 * S) == -1); /* may be old */
+    feed(&b, VOLC("12.000", "96"), 12 * S);
+    CHECK(batt_pct(&b, 12 * S) == 96 && batt_mv(&b, 12 * S) == 8314);
+    CHECK(batt_pct(&b, 132 * S - 1) == 96 && batt_pct(&b, 132 * S) == -1); /* stale like the voltage */
+    feed(&b, VOLC("14.000", "0"), 140 * S);
+    CHECK(batt_pct(&b, 140 * S) == 0);
+    feed(&b, VOLC("16.000", "101"), 141 * S);
+    CHECK(batt_pct(&b, 141 * S) == -1 && batt_mv(&b, 141 * S) == 8314);
+    feed(&b, VOLC("18.000", "-3"), 142 * S);
+    CHECK(batt_pct(&b, 142 * S) == -1);
+    feed(&b, VOLC("19.000", "x"), 142 * S);
+    CHECK(batt_pct(&b, 142 * S) == -1);
+    feed(&b, "12-14 23:05:20.000  1036  1036 I DUSS7F : cur_vol:8000,soc_warning:0\n", 143 * S);
+    CHECK(batt_pct(&b, 143 * S) == -1 && batt_mv(&b, 143 * S) == 8000); /* no capacity: no number */
+    /* the voltage backup: DJI's number stuck in a long session (HUD_BATT_FROM_MV) */
+    CHECK(batt_pct_from_mv(8400) == 100 && batt_pct_from_mv(8000) == 85 && batt_pct_from_mv(7800) == 73);
+    CHECK(batt_pct_from_mv(7000) == 15 && batt_pct_from_mv(6600) == 0 && batt_pct_from_mv(9000) == 100);
+    CHECK(batt_pct_from_mv(6000) == 0 && batt_pct_from_mv(0) == -1 && batt_pct_from_mv(7600) == 60);
+    CHECK(batt_pct_step(80, 70) == 79 && batt_pct_step(80, 80) == 80 && batt_pct_step(70, 80) == 71);
+    CHECK(batt_pct_step(-1, 70) == 70 && batt_pct_step(70, -1) == -1);
+
+    /* the antenna the receiver runs, and what the corner calls it */
+    char ant[12] = "";
+    CHECK(status_ant("fps=60\nant_active=QUAD4R\nlink=1\n", ant) && !strcmp(ant, "QUAD4R"));
+    CHECK(status_ant("ant_active=DUAL2+3", ant) && !strcmp(ant, "DUAL2+3"));
+    CHECK(!status_ant("fps=60\n", ant) && !status_ant("ant_active=\n", ant));
+    CHECK(!status_ant("ant_active=AN_EXTREMELY_LONG_NAME\n", ant));
+    static const struct { int set; const char *active, *label; int waves; } map[] = {
+        { ANT_AUTO, "ANT2", "Auto 2", 0 }, { ANT_AUTO, "ANT3", "Auto 3", 0 }, { ANT_AUTO, "RX0", "Auto", 0 },
+        { ANT_AUTO, "QUAD4R", "Auto", 0 }, { ANT_AUTO, "", "Auto", 0 },
+        { ANT_QUAD, "QUAD4R", "Quad", 2 }, { ANT_DUAL, "DUAL2+3", "Dual", 1 }, { ANT_2, "ANT2", "Ant 2", 0 },
+        { ANT_3, "ANT3", "Ant 3", 0 }, { ANT_QUAD, "RX1", "Auto", 0 }, { ANT_QUAD, "DUAL2+3", "Dual", 1 },
+        { ANT_QUAD, "", "Quad", 2 }, { ANT_DUAL, "", "Dual", 1 }, { ANT_2, "", "Ant 2", 0 }, { ANT_3, "", "Ant 3", 0 },
+        { ANT_QUAD, "GARBLED", "Quad", 2 },
+    };
+    for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++) {
+        char label[8] = "x";
+        CHECK(menu_ant_label(map[i].set, map[i].active, label) == map[i].waves && !strcmp(label, map[i].label));
+    }
 
     char name[4] = "";
     tuned_channel c = { 9, 9 };

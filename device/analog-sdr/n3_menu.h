@@ -3,6 +3,8 @@
 #ifndef N3_MENU_H
 #define N3_MENU_H
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 typedef enum { MK_UP, MK_DOWN, MK_LEFT, MK_RIGHT, MK_OK, MK_BACK } menu_key_t;
 typedef enum { MP_CLOSED, MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_PICTURE,
@@ -58,6 +60,30 @@ static const uint8_t k_menu_advanced[] = { SET_DECODER, SET_AUTOLEVEL, SET_GAMMA
 enum { MAIN_RECORD, MAIN_CHANNEL, MAIN_SCAN, MAIN_PICTURE, MAIN_RECORDINGS, MAIN_ADVANCED, MAIN_LEAVE, MAIN_ROWS };
 
 /* Rows Up and Down move through. The channel page has its own cursor; the others have no rows. */
+/* What the bottom left corner calls the antennas the receiver runs (status ant_active=), for the
+ * Antenna setting. Returns how many waves its icon has: Quad 2, Dual 1, one antenna 0. With Auto set,
+ * the antenna Auto picked; anything unknown says the setting itself. */
+static int menu_ant_label(int setting, const char *active, char out[8])
+{
+    static const char *const name[ANT_MODES] = { "Auto", "Ant 2", "Ant 3", "Dual", "Quad" };
+    static const int waves[ANT_MODES] = { 0, 0, 0, 1, 2 };
+    if (setting < 0 || setting >= ANT_MODES) setting = ANT_DEFAULT;
+    int run = -1;
+    if (!active) active = "";
+    if (!strcmp(active, "QUAD4R")) run = ANT_QUAD;
+    else if (!strcmp(active, "DUAL2+3")) run = ANT_DUAL;
+    else if (!strcmp(active, "ANT2")) run = ANT_2;
+    else if (!strcmp(active, "ANT3")) run = ANT_3;
+    else if (!strcmp(active, "RX0") || !strcmp(active, "RX1")) run = ANT_AUTO;
+    if (setting == ANT_AUTO) {
+        snprintf(out, 8, "%s", run == ANT_2 ? "Auto 2" : run == ANT_3 ? "Auto 3" : "Auto");
+        return 0;
+    }
+    if (run < 0) run = setting;
+    snprintf(out, 8, "%s", name[run]);
+    return waves[run];
+}
+
 static int menu_row_count(menu_page_t page)
 {
     switch (page) {

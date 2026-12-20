@@ -871,6 +871,7 @@ static void *ui_reader_main(void *arg)
         r.have = status_tuned(text, r.name, &r.tuned);
         r.sync = status_sync(text);
         r.has_offset = status_offset(text, &r.offset_khz);
+        if (!status_ant(text, r.ant_active)) r.ant_active[0] = 0;
         r.seq++;
         if (!stat(SCAN_RESULTS_PATH, &st) && (st.st_ino != scan.st_ino || st.st_mtim.tv_sec != scan.st_mtim.tv_sec ||
                                               st.st_mtim.tv_nsec != scan.st_mtim.tv_nsec)) {
@@ -887,6 +888,7 @@ static void *ui_reader_main(void *arg)
             log_at = now_us() + (log_reads++ ? 30000000ULL : 5000000ULL);
         }
         r.goggles_mv = batt_mv(&batt, now_us());
+        r.goggles_pct = batt_pct(&batt, now_us());
         pthread_mutex_lock(&reader.lock);
         reader.r = r;
         pthread_mutex_unlock(&reader.lock);

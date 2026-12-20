@@ -1404,9 +1404,61 @@ static void test_clock_fit_telemetry(void)
     free(d);
 }
 
+static void test_blanking_recenter(void)
+{
+    cvbs_t *d = calloc(1, cvbs_sizeof());
+    const size_t size = 1u << 20;
+    int8_t *samples = malloc(size);
+    CHECK(d && samples, "blanking test allocation");
+    if (!d || !samples) {
+        free(samples);
+        free(d);
+        return;
+    }
+    const cvbs_cfg_t cfg = {.fs = 15360000u, .std = CVBS_NTSC};
+    const cvbs_view_t view = {.buf = samples, .mask = size - 1, .wr = size};
+    for (int sign = -1; sign <= 1; sign += 2) {
+        cvbs_init(d, &cfg);
+        d->gb = d->L_nom;
+        d->ga = 2000;
+        d->blank = -20;
+        d->sync_h = 30;
+        d->stable_clock_used = 1;
+        for (size_t i = 0; i < size; ++i) {
+            double phase = fmod((double)i - d->ga - sign * 28.0 * d->spu, d->gb);
+            if (phase < 0.0) phase += d->gb;
+            const double us = phase / d->spu;
+            samples[i] = us < 4.7 ? -50 : (us < 9.4 || us > 62.0 ? -20 : 25);
+        }
+
+        cvbs_coast_blanking(d, &view, 0, 60);
+        cvbs_coast_blanking(d, &view, 60, 120);
+        CHECK(d->blanking_pending == 0.0, "two strips in one field are one observation");
+
+        d->lam0 += d->std->field_lines;
+        cvbs_coast_blanking(d, &view, 0, 60);
+        CHECK(sign * d->blanking_pending >= 0.74 * d->spu &&
+              sign * d->blanking_pending <= 0.75 * d->spu,
+              "two fields permit only the slow phase step (%d)", sign);
+
+        /* Model the pending step applied before the next field is sampled. */
+        d->ga += d->blanking_pending;
+        d->blanking_candidate -= d->blanking_pending;
+        d->blanking_pending = 0.0;
+        d->lam0 += d->std->field_lines + 1;
+        cvbs_coast_blanking(d, &view, 0, 60);
+        CHECK(sign * d->blanking_pending >= 2.4 * d->spu &&
+              sign * d->blanking_pending <= 2.5 * d->spu,
+              "three coherent fields permit faster recentering near half a line (%d)", sign);
+    }
+    free(samples);
+    free(d);
+}
+
 int main(int argc, char **argv)
 {
     test_clock_fit_telemetry();
+    test_blanking_recenter();
     n3_video_lock video = {0};
     for (uint64_t t = 20000; t < 3000000; t += 20000)
         n3_video_lock_field(&video, t, 0, 50);

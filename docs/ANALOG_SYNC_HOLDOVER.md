@@ -3,9 +3,30 @@
 
 Status: experimental. Live observations are from one DJI Goggles N3
 (`e3t_zv300`, firmware `01.00.0900`) and one NTSC camera on A1 (5865 MHz).
-PAL and longer fades were exercised with synthetic samples. The phone clips
-document visible behavior. They do not provide a glass-to-glass latency
-measurement.
+PAL and longer fades were exercised with synthetic samples. The weak-signal
+clips document visible behavior. A separate high-speed recording was used for
+the clean-signal latency comparison below.
+
+## Clean-signal glass-to-glass latency
+
+The comparison used the same Ratel 2 camera, SpeedyBee TX800 transmitter
+and NTSC channel A1 (5865 MHz). A phone recorded at 240 fps. One frame of
+the recording represents 4.17 ms. The latency is the number of recorded
+frames separating the source event from its appearance on the receiver's
+display, multiplied by 1,000 / 240.
+
+| Receiver or build | Frames at 240 fps | Approximate latency |
+| --- | ---: | ---: |
+| Conventional analog receiver | 11 | 45.8 ms |
+| OpenN3Display v0.5.0 on Goggles N3 | 16 and 19 | 66.7 and 79.2 ms |
+| Sync holdover branch on Goggles N3 | 16–18 | 66.7–75.0 ms |
+
+The baseline and branch readings overlap at the approximately one-frame
+resolution of the measurement. This comparison found no clear increase in
+clean-signal latency. The receiver model and full per-trial data were not
+recorded in the report, so the ranges should not be read as averages or as a
+statistical equivalence test. Recovery latency and false detections during
+weak-signal fades remain unmeasured.
 
 ## What the decoder does
 

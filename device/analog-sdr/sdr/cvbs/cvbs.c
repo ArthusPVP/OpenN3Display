@@ -312,7 +312,7 @@ void cvbs_close_field(cvbs_t *d, cvbs_out_t *o)
 /* Fold several active lines around the predicted period. Look for the
  * repeatable sync tip between the front and back porches, rather than a
  * dark patch inside the picture. This is phase-only evidence. */
-static void coast_blanking(cvbs_t *d, const cvbs_view_t *v, int first, int end)
+void cvbs_coast_blanking(cvbs_t *d, const cvbs_view_t *v, int first, int end)
 {
     enum { BINS = 128 };
     float fold[BINS] = {0};
@@ -784,7 +784,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     if (found * 6 >= tried) d->last_h = last;
 
     if (!track && recovering) {
-        coast_blanking(d, v, r0, r1);
+        cvbs_coast_blanking(d, v, r0, r1);
         d->color_on = 0;
         coast_luma(d, v, r0, r1);
         hold_lost_lines(d, r0, r1);

@@ -175,6 +175,7 @@ int    cvbs_in_hole(const cvbs_view_t *v, double s, double e);
 double cvbs_gt(const cvbs_t *d, int64_t lam);
 void   cvbs_grid_add(cvbs_t *d, int64_t lam, double t);
 void   cvbs_grid_fit(cvbs_t *d);
+void   cvbs_coast_blanking(cvbs_t *d, const cvbs_view_t *v, int first, int end);
 int    cvbs_grid_resume(cvbs_t *d, float *errors, int n, int tried);
 int    cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank,
                     float *x);   /* x: LRAW scratch */

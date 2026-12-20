@@ -190,8 +190,8 @@ struct linux_dirent64 {
 #define ODJI_CAP_BW5         (1u << 0)    /* CMD_PING status: the hooks support 20 MHz (s2_cp_offload.h) */
 #define ODJI_CAP_DCFIT       (1u << 1)    /* ... and the DC tracker that keeps V-sync intact */
 #define ODJI_CAP_GAIN_V2     (1u << 2)    /* ... and a gain in a2 of CMD_IQ_FIELD_FM (sdr/n3_gain_map.h) */
-#define ODJI_CAP_BW5_V2      (1u << 3)    /* ... and the opt-in 20 MHz read-loop rules (s2_bw5_v2.h) */
-#define ODJI_CAP_PA_PREARM   (1u << 4)    /* ... and CMD_TUNE_5G a1 ODJI_TUNE_PA_PREARM (exp_pa_prearm) */
+#define ODJI_CAP_BW5_V2      (1u << 3)    /* ... and the 20 MHz read-loop rules (s2_bw5_v2.h, no_bw5_v2) */
+#define ODJI_CAP_PA_PREARM   (1u << 4)    /* ... and CMD_TUNE_5G a1 ODJI_TUNE_PA_PREARM (no_pa_prearm) */
 #define ODJI_CAP_QUAD        (1u << 5)    /* ... and 4-antenna i8x4 QuadFusion (mask 0x0f) */
 #define ODJI_TUNE_PA_PREARM  (1u << 0)    /* CMD_TUNE_5G a1: arm the DUAL path alignment before the tune */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
@@ -734,7 +734,7 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
     return 0;
 }
 
-/* RX bandwidth code: 4u = 10 MHz (default), 5u = 20 MHz (experimental). It is chosen
+/* RX bandwidth code: 4u = 10 MHz (default), 5u = 20 MHz (menu Bandwidth or bench flag). It is chosen
  * once, when Analog starts (pick_startup_bw), and never changed while streaming.
  * There is deliberately no "toggle through the other bw" helper any more: a bw
  * write is a live L1C switch, the 2026-12-14 site=5 trigger, and toggling never
@@ -742,13 +742,21 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
  * A re-clock happens only through n3_tune_and_clock on a known channel. */
 static u32 g_rf_bw = 4u;
 
-/* 20 MHz is opt-in for bench work only: the flag file must exist, and it is
- * refused in guarded (Settings > Analog) sessions, where a stalled switch ends
- * the session. The launcher in turn never attaches the guard while the flag exists. */
+/* 20 MHz is asked for in one of three ways, checked in this order at each fresh Analog start:
+ *  1. analog.cmd set-bw 4|5 (the goggles menu's Bandwidth row sends it when changed): for the next start;
+ *  2. the bench flag file bw5_experimental: unguarded sessions only, as before (the launcher never attaches
+ *     the guard while it exists);
+ *  3. rf_bw=5 in the renderer's analog.conf (conf_v >= 2), where the menu keeps its Bandwidth choice.
+ * A menu request (1 or 3) also runs in a guarded (Settings > Analog) session. That is safe for the order of
+ * operations between radio reset and live UI guard: the bandwidth is written once, at the radio setup of a
+ * fresh start, before attach_guard_async brings the UI back; a 20 MHz failure later goes through
+ * run_rf_switch, which never resets Sparrow2 under a bound UI (guard_reset handoff). */
 #define PATH_BW5_EXPERIMENTAL ODJI_DIR "/bw5_experimental"
-#define PATH_BW5_ACTIVE       ODJI_DIR "/bw5_active"   /* for the renderer's RF BW row */
+#define PATH_BW5_ACTIVE       ODJI_DIR "/bw5_active"   /* for the renderer's Bandwidth row */
 #define PATH_NO_GAIN_V2       ODJI_DIR "/no_gain_v2"   /* opt-out: gain by command and the old steps, as with older hooks */
 #define PATH_GUARD_ACK        ODJI_DIR "/analog-ack"
+#define PATH_MENU_CONF        "/data/dji/analog/analog.conf"   /* n3_analog_disp.c ANALOG_CONF_PATH */
+#define MENU_CONF_VERSION     2                                /* n3_analog_disp.c ANALOG_CONF_VERSION */
 static int path_exists(const char *p)
 {
     s64 fd = sys_open(p, O_RDONLY, 0);
@@ -756,31 +764,64 @@ static int path_exists(const char *p)
     sys_close((int)fd);
     return 1;
 }
-static int bw5_allowed(void)
+
+/* rf_bw of the renderer's analog.conf: 4 or 5, 0 when absent, unreadable or from a conf older than
+ * MENU_CONF_VERSION (those saved the bandwidth of the moment, not a choice). */
+static u32 menu_conf_rf_bw(void)
 {
-    return path_exists(PATH_BW5_EXPERIMENTAL) && !path_exists(PATH_GUARD_ACK);
+    static char buf[4096];
+    s64 fd = sys_open(PATH_MENU_CONF, O_RDONLY, 0);
+    if (fd < 0) return 0u;
+    s64 n = sys_read((int)fd, buf, sizeof(buf) - 1);
+    sys_close((int)fd);
+    if (n <= 0) return 0u;
+    buf[n] = 0;
+    s32 conf_v = 0, rf_bw = 0;
+    for (const char *line = buf; *line; ) {
+        if (starts_with(line, "conf_v=")) conf_v = parse_dec(line + 7);
+        else if (starts_with(line, "rf_bw=")) rf_bw = parse_dec(line + 6);
+        while (*line && *line != '\n') line++;
+        if (*line) line++;
+    }
+    return conf_v >= MENU_CONF_VERSION && (rf_bw == 4 || rf_bw == 5) ? (u32)rf_bw : 0u;
 }
 
 /* PING status of the AP hook (ODJI_CAP_*, 0 from hooks without the 20 MHz ring and
  * rate check: those would put the capture ring on L1C's own buffers at bw=5). */
 static u32 g_hook_caps;
-static int g_bw5_refused;   /* 1 = stay at 10 MHz (set-bw 4, or the hook could not decode the rate) */
+static int g_bw5_refused;   /* 1 = stay at 10 MHz: the hook could not decode the 20 MHz rate this session */
+static u32 g_bw_next;       /* set-bw 4|5 for the next start; 0 = none, use the flag file or the menu's conf */
+
+/* Where the request for 20 MHz comes from: 0 none (10 MHz), 1 bench flag, 2 the goggles menu. */
+static int bw5_request(void)
+{
+    if (g_bw_next) return g_bw_next == 5u ? 2 : 0;
+    if (path_exists(PATH_BW5_EXPERIMENTAL)) return 1;
+    return menu_conf_rf_bw() == 5u ? 2 : 0;
+}
+static int bw5_allowed(int request)
+{
+    return request == 2 || (request == 1 && !path_exists(PATH_GUARD_ACK));
+}
 
 /* Called once per fresh Analog entry, before the first bandwidth write. */
 static void pick_startup_bw(void)
 {
     g_rf_bw = 4u;
     sys_unlink(PATH_BW5_ACTIVE);
-    if (!path_exists(PATH_BW5_EXPERIMENTAL)) return;
-    if (bw5_allowed() && !g_bw5_refused && (g_hook_caps & ODJI_CAP_BW5)) {
+    const int request = bw5_request();
+    if (!request) return;
+    if (bw5_allowed(request) && !g_bw5_refused && (g_hook_caps & ODJI_CAP_BW5)) {
         s64 fd = sys_open(PATH_BW5_ACTIVE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) sys_close((int)fd);
         g_rf_bw = 5u;
-        out_str("[sdr] RF bandwidth: 20 MHz (bw=5, experimental)\n");
+        out_str(request == 2 ? "[sdr] RF bandwidth: 20 MHz (bw=5, picked in the menu)\n"
+                             : "[sdr] RF bandwidth: 20 MHz (bw=5, bench flag)\n");
     } else {
         out_str(!(g_hook_caps & ODJI_CAP_BW5)
                 ? "[sdr] RF bandwidth: 10 MHz (these radio hooks have no 20 MHz support)\n"
-                : "[sdr] RF bandwidth: 10 MHz (20 MHz refused: guarded mode or turned off)\n");
+                : g_bw5_refused ? "[sdr] RF bandwidth: 10 MHz (the hook could not decode the 20 MHz rate)\n"
+                                : "[sdr] RF bandwidth: 10 MHz (bench flag refused in guarded mode)\n");
     }
 }
 
@@ -1001,7 +1042,7 @@ static int n3_tune_and_clock(int fd, u32 nf)
     int switched = 0;
     int halted = 0;
     const int first = g_first_tune != 0u;
-    const u32 ta1 = g_tune_prearm ? ODJI_TUNE_PA_PREARM : 0u;   /* exp_pa_prearm: 0 unless DUAL at 10 MHz */
+    const u32 ta1 = g_tune_prearm ? ODJI_TUNE_PA_PREARM : 0u;   /* pa_prearm: 0 unless DUAL at 10 MHz */
     if (first) first_tune_gate(fd);
     if (ta1) out_str("[sdr] exp_pa_prearm: path alignment armed with the first tune (DUAL, 10 MHz)\n");
     start_trace(fd, "before tune");
@@ -1177,14 +1218,16 @@ static int g_contrast   = 0;          /* analog.cmd set-contrast -20..20 (percen
 static int g_brightness = 0;          /* analog.cmd set-brightness -20..20 (video-range codes) */
 static int g_gamma      = 0;          /* analog.cmd set-gamma -20..20 (HYBRID native rows) */
 static int g_sharpness  = 0;          /* analog.cmd set-sharpness 0..3: 0 = [1 4 1] / 6 soften, 1..3 = peaking */
-/* Weak-signal experiments (overnight Goal 4, offline bench only, not tested on the goggles): off by default; on with the
- * file or with analog.cmd for this session. weak_adapt: ADAPTIVE motion test, grain filter and comb match follow the
+/* Weak-signal filters (overnight Goal 4; ANALOG_RESEARCH.md section 37.4): on by default. Off for this session:
+ * analog.cmd set-weak-adapt 0 / set-chroma-smooth 0 (the goggles menu's Advanced rows); off for good: the file
+ * no_weak_adapt / no_chroma_smooth. weak_adapt: ADAPTIVE motion test, grain filter and comb match follow the
  * measured picture noise. chroma_smooth: vertical chroma average and noise-power coring on weak colour (HYBRID).
- * Off: the decoder output is byte-identical (test_cvbs_quality.c). */
-#define PATH_EXP_WEAK_ADAPT    ODJI_DIR "/exp_weak_adapt"
-#define PATH_EXP_CHROMA_SMOOTH ODJI_DIR "/exp_chroma_smooth"
-static int g_weak_adapt    = 0;       /* analog.cmd set-weak-adapt 0|1 */
-static int g_chroma_smooth = 0;       /* analog.cmd set-chroma-smooth 0|1 */
+ * The decoder library's own default stays off (cvbs_cfg_t), and with both off its output is byte-identical
+ * (test_cvbs_quality.c). */
+#define PATH_NO_WEAK_ADAPT    ODJI_DIR "/no_weak_adapt"
+#define PATH_NO_CHROMA_SMOOTH ODJI_DIR "/no_chroma_smooth"
+static int g_weak_adapt    = 1;       /* analog.cmd set-weak-adapt 0|1 */
+static int g_chroma_smooth = 1;       /* analog.cmd set-chroma-smooth 0|1 */
 /* L2 epoch pipelining on the sync N3 path: on by default (section 36, m7lag_us 1250-2000 -> 250-1000). Off for
  * this session: set-pipe-epoch 0; off for good: the file no_pipe_epoch. A failed read turns it off until the
  * link reopens (pipe_epoch_fallback). */
@@ -2349,11 +2392,13 @@ static int g_dual_fallback = 0;
 /* DUAL dropped the radio off USB: stay on one antenna (across re-entry too) until the user
  * actually changes the antenna setting. */
 static int g_dual_crashed = 0;
-/* Antenna setting: 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1, 5 DUAL = ANT2 + ANT3 combined, the default. DUAL costs the CP
- * no more than one antenna, and it rides through spells where either antenna alone fails (AR section 28). */
+/* Antenna setting: 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1, 5 DUAL = ANT2 + ANT3 combined, 6 QUAD = all 4 chains, the
+ * default. DUAL costs the CP no more than one antenna, and it rides through spells where either antenna alone fails
+ * (AR section 28); QUAD adds RX0 and RX1 (AR section 37.4). The setting is never overwritten by a fallback:
+ * ant_in_use() maps it to what can run now, so 10 MHz after a 20 MHz start brings QUAD (or DUAL) back. */
 #define ANT_DUAL    5u
 #define ANT_QUAD    6u
-#define ANT_DEFAULT ANT_DUAL
+#define ANT_DEFAULT ANT_QUAD
 /* The setting as it can run now. DUAL becomes AUTO after its fallback, and at 20 MHz: the hook refuses two antennas
  * there (0xe0000006), which would cost a radio reset on every start. QUAD runs at 10 MHz and 20 MHz when the hook
  * advertises ODJI_CAP_QUAD, otherwise falls back gracefully to DUAL (10 MHz) or AUTO (20 MHz). */
@@ -3176,24 +3221,25 @@ static int dcfit_on(void)
 {
     return g_dcfit && (g_hook_caps & ODJI_CAP_DCFIT) ? 1 : 0;
 }
-/* Opt-in 20 MHz read-loop rules in the AP hook (s2_bw5_v2.h): yield only on a low backlog, a later snap, up to
- * three rate probes after a cold arm, the gain template sweep in pieces. Off by default; on with the file
- * exp_bw5_v2 or set-bw5-v2 1 in analog.cmd. Sent only at 20 MHz and only to a hook that reports ODJI_CAP_BW5_V2,
- * so no older hook ever sees the bit. Not tested on the goggles yet. */
+/* 20 MHz read-loop rules in the AP hook (s2_bw5_v2.h): yield only on a low backlog, a later snap, up to three
+ * rate probes after a cold arm, the gain template sweep in pieces (ANALOG_RESEARCH.md section 37, G1). On by
+ * default; off with set-bw5-v2 0 in analog.cmd or the file no_bw5_v2. Sent only at 20 MHz and only to a hook that
+ * reports ODJI_CAP_BW5_V2, so no older hook ever sees the bit. */
 #define FM_FLAG_BW5_V2 0x10000u
-#define PATH_EXP_BW5_V2 ODJI_DIR "/exp_bw5_v2"
-static volatile u32 g_bw5_v2 = 0u;
+#define PATH_NO_BW5_V2 ODJI_DIR "/no_bw5_v2"
+static volatile u32 g_bw5_v2 = 1u;
 static int bw5_v2_on(void)
 {
     return g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && g_rf_bw == 5u ? 1 : 0;
 }
-/* Opt-in path-alignment pre-arm (docs/overnight/2026-12-20-analog-limits-report.md 2.2b): the first tune after a radio
- * setup asks the AP hook to arm n3_path_align.h before it switches, so a DUAL start whose antennas came up in different
- * path modes (dup=1, 16 B/sample) is aligned by that switch instead of by a heal retune after the first stream. Off by
- * default; on with the file exp_pa_prearm or set-pa-prearm 1 in analog.cmd. Sent only for DUAL at 10 MHz and only to a
- * hook that reports ODJI_CAP_PA_PREARM. The first-tune order (single hop, first_tune_gate) is unchanged. */
-#define PATH_EXP_PA_PREARM ODJI_DIR "/exp_pa_prearm"
-static volatile u32 g_pa_prearm = 0u;
+/* Path-alignment pre-arm (docs/overnight/2026-12-20-analog-limits-report.md 2.2b; ANALOG_RESEARCH.md section 37.4):
+ * the first tune after a radio setup asks the AP hook to arm n3_path_align.h before it switches, so a DUAL start whose
+ * antennas came up in different path modes (dup=1, 16 B/sample) is aligned by that switch instead of by a heal retune
+ * after the first stream. On by default; off with set-pa-prearm 0 in analog.cmd or the file no_pa_prearm. Sent only
+ * for DUAL at 10 MHz (so also for QUAD that runs as DUAL on hooks without ODJI_CAP_QUAD) and only to a hook that
+ * reports ODJI_CAP_PA_PREARM. The first-tune order (single hop, first_tune_gate) is unchanged. */
+#define PATH_NO_PA_PREARM ODJI_DIR "/no_pa_prearm"
+static volatile u32 g_pa_prearm = 1u;
 static u32 pa_prearm_on(u32 ant)
 {
     return g_pa_prearm && (g_hook_caps & ODJI_CAP_PA_PREARM) && g_rf_bw == 4u && ant_in_use(ant) == ANT_DUAL ? 1u : 0u;
@@ -4138,7 +4184,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " pf="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " cp="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_cp_ready, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " dcfit="); pp = buf_u64(pp, (u64)dcfit_on());
-                if (bw5_v2_on()) pp = buf_str(pp, " bw5v2=1");   /* only while the opt-in 20 MHz rules are sent */
+                if (bw5_v2_on()) pp = buf_str(pp, " bw5v2=1");   /* only while the 20 MHz rules v2 are sent */
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " rtdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_rt_drops, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " freezes="); pp = buf_u64(pp, (u64)fz.count);
@@ -4547,17 +4593,17 @@ int c_main(int argc, char **argv)
     /* L2 epoch pipelining: on unless the opt-out file exists (analog.cmd set-pipe-epoch can change it later). */
     g_pipe_epoch = path_exists(PATH_NO_PIPE_EPOCH) ? 0 : 1;
     if (!g_pipe_epoch) out_str("[sdr] " PATH_NO_PIPE_EPOCH ": L2 epoch pipelining off\n");
-    /* Opt-in 20 MHz read-loop rules (s2_bw5_v2.h): off unless the file exists or set-bw5-v2 1. */
-    g_bw5_v2 = path_exists(PATH_EXP_BW5_V2) ? 1u : 0u;
-    if (g_bw5_v2) out_str("[sdr] " PATH_EXP_BW5_V2 ": 20 MHz read-loop rules v2 requested (used at 20 MHz with a hook that has them)\n");
-    /* Opt-in path-alignment pre-arm: off unless the file exists or set-pa-prearm 1. */
-    g_pa_prearm = path_exists(PATH_EXP_PA_PREARM) ? 1u : 0u;
-    if (g_pa_prearm) out_str("[sdr] " PATH_EXP_PA_PREARM ": path-alignment pre-arm requested (DUAL at 10 MHz, with a hook that has it)\n");
-    /* Opt-in decoder experiments: off unless the file exists or set-weak-adapt / set-chroma-smooth 1. */
-    g_weak_adapt = path_exists(PATH_EXP_WEAK_ADAPT) ? 1 : 0;
-    g_chroma_smooth = path_exists(PATH_EXP_CHROMA_SMOOTH) ? 1 : 0;
-    if (g_weak_adapt) out_str("[sdr] " PATH_EXP_WEAK_ADAPT ": noise-adaptive deinterlace / grain / comb thresholds on\n");
-    if (g_chroma_smooth) out_str("[sdr] " PATH_EXP_CHROMA_SMOOTH ": vertical chroma smoothing and coring on\n");
+    /* 20 MHz read-loop rules (s2_bw5_v2.h): on unless the opt-out file exists (set-bw5-v2 can change it later). */
+    g_bw5_v2 = path_exists(PATH_NO_BW5_V2) ? 0u : 1u;
+    if (!g_bw5_v2) out_str("[sdr] " PATH_NO_BW5_V2 ": 20 MHz read-loop rules v2 off\n");
+    /* Path-alignment pre-arm: on unless the opt-out file exists (set-pa-prearm can change it later). */
+    g_pa_prearm = path_exists(PATH_NO_PA_PREARM) ? 0u : 1u;
+    if (!g_pa_prearm) out_str("[sdr] " PATH_NO_PA_PREARM ": path-alignment pre-arm off\n");
+    /* Weak-signal filters: on unless the opt-out file exists (set-weak-adapt / set-chroma-smooth can change them). */
+    g_weak_adapt = path_exists(PATH_NO_WEAK_ADAPT) ? 0 : 1;
+    g_chroma_smooth = path_exists(PATH_NO_CHROMA_SMOOTH) ? 0 : 1;
+    if (!g_weak_adapt) out_str("[sdr] " PATH_NO_WEAK_ADAPT ": noise-adaptive deinterlace / grain / comb thresholds off\n");
+    if (!g_chroma_smooth) out_str("[sdr] " PATH_NO_CHROMA_SMOOTH ": vertical chroma smoothing and coring off\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
     sdr_cmd_cursor cmd_cur = { 0, 0 };
@@ -4781,7 +4827,7 @@ int c_main(int argc, char **argv)
                                 if (nf) {
                                     if (fresh || nf != last_tuned_nf) {
                                         if (!fresh) pipe_drain();
-                                        g_tune_prearm = fresh ? pa_prearm_on(cur_ant) : 0u;   /* exp_pa_prearm */
+                                        g_tune_prearm = fresh ? pa_prearm_on(cur_ant) : 0u;   /* pa_prearm */
                                         g_start_trace = fresh;  /* the first tune after a setup */
                                         g_first_tune = fresh ? first_tune_no() : 0u;
                                         int trc = n3_tune_and_clock(fd, nf);
@@ -5132,11 +5178,10 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "set-bw ")) {
                             /* Startup only: a live bw change stalls the L1C 0xc001 consumer about once
                              * in 3-5 switches (AR section 20.3). This picks the next Analog start. */
-                            g_bw5_refused = (parse_dec(line + 7) != 5);
-                            out_str(g_bw5_refused
+                            g_bw_next = (parse_dec(line + 7) == 5) ? 5u : 4u;
+                            out_str(g_bw_next == 4u
                                     ? "[sdr] set-bw: 10 MHz from the next Analog start\n"
-                                    : "[sdr] set-bw: 20 MHz from the next Analog start, if bw5_experimental is set "
-                                      "and the session is not guarded\n");
+                                    : "[sdr] set-bw: 20 MHz from the next Analog start, if the radio hooks have it\n");
                         } else if (starts_with(line, "record-toggle")) {
                             int nw = __atomic_load_n(&g_dvr_want, __ATOMIC_ACQUIRE) ? 0 : 1;
                             if (nw && cur_mode != 1) nw = 0; /* only record active analog feed */
@@ -5673,7 +5718,7 @@ int c_main(int argc, char **argv)
                     start_trace(fd, "first bandwidth sent");
                     u32 nf = last_tuned_nf ? last_tuned_nf
                                            : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
-                    g_tune_prearm = pa_prearm_on(cur_ant);   /* exp_pa_prearm */
+                    g_tune_prearm = pa_prearm_on(cur_ant);   /* pa_prearm */
                     g_first_tune = first_tune_no();
                     int trc = nf ? n3_tune_and_clock(fd, nf) : 0;
                     g_first_tune = 0u;

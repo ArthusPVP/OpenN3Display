@@ -69,24 +69,135 @@ def test_bw_toggle_removed_and_tune_reports_confirmed_switch_only() -> None:
     assert daemon.count("if (trc == -2) trc = 0;") == 2
 
 
-def test_bw5_is_experimental_and_refused_in_guarded_mode() -> None:
+def test_bw5_bench_flag_stays_unguarded_and_the_menu_choice_is_for_the_next_start() -> None:
     daemon = _read("s2_sdr_daemon_n3.c")
-    allowed = _c_func(daemon, "static int bw5_allowed(void)")
-    assert "PATH_BW5_EXPERIMENTAL" in allowed and "PATH_GUARD_ACK" in allowed
+    allowed = _c_func(daemon, "static int bw5_allowed(int request)")
+    assert "request == 2 ||" in allowed and "PATH_GUARD_ACK" in allowed   # menu: any session; bench flag: unguarded
+    request = _c_func(daemon, "static int bw5_request(void)")
+    assert request.index("g_bw_next") < request.index("PATH_BW5_EXPERIMENTAL") < request.index("menu_conf_rf_bw()")
     pick = _c_func(daemon, "static void pick_startup_bw(void)")
-    assert "bw5_allowed()" in pick
+    assert "bw5_allowed(request)" in pick and "g_hook_caps & ODJI_CAP_BW5" in pick and "g_bw5_refused" in pick
+    # The daemon reads the menu's choice from the renderer's conf, with the same path and version.
     disp = _read("n3_analog_disp.c")
+    assert '#define PATH_MENU_CONF        "/data/dji/analog/analog.conf"' in daemon
+    assert '#define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"' in disp
+    assert re.search(r"^#define MENU_CONF_VERSION     (\d+)", daemon, re.M)[1] == \
+        re.search(r"^#define ANALOG_CONF_VERSION (\d+)", disp, re.M)[1]
+    # The renderer saves the choice and sends set-bw only from the menu row, never at its start.
     load = _c_func(disp, "static void load_and_apply_analog_conf(")
-    # A saved 20 MHz setting is never replayed, and the renderer never sends a bw command.
-    assert "rf_bw=" not in _c_func(disp, "static void save_analog_conf(")
-    assert "set-bw %d" not in disp and "nset-bw" not in load
-    assert "set-bw" not in disp.replace("Never set-bw here", "")
+    assert "rf_bw=%d" in _c_func(disp, "static void save_analog_conf(")
+    assert "set-bw" not in load.replace("Never set-bw here", "")
+    setting = _c_func(disp, "static void apply_setting(")
+    case = setting[setting.index("case SET_RF_BW:"):]
+    case = case[:case.index("break;")]
+    assert 'snprintf(cmd, sizeof cmd, "set-bw %d\\n", ic->rf_bw);' in case and "ic->rf_bw = ic->rf_bw == 5 ? 4 : 5;" in case
+    assert disp.count("set-bw %d") == 1 and disp.count('"set-bw') == 1
     assert 'ODJI_DIR "/bw5_experimental"' in daemon and 'ODJI_DIR "/bw5_active"' in daemon
-    assert '"/data/local/tmp/odji/bw5_active"' in disp and "20 MHz (test)" in disp
-    # The guard attaches after the stream is up, so the launcher must rule it out up front.
+    assert '"/data/local/tmp/odji/bw5_active"' in disp and "20 MHz (test)" not in disp
+    # The bench flag's guard rule is unchanged: the guard attaches after the stream is up, so the launcher must
+    # rule it out up front. A menu choice creates no flag file, so it keeps the guarded UI.
     launcher = _read("n3_analog_launcher.sh")
     eligible = launcher[launcher.index("guard_eligible() {"):]
     assert "bw5_experimental" in eligible[:eligible.index("\n}")]
+    assert "rf_bw" not in launcher and "analog.conf" not in eligible[:eligible.index("\n}")]
+
+
+BW_PICK = r"""
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+typedef int64_t s64; typedef int32_t s32; typedef uint32_t u32;
+#define ODJI_CAP_BW5 (1u << 0)
+#define PATH_BW5_EXPERIMENTAL "bw5_experimental"
+#define PATH_BW5_ACTIVE "bw5_active"
+#define PATH_GUARD_ACK "analog-ack"
+#define PATH_MENU_CONF "analog.conf"
+@VERSION@
+static u32 g_rf_bw = 4u;
+static s64 sys_open(const char *p, int flags, int mode) { return open(p, flags, mode); }
+static s64 sys_read(int fd, void *b, size_t n) { return read(fd, b, (unsigned)n); }
+static int sys_close(int fd) { return close(fd); }
+static int sys_unlink(const char *p) { return unlink(p); }
+static u32 parse_hex(const char *s) { (void)s; return 0u; }
+static char said[256];
+static void out_str(const char *s) { snprintf(said, sizeof said, "%s", s); }
+@STARTS@
+@FUNCS@
+static void put(const char *path, const char *text)
+{
+    remove(path);
+    if (!text) return;
+    FILE *f = fopen(path, "w");
+    fputs(text, f);
+    fclose(f);
+}
+static void run(const char *name)
+{
+    said[0] = 0;
+    pick_startup_bw();
+    printf("%s=%u%s ", name, g_rf_bw, access(PATH_BW5_ACTIVE, F_OK) == 0 ? "a" : "");
+}
+int main(void)
+{
+    g_hook_caps = ODJI_CAP_BW5;
+    put(PATH_MENU_CONF, NULL); put(PATH_BW5_EXPERIMENTAL, NULL); put(PATH_GUARD_ACK, NULL);
+    run("none");
+    put(PATH_MENU_CONF, "conf_v=2\nband=A\nrf_bw=5\n");
+    run("menu");
+    put(PATH_GUARD_ACK, "lease");                      /* guarded session: the menu's choice still runs */
+    run("menu+guard");
+    put(PATH_MENU_CONF, "band=A\nrf_bw=5\n");          /* an old conf: the bandwidth of the moment, no choice */
+    run("old");
+    put(PATH_MENU_CONF, "conf_v=1\nrf_bw=5\n");
+    run("v1");
+    put(PATH_MENU_CONF, "conf_v=2\nrf_bw=4\n");
+    put(PATH_GUARD_ACK, NULL); put(PATH_BW5_EXPERIMENTAL, "");
+    run("bench");                                      /* the bench flag wins over a saved 10 MHz, unguarded */
+    put(PATH_GUARD_ACK, "lease");
+    run("bench+guard");                                /* ... and stays refused in a guarded session */
+    g_bw_next = 5u;
+    run("cmd5+guard");                                 /* set-bw 5 from the menu row: for this next start */
+    g_bw_next = 4u; put(PATH_MENU_CONF, "conf_v=2\nrf_bw=5\n");
+    run("cmd4");                                       /* set-bw 4 wins over the conf and the flag */
+    g_bw_next = 0u; put(PATH_BW5_EXPERIMENTAL, NULL);
+    g_hook_caps = 0u;
+    run("nocap");
+    printf("[%s] ", said);
+    g_hook_caps = ODJI_CAP_BW5; g_bw5_refused = 1;
+    run("refused");
+    printf("[%s]", said);
+    put(PATH_MENU_CONF, NULL); put(PATH_GUARD_ACK, NULL); put(PATH_BW5_ACTIVE, NULL);
+    return 0;
+}
+"""
+
+
+def test_bw5_startup_pick_follows_the_menu_command_flag_and_hook(tmp_path: Path) -> None:
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("Host C compiler unavailable")
+    daemon = _read("s2_sdr_daemon_n3.c")
+    funcs = "\n".join(_c_func(daemon, sig) for sig in (
+        "static s32 parse_dec(const char *s)", "static int path_exists(const char *p)",
+        "static u32 menu_conf_rf_bw(void)"))
+    globals_ = "\n".join(re.search(rf"^static (?:int|u32) {g};.*$", daemon, re.M)[0]
+                          for g in ("g_hook_caps", "g_bw5_refused", "g_bw_next"))
+    funcs += "\n" + globals_ + "\n" + "\n".join(_c_func(daemon, sig) for sig in (
+        "static int bw5_request(void)", "static int bw5_allowed(int request)", "static void pick_startup_bw(void)"))
+    starts = re.search(r"^static int starts_with\(.*$", daemon, re.M)[0]
+    version = re.search(r"^#define MENU_CONF_VERSION .*$", daemon, re.M)[0]
+    src = tmp_path / "bw.c"
+    src.write_text(BW_PICK.replace("@VERSION@", version).replace("@STARTS@", starts).replace("@FUNCS@", funcs),
+                   encoding="utf-8")
+    exe = tmp_path / "bw.exe"
+    subprocess.run([compiler, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(src), "-o", str(exe)],
+                   check=True, timeout=90)
+    out = subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30).stdout
+    assert out == ("none=4 menu=5a menu+guard=5a old=4 v1=4 bench=5a bench+guard=4 cmd5+guard=5a cmd4=4 "
+                   "nocap=4 [[sdr] RF bandwidth: 10 MHz (these radio hooks have no 20 MHz support)\n] "
+                   "refused=4 [[sdr] RF bandwidth: 10 MHz (the hook could not decode the 20 MHz rate)\n]")
 
 
 def test_hook_rehold_only_after_confirmed_switch_and_settle() -> None:

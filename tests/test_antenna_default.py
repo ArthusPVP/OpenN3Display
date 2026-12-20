@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""DUAL (ANT2 + ANT3 combined) is the antenna mode Analog starts with, and how it falls back to one antenna.
+"""QUAD (all four chains combined) is the antenna mode Analog starts with, and how it falls back: to DUAL (ANT2 + ANT3)
+with radio hooks that lack ODJI_CAP_QUAD, to one antenna at 20 MHz or after DUAL/QUAD lost the radio, and back to the
+setting at 10 MHz.
 
 The daemon's own lines are cut out of s2_sdr_daemon_n3.c and compiled with stand-ins for the radio."""
 from __future__ import annotations
@@ -39,7 +41,7 @@ def _run(tmp_path: Path, code: str) -> str:
     return subprocess.run([exe], check=True, timeout=30, capture_output=True, text=True).stdout
 
 
-def test_menu_starts_on_dual_and_offers_all_four(tmp_path: Path) -> None:
+def test_menu_starts_on_quad_and_offers_all_five(tmp_path: Path) -> None:
     tables = _between(DISP, "static const char *k_ant_names", "};") + "\n" + _between(DISP, "static const char *k_ant_cmds", "};")
     out = _run(tmp_path, '#include <stdio.h>\n#include "n3_menu.h"\n' + tables + r'''
 int main(void)
@@ -48,7 +50,8 @@ int main(void)
     for (int m = ANT_DEFAULT, i = 0; i < ANT_MODES; i++, m = (m + ANT_MODES + 1) % ANT_MODES) printf("%s ", k_ant_names[m]);
     return 0;
 }''')
-    assert out.splitlines() == ["DUAL=set-antenna dual", "DUAL QUAD AUTO ANT2 ANT3 "]
+    assert out.splitlines() == ["QUAD=set-antenna quad", "QUAD AUTO ANT2 ANT3 DUAL "]
+    assert re.search(r"ANT_DEFAULT = ANT_QUAD \};", MENU)
     init = _between(DISP, "static void input_init(", "\n}\n")
     assert re.search(r"ic->ant_mode = ANT_DEFAULT;", init)
     # Chosen for one session: neither saved nor read back.
@@ -61,6 +64,12 @@ def test_daemon_knows_every_command_the_menu_sends() -> None:
     parse = _between(DAEMON, 'starts_with(line, "set-antenna ")', "g_ant_probe_rem = 1u;")
     for mode, number in (("auto", "0u"), ("ant2", "1u"), ("ant3", "2u"), ("dual", "ANT_DUAL"), ("quad", "ANT_QUAD")):
         assert re.search(rf'starts_with\(av, "{mode}"\)\)\s+cur_ant = {number};', parse), mode
+
+
+def test_daemon_and_menu_start_on_the_same_mode() -> None:
+    """The renderer sends k_ant_cmds[ANT_DEFAULT] at start; the daemon must already be on that mode."""
+    assert re.search(r"^#define ANT_DEFAULT ANT_QUAD$", DAEMON, re.M)
+    assert re.search(r"^    u32 cur_ant  = ANT_DEFAULT;$", DAEMON, re.M)
 
 
 STATE = r'''
@@ -92,7 +101,11 @@ def _daemon_model() -> str:
 static u32 dup_streak, dup_fix_tries, last_tuned_nf = 0x0a00u;
 static u64 last_dup_fix_us;
 static int pipe_pending_reset, fd = 3;
-static u32 route(void) {{ const u32 a = ant_in_use(cur_ant); return a >= 5u ? 4u : a >= 1u ? a - 1u : 9u; }}  /* 9: AUTO picks */
+static u32 route(void)          /* the stream request's chain: 15 = 0x0f QUAD, 4 = DUAL, 9 = AUTO picks */
+{{
+    const u32 a = ant_in_use(cur_ant);
+    return a == ANT_QUAD ? 0x0fu : a >= 5u ? 4u : a >= 1u ? a - 1u : 9u;
+}}
 static void epoch_ok(void)      /* one block of pictures arrived */
 {{
     const u32 asel = route();
@@ -108,10 +121,41 @@ static void epoch_failed(u32 site)
 '''
 
 
-def test_dual_is_the_start_mode_and_one_retune_keeps_it(tmp_path: Path) -> None:
+def test_quad_is_the_start_mode(tmp_path: Path) -> None:
     out = _run(tmp_path, _daemon_model() + r'''
 int main(void)
 {
+    printf("%u %u ", cur_ant, route());
+    dup = dup_after_tune = 1;                               /* the DUAL-only 16-byte format: no heal retune for QUAD */
+    for (int i = 0; i < 100; i++) epoch_ok();
+    printf("%u %d %d", route(), tunes, g_dual_fallback);
+    return 0;
+}''')
+    assert out == "6 15 15 0 0"
+
+
+def test_quad_runs_as_dual_without_the_hook_cap(tmp_path: Path) -> None:
+    """An older AP hook has no 4-antenna support: QUAD is sent as DUAL, with DUAL's own heal of the 16-byte start."""
+    out = _run(tmp_path, _daemon_model() + r'''
+int main(void)
+{
+    g_hook_caps = 0u;
+    printf("%u ", route());
+    dup = 1; dup_after_tune = 0;
+    for (int i = 0; i < 100; i++) epoch_ok();
+    printf("%u %d %d ", route(), tunes, g_dual_fallback);
+    g_hook_caps = ODJI_CAP_QUAD;                            /* a newer hook after a restart: QUAD again */
+    printf("%u", route());
+    return 0;
+}''')
+    assert out == "4 4 1 0 15"
+
+
+def test_dual_by_hand_and_one_retune_keeps_it(tmp_path: Path) -> None:
+    out = _run(tmp_path, _daemon_model() + r'''
+int main(void)
+{
+    cur_ant = ANT_DUAL;
     printf("%u ", route());
     for (int i = 0; i < 100; i++) epoch_ok();               /* 8 bytes per sample: nothing to repair */
     printf("%u %d ", route(), tunes);
@@ -127,6 +171,7 @@ def test_stuck_dup_and_lost_usb_end_on_auto(tmp_path: Path) -> None:
     main = r'''
 int main(void)
 {
+    cur_ant = ANT_DUAL;
     %s
     printf("%%u probe=%%u tunes=%%d crashed=%%d ", route(), g_ant_probe_rem, tunes, g_dual_crashed);
     for (int i = 0; i < 100; i++) epoch_ok();
@@ -142,17 +187,51 @@ int main(void)
     assert other.startswith("4 probe=0 tunes=0 crashed=0 ")  # a stream error alone is no reason
 
 
-def test_20mhz_runs_on_one_antenna_and_leaves_dual_for_10mhz(tmp_path: Path) -> None:
-    """The radio hook refuses two antennas at 20 MHz (0xe0000006), which would cost a radio reset on every start."""
+def test_quad_that_lost_the_radio_ends_on_auto_until_the_setting_changes(tmp_path: Path) -> None:
+    out = _run(tmp_path, _daemon_model() + r'''
+int main(void)
+{
+    epoch_failed(13u);
+    printf("%u probe=%u crashed=%d ", route(), g_ant_probe_rem, g_dual_crashed);
+    g_dual_fallback = g_dual_crashed;                       /* a new channel: the fallback stays */
+    printf("%u", route());
+    return 0;
+}''')
+    assert out == "9 probe=1 crashed=1 9"
+
+
+def test_20mhz_runs_on_one_antenna_and_brings_quad_back_at_10mhz(tmp_path: Path) -> None:
+    """At 20 MHz the hook takes one antenna only; the setting (QUAD, or QUAD shown as DUAL without the cap) is kept
+    and runs again as soon as a start is at 10 MHz."""
     out = _run(tmp_path, _daemon_model() + r'''
 int main(void)
 {
     g_rf_bw = 5u;
     printf("%u ", route());
+    epoch_failed(13u);                                      /* not QUAD's fault: it was not running */
+    printf("%d%d %u ", g_dual_fallback, g_dual_crashed, cur_ant);
+    g_rf_bw = 4u;
+    printf("%u ", route());
+    g_hook_caps = 0u;
+    g_rf_bw = 5u; printf("%u ", route());
+    g_rf_bw = 4u; printf("%u", route());
+    return 0;
+}''')
+    assert out == "9 00 6 15 9 4"
+
+
+def test_20mhz_runs_on_one_antenna_and_leaves_dual_for_10mhz(tmp_path: Path) -> None:
+    """The radio hook refuses two antennas at 20 MHz (0xe0000006), which would cost a radio reset on every start."""
+    out = _run(tmp_path, _daemon_model() + r'''
+int main(void)
+{
+    cur_ant = ANT_DUAL;
+    g_rf_bw = 5u;
+    printf("%u ", route());
     epoch_failed(13u);                                      /* not DUAL's fault: it was not running */
     printf("%d%d ", g_dual_fallback, g_dual_crashed);
     cur_ant = 1u; printf("%u ", route());
-    cur_ant = ANT_DEFAULT; g_rf_bw = 4u;
+    cur_ant = ANT_DUAL; g_rf_bw = 4u;
     printf("%u", route());
     return 0;
 }''')

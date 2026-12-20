@@ -58,7 +58,9 @@
 #define WAIT_LAST_WORD_US 2000000ULL    /* how long the reason for leaving stays on screen */
 #define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"
 #define CHOICE_CONF_PATH "/data/dji/analog/choice.conf" /* Settings > Analog: channel of the next start */
-#define ANALOG_CONF_VERSION 2 /* 2: HYBRID default, rf_bw no longer saved */
+/* 2: HYBRID default. rf_bw (the menu's Bandwidth for the next start) is read only from a conf_v >= 2 conf: older
+ * confs saved the bandwidth of the moment, which is no choice. The receiver reads rf_bw from this file itself. */
+#define ANALOG_CONF_VERSION 2
 #define BW5_ACTIVE_PATH "/data/local/tmp/odji/bw5_active" /* written by the daemon */
 #define STATUS_PATH "/data/local/tmp/odji/analog.status"
 #define SCAN_RESULTS_PATH "/data/local/tmp/odji/scan-results.txt"
@@ -168,9 +170,10 @@ static int dvr_mode; /* 0: MP4, 1: AVI, 2: MP4 + HUD */
 #define SATURATION_MAX 120
 #define SATURATION_STEP 10
 /* Picture tuning sent to the receiver (analog.cmd set-brightness / set-contrast / set-gamma / set-sharpness /
- * set-despike / set-mono-comb). The receiver documents and clamps the ranges; its headers are not included here
- * (linking permission, THIRD_PARTY_NOTICES.md 1.1), so they are repeated. 0 is neutral for the four levels; the
- * Streak and Mono comb filters start on (MENU_DESPIKE_DEFAULT, MENU_MONO_COMB_DEFAULT in n3_menu.h). */
+ * set-despike / set-mono-comb / set-chroma-smooth / set-weak-adapt). The receiver documents and clamps the ranges;
+ * its headers are not included here (linking permission, THIRD_PARTY_NOTICES.md 1.1), so they are repeated. 0 is
+ * neutral for the four levels; the Streak, Mono comb, Chroma smooth and Weak-signal adapt filters start on
+ * (MENU_*_DEFAULT in n3_menu.h). */
 #define PICTURE_ADJ_MAX 20   /* brightness, contrast, gamma: -20..20 */
 #define PICTURE_ADJ_STEP 5
 #define SHARPNESS_MAX 3      /* 0 = the receiver's soft filter, 1..3 = sharper */
@@ -740,6 +743,8 @@ typedef struct {
     int brightness, contrast, gamma; /* -PICTURE_ADJ_MAX..PICTURE_ADJ_MAX, 0 = neutral */
     int sharpness;                   /* 0..SHARPNESS_MAX, 0 = default */
     int despike, mono_comb;          /* 0 = off */
+    int chroma_smooth, weak_adapt;   /* 0 = off */
+    int rf_bw;                       /* bw code for the next start: 4 = 10 MHz, 5 = 20 MHz */
     uint64_t back_down_us;
     uint64_t reopen_at;   /* next retry for missing input devices */
     const char *cmd_path;
@@ -927,8 +932,11 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->saturation = 60;
     ic->brightness = ic->contrast = ic->gamma = 0;   /* picture tuning: levels neutral */
     ic->sharpness = 0;
-    ic->despike = MENU_DESPIKE_DEFAULT;               /* the two filters on, as in the receiver */
+    ic->despike = MENU_DESPIKE_DEFAULT;               /* the filters on, as in the receiver */
     ic->mono_comb = MENU_MONO_COMB_DEFAULT;
+    ic->chroma_smooth = MENU_CHROMA_SMOOTH_DEFAULT;
+    ic->weak_adapt = MENU_WEAK_ADAPT_DEFAULT;
+    ic->rf_bw = MENU_RF_BW_DEFAULT;                   /* 10 MHz */
     ic->back_down_us = 0;
     ic->cmd_path = cmd_path;
     for (int i = 0; i < 4; i++)
@@ -945,11 +953,13 @@ static void save_analog_conf(const input_ctl_t *ic)
     fprintf(fp,
             "conf_v=%d\nband=%c\nch=%d\nstd=%d\nfast_bw=%d\npreset=%d\nauto_level=%d\n"
             "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\ndvr_mode=%d\n"
-            "brightness=%d\ncontrast=%d\ngamma=%d\nsharpness=%d\ndespike=%d\nmono_comb=%d\n",
+            "brightness=%d\ncontrast=%d\ngamma=%d\nsharpness=%d\ndespike=%d\nmono_comb=%d\n"
+            "chroma_smooth=%d\nweak_adapt=%d\nrf_bw=%d\n",
             ANALOG_CONF_VERSION, k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
             ic->fast_bw, ic->preset, ic->auto_level,
             ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation, dvr_mode,
-            ic->brightness, ic->contrast, ic->gamma, ic->sharpness, ic->despike, ic->mono_comb);
+            ic->brightness, ic->contrast, ic->gamma, ic->sharpness, ic->despike, ic->mono_comb,
+            ic->chroma_smooth, ic->weak_adapt, ic->rf_bw);
     fclose(fp);
     (void)rename(tmp, ANALOG_CONF_PATH);
 }
@@ -1041,9 +1051,9 @@ static void picture_adj_text(char *out, size_t n, int value)
     snprintf(out, n, value ? "%+d" : "%d", value);
 }
 
-/* At the start, only what differs from the receiver's own defaults (levels 0, the two filters on): with an old
+/* At the start, only what differs from the receiver's own defaults (levels 0, the filters on): with an old
  * conf, or none, nothing more is sent than before, and a value a bench script gave the receiver is not undone.
- * A saved despike=0 or mono_comb=0 is a choice and is sent. */
+ * A saved despike=0, mono_comb=0, chroma_smooth=0 or weak_adapt=0 is a choice and is sent. */
 static void send_picture_tuning(const input_ctl_t *ic)
 {
     char cmd[192], *p = cmd;
@@ -1056,6 +1066,10 @@ static void send_picture_tuning(const input_ctl_t *ic)
         p += snprintf(p, (size_t)(end - p), "set-despike %d\n", ic->despike);
     if (ic->mono_comb != MENU_MONO_COMB_DEFAULT)
         p += snprintf(p, (size_t)(end - p), "set-mono-comb %d\n", ic->mono_comb);
+    if (ic->chroma_smooth != MENU_CHROMA_SMOOTH_DEFAULT)
+        p += snprintf(p, (size_t)(end - p), "set-chroma-smooth %d\n", ic->chroma_smooth);
+    if (ic->weak_adapt != MENU_WEAK_ADAPT_DEFAULT)
+        p += snprintf(p, (size_t)(end - p), "set-weak-adapt %d\n", ic->weak_adapt);
     if (p != cmd) send_analog_cmd(ic->cmd_path, cmd);
 }
 
@@ -1064,7 +1078,7 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
     send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
     FILE *fp = fopen(ANALOG_CONF_PATH, "r");
     const int have_conf = fp != NULL;
-    int conf_v = 0, saved_preset = -1;
+    int conf_v = 0, saved_preset = -1, saved_rf_bw = 0;
     char line[64];
     while (fp && fgets(line, sizeof line, fp)) {
         char *eq = strchr(line, '=');
@@ -1089,8 +1103,9 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
         } else if (strcmp(k, "preset") == 0) {
             saved_preset = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "rf_bw") == 0) {
-            /* Never replayed: a bw change on a live radio is a site=5 trigger and
-             * 20 MHz is experimental (audit P0-5). Each session starts at 10 MHz. */
+            /* Shown and saved only. Never sent: the receiver reads it at its next start (pick_startup_bw),
+             * because a bw change on a live radio is a site=5 trigger (audit P0-5). */
+            saved_rf_bw = atoi(v);
         } else if (strcmp(k, "auto_level") == 0) {
             ic->auto_level = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "vsign") == 0) {
@@ -1118,14 +1133,20 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             ic->despike = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "mono_comb") == 0) {
             ic->mono_comb = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "chroma_smooth") == 0) {
+            ic->chroma_smooth = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "weak_adapt") == 0) {
+            ic->weak_adapt = atoi(v) ? 1 : 0;
         }
     }
     if (fp) fclose(fp);
     /* Confs written before conf_v=2 saved the old QUALITY default, not a choice:
      * move them to HYBRID once; the next save records conf_v=2. */
     if (saved_preset >= 0 && conf_v >= ANALOG_CONF_VERSION) ic->preset = saved_preset;
+    if (conf_v >= ANALOG_CONF_VERSION && (saved_rf_bw == 4 || saved_rf_bw == 5)) ic->rf_bw = saved_rf_bw;
     /* Always push the decoder preferences (defaults when there is no conf), so the
-     * daemon and this renderer agree from the first frame. Never set-bw here. */
+     * daemon and this renderer agree from the first frame. Never set-bw here: the
+     * receiver has read rf_bw itself before its first bandwidth write. */
     char cmd[256];
     snprintf(cmd, sizeof cmd,
              "set-standard %d\n%sset-preset %d\nset-auto-level %d\n"
@@ -1220,6 +1241,23 @@ static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
     case SET_MONO_COMB:
         ic->mono_comb = !ic->mono_comb;
         snprintf(cmd, sizeof cmd, "set-mono-comb %d\n", ic->mono_comb);
+        send_analog_cmd(ic->cmd_path, cmd);
+        break;
+    case SET_CHROMA_SMOOTH:
+        ic->chroma_smooth = !ic->chroma_smooth;
+        snprintf(cmd, sizeof cmd, "set-chroma-smooth %d\n", ic->chroma_smooth);
+        send_analog_cmd(ic->cmd_path, cmd);
+        break;
+    case SET_WEAK_ADAPT:
+        ic->weak_adapt = !ic->weak_adapt;
+        snprintf(cmd, sizeof cmd, "set-weak-adapt %d\n", ic->weak_adapt);
+        send_analog_cmd(ic->cmd_path, cmd);
+        break;
+    case SET_RF_BW:
+        /* For the next Analog start only. The receiver never changes the bandwidth while it streams
+         * (CLAUDE.md section 4): set-bw only records the choice, and rf_bw in the conf keeps it. */
+        ic->rf_bw = ic->rf_bw == 5 ? 4 : 5;
+        snprintf(cmd, sizeof cmd, "set-bw %d\n", ic->rf_bw);
         send_analog_cmd(ic->cmd_path, cmd);
         break;
     case SET_COUNT:
@@ -1356,6 +1394,10 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     static const char *const sharp[SHARPNESS_MAX + 1] = { "Off", "Low", "Medium", "High" };
     static hud_view hud;
     static char sat[8], trying[32], bright[8], contr[8], gam[8];
+    /* Bandwidth: the one running now, or the one picked for the next start */
+    const int wide_now = ic->read.wide_radio, wide_next = ic->rf_bw == 5;
+    const char *const rf_bw = wide_next == wide_now ? (wide_now ? "20 MHz" : "10 MHz")
+                            : wide_next ? "20 MHz next start" : "10 MHz next start";
     const char *notice = dvr_notice_text();
     const int scanning = shm->mode == 2u && frame_age < SCAN_STEP_US, searching = scanning || ic->chan.n_tries;
     if (ic->chan.n_tries && !notice) {
@@ -1380,7 +1422,7 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
                : shm->hud_meta & (1u << 10) ? (int)((shm->hud_meta >> 11) & 0x1fffu) : -1,
         .goggles_mv = ic->read.goggles_mv, .status_line = ic->show_osd && !searching,
         .notice = notice, .notice_bad = notice && notice != trying && dvr_notice_bad,
-        .clip = clip_text(), .radio = ic->read.wide_radio ? "20 MHz (test)" : "10 MHz",
+        .clip = clip_text(),
         .value = {
             [SET_ASPECT] = ic->aspect_16_9 ? "16:9" : "4:3", [SET_SATURATION] = sat,
             [SET_BW] = ic->fast_bw ? "On" : "Off", [SET_STANDARD] = std[ic->std_mode],
@@ -1390,6 +1432,8 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
             [SET_BRIGHTNESS] = bright, [SET_CONTRAST] = contr, [SET_GAMMA] = gam,
             [SET_SHARPNESS] = sharp[ic->sharpness], [SET_DESPIKE] = ic->despike ? "On" : "Off",
             [SET_MONO_COMB] = ic->mono_comb ? "On" : "Off",
+            [SET_CHROMA_SMOOTH] = ic->chroma_smooth ? "On" : "Off", [SET_WEAK_ADAPT] = ic->weak_adapt ? "On" : "Off",
+            [SET_RF_BW] = rf_bw,
         },
         .anim_ms = (unsigned)(now / 1000u),
     };

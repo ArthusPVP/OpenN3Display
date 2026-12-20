@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Goal 4 weak-signal decoder experiments (weak_adapt, chroma_smooth): off by default, on only with the file
-ODJI_DIR/exp_<name> at start or analog.cmd set-<name> 1, and with both off the decoder output stays byte-identical
-to main. The identity itself is the golden-hash check in sdr/cvbs/test_cvbs_quality.c (suite cvbs_quality in
-test_analog_native.py). This file checks the wiring and, when the main ref is there, rebuilds main's decoder and
-compares hashes. Offline checks only."""
+"""Goal 4 weak-signal decoder filters (weak_adapt, chroma_smooth) and the two radio-side features that came with them
+(pa_prearm, bw5_v2): the receiver turns all four on by default since v0.6.0. Each one goes off for good with the file
+ODJI_DIR/no_<name> at start, or for the session with analog.cmd set-<name> 0 (the goggles menu's Advanced rows send
+set-chroma-smooth / set-weak-adapt).
+
+The decoder library itself is unchanged: its cvbs_cfg_t fields stay 0 unless a caller sets them (and are ignored
+without the ext magic), and with both off its output stays byte-identical to main. The identity itself is the
+golden-hash check in sdr/cvbs/test_cvbs_quality.c (suite cvbs_quality in test_analog_native.py). This file checks
+the wiring and, when the main ref is there, rebuilds main's decoder and compares hashes. Offline checks only."""
 
 from __future__ import annotations
 
@@ -18,12 +22,21 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 ROOT = REPO / "device" / "analog-sdr"
 CVBS = ROOT / "sdr" / "cvbs"
-DAEMON = (ROOT / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8")
+DAEMON = (ROOT / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8").replace("\r\n", "\n")
+MENU = (ROOT / "n3_menu.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+DISP = (ROOT / "n3_analog_disp.c").read_text(encoding="utf-8").replace("\r\n", "\n")
 
-FLAGS = {  # analog.cmd prefix: (global, exp file)
-    "set-weak-adapt ": ("g_weak_adapt", "exp_weak_adapt"),
-    "set-chroma-smooth ": ("g_chroma_smooth", "exp_chroma_smooth"),
+FLAGS = {  # analog.cmd prefix: (global, opt-out file)
+    "set-weak-adapt ": ("g_weak_adapt", "no_weak_adapt"),
+    "set-chroma-smooth ": ("g_chroma_smooth", "no_chroma_smooth"),
 }
+# All four default-on features: global, opt-out file, analog.cmd prefix, the value type's "on" literal
+DEFAULT_ON = (
+    ("g_weak_adapt", "no_weak_adapt", "set-weak-adapt ", "1"),
+    ("g_chroma_smooth", "no_chroma_smooth", "set-chroma-smooth ", "1"),
+    ("g_pa_prearm", "no_pa_prearm", "set-pa-prearm ", "1u"),
+    ("g_bw5_v2", "no_bw5_v2", "set-bw5-v2 ", "1u"),
+)
 
 
 def _function(src: str, name: str) -> str:
@@ -33,18 +46,94 @@ def _function(src: str, name: str) -> str:
 
 
 @pytest.mark.parametrize("prefix", sorted(FLAGS))
-def test_flag_is_off_by_default_and_opt_in(prefix: str) -> None:
-    var, exp = FLAGS[prefix]
-    path = "PATH_EXP_" + exp[len("exp_"):].upper()
-    assert f'#define {path}' in DAEMON and f'ODJI_DIR "/{exp}"' in DAEMON
-    assert re.search(rf"^static int {var}\s*= 0;", DAEMON, re.M), var
+def test_flag_is_on_by_default_with_an_opt_out(prefix: str) -> None:
+    var, opt_out = FLAGS[prefix]
+    path = "PATH_" + opt_out.upper()
+    assert f'#define {path}' in DAEMON and f'ODJI_DIR "/{opt_out}"' in DAEMON
+    assert re.search(rf"^static int {var}\s*= 1;", DAEMON, re.M), var
     main = _function(DAEMON, "c_main")
-    assert f"{var} = path_exists({path}) ? 1 : 0;" in main
+    assert f"{var} = path_exists({path}) ? 0 : 1;" in main
+    # the old opt-in files are gone: nothing turns a filter on that is already on
+    assert f'"/exp_{opt_out[len("no_"):]}"' not in DAEMON
     # the analog.cmd handler: its own offset, 0|1 only, next to the other decoder commands
     m = re.search(rf'starts_with\(line, "{re.escape(prefix)}"\)\) \{{\s*{var} = parse_dec\(line \+ (\d+)\) \? 1 : 0;', DAEMON)
     assert m and int(m[1]) == len(prefix), prefix
     assert DAEMON.count(f'"{prefix}"') == 1
     assert DAEMON.index('"set-auto-level "') < DAEMON.index(f'"{prefix}"') < DAEMON.index('"set-bw "')
+
+
+def test_daemon_startup_defaults_and_opt_out_files(tmp_path: Path) -> None:
+    """c_main's own lines for the four features, run for every combination of opt-out files."""
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("Host C compiler unavailable")
+    main = _function(DAEMON, "c_main")
+    lines, defines, globals_ = [], [], []
+    for var, opt_out, prefix, on in DEFAULT_ON:
+        path = "PATH_" + opt_out.upper()
+        defines.append(re.search(rf"^#define {path} .*$", DAEMON, re.M)[0])
+        decl = re.search(rf"^static (?:volatile )?(?:int|u32) {var}\s*= (\w+);", DAEMON, re.M)
+        assert decl and decl[1] == on, var                  # on before main runs, too
+        globals_.append(decl[0])
+        start = main.index(f"    {var} = path_exists({path})")
+        lines.append(main[start:main.index(";", start) + 1])
+        # the session command: its own offset, any non-zero is on
+        m = re.search(rf'starts_with\(line, "{re.escape(prefix)}"\)\) \{{\s*{var} = \(?parse_dec\(line \+ (\d+)\)', DAEMON)
+        assert m and int(m[1]) == len(prefix), prefix
+    names = [v for v, *_ in DEFAULT_ON]
+    code = ("#include <stdio.h>\n#include <string.h>\n#include <stdint.h>\ntypedef uint32_t u32;\n"
+            '#define ODJI_DIR "/data/local/tmp/odji"\n' + "\n".join(defines) + "\n" + "\n".join(globals_) + r'''
+static unsigned present;   /* bit i: opt-out file i exists */
+static const char *const files[] = { @FILES@ };
+static int path_exists(const char *p)
+{
+    for (unsigned i = 0; i < sizeof files / sizeof files[0]; i++) if (!strcmp(p, files[i])) return (present >> i) & 1u;
+    return 0;
+}
+static void out_str(const char *s) { (void)s; }
+int main(void)
+{
+    for (present = 0; present < 16u; present++) {
+@LINES@
+        printf("%u%u%u%u ", (unsigned)@V0@, (unsigned)@V1@, (unsigned)@V2@, (unsigned)@V3@);
+    }
+    return 0;
+}''')
+    code = (code.replace("@FILES@", ", ".join("PATH_" + o.upper() for _, o, *_ in DEFAULT_ON))
+                .replace("@LINES@", "\n".join(lines))
+                .replace("@V0@", names[0]).replace("@V1@", names[1]).replace("@V2@", names[2]).replace("@V3@", names[3]))
+    src, exe = tmp_path / "flags.c", tmp_path / "flags.exe"
+    src.write_text(code, encoding="utf-8")
+    subprocess.run([compiler, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(src), "-o", str(exe)],
+                   check=True, timeout=90)
+    out = subprocess.run([str(exe)], capture_output=True, text=True, check=True, timeout=30).stdout.split()
+    # each file turns off exactly its own feature, and nothing turns one on
+    assert out == ["".join("0" if (p >> i) & 1 else "1" for i in range(4)) for p in range(16)]
+
+
+def test_menu_defaults_match_the_receiver() -> None:
+    """The menu starts both filters on, as the receiver does, and sends them at start only when the saved choice is
+    off: a session started with an opt-out file is not turned back on by a conf that never changed them."""
+    assert "#define MENU_CHROMA_SMOOTH_DEFAULT 1" in MENU and "#define MENU_WEAK_ADAPT_DEFAULT 1" in MENU
+    tuning = _function(DISP, "send_picture_tuning")
+    assert "if (ic->chroma_smooth != MENU_CHROMA_SMOOTH_DEFAULT)" in tuning
+    assert "if (ic->weak_adapt != MENU_WEAK_ADAPT_DEFAULT)" in tuning
+    setting = _function(DISP, "apply_setting")
+    for kind, field, cmd in (("SET_CHROMA_SMOOTH", "chroma_smooth", "set-chroma-smooth"),
+                             ("SET_WEAK_ADAPT", "weak_adapt", "set-weak-adapt")):
+        case = setting[setting.index(f"case {kind}:"):]
+        case = case[:case.index("break;")]
+        assert f"ic->{field} = !ic->{field};" in case and f'"{cmd} %d\\n", ic->{field}' in case
+        assert "send_analog_cmd(ic->cmd_path, cmd);" in case       # live, this session
+
+
+def test_raw_decoder_defaults_stay_off() -> None:
+    """Only the daemon turns the filters on; the library never does, so its golden hashes keep meaning 'off'."""
+    lib = "".join((CVBS / n).read_text(encoding="utf-8") for n in ("cvbs.c", "cvbs_sync.c", "cvbs_line.c",
+                                                                 "cvbs_field.c", "cvbs_yuv.c"))
+    assert re.findall(r"\b(?:weak_adapt|chroma_smooth)\s*=(?!=)[^;]*;", lib) == ["weak_adapt = k->chroma_smooth = 0;"]
+    bench = (CVBS / "test_cvbs_quality.c").read_text(encoding="utf-8")
+    assert "c->weak_adapt = c->chroma_smooth = 0;" in bench    # the default-output hash case
 
 
 def test_decoder_config_gets_the_flags_as_0_or_1() -> None:

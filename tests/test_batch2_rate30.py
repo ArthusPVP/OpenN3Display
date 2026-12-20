@@ -447,7 +447,9 @@ def test_daemon_bandwidth_is_startup_only() -> None:
     setbw = setbw[:setbw.index("} else if (starts_with")]
     assert "n3_tune_and_clock" not in setbw and "CMD_SET_BW" not in setbw and "g_rf_bw =" not in setbw
     pick = _c_func(d, "static void pick_startup_bw(void)")
-    assert "bw5_allowed()" in pick and "g_hook_caps & ODJI_CAP_BW5" in pick and "g_bw5_refused" in pick
+    assert "bw5_allowed(request)" in pick and "g_hook_caps & ODJI_CAP_BW5" in pick and "g_bw5_refused" in pick
+    # set-bw only records the choice for the next start
+    assert "g_bw_next = (parse_dec(line + 7) == 5) ? 5u : 4u;" in setbw
     # Chosen on a fresh Analog entry only, before the first bandwidth write.
     entry = d[d.index('starts_with(line, "set-mode analog")'):]
     assert (entry.index("ensure_analog_rf(&fd)") < entry.index("if (!was_analog) {\n                                pick_startup_bw();")

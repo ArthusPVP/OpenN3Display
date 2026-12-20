@@ -264,6 +264,7 @@ static int dvr_mode;
 typedef struct {
     int band_idx, ch_idx, std_mode, fast_bw, preset, auto_level, ant_mode, vsign_pos, aspect_16_9, show_osd;
     int saturation, brightness, contrast, gamma, sharpness, despike, mono_comb;
+    int chroma_smooth, weak_adapt, rf_bw;
     const char *cmd_path;
 } input_ctl_t;
 static char sent[4096];
@@ -279,7 +280,8 @@ static input_ctl_t fresh(void)
 {
     input_ctl_t ic = { .ch_idx = 0, .preset = 1, .ant_mode = ANT_DUAL, .vsign_pos = 1, .aspect_16_9 = 1,
                        .saturation = 60, .despike = MENU_DESPIKE_DEFAULT, .mono_comb = MENU_MONO_COMB_DEFAULT,
-                       .cmd_path = "analog.cmd" };
+                       .chroma_smooth = MENU_CHROMA_SMOOTH_DEFAULT, .weak_adapt = MENU_WEAK_ADAPT_DEFAULT,
+                       .rf_bw = MENU_RF_BW_DEFAULT, .cmd_path = "analog.cmd" };
     sent[0] = 0;
     return ic;
 }
@@ -295,12 +297,13 @@ static void put(const char *text)
 static int neutral(const input_ctl_t *ic)
 {
     return !ic->brightness && !ic->contrast && !ic->gamma && !ic->sharpness && ic->despike == 1 &&
-           ic->mono_comb == 1;
+           ic->mono_comb == 1 && ic->chroma_smooth == 1 && ic->weak_adapt == 1;
 }
 static int sent_tuning(void)
 {
     static const char *const cmds[] = { "set-brightness", "set-contrast", "set-gamma", "set-sharpness",
-                                        "set-despike", "set-mono-comb" };
+                                        "set-despike", "set-mono-comb", "set-chroma-smooth", "set-weak-adapt",
+                                        "set-bw" };
     for (unsigned i = 0; i < sizeof cmds / sizeof cmds[0]; i++) if (strstr(sent, cmds[i])) return 1;
     return 0;
 }
@@ -338,6 +341,30 @@ int main(void)
     CHECK(ic.despike == 1 && ic.mono_comb == 0);
     CHECK(strstr(sent, "set-contrast 15\n") && !strstr(sent, "set-brightness") && !strstr(sent, "set-despike"));
     CHECK(strstr(sent, "set-mono-comb 0\n") != NULL);
+    /* The weak-signal filters: on unless saved off; a saved off is sent, and never set-bw at the start. */
+    ic = fresh();
+    put("conf_v=2\nchroma_smooth=0\nweak_adapt=1\nrf_bw=5\n");
+    load_and_apply_analog_conf(&ic, 0, 0);
+    CHECK(ic.chroma_smooth == 0 && ic.weak_adapt == 1 && ic.rf_bw == 5);
+    CHECK(strstr(sent, "set-chroma-smooth 0\n") && !strstr(sent, "set-weak-adapt") && !strstr(sent, "set-bw"));
+    ic = fresh();
+    put("conf_v=2\nchroma_smooth=1\nweak_adapt=0\nrf_bw=4\n");
+    load_and_apply_analog_conf(&ic, 0, 0);
+    CHECK(ic.chroma_smooth == 1 && ic.weak_adapt == 0 && ic.rf_bw == 4);
+    CHECK(strstr(sent, "set-weak-adapt 0\n") && !strstr(sent, "set-chroma-smooth"));
+    /* rf_bw is a choice only in a conf_v >= 2 conf (older ones saved the bandwidth of the moment), and only 4 or 5. */
+    ic = fresh();
+    put("rf_bw=5\n");
+    load_and_apply_analog_conf(&ic, 0, 0);
+    CHECK(ic.rf_bw == 4 && !sent_tuning());
+    ic = fresh();
+    put("conf_v=1\nrf_bw=5\n");
+    load_and_apply_analog_conf(&ic, 0, 0);
+    CHECK(ic.rf_bw == 4);
+    ic = fresh();
+    put("conf_v=2\nrf_bw=7\n");
+    load_and_apply_analog_conf(&ic, 0, 0);
+    CHECK(ic.rf_bw == 4);
     /* Values off the menu's grid or out of range are ignored. */
     ic = fresh();
     put("conf_v=2\nbrightness=25\ncontrast=3\ngamma=-25\nsharpness=7\n");
@@ -346,11 +373,13 @@ int main(void)
     /* Saved and read back. */
     ic = fresh();
     ic.brightness = -20; ic.contrast = 20; ic.gamma = -5; ic.sharpness = 3; ic.despike = 0; ic.mono_comb = 0;
+    ic.chroma_smooth = 0; ic.weak_adapt = 0; ic.rf_bw = 5;
     save_analog_conf(&ic);
     input_ctl_t back = fresh();
     load_and_apply_analog_conf(&back, 0, 0);
     CHECK(back.brightness == -20 && back.contrast == 20 && back.gamma == -5 && back.sharpness == 3);
-    CHECK(back.despike == 0 && back.mono_comb == 0);
+    CHECK(back.despike == 0 && back.mono_comb == 0 && back.chroma_smooth == 0 && back.weak_adapt == 0);
+    CHECK(back.rf_bw == 5 && !strstr(sent, "set-bw"));
     FILE *f = fopen(ANALOG_CONF_PATH, "r");
     char text[1024] = { 0 };
     CHECK(f && fread(text, 1, sizeof text - 1, f) > 0);
@@ -379,7 +408,8 @@ def conf_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
              "SATURATION_STEP")
     defines = "\n".join(re.search(rf"^#define {n} .*$", DISP, re.M)[0] for n in names)
     defines += "\n" + "\n".join(re.search(rf"^#define {n} .*$", MENU, re.M)[0]
-                                for n in ("MENU_DESPIKE_DEFAULT", "MENU_MONO_COMB_DEFAULT"))
+                                for n in ("MENU_DESPIKE_DEFAULT", "MENU_MONO_COMB_DEFAULT", "MENU_CHROMA_SMOOTH_DEFAULT",
+                                          "MENU_WEAK_ADAPT_DEFAULT", "MENU_RF_BW_DEFAULT"))
     functions = "\n\n".join(_function(DISP, n) for n in (
         "picture_adj_load", "picture_adj_step", "picture_adj_text", "send_picture_tuning", "save_analog_conf",
         "load_and_apply_analog_conf"))

@@ -11,11 +11,15 @@ typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE
                SET_FORMAT, SET_DECODER, SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN,
                /* picture tuning: levels neutral, the two filters on by default (MENU_*_DEFAULT) */
                SET_BRIGHTNESS, SET_CONTRAST, SET_SHARPNESS, SET_GAMMA, SET_DESPIKE, SET_MONO_COMB,
+               /* Advanced: radio bandwidth for the next start, and the two weak-signal decoder filters */
+               SET_RF_BW, SET_CHROMA_SMOOTH, SET_WEAK_ADAPT,
                SET_COUNT } menu_setting_t;
 typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
                ACT_CLIPS_LIST, ACT_CLIP_STEP, ACT_CLIP_PLAY } menu_act_t;
-/* Antenna setting, in the order the menu steps through. DUAL combines ANT2+ANT3; QUAD combines all 4 chains. */
-enum { ANT_AUTO, ANT_2, ANT_3, ANT_DUAL, ANT_QUAD, ANT_MODES, ANT_DEFAULT = ANT_DUAL };
+/* Antenna setting, in the order the menu steps through. DUAL combines ANT2+ANT3; QUAD combines all 4 chains and
+ * is the default. The receiver runs QUAD as DUAL with radio hooks that lack 4-antenna support, and on one antenna
+ * at 20 MHz; the setting itself is kept, so 10 MHz brings QUAD back (s2_sdr_daemon_n3.c ant_in_use). */
+enum { ANT_AUTO, ANT_2, ANT_3, ANT_DUAL, ANT_QUAD, ANT_MODES, ANT_DEFAULT = ANT_QUAD };
 typedef struct { menu_act_t act; menu_setting_t set; int delta, band, ch; } menu_action;
 typedef struct {
     menu_page_t page; int row;        /* row: selected row on the page */
@@ -34,15 +38,22 @@ typedef struct {
  * (ANALOG_RESEARCH.md section 36). Brightness, contrast, gamma and sharpness start at 0. */
 #define MENU_DESPIKE_DEFAULT 1
 #define MENU_MONO_COMB_DEFAULT 1
+/* Chroma smooth and Weak-signal adapt start on, as the receiver's g_chroma_smooth / g_weak_adapt do.
+ * Bandwidth starts at 10 MHz (bw code 4); 20 MHz (5) is picked for the next start, never changed while streaming. */
+#define MENU_CHROMA_SMOOTH_DEFAULT 1
+#define MENU_WEAK_ADAPT_DEFAULT 1
+#define MENU_RF_BW_DEFAULT 4
+/* Rows a settings page shows at once: the panel ends above the HUD (n3_ui_draw.h, UI_ROW_H). Longer pages scroll. */
+#define MENU_PAGE_ROWS 8
 
 /* What each row of a settings page changes; the main page's rows are MAIN_*. */
-enum { ROW_CLIPS = SET_COUNT, ROW_RADIO_WIDTH };
-/* At most 8 rows a page: the panel ends above the HUD (n3_ui_draw.h, UI_ROW_H). */
+enum { ROW_CLIPS = SET_COUNT };
+/* A page with more than MENU_PAGE_ROWS rows scrolls (menu_first_row). */
 static const uint8_t k_menu_picture[] = { SET_ASPECT, SET_SATURATION, SET_BRIGHTNESS, SET_CONTRAST, SET_SHARPNESS,
                                           SET_BW, SET_STANDARD, SET_STATUS_LINE };
 static const uint8_t k_menu_recordings[] = { SET_FORMAT, ROW_CLIPS };
 static const uint8_t k_menu_advanced[] = { SET_DECODER, SET_AUTOLEVEL, SET_GAMMA, SET_DESPIKE, SET_MONO_COMB,
-                                           SET_ANTENNA, SET_VSIGN, ROW_RADIO_WIDTH };
+                                           SET_CHROMA_SMOOTH, SET_WEAK_ADAPT, SET_ANTENNA, SET_RF_BW, SET_VSIGN };
 enum { MAIN_RECORD, MAIN_CHANNEL, MAIN_SCAN, MAIN_PICTURE, MAIN_RECORDINGS, MAIN_ADVANCED, MAIN_LEAVE, MAIN_ROWS };
 
 /* Rows Up and Down move through. The channel page has its own cursor; the others have no rows. */
@@ -58,7 +69,14 @@ static int menu_row_count(menu_page_t page)
     }
 }
 
-/* A menu_setting_t, ROW_CLIPS or ROW_RADIO_WIDTH. Settings pages only. */
+/* First row on screen of a page with `rows` rows while `row` is selected: the top of the page, or, once the
+ * selection is past the first MENU_PAGE_ROWS, the window that ends on the selected row. */
+static int menu_first_row(int rows, int row)
+{
+    return rows <= MENU_PAGE_ROWS || row < MENU_PAGE_ROWS ? 0 : row - MENU_PAGE_ROWS + 1;
+}
+
+/* A menu_setting_t or ROW_CLIPS. Settings pages only. */
 static int menu_row_kind(menu_page_t page, int row)
 {
     return page == MP_PICTURE ? k_menu_picture[row]

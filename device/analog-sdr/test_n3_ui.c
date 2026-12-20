@@ -195,13 +195,26 @@ static void menu_back_and_rows(void)
         CHECK(m.row == 0 && up == (1u << n) - 1);
     }
     CHECK(menu_row_count(MP_MAIN) == 7 && menu_row_count(MP_PICTURE) == 8);
-    CHECK(menu_row_count(MP_RECORDINGS) == 2 && menu_row_count(MP_ADVANCED) == 8);
+    CHECK(menu_row_count(MP_RECORDINGS) == 2 && menu_row_count(MP_ADVANCED) == 10);
     /* Picture tuning: Brightness, Contrast, Sharpness after Colour; Gamma, Streak and Mono comb filter under Advanced. */
     CHECK(k_menu_picture[2] == SET_BRIGHTNESS && k_menu_picture[3] == SET_CONTRAST && k_menu_picture[4] == SET_SHARPNESS);
     CHECK(k_menu_advanced[2] == SET_GAMMA && k_menu_advanced[3] == SET_DESPIKE && k_menu_advanced[4] == SET_MONO_COMB);
     /* Both filters start on (live A/B bench, ANALOG_RESEARCH.md section 36); the receiver's defaults match. */
     CHECK(MENU_DESPIKE_DEFAULT == 1 && MENU_MONO_COMB_DEFAULT == 1);
-    CHECK(k_menu_advanced[menu_row_count(MP_ADVANCED) - 1] == ROW_RADIO_WIDTH);
+    /* Chroma smooth, Weak-signal adapt, Antenna, Bandwidth, NTSC V-sign: every row changes something. */
+    CHECK(k_menu_advanced[5] == SET_CHROMA_SMOOTH && k_menu_advanced[6] == SET_WEAK_ADAPT);
+    CHECK(k_menu_advanced[7] == SET_ANTENNA && k_menu_advanced[8] == SET_RF_BW && k_menu_advanced[9] == SET_VSIGN);
+    CHECK(MENU_CHROMA_SMOOTH_DEFAULT == 1 && MENU_WEAK_ADAPT_DEFAULT == 1 && MENU_RF_BW_DEFAULT == 4);
+    CHECK(ANT_DEFAULT == ANT_QUAD);
+    /* Longer pages scroll: the selected row is always in the window of MENU_PAGE_ROWS. */
+    CHECK(MENU_PAGE_ROWS == 8 && menu_row_count(MP_PICTURE) <= MENU_PAGE_ROWS);
+    for (int rows = 1; rows <= 12; rows++)
+        for (int row = 0; row < rows; row++) {
+            const int first = menu_first_row(rows, row);
+            CHECK(first >= 0 && first <= row && row < first + MENU_PAGE_ROWS);
+            CHECK(rows > MENU_PAGE_ROWS ? first + MENU_PAGE_ROWS <= rows : first == 0);
+        }
+    CHECK(menu_first_row(10, 7) == 0 && menu_first_row(10, 8) == 1 && menu_first_row(10, 9) == 2);
     /* Left and right do nothing on the main page: no row there has a value to change. */
     n3_menu m = at_page(MP_MAIN);
     for (int r = 0; r < 7; r++) {
@@ -316,7 +329,7 @@ static void menu_actions(void)
         }
     }
     for (int s = 0; s < SET_COUNT; s++) CHECK(settings[s] == 1);
-    CHECK(silent == 1); /* Radio width is read only */
+    CHECK(silent == 0); /* Bandwidth replaced the read-only Radio width row */
 }
 static void suite_menu(void)
 {
@@ -862,9 +875,9 @@ static ui_view view(menu_page_t page)
     }
     g_hud = (hud_view){ 3, WARN_NONE, 0 };
     return (ui_view){ .menu = &g_m, .hud = &g_hud, .channel = "A1", .mhz = 5865, .db = -44, .rec_s = -1,
-                      .goggles_mv = 7945, .status_line = 1, .clip = "DJI_0005.MP4", .radio = "10 MHz",
-                      .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Quality", "Off", "Dual", "+1",
-                                 "-20", "+20", "Medium", "-20", "Off", "Off" } };
+                      .goggles_mv = 7945, .status_line = 1, .clip = "DJI_0005.MP4",
+                      .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Quality", "Off", "Quad", "+1",
+                                 "-20", "+20", "Medium", "-20", "Off", "Off", "20 MHz next start", "Off", "Off" } };
 }
 
 static unsigned draw_checked(const ui_view *v, overlay_rect r[3])
@@ -982,6 +995,23 @@ static void draw_pages(void)
     v.clip = "Stop recording first";
     draw_checked(&v, r);
     CHECK(drew_part("Stop recording first") && !drew_part("..."));
+
+    /* Advanced has 10 rows and shows 8: the top, then the window that ends on the selection, and where it is. */
+    v = view(MP_ADVANCED);
+    draw_checked(&v, r);
+    CHECK(drew("1/10") && drew("Decoder") && drew("Antenna") && !drew("Bandwidth") && !drew("NTSC V-sign"));
+    g_m.row = 8;
+    draw_checked(&v, r);
+    CHECK(drew("9/10") && !drew("Decoder") && drew("Auto level") && drew("Bandwidth") && !drew("NTSC V-sign"));
+    CHECK(drew("‹ 20 MHz next start ›"));
+    g_m.row = 9;
+    draw_checked(&v, r);
+    CHECK(drew("10/10") && !drew("Auto level") && drew("Gamma") && drew("NTSC V-sign"));
+    CHECK(drew("Chroma smooth") && drew("Weak-signal adapt") && !drew_part("..."));
+    v = view(MP_PICTURE);
+    g_m.row = 7;
+    draw_checked(&v, r);
+    CHECK(drew("Shape") && drew("Status line") && !drew_part("/8")); /* fits: no position shown */
 }
 
 static void draw_hud(void)

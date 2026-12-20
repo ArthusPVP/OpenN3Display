@@ -25,7 +25,7 @@ typedef struct {
     int n_hits;                   /* channels that stood out in the last scan */
     scan_hit hits[SCAN_HITS];
     int goggles_mv;               /* 0: unknown */
-    int wide_radio;               /* the 20 MHz bench mode */
+    int wide_radio;               /* the receiver runs at 20 MHz (bw5_active) */
 } ui_readings;
 
 typedef enum {

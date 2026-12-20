@@ -50,7 +50,7 @@ typedef struct {
     unsigned searching;                                   /* MHz the receiver looks at now; 0: no search */
     int rec_s, goggles_mv, status_line;                   /* rec_s -1: not recording; mv 0: unknown */
     const char *notice; int notice_bad;                   /* shown with WARN_NOTICE; bad: something failed */
-    const char *clip, *radio;                             /* Play clips row; "10 MHz" */
+    const char *clip;                                     /* Play clips row */
     const char *value[SET_COUNT];
     unsigned anim_ms;
 } ui_view;
@@ -363,21 +363,25 @@ static void ui_settings_page(ui_list *l, const ui_view *v)
         [SET_ASPECT] = "Shape", [SET_SATURATION] = "Colour", [SET_BW] = "Black and white",
         [SET_STANDARD] = "Video system", [SET_STATUS_LINE] = "Status line", [SET_FORMAT] = "Format",
         [SET_DECODER] = "Decoder", [SET_AUTOLEVEL] = "Auto level", [SET_ANTENNA] = "Antenna",
-        [SET_VSIGN] = "NTSC V-sign", [ROW_CLIPS] = "Play clips", [ROW_RADIO_WIDTH] = "Radio width",
+        [SET_VSIGN] = "NTSC V-sign", [ROW_CLIPS] = "Play clips", [SET_RF_BW] = "Bandwidth",
         [SET_BRIGHTNESS] = "Brightness", [SET_CONTRAST] = "Contrast", [SET_SHARPNESS] = "Sharpness",
         [SET_GAMMA] = "Gamma", [SET_DESPIKE] = "Streak filter", [SET_MONO_COMB] = "Mono comb filter",
+        [SET_CHROMA_SMOOTH] = "Chroma smooth", [SET_WEAK_ADAPT] = "Weak-signal adapt",
     };
     static const ui_hint change[] = { { "‹ ›", "change" }, { "Back", "menu" }, { 0 } };
     static const ui_hint clips[] = { { "‹ ›", "pick" }, { "OK", "play" }, { "Back", "menu" }, { 0 } };
-    static const ui_hint fixed[] = { { "Back", "menu" }, { 0 } };
     const menu_page_t page = v->menu->page;
     const int rows = menu_row_count(page), picked = menu_row_kind(page, v->menu->row);
-    const ui_hint *hints = picked == ROW_RADIO_WIDTH ? fixed : picked == ROW_CLIPS ? clips : change;
-    int y = ui_panel(l, UI_PANEL_W, rows * UI_ROW_H,
-                     page == MP_PICTURE ? "Picture" : page == MP_RECORDINGS ? "Recordings" : "Advanced", "", hints);
-    for (int i = 0; i < rows; i++, y += UI_ROW_H) {
+    /* A page longer than the panel shows MENU_PAGE_ROWS rows round the selection, and where it is: "9/10". */
+    const int first = menu_first_row(rows, v->menu->row), shown = rows < MENU_PAGE_ROWS ? rows : MENU_PAGE_ROWS;
+    char where[24] = "";
+    if (shown < rows) snprintf(where, sizeof where, "%d/%d", v->menu->row + 1, rows);
+    int y = ui_panel(l, UI_PANEL_W, shown * UI_ROW_H,
+                     page == MP_PICTURE ? "Picture" : page == MP_RECORDINGS ? "Recordings" : "Advanced", where,
+                     picked == ROW_CLIPS ? clips : change);
+    for (int i = first; i < first + shown; i++, y += UI_ROW_H) {
         const int kind = menu_row_kind(page, i), selected = i == v->menu->row;
-        const char *value = kind == ROW_CLIPS ? v->clip : kind == ROW_RADIO_WIDTH ? v->radio : v->value[kind];
+        const char *value = kind == ROW_CLIPS ? v->clip : v->value[kind];
         char arrows[64];
         if (selected && kind < SET_COUNT) {
             snprintf(arrows, sizeof arrows, "‹ %s ›", value);

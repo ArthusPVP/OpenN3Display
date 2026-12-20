@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """exp_pa_prearm (docs/overnight/2026-12-20-analog-limits-report.md 2.2b): the first tune after a radio setup can ask
-the AP hook to arm the DUAL path alignment (sdr/n3_path_align.h) before it switches. Off by default; the daemon sends
-the CMD_TUNE_5G a1 flag only with the file exp_pa_prearm or set-pa-prearm 1, only for DUAL at 10 MHz, and only to a
+the AP hook to arm the DUAL path alignment (sdr/n3_path_align.h) before it switches. On by default since v0.6.0 (off
+with the file no_pa_prearm or set-pa-prearm 0); the daemon sends the CMD_TUNE_5G a1 flag only for DUAL at 10 MHz
+(also QUAD run as DUAL by a hook without ODJI_CAP_QUAD), and only to a
 hook that reports ODJI_CAP_PA_PREARM. The hook's lines are cut out of s2_ap_hook.c and run over a fake calibration
 memory; the daemon's rule is cut out of s2_sdr_daemon_n3.c and run over every input. Offline checks only."""
 
@@ -150,11 +151,11 @@ def test_hook_arms_before_the_tune_and_moves_the_mode3_antenna(tmp_path: Path) -
     assert out == "off:0/0 on:2/8/3/0 again:0 same:1/0 ant2:2/2"
 
 
-def test_daemon_flag_is_off_by_default_and_opt_in() -> None:
-    assert re.search(r"^static volatile u32 g_pa_prearm = 0u;", DAEMON, re.M)
-    assert '#define PATH_EXP_PA_PREARM ODJI_DIR "/exp_pa_prearm"' in DAEMON
+def test_daemon_flag_is_on_by_default_with_an_opt_out() -> None:
+    assert re.search(r"^static volatile u32 g_pa_prearm = 1u;", DAEMON, re.M)
+    assert '#define PATH_NO_PA_PREARM ODJI_DIR "/no_pa_prearm"' in DAEMON and "exp_pa_prearm\"" not in DAEMON
     main = _function(DAEMON, "c_main")
-    assert "g_pa_prearm = path_exists(PATH_EXP_PA_PREARM) ? 1u : 0u;" in main
+    assert "g_pa_prearm = path_exists(PATH_NO_PA_PREARM) ? 0u : 1u;" in main
     m = re.search(r'starts_with\(line, "set-pa-prearm "\)\) \{\s*g_pa_prearm = \(parse_dec\(line \+ (\d+)\) != 0\) \? 1u : 0u;', DAEMON)
     assert m and int(m[1]) == len("set-pa-prearm ")
     assert DAEMON.count('"set-pa-prearm "') == 1
@@ -190,16 +191,20 @@ int main(void)
     int on = 0, total = 0;
     for (u32 flag = 0; flag < 2; flag++)
     for (u32 caps = 0; caps < 2; caps++)
+    for (u32 quad = 0; quad < 2; quad++)
     for (u32 bw = 4; bw <= 5; bw++)
     for (int fb = 0; fb < 2; fb++)
-    for (u32 ant = 0; ant <= ANT_DUAL; ant++) {
-        g_pa_prearm = flag; g_hook_caps = caps ? 0xffu : 0xffu & ~ODJI_CAP_PA_PREARM; g_rf_bw = bw; g_dual_fallback = fb;
+    for (u32 ant = 0; ant <= ANT_QUAD; ant++) {
+        g_pa_prearm = flag; g_rf_bw = bw; g_dual_fallback = fb;
+        g_hook_caps = (caps ? 0xffu : 0xffu & ~ODJI_CAP_PA_PREARM) & (quad ? 0xffu : ~ODJI_CAP_QUAD);
         const u32 r = pa_prearm_on(ant);
         total++;
-        if (r) { on++; printf("flag=%u caps=%u bw=%u fb=%d ant=%u\n", flag, caps, bw, fb, ant); }
+        if (r) { on++; printf("flag=%u caps=%u quad=%u bw=%u fb=%d ant=%u\n", flag, caps, quad, bw, fb, ant); }
     }
     printf("%d of %d\n", on, total);
     return 0;
 }''')
     out = _run(tmp_path, code)
-    assert out.splitlines() == ["flag=1 caps=1 bw=4 fb=0 ant=5", "1 of 96"]
+    # DUAL by hand with either hook, and QUAD (the default) only where a hook without 4 antennas runs it as DUAL
+    assert out.splitlines() == ["flag=1 caps=1 quad=0 bw=4 fb=0 ant=5", "flag=1 caps=1 quad=0 bw=4 fb=0 ant=6",
+                                "flag=1 caps=1 quad=1 bw=4 fb=0 ant=5", "3 of 224"]

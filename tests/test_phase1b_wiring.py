@@ -174,8 +174,10 @@ def test_shm3_line_keeps_its_fields_and_adds_the_timing() -> None:
     fmt = fmt[:fmt.index("\\n\"")]
     keys = re.findall(r"([\w]+)=", fmt)
     assert keys == ["frames", "fps", "freq", "rssi", "hsync", "mode", "blit_us", "fmt", "scale_us", "work_us",
-                    "blit_max_us", "work_max_us", "inflight", "recyc_us", "recyc_n", "recyc_min_us", "lat_us"]
+                    "blit_max_us", "work_max_us", "inflight", "recyc_us", "recyc_n", "recyc_min_us", "lat_us",
+                    "restage"]
     assert "lat_us=%u/%u" in fmt  # p50/p95 of push - slot ts_us over the 2 s window
+    assert "restage=%u%s%s" in fmt  # frames scaled from row 0 at commit; then the two opt-in experiment strings
 
 
 def test_latency_is_field_arrival_to_push() -> None:

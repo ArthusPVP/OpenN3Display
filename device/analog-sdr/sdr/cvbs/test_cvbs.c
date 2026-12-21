@@ -50,6 +50,10 @@ static const float (*bars)[3] = BARS;
 #define DASH_LEN 24
 #define OSD_R   120
 #define OSD_R2  60
+/* picture 14: a 2-row dark bar at field rows BAR2_R.., a 3-row light bar at BAR3_R.., a one-line dark dash at DASH_R2;
+ * all three move every field (no persistence veto) */
+#define BAR2_R  100
+#define BAR3_R  200
 
 /* reference picture at frame row fr (0 .. 2*rows-1), pixel x, field index f */
 static void picture(const gen_t *g, int fr, int x, int f, float *y, float *u, float *v)
@@ -77,6 +81,14 @@ static void picture(const gen_t *g, int fr, int x, int f, float *y, float *u, fl
         return;
     }
     if (g->picture == 10) { *y = (x < 320) ? 0.10f : 0.90f; return; }
+    if (g->picture == 14) {                                 /* PAL despiker: moving multi-row bars next to a one-line dash */
+        const int row = fr >> 1, xb = 40 + (f * 37) % 520, x3 = 40 + (f * 53 + 200) % 520, xd = 40 + (f * 41 + 100) % 520;
+        *y = 0.7f;
+        if (row >= BAR2_R && row <= BAR2_R + 1 && x >= xb && x < xb + DASH_LEN) *y = 0.05f;   /* 2-row dark bar */
+        if (row >= BAR3_R && row <= BAR3_R + 2 && x >= x3 && x < x3 + DASH_LEN) *y = 1.0f;    /* 3-row light bar */
+        if (row == DASH_R2 && x >= xd && x < xd + DASH_LEN) *y = 0.05f;                         /* one-line dash */
+        return;
+    }
     /* quality bench scenes (test_cvbs_quality.c), frame row fr of rows2 */
     if (g->picture == 11) {                                 /* motion: panning bars above, a moving block on static lines below */
         if (fr < rows2 / 2) { *y = (((x - 4 * f) % 64 + 64) % 64) < 32 ? 0.8f : 0.2f; return; }
@@ -1118,6 +1130,47 @@ static void test_despike_dash(void)
     }
 }
 
+/* PAL (comb_d = 2): a moving 2-row or 3-row bar differs from lam +- 2 like a dash does, but not from lam +- 1; the
+ * despiker must leave it alone (every row but the dash's byte-identical to despike off) and still remove the dash */
+static void test_despike_pal_bar(void)
+{
+    gen_t g = { &CVBS_STD_PAL_BG, 15.36e6, 0, 0.6, 0, 14 };
+    for (int on = 0; on < 2; on++) {
+        tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_WEAVE, CVBS_MODE_COLOR);
+        g_tune.ext_magic = CVBS_CFG_EXT_MAGIC;
+        g_tune.despike = (uint8_t)on;
+        capture_run(&g, 0.25, on);
+    }
+    g_tune_on = 0;
+    const int n = g_cap_cnt[0] < g_cap_cnt[1] ? g_cap_cnt[0] : g_cap_cnt[1], rows = g_cap_rows[0];
+    int bar_rows = 0, others = 0, ok_off = 1, ok_on = 1, worst_sum = 0, worst_max = 0, bar_seen = 1;
+    for (int k = 0; k < n; k++) {
+        for (int y = 0; y < rows; y++) {
+            if (y == DASH_R2) continue;
+            const int diff = memcmp(g_cap[0][k] + y * YR, g_cap[1][k] + y * YR, YR) != 0;
+            if ((y >= BAR2_R && y <= BAR2_R + 1) || (y >= BAR3_R && y <= BAR3_R + 2)) bar_rows += diff;
+            else others += diff;
+        }
+        int mx;
+        bar_seen &= (row_dev(g_cap[0][k] + BAR2_R * YR, g_cap[0][k] + (BAR2_R + 6) * YR, 32, &mx), mx >= 100);
+        bar_seen &= (row_dev(g_cap[0][k] + (BAR3_R + 1) * YR, g_cap[0][k] + (BAR3_R + 6) * YR, 32, &mx), mx >= 40);
+        const uint8_t *sky = g_cap[1][k] + (DASH_R2 + 6) * YR;
+        int mx_off, mx_on;
+        const int off = row_dev(g_cap[0][k] + DASH_R2 * YR, sky, 32, &mx_off), on = row_dev(g_cap[1][k] + DASH_R2 * YR, sky, 32, &mx_on);
+        const int sum_on = on & 0xfffff, n_on = on >> 20, sum_off = off & 0xfffff;
+        ok_off &= mx_off >= 100;
+        ok_on &= n_on <= 2 && sum_on <= 480 && 5 * sum_on < sum_off;
+        if (sum_on > worst_sum) worst_sum = sum_on;
+        if (mx_on > worst_max) worst_max = mx_on;
+    }
+    printf("PAL despiker, moving 2-/3-row bars: %d fields, bar rows changed %d, other rows changed %d; "
+           "dash residual worst sum %d, max %d\n", n, bar_rows, others, worst_sum, worst_max);
+    CHECK(n >= 4 && ok_off && bar_seen, "PAL: test bars or dash missing from the decoded picture");
+    CHECK(!bar_rows, "PAL: despiker changed %d rows of a moving multi-row bar", bar_rows);
+    CHECK(!others, "PAL: despiker changed %d rows without a streak", others);
+    CHECK(ok_on, "PAL: one-line dash not removed (worst residual sum %d, max %d)", worst_sum, worst_max);
+}
+
 /* static OSD (outlined white bar, thin dark line): never touched, so the whole output is identical */
 static void test_despike_osd(void)
 {
@@ -1383,6 +1436,7 @@ static void test_phase1a(void)
     test_sharpen_unit();
     test_default_off();
     test_despike_dash();
+    test_despike_pal_bar();
     test_despike_osd();
     test_despike_noise();
     test_mono_comb();

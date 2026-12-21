@@ -47,6 +47,7 @@ static int fast_fault, fast_active;
 #include "sdr_shm3.h"
 #include "analg3n_version.h"
 #include "n3_iq_demod.h"    /* FM_FLG_IQ_OUT: A55 6 MHz complex IF LPF + FM discriminator (daemon only) */
+#include "n3_path_align.h"  /* PA_TABLE only: the QUAD path-mode check reads it over CMD_R32 (no hook code) */
 
 /* ---- Linux aarch64 syscall numbers ---- */
 #define SYS_mkdirat       34
@@ -992,6 +993,24 @@ static u32 g_ant_set;
 /* 1: the last n3_tune_and_clock asked the hook for L1C's 4 RX chains (ODJI_TUNE_QUAD4R). */
 static u32 g_tune_quad4r;
 static u32 quad4r_wanted(void);
+/* QUAD path modes (sdr/n3_path_align.h): the radio stores each chain's delay as path mode 2 or 3 in byte 2 of
+ * PA_TABLE(ant) word 0 (0 RX0, 1 RX1, 2 ANT2, 3 ANT3). n3_path_align.h aligns only ANT2/ANT3 (DUAL); QUAD with
+ * chains in different modes runs as DUAL. Checked once a tune (or a set-antenna quad) before the first QUAD
+ * stream request; a failed read keeps QUAD (fail-open). Both flags cleared by n3_tune_and_clock and set-antenna quad. */
+static int g_quad_pa_fallback = 0;
+static int g_quad_pa_checked = 0;
+/* 1 when every chain with a valid mode (2 or 3) has the same one; fewer than two valid modes are not judged. */
+static int quad_path_modes_aligned(const u32 tab_w0[4])
+{
+    u32 seen = 0u;
+    for (u32 i = 0u; i < 4u; i++) {
+        const u32 m = (tab_w0[i] >> 16) & 0xffu;
+        if (m != 2u && m != 3u) continue;           /* not calibrated, or unknown: not judged */
+        if (seen && seen != m) return 0;
+        seen = m;
+    }
+    return 1;
+}
 
 /* Wait on the radio's own clock until the hold may open (above). Each wait is checked again
  * against a fresh PING, so a late wake-up on Android moves on to the next window. */
@@ -1062,6 +1081,9 @@ static int n3_tune_and_clock(int fd, u32 nf)
     int switched = 0;
     int halted = 0;
     const int first = g_first_tune != 0u;
+    /* A new tune: QUAD again (4R asked for below), and its path modes checked again before the next QUAD stream. */
+    g_quad_pa_fallback = 0;
+    g_quad_pa_checked = 0;
     /* pa_prearm: 0 unless DUAL at 10 MHz. QUAD4R on every tune while QUAD runs, off on every other: L1C maps its
      * chains at the switch, and the hook writes the request word before it (and keeps its ring above L1C's). */
     const u32 ta1 = (g_tune_prearm ? ODJI_TUNE_PA_PREARM : 0u) | (quad4r_wanted() ? ODJI_TUNE_QUAD4R : 0u);
@@ -2513,8 +2535,9 @@ static u32 ant_in_use(u32 ant)
 {
     if (ant == ANT_QUAD) {
         if (g_dual_fallback || g_rf_bw == 5u) return 0u;
-        /* The hook streams QUAD only through the CP at full rate: 0xe0000006 for B/W FAST or without the CP. */
-        const int quad_ok = (g_hook_caps & ODJI_CAP_QUAD) && g_video_mode != 1 &&
+        /* The hook streams QUAD only through the CP at full rate: 0xe0000006 for B/W FAST or without the CP.
+         * Chains in different path modes (g_quad_pa_fallback): DUAL. */
+        const int quad_ok = (g_hook_caps & ODJI_CAP_QUAD) && g_video_mode != 1 && !g_quad_pa_fallback &&
                             __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
         return quad_ok ? ANT_QUAD : ANT_DUAL;
     }
@@ -2528,6 +2551,32 @@ static u32 quad4r_wanted(void)
 {
     if (g_rf_bw != 4u || !(g_hook_caps & ODJI_CAP_QUAD)) return 0u;
     return (g_tune_quad4r || ant_in_use(g_ant_set) == ANT_QUAD) ? 1u : 0u;
+}
+/* Before the first QUAD stream request of a tune: word 0 of PA_TABLE(0..3) over CMD_R32 (radio RAM, never the
+ * L1C ITCM). Chains in different path modes: g_quad_pa_fallback, so ant_in_use() runs QUAD as DUAL. A failed
+ * read keeps QUAD (fail-open). Reads only, no radio write. */
+static void quad_path_mode_check(int fd)
+{
+    struct odji_rsp rsp;
+    u32 tab[4];
+    g_quad_pa_checked = 1;
+    for (u32 i = 0u; i < 4u; i++) {
+        tab[i] = 0u;
+        if (s2_cmd(fd, CMD_R32, PA_TABLE(i), 1u, 0, 0, &rsp, &tab[i], 4u, 500) != 0 || rsp.len < 4u) {
+            out_str("[quad] path mode read failed, keeping QUAD4R\n");
+            return;
+        }
+    }
+    if (quad_path_modes_aligned(tab)) return;
+    g_quad_pa_fallback = 1;
+    char lb[96], *lp = lb;
+    lp = buf_str(lp, "[quad] path mode mismatch (m0..m3=");
+    for (u32 i = 0u; i < 4u; i++) {
+        if (i > 0u) *lp++ = ',';
+        lp = buf_s64(lp, (s64)((tab[i] >> 16) & 0xffu));
+    }
+    lp = buf_str(lp, "), falling back to DUAL\n");
+    out_str(lb);
 }
 /* 10 MHz QUAD4R refused at a cold start for its ring rate (stream site 5, 0xe0000006): the hook probes the rate and
  * found something other than 15.36 MSPS at 16 B a slot. On the bench about 1 cold start in 4 armed at 7.68 MSPS
@@ -5511,6 +5560,10 @@ int c_main(int argc, char **argv)
                                     g_ant_probe_rem = 1u;
                                 }
                             }
+                            if (cur_ant == ANT_QUAD) {   /* asked for QUAD: check its path modes again */
+                                g_quad_pa_fallback = 0;
+                                g_quad_pa_checked = 0;
+                            }
                             g_ant_set = cur_ant;
                             /* Into or out of QUAD: L1C changes between 4 and 2 RX chains only at a tune, so retune
                              * to the channel in use (through the neighbour, a real switch) before the next epoch. */
@@ -5838,6 +5891,8 @@ int c_main(int argc, char **argv)
                 __atomic_store_n(&g_poll_max_us, poll_us, __ATOMIC_RELAXED);
             int is_probe = 0;
             u32 asel;
+            /* once a tune, before the first QUAD (FM_FLG_IQ_OUT) request: chains in different path modes -> DUAL */
+            if (!g_quad_pa_checked && ant_in_use(cur_ant) == ANT_QUAD) quad_path_mode_check(fd);
             const u32 sel_ant = ant_in_use(cur_ant);
             if (sel_ant >= 1u && sel_ant <= 4u) {
                 asel = sel_ant - 1u; /* 1=ANT2(0), 2=ANT3(1), 3=RX0(2), 4=RX1(3) */

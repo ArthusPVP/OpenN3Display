@@ -180,7 +180,7 @@ def test_default_output_hashes_match_main(tmp_path: Path) -> None:
     main_dir = tmp_path / "main"
     main_dir.mkdir()
     names = ("cvbs.c", "cvbs_sync.c", "cvbs_line.c", "cvbs_field.c", "cvbs_yuv.c", "cvbs.h", "cvbs_int.h",
-             "cvbs_math.h", "cvbs_render.inc", "cvbs_std.h", "cvbs_yuv_neon.h", "channel.h")
+             "cvbs_math.h", "cvbs_render.inc", "cvbs_std.h", "cvbs_yuv_neon.h", "channel.h", "test_cvbs.c")
     for name in names:
         blob = _git("show", f"main:device/analog-sdr/sdr/cvbs/{name}")
         if blob.returncode:
@@ -191,7 +191,7 @@ def test_default_output_hashes_match_main(tmp_path: Path) -> None:
     shutil.copy(ROOT / "sdr" / "video_lock.h", sdr / "video_lock.h")
     shutil.move(str(main_dir), str(sdr / "cvbs"))
     main_cvbs = sdr / "cvbs"
-    for name in ("test_cvbs_quality.c", "test_cvbs.c", "test_neon_shim.h"):
+    for name in ("test_cvbs_quality.c", "test_neon_shim.h"):
         shutil.copy(CVBS / name, main_cvbs / name)
     extra = os.environ.get("N3_TEST_CFLAGS", "").split()
     inc = ["-I", str(ROOT.parent / "pc-display" / "include")]

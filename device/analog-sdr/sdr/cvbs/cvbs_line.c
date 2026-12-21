@@ -509,7 +509,9 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
  * before the comb, on the lines the comb loads anyway (no latency): per pixel the line differences to the comb
  * neighbours with the subcarrier notched out (N = 1 - the chroma band-pass, so chroma is no outlier), fu = N(s - u)
  * and fd = N(s - w). An outlier: both of one sign, both > DSP_MIN of the span, within DSP_AGREE of each other (the
- * lines above and below agree), over a run of >= DSP_RUN px. Never touched (OSD protection):
+ * lines above and below agree), over a run of >= DSP_RUN px. PAL (comb_d = 2) also needs the line to differ the same
+ * way (sign, > DSP_MIN) from its immediate neighbours lam +- 1, so a moving 2- or 3-row bar is no streak; either
+ * of them not loaded: nothing is flagged. Never touched (OSD protection):
  *  - pixels whose last same-parity field shows the same outlier there (+-2 px): OSD is static, FM dashes move;
  *  - bright stroke pixels (>= DSP_OSD_HI) with a dark outline (<= DSP_OSD_LO) above or below within +-3 px, +-2 px
  *    around them (the n3_scale_yuv.h stroke guard): a MAX7456 glyph's one-line bar on its first field.
@@ -548,13 +550,32 @@ int cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, cons
 #define DSP_D(a, j) (s[j] - a[j])
 #define DSP_N(a, j) (DSP_D(a, j) - (b0 * DSP_D(a, j) + b1 * (DSP_D(a, (j) - 1) + DSP_D(a, (j) + 1)) + \
                                     b2 * (DSP_D(a, (j) - 2) + DSP_D(a, (j) + 2))))
-    for (int j = j0; j < j1; j++) {
-        const float fu = DSP_N(u, j), fd = DSP_N(w, j);
-        int8_t f = 0;
-        if ((fu > 0.0f) == (fd > 0.0f) && m_fabsf(fu) > tmin && m_fabsf(fd) > tmin && m_fabsf(fu - fd) < tag)
-            f = fu > 0.0f ? 1 : -1;
-        fl[j] = f;
-        any |= f;
+    if (cd == 1) {                                          /* NTSC: the comb neighbours are the immediate ones */
+        for (int j = j0; j < j1; j++) {
+            const float fu = DSP_N(u, j), fd = DSP_N(w, j);
+            int8_t f = 0;
+            if ((fu > 0.0f) == (fd > 0.0f) && m_fabsf(fu) > tmin && m_fabsf(fd) > tmin && m_fabsf(fu - fd) < tag)
+                f = fu > 0.0f ? 1 : -1;
+            fl[j] = f;
+            any |= f;
+        }
+    } else {
+        /* PAL (comb_d = 2): a 2- or 3-row bar also differs from lam +- 2. A one-line dash differs from lam +- 1 as
+         * well, with the same sign; a bar matches one of them. Either immediate neighbour missing: no flags. */
+        const cvbs_aline_t *pa = &d->al[(lam - 1) & (NAL - 1)], *na = &d->al[(lam + 1) & (NAL - 1)];
+        if (!(pa->lam == lam - 1 && pa->ok && na->lam == lam + 1 && na->ok)) return 0;
+        const float *p1 = pa->px, *n1 = na->px;
+        for (int j = j0; j < j1; j++) {
+            const float fu = DSP_N(u, j), fd = DSP_N(w, j);
+            int8_t f = 0;
+            if ((fu > 0.0f) == (fd > 0.0f) && m_fabsf(fu) > tmin && m_fabsf(fd) > tmin && m_fabsf(fu - fd) < tag) {
+                const float gu = DSP_N(p1, j), gd = DSP_N(n1, j);
+                if ((gu > 0.0f) == (fu > 0.0f) && (gd > 0.0f) == (fu > 0.0f) && m_fabsf(gu) > tmin && m_fabsf(gd) > tmin)
+                    f = fu > 0.0f ? 1 : -1;
+            }
+            fl[j] = f;
+            any |= f;
+        }
     }
 #undef DSP_N
 #undef DSP_D

@@ -89,7 +89,7 @@ ANT = r'''
 typedef unsigned int u32;
 #define ODJI_CAP_QUAD   (1u << 5)
 #define ODJI_CAP_IQ_MRC (1u << 6)
-static int g_dual_fallback, g_video_mode;
+static int g_dual_fallback, g_video_mode, g_quad_pa_fallback;
 static u32 g_rf_bw, g_hook_caps, g_cp_ready;
 '''
 
@@ -492,3 +492,87 @@ def test_daemon_retunes_a_10_mhz_quad_rate_refusal_before_falling_back() -> None
     ok = _between(DAEMON, "                                          &rsp, 3000) == 0) {", "u64 usb_dt_ms")
     assert "quad_rate_tries = 0u;" in ok
     assert DAEMON.count("u32 quad_rate_tries = 0u;") == 1
+
+
+# ---- QUAD path modes (sdr/n3_path_align.h PA_TABLE, byte 2 of word 0): chains in different modes run as DUAL ----
+
+def _mode_word(mode: int) -> int:
+    return (mode << 16) | 0x5a000000  # mode in byte 2; the other bytes are not read
+
+
+def test_quad_path_modes_aligned(tmp_path: Path) -> None:
+    """quad_path_modes_aligned, compiled verbatim from s2_sdr_daemon_n3.c. Index 0 RX0, 1 RX1, 2 ANT2, 3 ANT3."""
+    fn = _between(DAEMON, "static int quad_path_modes_aligned(const u32 tab_w0[4])", "\n}\n") + "\n}\n"
+    cases = {
+        "all2": [2, 2, 2, 2],
+        "all3": [3, 3, 3, 3],
+        "rx0_mismatch": [3, 2, 2, 2],
+        "rx1_mismatch": [2, 3, 2, 2],
+        "ant3_mismatch": [2, 2, 2, 3],
+        "uncal_all0": [0, 0, 0, 0],          # not calibrated: fail-open
+        "uncal_rx0_0": [0, 3, 3, 3],         # one chain not calibrated: the rest agree
+        "uncal_one_valid": [0, 0, 2, 0],     # fewer than two valid modes: not judged
+        "unknown_mode": [7, 2, 3, 0xff],     # 7 and 0xff are no path mode; 2 vs 3 still differ
+        "unknown_only": [7, 2, 0xff, 2],
+    }
+    rows = "\n".join("    {%s}," % ", ".join(f"0x{_mode_word(m):08x}u" for m in v) for v in cases.values())
+    out = _run(tmp_path, "#include <stdio.h>\ntypedef unsigned int u32;\n" + fn + r'''
+static const u32 T[][4] = {
+''' + rows + r'''
+};
+int main(void)
+{
+    for (unsigned i = 0; i < sizeof T / sizeof T[0]; i++) printf("%d\n", quad_path_modes_aligned(T[i]));
+    return 0;
+}''')
+    got = dict(zip(cases, map(int, out.split())))
+    assert got == {"all2": 1, "all3": 1, "rx0_mismatch": 0, "rx1_mismatch": 0, "ant3_mismatch": 0,
+                   "uncal_all0": 1, "uncal_rx0_0": 1, "uncal_one_valid": 1, "unknown_mode": 0, "unknown_only": 1}
+
+
+def test_quad_path_mode_fallback_runs_quad_as_dual(tmp_path: Path) -> None:
+    defines = "\n".join(re.findall(r"^#define ANT_\w+.*$", DAEMON, re.M))
+    use = _between(DAEMON, "static u32 ant_in_use(u32 ant)", "\n}\n") + "\n}\n"
+    out = _run(tmp_path, ANT + defines + "\n" + use + r'''
+int main(void)
+{
+    g_hook_caps = ODJI_CAP_QUAD; g_cp_ready = 1u;
+    for (u32 bw = 4; bw <= 5; bw++)
+    for (int fb = 0; fb <= 1; fb++) {
+        g_rf_bw = bw; g_quad_pa_fallback = fb;
+        printf("%u %d %u %u\n", bw, fb, ant_in_use(ANT_QUAD), ant_in_use(ANT_DUAL));
+    }
+    return 0;
+}''')
+    assert out.splitlines() == ["4 0 6 5", "4 1 5 5", "5 0 0 0", "5 1 0 0"]
+
+
+def test_quad_path_mode_check_wiring() -> None:
+    """Zero hook bytes: the daemon reads PA_TABLE(0..3) word 0 itself, once a tune, before the QUAD request."""
+    assert DAEMON.count('#include "n3_path_align.h"') == 1
+    pa = _read("sdr/n3_path_align.h")
+    assert "#define PA_TABLE(ant)   (0x731d1c04u + (ant) * 0x1cu)" in pa
+    assert "(head[0] >> 16) & 0xffu" in pa  # the mode is byte 2 of word 0 on the hook side too
+    chk = _between(DAEMON, "static void quad_path_mode_check(int fd)", "\n}\n")
+    assert "s2_cmd(fd, CMD_R32, PA_TABLE(i), 1u, 0, 0, &rsp, &tab[i], 4u, 500) != 0 || rsp.len < 4u" in chk
+    assert "g_quad_pa_checked = 1;" in chk
+    # a failed read returns before the fallback is set (fail-open: QUAD4R stays)
+    i_fail, i_fb = chk.index("keeping QUAD4R"), chk.index("g_quad_pa_fallback = 1;")
+    assert chk.index("return;", i_fail) < i_fb
+    assert chk.index("if (quad_path_modes_aligned(tab)) return;") < i_fb
+    assert '"[quad] path mode mismatch (m0..m3="' in chk and '"), falling back to DUAL\\n"' in chk
+    assert "CMD_W32" not in chk and "PA_WR" not in chk  # reads only
+    # called before sel_ant is chosen, so the first request of the tune already runs as DUAL
+    loop = _between(DAEMON, "            int is_probe = 0;\n            u32 asel;\n", "            if (sel_ant >= 1u && sel_ant <= 4u) {")
+    assert "if (!g_quad_pa_checked && ant_in_use(cur_ant) == ANT_QUAD) quad_path_mode_check(fd);" in loop
+    assert loop.index("quad_path_mode_check(fd)") < loop.index("const u32 sel_ant = ant_in_use(cur_ant);")
+    # cleared by every tune (before the 4R request) and by set-antenna quad
+    tune = _between(DAEMON, "static int n3_tune_and_clock(int fd, u32 nf)", "\n}\n")
+    assert tune.index("g_quad_pa_fallback = 0;") < tune.index("const u32 ta1 =")
+    assert "g_quad_pa_checked = 0;" in tune
+    handler = _between(DAEMON, '} else if (starts_with(line, "set-antenna ")) {', "g_ant_set = cur_ant;")
+    assert "if (cur_ant == ANT_QUAD) {" in handler
+    assert "g_quad_pa_fallback = 0;" in handler and "g_quad_pa_checked = 0;" in handler
+    # ant_in_use: QUAD -> DUAL only (never AUTO) on this fallback
+    use = _between(DAEMON, "static u32 ant_in_use(u32 ant)", "\n}\n")
+    assert "g_video_mode != 1 && !g_quad_pa_fallback &&" in use

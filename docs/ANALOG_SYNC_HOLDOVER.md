@@ -208,3 +208,21 @@ Both dropout patterns gave the same times on these captures. All runs
 ended at 100% H-sync. These measurements describe horizontal recovery
 in the sample stream. They cannot establish vertical registration,
 glass-to-glass latency or the cause of the failed live start.
+
+## Clean-signal check on v0.6.2
+
+Compared the dev package at `c265e63` with a release build of the rebased
+decoder (NDK r26b). Both 50 s runs used the same N3, NTSC A1, QUAD4R,
+HYBRID preset and dev renderer. Only the daemon and its checksums changed.
+Each run produced 23 daemon reports and 23 renderer reports.
+
+| Build | Median dec_us (range) | Daemon fps | Renderer fps (median) | rtdrop |
+| --- | ---: | ---: | ---: | ---: |
+| dev | 9172 (9086–9492) | 60 | 59.9 | 0 |
+| dev + holdover | 9152 (9075–9511) | 60 | 59.9 | 0 |
+
+All renderer reports showed 100% H-sync. Both runs reported zero late
+fields, IQ drops and freezes. The range covers per-report decode averages,
+so it cannot bound individual field times. This short pair showed no
+obvious clean-signal regression. It did not measure optical latency or
+repeat the weak-signal test on v0.6.2.

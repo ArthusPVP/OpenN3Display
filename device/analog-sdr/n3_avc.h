@@ -68,7 +68,7 @@ static OMX_ERRORTYPE avc_fill(void *h, void *a, buffer *b) {
 static uint32_t avc_ticks(int64_t us) {
     return (uint32_t)((uint64_t)us * 9u / 100u);
 }
-/* 0 written, MP4_SKIP dropped while a new segment waits for its IDR, -1 error. */
+/* 0 written, MP4_SKIP nothing written (a new segment waits for its IDR, or no picture), -1 error. */
 static int avc_write(buffer *b) {
     size_t off = b->nOffset, len = b->nFilledLen, cap = b->nAllocLen;
     if (!len || !b->pBuffer || off > cap || len > cap - off || b->nTimeStamp < 0)
@@ -138,6 +138,18 @@ static int avc_orphan(const uint8_t *head, size_t n, uint64_t size, int bench) {
         return 0;
     return mp4_be(head + 28) == MP4_FRONT - 28; /* selector still spans the front */
 }
+/* Clip numbers 0001..9999. The search starts after the highest number in the folder and
+ * wraps once to 0001, so a DJI_9999.MP4 never blocks recording while a lower number is
+ * free (O_EXCL decides which number is free). */
+#define AVC_SLOT_MAX 9999
+static int avc_slot_first(int after_highest) {
+    return after_highest < 1 || after_highest > AVC_SLOT_MAX ? 1 : after_highest;
+}
+/* The number to try after i, or 0 when every number was tried once. */
+static int avc_slot_next(int first, int i) {
+    const int next = i >= AVC_SLOT_MAX ? 1 : i + 1;
+    return next == first ? 0 : next;
+}
 static unsigned avc_segment;
 #if !defined(N3_AVC_TEST) || defined(N3_AVC_WRITER_TEST)
 /* ---- File thread ---- */
@@ -169,11 +181,15 @@ static size_t avc_extra_size(const uint8_t *p, size_t cap) {
     }
     return 0;
 }
-/* 1 queued (the buffer can go back to the encoder), 0 the file thread is behind, -1 malformed. */
+#define AVC_QUEUE_EMPTY 2
+/* 1 queued (the buffer can go back to the encoder), AVC_QUEUE_EMPTY nothing to write (an empty
+ * buffer: it goes back to the encoder as well), 0 the file thread is behind, -1 malformed. */
 static int avc_queue_output(avc_ring *ring, const buffer *b) {
     size_t off = b->nOffset, len = b->nFilledLen, cap = b->nAllocLen, extra = 0, more = 0;
-    if (!len || !b->pBuffer || off > cap || len > cap - off || b->nTimeStamp < 0)
+    if (!b->pBuffer || off > cap || len > cap - off || b->nTimeStamp < 0)
         return -1;
+    if (!len)
+        return AVC_QUEUE_EMPTY;
     if (b->nFlags & OMX_BUFFERFLAG_EXTRADATA) {
         extra = (off + len + 3) & ~(size_t)3;
         if (extra > cap || !(more = avc_extra_size(b->pBuffer + extra, cap - extra)))
@@ -226,14 +242,18 @@ static void *avc_writer_main(void *arg) {
             }
             if (!wr.failed && !wr.full) {
                 int rc = avc_write(&b);
-                if (rc == MP4_SKIP && !key_wait)
-                    key_wait = now;
-                if (rc < 0)
+                if (rc < 0) {
                     avc_writer_fail("error:write");
-                else if (rc == MP4_SKIP && now - key_wait > AVC_KEY_WAIT_US)
-                    avc_writer_fail("error:no IDR");
-                else if (rc == 0)
+                } else if (rc == MP4_SKIP && !enc.movie.count) {
+                    /* The segment still waits for its first IDR. A skip once it has
+                     * samples is a buffer without a picture (SEI, AUD, parameter sets). */
+                    if (!key_wait)
+                        key_wait = now;
+                    else if (now - key_wait > AVC_KEY_WAIT_US)
+                        avc_writer_fail("error:no IDR");
+                } else if (rc == 0) {
                     key_wait = 0;
+                }
             }
         }
         if (have)
@@ -332,7 +352,8 @@ static FILE *avc_open(int bench) {
     }
     closedir(list);
     int fd = -1;
-    for (int i = first; i <= 9999; i++) {
+    first = avc_slot_first(first);
+    for (int i = first; i; i = avc_slot_next(first, i)) {
         char name[32];
         snprintf(name, sizeof name, "%s%04d.MP4", prefix, i);
         fd = openat(dir, name, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -597,6 +618,8 @@ static int avc_run(int synth, int wide, int osd) {
             int rc = avc_queue_output(&wr.ring, b);
             if (!rc)
                 break; /* storage is far behind: the encoder waits, and pictures are dropped whole */
+            /* AVC_QUEUE_EMPTY (nothing to write) counts as an output too: an encoder that answers a
+             * picture with an empty buffer must not leave it pending and trip the stall check. */
             enc.head++;
             outputs++;
             last_out = now;

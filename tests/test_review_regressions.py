@@ -219,6 +219,8 @@ def test_compatibility_manifest_and_early_abort() -> None:
 
 def test_persistent_root_backup_snapshots_existing_files(tmp_path: Path) -> None:
     dev = DeviceController(StreamConfig())
+    # dji_services unavailable: the backup falls back to reading the files as su.
+    dev.run_in_dji_services = MagicMock(return_value=(1, "no USB helper"))  # type: ignore[method-assign]
     dev.shell = MagicMock(  # type: ignore[method-assign]
         side_effect=[
             MagicMock(returncode=0, stdout="EXISTS\n#!/system/bin/sh\necho old\n", stderr=""),
@@ -483,6 +485,11 @@ def test_run_in_dji_services_waits_for_adb_ready_when_connected(monkeypatch, tmp
     monkeypatch.setitem(sys.modules, "usb", fake_usb)
     monkeypatch.setitem(sys.modules, "usb.core", fake_usb_core)
     monkeypatch.setattr("openn3display.device.find_opendji_root", lambda _p="": tmp_path)
+    from openn3display.package_check import REQUIRED
+    for name in REQUIRED:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"# test fixture")
 
     dev = DeviceController(StreamConfig())
     adb_calls: list[tuple[str, ...]] = []

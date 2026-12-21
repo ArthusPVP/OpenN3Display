@@ -72,6 +72,13 @@ class Bench:
         monkeypatch.setattr(self.i.dev, "shell", goggles.shell)
         monkeypatch.setattr(self.i.dev, "adb", goggles.adb)
         monkeypatch.setattr(install, "goggles_on_usb", lambda: "ready")
+        # These are inert fixtures. The bench models a fully packaged PC app.
+        root = goggles.root.parent / "pc"
+        for name in install.package_check.REQUIRED:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"# test fixture")
+        monkeypatch.setattr(install, "find_opendji_root", lambda *_: str(root))
         monkeypatch.setattr(self.i.analog, "_vendor_is_ro", lambda: True)
         monkeypatch.setattr(self.i.dev, "ping_host", lambda *_: True)
         monkeypatch.setattr(self.i.analog, "_change_menu", self.change_menu)

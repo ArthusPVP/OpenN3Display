@@ -117,7 +117,7 @@ void cvbs_field_push(cvbs_t *d)
     d->spare = d->hist[d->hh];                  /* oldest, evicted: the next field's buffer (field_advance) */
     d->hist[d->hh] = d->fb;                     /* fb stays this field until then (the display reads it) */
     d->hist_par[d->hh] = d->par;
-    d->yh_ok[d->par & 1] = 1;
+    d->yh_ok[d->par & 1] = d->mono_rows == 0;
     if (d->hist_n < NHIST) d->hist_n++;
     d->out_par = d->par;
     d->pushed = 1;

@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal
 
-from . import __version__
+from . import __version__, package_check
 from . import bundle as _bundle
 from .analog import AnalogController, verify_analog_bundle
 from .bundle import Installed
 from .compat import CompatibilityResult, check_device_compatibility
 from .config import StreamConfig
 from .device import PersistState
+from .paths import find_opendji_root
 from .usb_state import goggles_on_usb
 
 Action = Literal["install", "update", "repair", "current", "newer"]
@@ -130,6 +131,10 @@ class Installer:
 
     def preflight(self) -> tuple[bool, str]:
         """Everything that can be known before the first change."""
+        # Every non-empty guided plan needs the PC helper at switch or persist.
+        # Reject incomplete apps before backup, staging or recovery can run.
+        if not package_check.complete(find_opendji_root(self.cfg.opendji_root)):
+            return False, package_check.INCOMPLETE
         for check in (verify_analog_bundle, self.analog.validate_menu_binaries):
             ok, msg = check()
             if not ok:

@@ -144,6 +144,24 @@ struct cvbs {
     uint8_t  cs_st[CVBS_H_MAX];          /* ... per row of the strip: 0 pending, 1 in cs_out, 2 copied back (cvbs_cs_stage) */
 
     int8_t   acq[ACQ_MAX];
+    uint32_t resets, vertical_realigns;
+    int32_t vertical_shift_lines;
+    cvbs_reset_reason_t reset_reason;
+    cvbs_resume_t resume;
+    cvbs_clock_fit_t clock_fit;
+    uint64_t probe_wr;
+    uint32_t probe_votes;
+    double probe_anchor, probe_period, probe_vbi_at;
+    int probe_std, mono_rows;
+    double trusted_period, blanking_candidate, blanking_pending;
+    int64_t blanking_field, raw_blanking_field;
+    double raw_blanking_phase;
+    int raw_blanking_votes;
+    int previous_h_edges;
+    int64_t trusted_fit_line;
+    uint32_t clock_anchor_count, blanking_corrections;
+    int stable_clock_used, blanking_votes, blanking_strong_votes;
+    int32_t blanking_phase_ns, blanking_delta_ns;
     cvbs_stats_t st;
 };
 
@@ -158,10 +176,18 @@ int    cvbs_in_hole(const cvbs_view_t *v, double s, double e);
 double cvbs_gt(const cvbs_t *d, int64_t lam);
 void   cvbs_grid_add(cvbs_t *d, int64_t lam, double t);
 void   cvbs_grid_fit(cvbs_t *d);
+void   cvbs_coast_blanking(cvbs_t *d, const cvbs_view_t *v, int first, int end);
+int    cvbs_grid_resume(cvbs_t *d, float *errors, int n, int tried);
 int    cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank,
                     float *x);   /* x: LRAW scratch */
-int    cvbs_vsync(cvbs_t *d, const cvbs_view_t *v, int64_t lam0, int jlo, int jhi, int jexp, int64_t *lam0_new, int *par);
-int    cvbs_acquire(cvbs_t *d, const cvbs_view_t *v);
+void   cvbs_vsync_check(cvbs_t *d, const cvbs_view_t *v);
+enum { VSYNC_GRID, VSYNC_BLANKING, VSYNC_RAW_BLANKING };
+int    cvbs_vsync_at_level(cvbs_t *d, const cvbs_view_t *v, int64_t lam0,
+                          int jlo, int jhi, int jexp, int coast, float sync_level,
+                          int64_t *lam0_new, int *par);
+int    cvbs_vsync(cvbs_t *d, const cvbs_view_t *v, int64_t lam0, int jlo, int jhi, int jexp, int coast, int64_t *lam0_new, int *par);
+enum { CVBS_ACQUIRE_FAILED, CVBS_ACQUIRE_PENDING, CVBS_ACQUIRE_LOCKED };
+int    cvbs_acquire(cvbs_t *d, const cvbs_view_t *v, int probe);
 void   cvbs_set_std(cvbs_t *d, const cvbs_std_t *s);
 
 /* cvbs_line.c */

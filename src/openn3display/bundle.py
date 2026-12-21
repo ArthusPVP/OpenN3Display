@@ -62,6 +62,15 @@ BOOT_HOOK_TEXT = (
     "case \"$BOOT_ID\" in ''|*[!0-9a-f-]*) exit 0 ;; esac\n"
     "mkdir -p /data/local/tmp/odji || exit 1\n"
     "mkdir \"/data/local/tmp/odji/boot_${BOOT_ID}.done\" 2>/dev/null || exit 0\n"
+    # /data is ~488 MiB: drop the once-per-boot markers of earlier boots (they are empty
+    # directories) and cut the append-only logs to their last 500 lines above 512 KiB.
+    "for d in /data/local/tmp/odji/boot_*.done /data/local/tmp/odji/persist_boot_*.done; do\n"
+    "    case \"$d\" in */boot_${BOOT_ID}.done|*/persist_boot_${BOOT_ID}.done) ;; *) rmdir \"$d\" 2>/dev/null || : ;; esac\n"
+    "done\n"
+    "for f in /data/local/tmp/odji/persist.log /data/local/tmp/odji/menu_supervisor.log "
+    "/data/local/tmp/odji/rf-switch.log /data/local/tmp/odji/n3_menu.log /data/dji/glasses_menu.log; do\n"
+    "    [ -f \"$f\" ] && [ $(wc -c < \"$f\") -gt 524288 ] 2>/dev/null && T=$(tail -n 500 \"$f\") && printf '%s\\n' \"$T\" > \"$f\" || :\n"
+    "done\n"
     "rm -f /data/local/tmp/odji/menu_supervisor.pid /data/local/tmp/odji/menu_helper.pid "
     "/data/local/tmp/odji/glasses_stop /data/local/tmp/odji/glasses_start "
     "/data/local/tmp/odji/menu_trigger /data/local/tmp/odji/menu_guard "

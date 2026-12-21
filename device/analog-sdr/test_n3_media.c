@@ -401,6 +401,23 @@ static void mp4_crash_test(void) {
     /* The next checkpoint goes back to slot A, never over the live slot B. */
     for (unsigned i = 50; i < 60; i++)
         assert(t_frame(&mov, i, i % 10 == 0) == 0);
+    /* Issue #27: buffers without a picture in an active recording (SEI, AUD, parameter sets
+     * alone) are skipped, not an error; nothing is written and the parameter sets stay. */
+    static const uint8_t sei[] = {0, 0, 0, 1, 0x06, 0x05, 0x01, 0x00, 0x80};
+    static const uint8_t aud[] = {0, 0, 1, 0x09, 0xf0};
+    uint8_t sets[64];
+    size_t nsets = 0;
+    memcpy(sets + nsets, "\0\0\0\1", 4), nsets += 4, memcpy(sets + nsets, T_SPS, sizeof T_SPS), nsets += sizeof T_SPS;
+    memcpy(sets + nsets, "\0\0\0\1", 4), nsets += 4, memcpy(sets + nsets, T_PPS, sizeof T_PPS), nsets += sizeof T_PPS;
+    const unsigned count60 = mov.count, bytes60 = mov.bytes;
+    assert(mp4_nals(&mov, sei, sizeof sei, 1500u * 60, 0) == MP4_SKIP);
+    assert(mp4_nals(&mov, aud, sizeof aud, 1500u * 60, 0) == MP4_SKIP);
+    assert(mp4_nals(&mov, sets, nsets, 0, 0) == MP4_SKIP); /* no timestamp check without a picture */
+    assert(mov.count == count60 && mov.bytes == bytes60 && mov.nsps == sizeof T_SPS && mov.npps == sizeof T_PPS);
+    assert(!memcmp(mov.sps, T_SPS, sizeof T_SPS) && !memcmp(mov.pps, T_PPS, sizeof T_PPS));
+    sets[4 + 1] ^= 1; /* a changed SPS in the same stream is still refused */
+    assert(mp4_nals(&mov, sets, nsets, 0, 0) == -1 && !memcmp(mov.sps, T_SPS, sizeof T_SPS));
+    sets[4 + 1] ^= 1;
     assert(!mp4_checkpoint(&mov) && mov.slot == 0 && !mp4_checkpoint(&mov));
     /* Finalised: exact mdat size, plays the same way. */
     assert(!mp4_finish(&mov));
@@ -424,6 +441,7 @@ static void mp4_crash_test(void) {
     assert(g && !mp4_next(&mov, g) && mov.count == 0 && mov.nsps == keep_sps && mov.slot == -1);
     assert(!fseek(g, MP4_FRONT + 8, SEEK_SET));
     assert(mp4_nals(&mov, au, t_au(au, 0, 0, 0), 1500, 0) == MP4_SKIP && mov.count == 0);
+    assert(mp4_nals(&mov, sei, sizeof sei, 1500, 0) == MP4_SKIP && mov.count == 0);
     assert(mp4_nals(&mov, au, t_au(au, 1, 0, 0), 3000, 0) == 0); /* IDR without its own SPS/PPS */
     assert(mov.sizes[0] == 4 + sizeof T_SPS + 4 + sizeof T_PPS + 4 + 5 && mov.sync[0] == 1);
     assert(!mp4_finish(&mov));

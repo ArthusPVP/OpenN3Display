@@ -855,8 +855,8 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     found = 0;
     for (int64_t lam = lo; lam <= hi; lam++) {
         const int i = (int)(lam - lo);
-        const int valid = track && mj.st[i] == 1 &&
-            (!recovering || m_fabs(mj.e[i] - cvbs_gt(d, lam)) <= d->spu);
+        const int valid = mj.st[i] == 1 &&
+            (!recovering || (track && m_fabs(mj.e[i] - cvbs_gt(d, lam)) <= d->spu));
         d->lost[lam & (NAL - 1)] = !valid;
         d->black_at[lam & (NAL - 1)] = d->black;
         if (!valid) continue;
@@ -880,13 +880,8 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     if (hi + 1 > d->lam_meas) d->lam_meas = hi + 1;
     PROF_ADD(1, tm);
     PROF_T(tf);
-    /* A noisy strip may still be useful to show, but must not teach the clock
-     * a new period. Rebuild the fit from fresh edges after a weak strip. */
-    if (!recovering && tried >= 12 && found * 4 >= tried * 3) {
-        cvbs_grid_fit(d);
-    } else if (!recovering) {
-        d->eh_n = d->eh_w = 0;
-    }
+    /* Keep the normal fit while tracking. Recovery uses the retained clock. */
+    if (!recovering && found >= 3) cvbs_grid_fit(d);
     PROF_ADD(2, tf);
     if (k == 0) d->depth_f = d->depth;
     if (k == 0) d->nz_f = d->nz;
@@ -903,7 +898,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     if (found * 6 >= tried) d->last_h = last;
 
     if (!track && recovering) {
-        d->color_on = 0;
+        d->st.color = d->color_on = 0;
         coast_luma(d, v, r0, r1);
     } else {
         render_tracked_strip(d, v, r0, r1, cd);

@@ -226,3 +226,18 @@ fields, IQ drops and freezes. The range covers per-report decode averages,
 so it cannot bound individual field times. This short pair showed no
 obvious clean-signal regression. It did not measure optical latency or
 repeat the weak-signal test on v0.6.2.
+
+### Windows decoder checks
+
+The holdover path uses its coherent-edge checks when recovering. The
+normal tracker keeps the dev line observations and grid fit. With MinGW,
+all 11 default-output picture quality cases match the existing hashes.
+
+The audit hashes encode the original counters explicitly, with zero
+padding and no replacement-grid test counter. Its quick run keeps 627
+of 649 records identical. The remaining 22 records cover unmarked line
+jumps (37.5 and 263 lines) and marked holes in NTSC and PAL. Holdover
+changes which rows are concealed and how the decoder resumes after
+those faults. NTSC gap37 emits one additional field. The other five
+fault cases preserve field counts. The two captured BBD1 inputs still
+pass the grid recovery checks.

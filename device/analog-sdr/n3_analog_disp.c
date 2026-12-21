@@ -374,6 +374,27 @@ static int parallel_count;
 /* Set in the MP4 worker process (n3_avc.h) before it starts its helpers: they keep
  * the priority and cores they inherit from it instead of the live renderer's. */
 static int render_background;
+/* Cores of the two NV12 helpers: 2 and 1 (the display thread has core 3). exp_helper_cores, "<core> <core>"
+ * (0..3 each), moves them for a bench A/B; read once, before they start. */
+#define N3_HELPER_CORES_FLAG "/data/local/tmp/odji/exp_helper_cores"
+static int g_helper_core[2] = { 2, 1 };
+
+static void helper_cores_read(void)
+{
+    char buf[32];
+    const int fd = open(N3_HELPER_CORES_FLAG, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return;
+    const ssize_t n = read(fd, buf, sizeof buf);
+    close(fd);
+    size_t i = 0;
+    uint32_t a, b;
+    if (n > 0 && n3_vs_next_uint(buf, (size_t)n, &i, &a) && n3_vs_next_uint(buf, (size_t)n, &i, &b) && a <= 3u &&
+        b <= 3u) {
+        g_helper_core[0] = (int)a;
+        g_helper_core[1] = (int)b;
+    }
+    fprintf(stderr, "n3_analog_disp: exp_helper_cores %d %d\n", g_helper_core[0], g_helper_core[1]);
+}
 
 static void *render_lower(void *arg)
 {
@@ -383,7 +404,7 @@ static void *render_lower(void *arg)
     if (render_background)
         goto ready;
     CPU_ZERO(&cores);
-    CPU_SET(idx == 0 ? 2 : 1, &cores);
+    CPU_SET(g_helper_core[idx], &cores);
     if (sched_setaffinity(0, sizeof cores, &cores))
         fprintf(stderr, "NV12 helper %d using inherited CPU affinity\n", idx);
     {
@@ -399,7 +420,7 @@ static void *render_lower(void *arg)
         int rc = sched_setscheduler(0, SCHED_OTHER, &sp);
         if (rc == 0) rc = setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), RENDER_HELPER_NICE);
         fprintf(stderr, "NV12 helper %d: core %d SCHED_OTHER nice %d (rc=%d)\n",
-                idx, idx == 0 ? 2 : 1, RENDER_HELPER_NICE, rc);
+                idx, g_helper_core[idx], RENDER_HELPER_NICE, rc);
     }
 ready:
     pthread_mutex_lock(&j->lock);
@@ -1876,6 +1897,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "malloc(work_canvas) failed\n");
         _exit(1);
     }
+    helper_cores_read();
     if (!render_helpers_start()) fprintf(stderr, "NV12 using single-thread fallback\n");
     uint64_t t_start = now_us();
     uint64_t t_report = t_start;

@@ -112,3 +112,15 @@ def test_experiment_fields_only_reach_the_line_when_on() -> None:
     report = main[main.index('char vs[224] = "";'):main.index('"shm3: frames=%u')]
     assert report.index("if (g_vs_want) {") < report.index("vs_ok=%d")
     assert report.index("if (g_race.on && k > 0") < report.index("race=%u race_late=%u race_abort=%u")
+
+
+def test_helper_cores_default_and_opt_in() -> None:
+    """exp_helper_cores: the Core 1-2 affinity A/B of the bench plan, without a rebuild. Default unchanged."""
+    assert "static int g_helper_core[2] = { 2, 1 };" in DISP
+    assert '#define N3_HELPER_CORES_FLAG "/data/local/tmp/odji/exp_helper_cores"' in DISP
+    read = _function(DISP, "helper_cores_read")
+    assert "if (fd < 0) return;" in read and "a <= 3u" in read and "b <= 3u" in read
+    helper = _function(DISP, "render_lower")
+    assert "CPU_SET(g_helper_core[idx], &cores);" in helper
+    main = _function(DISP, "main")
+    assert main.index("helper_cores_read();") < main.index("render_helpers_start()")

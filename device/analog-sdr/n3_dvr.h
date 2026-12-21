@@ -16,6 +16,7 @@ static pid_t worker;
 static int fallback, playing, avi_active, avi_error, avi_was, user_stop, term_sent;
 static uint64_t started, guard_check, next_frame, watchdog_at, term_at;
 static unsigned seen_segment;
+static unsigned replay_dropped, replay_period; /* replay_pace() state (n3_play.h) */
 static replay player;
 static struct {
     char path[160];
@@ -341,6 +342,7 @@ static void dvr_collect(input_ctl_t *ic) {
             playing = 1;
             (void)display_thread_sched(0);
             next_frame = now_us();
+            replay_dropped = replay_period = 0;
             ic->menu.page = MP_CLOSED;
         } else {
             end_replay();

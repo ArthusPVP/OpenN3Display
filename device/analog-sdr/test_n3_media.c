@@ -680,6 +680,96 @@ static void avi_grid_test(void) {
     fail_after = -1;
     fclose(f);
 }
+/* Issue #46: MP4 replay writes the decoded 4:2:0 planes straight into the NV12 surface. */
+static int ov_on_row(const void *ctx, int y, int chroma) {
+    (void)ctx;
+    return y + chroma >= 2 && y < 4; /* an item on display rows 2-3, as ui_on_row reports it */
+}
+static int ov_calls;
+static void ov_compose(uint8_t *row, int y, int chroma, const void *ctx) {
+    assert(ctx == &ov_calls && y >= 1 && y <= 3);
+    ov_calls++;
+    memset(row, chroma ? 0xc0 : 0xe0, 4);
+}
+static void play_nv12_test(void) {
+    enum { W = 64, H = 8, SY = 72, SC = 40, DS = 96 };
+    static uint8_t y[SY * H], u[SC * H / 2], v[SC * H / 2], dst[DS * H * 3 / 2];
+    for (unsigned i = 0; i < sizeof y; i++)
+        y[i] = (uint8_t)(i * 7 + 1);
+    for (unsigned i = 0; i < sizeof u; i++) {
+        u[i] = (uint8_t)(i * 3 + 100);
+        v[i] = (uint8_t)(i * 5 + 200);
+    }
+    uint8_t *plane[3] = {y, u, v};
+    const int stride[3] = {SY, SC, SC};
+    for (int pass = 0; pass < 2; pass++) {
+        play_overlay ov = {ov_on_row, ov_compose, &ov_calls};
+        memset(dst, 0x5a, sizeof dst);
+        ov_calls = 0;
+        assert(play_to_nv12(plane, stride, W, H, dst, DS, pass ? &ov : NULL));
+        for (unsigned r = 0; r < H; r++)
+            for (unsigned x = 0; x < DS; x++) {
+                uint8_t want = x >= W ? 0x5a : pass && (r == 2 || r == 3) && x < 4 ? 0xe0 : y[r * SY + x];
+                assert(dst[r * DS + x] == want);
+            }
+        for (unsigned c = 0; c < H / 2; c++)
+            for (unsigned x = 0; x < DS; x++) {
+                uint8_t want = x >= W                       ? 0x5a
+                               : pass && c == 1 && x < 4    ? 0xc0 /* chroma row of display rows 2-3 */
+                               : x & 1                      ? v[c * SC + x / 2]
+                                                            : u[c * SC + x / 2];
+                assert(dst[DS * H + c * DS + x] == want);
+            }
+        assert(ov_calls == (pass ? 3 : 0)); /* luma 2 and 3, chroma 1: no other row was composed */
+    }
+    /* Widths the surface cannot take are refused before anything is written. */
+    memset(dst, 0x5a, sizeof dst);
+    assert(!play_to_nv12(plane, stride, W + 1, H, dst, DS, NULL));
+    assert(!play_to_nv12(plane, stride, W, H, dst, W - 2, NULL));
+    assert(!play_to_nv12(plane, stride, PLAY_NV12_MAX_W + 2, H, dst, 4096, NULL));
+    assert(dst[0] == 0x5a);
+    printf("n3_media: play_to_nv12 ok\n");
+}
+/* Issue #46: late pictures are decoded but not drawn so a clip keeps 1.0x speed. */
+static void replay_pace_test(void) {
+    const unsigned period = 16667;
+    uint64_t due = 5000000;
+    unsigned dropped = 0;
+    assert(replay_pace(due + 40000, &due, 0, &dropped) && dropped == 0); /* first picture: always */
+    assert(replay_pace(due, &due, period, &dropped));                    /* on time */
+    assert(replay_pace(due + period, &due, period, &dropped));           /* within a frame */
+    for (unsigned i = 1; i <= REPLAY_MAX_DROPS; i++) {
+        assert(!replay_pace(due + period + 1, &due, period, &dropped));
+        assert(dropped == i);
+    }
+    assert(replay_pace(due + period + 1, &due, period, &dropped) && dropped == 0); /* every 4th drawn */
+    /* A 60 fps clip whose drawn pictures take 19 ms (14 ms decode + the copy into the
+     * surface): some are dropped, the clip clock never restarts (no slow motion) and
+     * playback ends on time. */
+    uint64_t now = 0;
+    unsigned shown = 0, total = 600, restarts = 0;
+    due = 0;
+    dropped = 0;
+    for (unsigned i = 0; i < total; i++) {
+        if (now < due)
+            now = due;
+        uint64_t before = due;
+        int show = replay_pace(now, &due, period, &dropped);
+        restarts += due != before;
+        shown += show;
+        now += show ? 19000 : 14000;
+        due += period;
+    }
+    assert(!restarts && due == (uint64_t)total * period);
+    assert(now <= due + 2 * period && shown < total && shown > total / 2);
+    /* Over a second behind (SD stall): the clock restarts and the picture is drawn. */
+    due = 1000;
+    dropped = 2;
+    assert(replay_pace(due + REPLAY_RESYNC_US + 1, &due, period, &dropped));
+    assert(due == 1000 + REPLAY_RESYNC_US + 1 && dropped == 0);
+    printf("n3_media: replay_pace ok (%u of %u drawn at 19 ms each)\n", shown, total);
+}
+
 int main(void) {
     guard_test();
     guard_lease_test();
@@ -692,6 +782,8 @@ int main(void) {
     mjd_dri_test();
     media_fuzz_test();
     avi_grid_test();
+    play_nv12_test();
+    replay_pace_test();
     printf("n3_media: all tests passed\n");
     return 0;
 }

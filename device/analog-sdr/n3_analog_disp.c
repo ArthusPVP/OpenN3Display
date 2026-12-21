@@ -786,6 +786,12 @@ static void send_analog_cmd(const char *cmd_path, const char *line)
 
 #include "n3_dvr.h"
 
+/* play_overlay (n3_play.h) for the menu and HUD list. */
+static int play_ui_on_row(const void *ui, int y, int chroma)
+{
+    return ui_on_row(ui, y, chroma);
+}
+
 /* ---- Readings for the HUD ----
  * The status file, the scan report and DJI's log are read on a background thread. */
 static struct {
@@ -1762,9 +1768,21 @@ int main(int argc, char **argv)
         dvr_poll(&ic);
         if (playing) {
             if (duration_sec > 0 && now_us() - t_start >= (uint64_t)duration_sec * 1000000ULL) break;
-            if (now_us() < next_frame) { usleep(5000); continue; }
+            const uint64_t now = now_us();
+            if (now < next_frame) {
+                const uint64_t wait = next_frame - now;
+                usleep(wait < 5000 ? (useconds_t)wait : 5000);
+                continue;
+            }
+            /* Behind the clip's clock: decode, don't draw (issue #46, replay_pace in n3_play.h). */
+            const int show = replay_pace(now, &next_frame, replay_period, &replay_dropped);
+            if (show && pending_slot < 0) pending_slot = next_surface(surf_seq++);
+            ui_banner(&ui, "Playing a clip | Any key: live picture");
+            const play_overlay banner = { play_ui_on_row, ui_compose, &ui };
             unsigned delay = 0;
-            if (!replay_frame(&player,work_canvas,&delay)) {
+            const int got = replay_frame(&player, show, work_canvas, show ? ion_va[pending_slot] : NULL,
+                                         DISP_STRIDE, &banner, &delay);
+            if (!got) {
                 end_replay();
                 staged.gen = 0;
                 t_report = now_us();
@@ -1774,9 +1792,10 @@ int main(int argc, char **argv)
                 continue;
             }
             next_frame += delay;
-            if (pending_slot < 0) pending_slot = next_surface(surf_seq++);
-            ui_banner(&ui, "Playing a clip | Any key: live picture");
-            render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, &ui, ion_va[pending_slot]);
+            replay_period = delay;
+            if (!show) continue;
+            /* MP4 is already in the surface at 1920x1080 with the banner; AVI is 640x360. */
+            if (got == 1) render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, &ui, ion_va[pending_slot]);
             if (disp_push(disp_inst,plane,desc[pending_slot])) break;
             pending_slot = -1;
             staged.gen = 0;

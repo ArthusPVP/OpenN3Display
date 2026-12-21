@@ -383,6 +383,8 @@ class StreamWorker:
             f"reconnect {resolved_cfg.reconnect_sec:g}s)"
         )
         stats = StreamStats()
+        if self._stop.is_set():  # stopped before the sender started: start nothing
+            return stats
         t0_ns = time.perf_counter_ns()
         stderr_lines: deque[str] = deque(maxlen=32)
         creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -401,6 +403,10 @@ class StreamWorker:
             )
             end_with_app(proc)
             self._proc = proc
+            # A stop() before the line above saw no process to end, and the sender may print
+            # nothing for a while (no picture yet, or still connecting): end it here.
+            if self._stop.is_set():
+                proc.terminate()
             if proc.stderr is not None:
                 def _drain(stream=proc.stderr) -> None:
                     try:

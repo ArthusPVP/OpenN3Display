@@ -569,6 +569,11 @@ class AnalogController:
         return not idle.returncode and idle.stdout.strip() == "IDLE"
 
     def _change_menu(self, remove: bool) -> tuple[bool, str]:
+        if not remove:
+            # Offline, before any /vendor step. The callers check too; this one must not depend on them.
+            ok, msg = self.validate_menu_binaries()
+            if not ok:
+                return False, msg
         ok, msg = self.menu_preflight(remove)
         if not ok:
             return False, msg
@@ -1153,16 +1158,20 @@ class AnalogController:
         return False, f"Analog recovery could not be verified. {(r.stdout or r.stderr).strip()}"
 
     def tune(self, band: str, ch: int) -> tuple[bool, str]:
+        band = band.strip().upper()  # the frequency below is worked out from this cleaned band too
         freq = channel_freq_mhz(band, ch)
         if not self._has_adb():
             return False, "ADB not connected"
-        r = self.dev.shell(f"/system/bin/sh {DEVICE_LAUNCHER} tune {band.upper()} {ch} {freq}", timeout=8.0)
+        r = self.dev.shell(f"/system/bin/sh {DEVICE_LAUNCHER} tune {band} {ch} {freq}", timeout=8.0)
         if "TUNED" in r.stdout:
-            self.on_log(f"Tuned Analog RX -> {band.upper()}{ch} ({freq} MHz)")
-            return True, f"Tuned to {band.upper()}{ch} ({freq} MHz)"
+            self.on_log(f"Tuned Analog RX -> {band}{ch} ({freq} MHz)")
+            return True, f"Tuned to {band}{ch} ({freq} MHz)"
         return False, (r.stdout or r.stderr).strip() or "Tune failed"
 
     def run_synth_test(self, duration_sec: int = 6) -> tuple[bool, str]:
+        if int(duration_sec) < 1:
+            # n3_analog_disp --synth-test runs without an end for 0 or less: the DJI screen stays off.
+            return False, f"The color bars need a length of at least 1 second, not {duration_sec}."
         adb_ok, adb_msg = self._ensure_adb()
         if not adb_ok:
             return False, adb_msg
@@ -1312,7 +1321,10 @@ class AnalogController:
         if not _clip_path(target):
             return False, None, f"Invalid DVR clip path: {target!r}"
         dest_dir = local_dir or (Path.home() / "Videos" / "OpenN3Display")
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return False, None, f"Could not make the folder {dest_dir}: {exc.strerror or exc}"
         dest_file = dest_dir / Path(target).name
         if dest_file.exists():
             dest_file = dest_dir / f"{dest_file.stem}-{uuid.uuid4().hex[:8]}{dest_file.suffix}"

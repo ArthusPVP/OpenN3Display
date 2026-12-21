@@ -487,7 +487,13 @@ def test_daemon_retunes_a_10_mhz_quad_rate_refusal_before_falling_back() -> None
     assert "close_sparrow2_bulk10" not in retune and "run_rf_switch" not in retune   # no radio reset
     assert "pipe_pending_reset = 1;" in retune and "bb_pause_worker();" in retune
     assert "g_dual_fallback = 1;" in fallback and "quad_rate_tries = 0u;" in fallback
-    assert "close_sparrow2_bulk10" not in fallback and "n3_tune_and_clock" not in fallback
+    assert "n3_tune_and_clock" not in fallback
+    # Cold start (start_wait && g_start_tries < START_TRIES_MAX) resets Sparrow2 to recover QUAD4R;
+    # mid-flight (else) falls back without resetting the radio.
+    assert "if (start_wait && g_start_tries < START_TRIES_MAX) {" in fallback
+    reset_br, mid_br = fallback.split("} else {", 1)
+    assert "close_sparrow2_bulk10(fd);" in reset_br and "dead_streak = 1u;" in reset_br
+    assert "close_sparrow2_bulk10" not in mid_br and "g_dual_fallback = 1;" in mid_br
     # the count is per run of failed cold starts: a good epoch clears it
     ok = _between(DAEMON, "                                          &rsp, 3000) == 0) {", "u64 usb_dt_ms")
     assert "quad_rate_tries = 0u;" in ok
@@ -576,3 +582,75 @@ def test_quad_path_mode_check_wiring() -> None:
     # ant_in_use: QUAD -> DUAL only (never AUTO) on this fallback
     use = _between(DAEMON, "static u32 ant_in_use(u32 ant)", "\n}\n")
     assert "g_video_mode != 1 && !g_quad_pa_fallback &&" in use
+
+
+def test_quad_pa_plan_one(tmp_path: Path) -> None:
+    """quad_pa_plan_one, compiled verbatim from s2_sdr_daemon_n3.c, matches sdr/n3_path_align.h pa_plan."""
+    fn = _between(DAEMON, "static u32 quad_pa_plan_one(const u32 old_w[PA_WORDS], u32 res_valid, u32 now_w[PA_WORDS])", "\n}\n") + "\n}\n"
+    out = _run(tmp_path, '#include <stdio.h>\n#include <stdint.h>\n#include "n3_path_align.h"\n'
+               'typedef uint32_t u32; typedef int32_t s32; typedef int16_t s16;\n' + fn + r'''
+static void fill(u32 w[PA_WORDS], u32 mode, int a, int b, int c, int d)
+{
+    w[0] = (0x5au << 24) | (mode << 16);
+    w[1] = pa_pack(a, b);
+    w[2] = pa_pack(c, d);
+    w[PA_TABLE_WORDS] = (0xa5u << 24) | mode;
+    w[PA_TABLE_WORDS + 1u] = (u32)(s32)a;
+    w[PA_TABLE_WORDS + 2u] = (u32)(s32)b;
+    w[PA_TABLE_WORDS + 3u] = (u32)(s32)c;
+    w[PA_TABLE_WORDS + 4u] = (u32)(s32)d;
+}
+int main(void)
+{
+    u32 old_w[PA_WORDS], now_w[PA_WORDS];
+    /* 1. valid mode-3 shift with small negative d */
+    fill(old_w, 3u, 10, 240, 20, -4);
+    u32 r1 = quad_pa_plan_one(old_w, 1u, now_w);
+    printf("ok %u %08x %08x %08x %08x %d %d %d %d\n", r1, now_w[0], now_w[1], now_w[2], now_w[3],
+           (int)(s32)now_w[4], (int)(s32)now_w[5], (int)(s32)now_w[6], (int)(s32)now_w[7]);
+    /* 2. wrong mode -> PA_BAD_ENTRY */
+    fill(old_w, 2u, 10, 240, 20, 0);
+    printf("bad_mode %u\n", quad_pa_plan_one(old_w, 1u, now_w));
+    /* 3. low 16 bits non-zero -> PA_BAD_ENTRY */
+    fill(old_w, 3u, 10, 240, 20, 0); old_w[0] |= 1u;
+    printf("bad_lo %u\n", quad_pa_plan_one(old_w, 1u, now_w));
+    /* 4. res_valid == 0 -> PA_BAD_COPY */
+    fill(old_w, 3u, 10, 240, 20, 0);
+    printf("bad_valid %u\n", quad_pa_plan_one(old_w, 0u, now_w));
+    /* 5. result tap mismatch -> PA_BAD_COPY */
+    fill(old_w, 3u, 10, 240, 20, 0); old_w[PA_TABLE_WORDS + 2u] = 999u;
+    printf("bad_copy %u\n", quad_pa_plan_one(old_w, 1u, now_w));
+    /* 6. large d (|d|*32 > sum) -> PA_BAD_TAPS */
+    fill(old_w, 3u, 10, 200, 30, 12);
+    printf("bad_d %u\n", quad_pa_plan_one(old_w, 1u, now_w));
+    /* 7. c+d overflow (> 511) -> PA_BAD_TAPS */
+    fill(old_w, 3u, 0, 10, 505, 10);
+    printf("bad_ovf %u\n", quad_pa_plan_one(old_w, 1u, now_w));
+    /* 8. sum < 128 -> PA_BAD_TAPS */
+    fill(old_w, 3u, 0, 100, 10, 0);
+    printf("bad_sum %u\n", quad_pa_plan_one(old_w, 1u, now_w));
+    return 0;
+}''')
+    lines = out.splitlines()
+    # PA_MOVED=2, PA_BAD_ENTRY=3, PA_BAD_COPY=4, PA_BAD_TAPS=5
+    assert lines[0] == "ok 2 5a020000 000a0000 001000f0 a5000002 0 10 240 16"
+    assert lines[1:] == [
+        "bad_mode 3", "bad_lo 3", "bad_valid 4", "bad_copy 4",
+        "bad_d 5", "bad_ovf 5", "bad_sum 5",
+    ]
+
+
+def test_quad_path_align_wiring() -> None:
+    """Daemon aligns 4-ant QUAD path modes before CMD_TUNE_5G and restores on revert (0 hook bytes)."""
+    tune = _between(DAEMON, "static int n3_tune_and_clock(int fd, u32 nf)", "\n}\n")
+    assert "if (ta1 & ODJI_TUNE_QUAD4R) quad_path_align(fd);" in tune
+    assert tune.index("quad_path_align(fd)") < tune.index("CMD_TUNE_5G")
+    align = _between(DAEMON, "static void quad_path_align(int fd)\n{", "\n}\n")
+    # Plans all mode-3 chains before writing any, verifies readback, and rolls back on failure
+    assert align.index("quad_pa_plan_one") < align.index("quad_pa_write_words")
+    assert "if (!quad_pa_holds(fd, i, now_w[i], 0u, PA_WORDS))" in align
+    assert "rolled back" in align
+    rev = _between(DAEMON, "static void revert_to_stock_digital(int *fdp)", "\n}\n")
+    assert "quad_path_align_restore(*fdp);" in rev
+    assert rev.index("quad_path_align_restore(*fdp);") < rev.index("close_sparrow2_bulk10(*fdp);")
+

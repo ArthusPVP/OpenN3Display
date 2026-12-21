@@ -2,6 +2,26 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.6.2] — (2026-12-20)
+
+- **Analog: coherent 4-antenna MRC I/Q pipeline (`QUAD4R` default at 10 MHz) & A55 NEON IF LPF (`s2_cp_hook_n3.bin`, `s2_ap_hook.bin`, `s2_sdr_daemon`).**
+  - **Coherent 4-antenna MRC → `int8` I/Q (`CP_OP_MRC4_IQ_15M`, `ODJI_CAP_IQ_MRC`):** The CP combines all 4 aligned antennas with per-antenna complex weights (`27.5 cyc/sample`, 67.7% CP load) and streams `int8` I/Q at 15.36 MSPS over USB3. The AP updates coherent weights with a single-pass 24-probe estimator (`>> 5` IIR smoothing, 2× reference-antenna hysteresis), eliminating phase-jump artifacts across the frame.
+  - **Dedicated A55 NEON IF filter & FM demod thread (`n3_iq_demod.h`, `iq_demod_main`):** Moves I/Q filtering and FM demodulation off the Core 0 USB thread onto Cores 1–2 (`SCHED_FIFO 38`, 1 MiB lock-free SPSC ring, 75% / 120 ms RT budget). Runs a 256-sample L1-tiled 9-tap 6.0 MHz complex IF low-pass filter, NEON cross-product/CLZ FM discriminator, and running-envelope click blanker (`Core 0` USB load `15–18%`, `rtdrop=0`, `ovr=0`, `iqdrop=0`).
+  - **Cold-start rate-mismatch auto-recovery:** Probes the 10 MHz `QUAD4R` sample rate on cold start and retries in place (up to 2 retunes) if the radio boots at half-rate (`7.68 MSPS`).
+  - **CP cache & MPU optimization:** Write-Back Write-Allocate MPU region for SHARERAM with targeted `SCB_DCCMVAC` output clean and `SCB_DCCISW` set/way flush for large invalidations (`s2_cp_hook_n3.bin` `6,904 / 6,912 B`, `s2_ap_hook.bin` `24,549 / 24,576 B`).
+- **Analog: 20 MHz (`bw=5` `AUTO`) pair-averaging decimator + pipelined chord DC fit (`CP_OP_IQ_30M_PAIR`, `ODJI_CAP_IQ_PAIR`).**
+  - Replaces 20 MHz sample-dropping with 1-antenna `30.72 → 15.36 MSPS` pair-averaging (`[1, 1]/2`, `-9.4 dB` anti-alias suppression at 12 MHz) paired with the pipelined AP chord DC fit (`dc_fit = 1`) and the A55 NEON 6.0 MHz complex IF LPF. Eliminates the periodic 4 ms dark herring-bone bands and drops holes from `8–10/s` to `~0.2/s` at `60.0 fps` (`hsync=100%`, `glitches=[0,0,0,0]`, CP `21.03 cyc/samp`, AP fit `21.18 cyc/samp`, `rtdrop=0`, `ovr=0`).
+- **Analog: richer default color & cleaner bright/glitch lines (`cvbs_line.c`, `n3_analog_disp.c`, `s2_sdr_daemon_n3.c`).**
+  - Default saturation raised from `60` to `100` across daemon, CVBS fallback, and goggles menu.
+  - Tuned streak despiker (`DSP_MIN = 0.14f`, `DSP_RUN = 4`) and added a single-line burst/timing outlier clamp in `cvbs_line.c` to mute isolated 1-line RFIC-pulse color flashes and protect 2D comb neighbors.
+- **Analog: new simple goggles screen (`n3_analog_disp`, PR #48).**
+  - Corner HUD in Barlow Medium/Bold with custom glyph icons: signal bars + dB + trend arrow, goggles battery %, REC timer, and auto-hiding antenna/bandwidth indicator.
+  - Tile-grid in-flight menu with helper lines and slowest-frame timing reporting.
+- **Release & packaging fixes:**
+  - Bundled pinned OpenDJI (`vendor_push.py` + `duml`) into Portable and SingleExe Windows builds and enforced `-StrictRelease` + ZIP contents gate in `release.yml`, fixing transactional `/vendor` menu commits on standalone Windows packages.
+  - Applied P0/P1 analog audit hardening (`D1`, `R2`, `S1`, `S2`, `S3`) and calibrated displayed RSSI to the measured gain-step table.
+- **Live verified on DJI Goggles N3 (`01.00.0900`, `A1 5865 MHz`, `sat=100`):** All 4 selectable modes verified at `60.0 fps` with `hsync=100%` and SHM3 frame captures (`10 MHz QUAD4R`, `10 MHz DUAL`, `10 MHz AUTO`, and `20 MHz AUTO`).
+
 ## [0.6.1] — (2026-12-20)
 
 - **Analog: `QUAD4R` (4-antenna QuadFusion) production fixes — zero travelling lines, zero rainbow bands, zero holes at 60 fps.**

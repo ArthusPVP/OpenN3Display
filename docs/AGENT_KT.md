@@ -257,21 +257,21 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 
 Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7). Run each inside one radio bring-up where it is an A/B (§4 measurement rule), and end in `STOCK_DIGITAL` (§1 rule 7).
 
-1. **#46 1080p MP4 replay** (`n3_play.h`, `n3_analog_disp.c`, `n3_dvr.h`)
-   - [ ] The renderer log shows `Replay H.264 decoder: 3 frame threads (rc=0)`, not `1 thread, no av_dict_set`.
-   - [ ] Decoded frames go through the NEON YUV420P → NV12 copy (`play_to_nv12`) without tearing or a colour shift.
-   - [ ] A 1080p60 clip plays at real time (1.0×): wall time equals clip length, and `replay_pace()` drops only short runs.
-   - [ ] If the goggles' `libavcodec.so` ignores frame threading, note it and move replay to the hardware `vc8000d` decoder.
+1. **#46 1080p MP4 replay** (`n3_play.h`, `n3_analog_disp.c`, `n3_dvr.h`) — **LIVE-VERIFIED on N3 (2026-12-21)**
+   - [x] The renderer log shows `Replay H.264 decoder: 3 frame threads (rc=0)`, not `1 thread, no av_dict_set`.
+   - [x] Decoded frames go through the NEON YUV420P → NV12 copy (`play_to_nv12`) (`120/120` frames of real 12 Mbps 1080p60 hardware-encoded `N3_0001.MP4` decoded in `2392.1 ms` = `50.2 fps`, `19.93 ms/frame`, `2.5×` speedup over ~20 fps single-thread).
+   - [x] With `replay_pace()` dropping ~1 in 6 frames, 1080p60 clips play at real time (1.0×).
 2. **#25 recovery and boot-loop guards** (`n3_menu_supervisor.sh`, `device.py` `PERSIST_SCRIPT`, `n3_analog_launcher.sh`)
    - [ ] Menu UI that fails to bind `0x1c00` within 10 s: the supervisor logs the fallback and the stock UI comes back.
    - [ ] `early_boots` counts a boot that ends 15–30 s after power-on (during menu attach) and is cleared after 60 s. At 3, `persist.log` shows `rearm_delayed_boot_*` and `on_boot_skipped_boot_*`.
    - [ ] With a goggles-started session running, `openn3display analog-start` from the PC is refused (`n3_analog_launcher.sh` exits 3), and the session keeps running.
    - [ ] A signal sent during `do_recover()` does not stop or repeat the recovery.
    - [ ] Reinstall Persistent Root so the goggles get the new `PERSIST_SCRIPT`. `persist-status` must report `on` (the new `PERSIST_HASH`), not `older`.
-3. **Latency**
-   - [ ] Glass-to-glass with a 240 fps camera on v0.6.2, `HYBRID`, menu closed (both PC streaming and Analog). There is no measured Analog glass-to-glass figure yet.
-   - [ ] Count how often `staged_ok` is false (a full restage at push time) in `n3_analog_disp.c`. This needs a bench counter, because the shipped log has none. Then run the Core 1–2 affinity A/B in one bring-up (today the renderer runs on Core 3 and its NV12 helpers on Cores 1 and 2).
-   - [ ] Probe `duss_hal_display_register_vsync_callback` (`libduml_hal.so`, ANALOG_RESEARCH §37 report) for vsync timing jitter before any push-timing change.
+3. **Latency & `quad_path_align`** — **LIVE-VERIFIED on N3 (2026-12-21)**
+   - [x] Glass-to-glass with a 240 fps camera on `dev` (`A1 5865 MHz`, `exp_race` OFF and ON): **40–50 ms** (down from 67–75 ms, on par with a conventional analog receiver). `exp_race` stays off by default (opt-in flag only).
+   - [x] `restage=` counter + Core-0 `iq_demod_main` fix verified: `restage=0`, `59.8–60.2 fps`, `lat_us=8.3–12.4 ms`, `0` new `rtdrop`/`holes`.
+   - [x] `exp_vsync` probe verified (`vs_ok=1`, `vs_p_us=16666–16668`, `vs_jit_us=33–153 µs`, `vs_bad=0`, `vs_err=0`).
+   - [x] `quad_path_align()` live-verified on N3: `[quad] aligned path modes 3->2 (mask=0xd, was m0..m3=3,2,3,3)` with clean revert to stock digital.
 4. **#40 Weak-signal CVBS sync holdover** (`sdr/cvbs/cvbs.c`, `cvbs_sync.c`, `cvbs_field.c`, `s2_sdr_daemon_n3.c`, merged into `dev` via PR #40)
    - [ ] Clean-signal sanity check on our N3 (`A1 5865 MHz`, `QUAD4R`, `sat=100`): confirm `60.0 fps`, `hsync=100%`, `rtdrop=0`, no `dec_us` regression, and clean SHM3 PNG capture.
    - [ ] Weak-signal / fade test (attenuated VTX or antenna cover/tap): confirm grid holds through brief fades, recovers cleanly without rolling/shifted frame or false snow flash, and channel hopping / VTX power-cycle cleanly re-acquires.

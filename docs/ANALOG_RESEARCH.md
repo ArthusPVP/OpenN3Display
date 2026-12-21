@@ -2431,3 +2431,39 @@ All runs on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`), VTX on **B2 (`5752 MH
 - **Sizes:** AP hook 24,557 / 24,576 B ITCM (`.bss` ends `0x611f9e40`), CP hook 6,856 / 6,912 B.
 - **Tests:** `tests/test_batch2_rate30.py` runs the assembled mode 7 text against a complex-arithmetic reference. The cases are the bench offsets, dead RX0/RX1, full scale, noise only, the wrap case, lane pairing per chain, and continuity across jobs. It also compiles `quad_dc_probe()` for the host and feeds its DC words into the kernel. `test_n3_lk_load.c` covers the gated stub, the extra pre-checks and the request-word readback. `tests/test_batch2_native_loader.py` decodes the stub and checks that the shell path writes the same words.
 - **Still to measure on the goggles:** that DUAL, AUTO and 20 MHz are free of lines with the stub installed; QUAD4R `rssi`, gain index and `hsync`; that `0x73240000..0x7330bfff` stays clean in 2R with the request at 0; and that 4R → 2R takes effect at the retune.
+
+## 38. The new Analog screen on the goggles (2026-12-20, A1 5865 MHz)
+
+Branch `ui/simple-screen`: corners, tile pages and helper lines from `docs/superpowers/specs/2026-12-17-analog-simple-screen-design.md`. The receiver, hooks and launcher were the shipped ones; only `n3_analog_disp` changed.
+
+### 38.1 Verified offline (PC)
+
+- 1114 host tests pass, including the drawing checks in `test_n3_ui.c` (every item inside its row area, whole signal bars, no battery number before the first reading, a trend arrow that changes at most every 250 ms).
+- `build_userspace.ps1` builds; `SHA256SUMS.txt` and `analog.stamp` match the rebuilt renderer.
+- The `shm3:` line now also reports the slowest frame of each 2 s window: `blit_max_us` and `work_max_us` (commit `88253ae`). The means are unchanged.
+
+### 38.2 Measured on the goggles
+
+The goggles had no `/vendor` menu, so there was no guarded session and no joystick. A bench-only renderer (never committed) held the Channel page open, which also keeps the left corner shown. No SD card was fitted, so no run had REC in the right corner. Each run is 30 windows of 2 s; the limit is 10.5 ms for the window mean, as in §29 to §32.
+
+| Run | Mean work per frame | Windows over 10.5 ms | Slowest frame | Rate | `lat_us` p50 |
+|---|---|---|---|---|---|
+| Hybrid 16:9, menu closed (baseline) | 7.6 ms (`work_us`) | 0 | 9.5–24.9 ms | 59.8–60.1 | 4.3 ms |
+| Hybrid 16:9, Channel page | 8.7 ms, worst 9.0 | 0 | 17.1 ms | 59.8–60.1 | 11.3 ms |
+| Hybrid 4:3, Channel page, corners on two lines | 10.3 ms, worst 10.7 | 4 | 17.4 ms | 59.8–60.1 | 12.4 ms |
+| Hybrid 4:3, Channel page, `UI_CORNERS_STACK_43=0` | 10.1 ms, worst 10.4 | 0 | 35.5 ms (one window, 59.4 fps) | 59.4–60.0 | 12.2 ms |
+| Quality 4:3, Channel page | 5.0 ms (`blit_us`) | 0 | 6.9 ms | 35.2–36.4 | 40 ms |
+| Quality 16:9, Channel page | 4.4 ms | 0 | 6.2 ms | 35.5–36.4 | |
+| Quality 16:9, menu closed (branch build) | 2.6 ms | 0 | 4.5 ms | 36.1–36.7 | |
+
+- **Hybrid 4:3 with the panel open is just over the line:** a mean of 10.3 ms with 4 of 30 windows above 10.5 ms. The rate did not drop. One-line corners save about 0.25 ms and keep every window under the limit. *The owner decided:* keep the two-line corners (`UI_CORNERS_STACK_43` stays 1), since the cost appears only with the menu open in 4:3 and nobody flies with the menu open.
+- **The panel's main cost is not the corners.** The rows under an open panel cannot be pre-staged, so they are scaled at push time. That moves about 1 ms of work into the frame and raises the field-to-push delay from 4.3 ms to 11–12 ms while the panel is open. With the panel closed the delay is as before.
+- **Slowest frames:** the closed-menu baseline already reaches 10–25 ms per frame (the first run to report it; §38.1). So a per-frame 10.5 ms limit would fail with no UI at all.
+- **Quality decodes at about 36 fps here, with the menu open or closed** (`dec_us` 12 ms, `di_us` 15 ms in `[perf]`). The renderer is not the limit, and the 59.9 fps target does not apply to Quality.
+- **Look (owner, in the goggles):** the corners were readable over bright and dark scenes. The left corner hid by itself on a steady signal and came back after a retune A1 → A2 → A1. "No signal on A2" showed on the empty channel. The trend arrow followed the VTX being carried away and back, without flicker. `ant_active` read `QUAD4R` throughout.
+- **Battery: not measured.** On the PC cable DJI's log held `capacity:58` while `cur_vol` rose 7524 → 7528 mV (`bat_charge:2`). The question in the spec (does `capacity:` move during a long Analog session) needs an unplugged session; `HUD_BATT_FROM_MV` stays 0.
+- **Two odd radio starts in one boot, both with the shipped daemon:**
+  - One start had a strong carrier (−30 to −44 dB) but never found sync: 0 % `hsync`, 640x576 at 25 fps.
+  - The next start reverted 2 s after `streaming active`, with no reason in `sdr_daemon.log`.
+  - The start after that was healthy. These starts are unrelated to the screen and are noted for the receiver work.
+- The session ended in `STOCK_DIGITAL`: `/vendor` ro, `dji_glasses` running with one `0x1c00` socket, gfsk/perf/media running. The original renderer and `analog.conf` were put back.

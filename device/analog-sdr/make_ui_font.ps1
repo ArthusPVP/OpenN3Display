@@ -1,26 +1,33 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Turns Roboto Medium (Apache-2.0) into n3_ui_font.h. Only needed to change the font:
-# the header is in the repository, so building the goggles programs needs no font file.
+# Turns Barlow Medium and Barlow Bold (SIL OFL 1.1) into n3_ui_font.h. Only needed to change the font:
+# the header is in the repository, so building the goggles programs needs no font file, and no TTF ships.
 param(
-    [Parameter(Mandatory = $true)][string]$Font
+    [Parameter(Mandatory = $true)][string]$Medium,
+    [Parameter(Mandatory = $true)][string]$Bold
 )
 $ErrorActionPreference = 'Stop'
 $Out = Join-Path $PSScriptRoot 'n3_ui_font.h'
 Add-Type -AssemblyName PresentationCore, WindowsBase
 $en = [Globalization.CultureInfo]::GetCultureInfo('en-US')
-$face = New-Object Windows.Media.GlyphTypeface ([Uri](Resolve-Path -LiteralPath $Font).Path)
-$name = "$($face.FamilyNames[$en]) $($face.FaceNames[$en])"
-$licence = $face.LicenseDescriptions[$en]
-if ($name -ne 'Roboto Medium' -or $licence -notmatch 'Apache License, Version 2\.0') {
-    throw "Expected Roboto Medium under the Apache License 2.0, got '$name': $licence"
+function Open-Face([string]$path, [string]$want) {
+    $f = New-Object Windows.Media.GlyphTypeface ([Uri](Resolve-Path -LiteralPath $path).Path)
+    $n = "$($f.FamilyNames[$en]) $($f.FaceNames[$en])"
+    $l = $f.LicenseDescriptions[$en]
+    if ($n -ne $want -or $l -notmatch 'SIL Open Font License') {
+        throw "Expected $want under the SIL Open Font License, got '$n': $l"
+    }
+    $f
 }
-$sizes = 36, 48, 63   # three display pixels for each unit of the layout in n3_ui_draw.h
+$faces = @{ Medium = (Open-Face $Medium 'Barlow Medium'); Bold = (Open-Face $Bold 'Barlow Bold') }
+# The sizes of n3_ui_draw.h, in order: label, status, body, value, title. Three display pixels for each unit.
+$sizes = @(@('Medium', 30), @('Medium', 36), @('Medium', 39), @('Bold', 39), @('Bold', 51))
 $chars = @(32..126) + 0x2039, 0x203A   # ASCII, then the single angle quotes used as arrows
 $words = New-Object Collections.Generic.List[uint32]
 $nibbles = 0
 $tables = New-Object Text.StringBuilder
-foreach ($px in $sizes) {
-    [void]$tables.Append("    { /* $px px */`n")
+foreach ($size in $sizes) {
+    $face = $faces[$size[0]]; $px = $size[1]
+    [void]$tables.Append("    { /* Barlow $($size[0]), $px px */`n")
     foreach ($c in $chars) {
         $g = $face.CharacterToGlyphMap[$c]
         $adv = [int][Math]::Round($face.AdvanceWidths[$g] * $px)
@@ -55,10 +62,11 @@ foreach ($px in $sizes) {
 }
 $text = New-Object Text.StringBuilder
 [void]$text.Append(@"
-/* SPDX-License-Identifier: Apache-2.0 */
-/* Roboto Medium, $($face.VersionStrings[$en]), Copyright 2011 Google Inc. All Rights Reserved.
- * Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0
- * Changed from the original: drawn as pixels at 36, 48 and 63 px by make_ui_font.ps1. Do not edit. */
+/* SPDX-License-Identifier: OFL-1.1 */
+/* Barlow Medium $($faces.Medium.VersionStrings[$en]) and Barlow Bold $($faces.Bold.VersionStrings[$en]).
+ * $($faces.Medium.Copyrights[$en])
+ * Licensed under the SIL Open Font License, Version 1.1: LICENSE-Barlow.txt, https://openfontlicense.org
+ * Changed from the original: drawn as pixels at 30, 36, 39, 39 and 51 px by make_ui_font.ps1. Do not edit. */
 #ifndef N3_UI_FONT_H
 #define N3_UI_FONT_H
 #include <stdint.h>
@@ -69,7 +77,7 @@ typedef struct {
     uint32_t at;  /* first of w * h coverage values, 0..15, in ui_font_bits */
 } ui_glyph;
 #define UI_GLYPHS $($chars.Count) /* ASCII 32..126, U+2039, U+203A */
-static const ui_glyph ui_font[3][UI_GLYPHS] = {
+static const ui_glyph ui_font[$($sizes.Count)][UI_GLYPHS] = {
 
 "@)
 [void]$text.Append($tables.ToString())

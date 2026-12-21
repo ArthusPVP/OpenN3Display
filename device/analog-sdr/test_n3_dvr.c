@@ -668,7 +668,7 @@ static void test_mp4_start_record_rollover_stop(void) {
     CHECK(worker == 0 && proc.reaped);
     CHECK(!strcmp(notice(), "Saved N3_0002.mp4") && !dvr_notice_bad);
     CHECK(!count_sent("record-start\n") && proc.terms == 0 && proc.kills == 0 && proc.spawns == 1);
-    CHECK(!strcmp(clip_text(), "None"));
+    CHECK(clip_text() == NULL); /* nothing to explain: the page lists the clips or says none yet */
     poll_after(3000);
     CHECK(proc.stray_signals == 0 && proc.spawns == 1 && fs_open_fds() == 0);
 }
@@ -844,12 +844,43 @@ static void test_no_sd_card_and_avi_mode(void) {
 }
 
 static void test_replay_open_failure_and_busy_service(void) {
+    /* the clips page: up to 3 around the selected one, which stays in the middle when it can */
+    static const struct { unsigned count, selected, n, start; } win[] = {
+        { 0, 0, 0, 0 }, { 1, 0, 1, 0 }, { 2, 0, 2, 0 }, { 2, 1, 2, 0 }, { 5, 0, 3, 0 }, { 5, 2, 3, 1 },
+        { 5, 4, 3, 2 }, { 5, 3, 3, 2 }, { 3, 2, 3, 0 }, { 128, 127, 3, 125 },
+    };
+    for (unsigned i = 0; i < sizeof win / sizeof win[0]; i++) {
+        unsigned start = 99;
+        CHECK(clip_window_of(win[i].count, win[i].selected, &start) == win[i].n && start == win[i].start);
+    }
+    unsigned start = 99;
+    CHECK(clip_window_of(2, 7, &start) == 2 && start == 0); /* a stale selected never leaves the list */
+
     clip_count = 1;
     selected = 0;
     snprintf(clips[0].path, sizeof clips[0].path, "%s", "/mnt/media_rw/sdcard0/DCIM/100MEDIA/N3_0007.mp4");
-    CHECK(!strcmp(clip_text(), "N3_0007.mp4"));
+    const char *names[3] = { NULL, NULL, NULL };
+    int pick = 9;
+    CHECK(clip_text() == NULL && clip_window(names, &pick) == 1 && !strcmp(names[0], "N3_0007.mp4") && pick == 0);
     start_replay(&ic);
     CHECK(svc_busy() && svc.kind == SVC_OPEN && !strcmp(clip_text(), "Opening..."));
+    CHECK(clip_window(names, &pick) == 0); /* no names while the service works */
+    {
+        /* five clips, newest first: the window follows the selected one */
+        const unsigned keep_count = clip_count, keep_sel = selected;
+        const int keep_busy = atomic_load(&svc.busy);
+        atomic_store(&svc.busy, 0);
+        clip_count = 5;
+        for (int i = 0; i < 5; i++) snprintf(clips[i].path, sizeof clips[i].path, "/sd/DJI_%04d.MP4", 9 - i);
+        selected = 4;
+        CHECK(clip_window(names, &pick) == 3 && !strcmp(names[0], "DJI_0007.MP4") && !strcmp(names[2], "DJI_0005.MP4") && pick == 2);
+        selected = 0;
+        CHECK(clip_window(names, &pick) == 3 && !strcmp(names[0], "DJI_0009.MP4") && pick == 0);
+        clip_count = keep_count;
+        selected = keep_sel;
+        snprintf(clips[0].path, sizeof clips[0].path, "%s", "/mnt/media_rw/sdcard0/DCIM/100MEDIA/N3_0007.mp4");
+        atomic_store(&svc.busy, keep_busy);
+    }
     record_control(&ic, 1, 3); /* nothing starts while the service works */
     CHECK(proc.spawns == 0 && !fs_exists("avc.request") && !daemon_log[0]);
     dvr_poll(&ic);

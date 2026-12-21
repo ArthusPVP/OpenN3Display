@@ -12,6 +12,21 @@
 #ifndef N3_CHANNEL_H
 #define N3_CHANNEL_H
 #include "n3_hud.h"
+#include "n3_menu.h"
+
+/* The channel page's dots: the grid channels that stood out in the last search, bit band * 8 + ch.
+ * H, L and the rest have no cell. */
+static uint64_t scan_hit_bits(const scan_hit *h, int n)
+{
+    uint64_t bits = 0;
+    for (int i = 0; i < n; i++) {
+        const char *band = h[i].name[0] ? strchr("RFEBA", h[i].name[0]) : NULL;
+        const int ch = h[i].name[1] - '1';
+        if (band && ch >= 0 && ch < MENU_CHANNELS && !h[i].name[2])
+            bits |= 1ULL << ((band - "RFEBA") * MENU_CHANNELS + ch);
+    }
+    return bits;
+}
 
 /* What the background reader last found. */
 typedef struct {
@@ -26,6 +41,8 @@ typedef struct {
     scan_hit hits[SCAN_HITS];
     int goggles_mv;               /* 0: unknown */
     int wide_radio;               /* the receiver runs at 20 MHz (bw5_active) */
+    int goggles_pct;              /* DJI's battery percentage; -1: unknown */
+    char ant_active[12];          /* ant_active= of the status: QUAD4R, DUAL2+3, ANT2...; "": unknown */
 } ui_readings;
 
 typedef enum {

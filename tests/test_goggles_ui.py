@@ -42,6 +42,18 @@ def test_native(ui_test: Path, tmp_path: Path, suite: str) -> None:
     assert out.returncode == 0, out.stdout + out.stderr
 
 
+def test_corners_fall_back_to_one_line_in_4_3(tmp_path: Path) -> None:
+    """UI_CORNERS_STACK_43 0 is the one flag the spec allows if 4:3 stacking costs too much time."""
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("Host C compiler unavailable")
+    exe = tmp_path / "ui_flat.exe"
+    subprocess.run([compiler, "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-DUI_CORNERS_STACK_43=0",
+                    ROOT / "test_n3_ui.c", "-o", exe], check=True, timeout=90)
+    out = subprocess.run([exe, "draw"], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stdout + out.stderr
+
+
 # ---------------------------------------------------------------- Settings > Analog
 
 def test_settings_rows_in_order() -> None:
@@ -91,15 +103,27 @@ def test_settings_follow_a_channel_changed_in_flight() -> None:
 
 # ---------------------------------------------------------------- font licence
 
+def test_icons_are_ours() -> None:
+    header = _source("n3_ui_icons.h")
+    assert header.startswith("/* SPDX-License-Identifier: GPL-3.0-or-later */")
+    assert "make_ui_icons.ps1" in header
+    script = _source("make_ui_icons.ps1")
+    assert script.startswith("# SPDX-License-Identifier: GPL-3.0-or-later")
+    # the shapes are in the script itself: it opens no picture or font file
+    for reads in (".svg", ".ttf", ".otf", "Get-Content", "ReadAll", "-LiteralPath", "param("):
+        assert reads not in script
+
+
 def test_font_licence_travels_with_the_font() -> None:
     repo = ROOT.parents[1]
     header = _source("n3_ui_font.h")
-    assert "SPDX-License-Identifier: Apache-2.0" in header and "Roboto Medium" in header
-    assert "Version 2.0, January 2004" in _source("LICENSE-Roboto.txt")
+    assert "SPDX-License-Identifier: OFL-1.1" in header and "Barlow Medium" in header and "Barlow Bold" in header
+    assert "SIL OPEN FONT LICENSE Version 1.1" in _source("LICENSE-Barlow.txt")
     notices = (repo / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
-    assert "n3_ui_font.h" in notices and "Roboto" in notices
+    assert "n3_ui_font.h" in notices and "Barlow" in notices and "Roboto" not in notices
     assert "ls-files" in (repo / "build_exe.ps1").read_text(encoding="utf-8")  # the ZIP holds every tracked file
-    assert "device/analog-sdr/LICENSE-Roboto.txt" in (repo / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "device/analog-sdr/LICENSE-Barlow.txt" in (repo / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert not list(ROOT.glob("*.ttf")) and not list(ROOT.glob("*.otf"))  # only the generated header ships
 
 
 # ---------------------------------------------------------------- live renderer
@@ -192,6 +216,35 @@ def test_receiver_strip_is_hidden_while_it_records() -> None:
     assert live.count("shm->ovl") == 1
 
 
+def test_menu_tune_says_now_on_unless_a_red_notice_shows() -> None:
+    run = _function(_source("n3_analog_disp.c"), "run_action")
+    tune = run[run.index("case ACT_TUNE:"):run.index("case ACT_SCAN:")]
+    assert "Now on" in tune and "dvr_notify(" in tune
+    assert "dvr_notice_text()" in tune and "dvr_notice_bad" in tune
+    scan = run[run.index("case ACT_SCAN:"):run.index("case ACT_LEAVE:")]
+    assert "dvr_notify" not in scan
+    # only a channel picked in the goggles: searches, starts and the PC app say nothing
+    assert _source("n3_analog_disp.c").count('"Now on') == 1
+
+
+def test_battery_is_unknown_until_the_first_read() -> None:
+    """Zeroed readings would draw an amber "0 %" before the reader thread's first pass."""
+    disp = _source("n3_analog_disp.c")
+    main = _function(disp, "main")
+    assert "ic.read.goggles_pct = -1" in main
+    assert re.search(r"reader\s*=\s*\{[^;]*\.r\.goggles_pct\s*=\s*-1", disp)
+
+
+def test_screen_takes_the_new_readings() -> None:
+    now = _function(_source("n3_analog_disp.c"), "ui_now")
+    for part in ("read.goggles_pct", "read.ant_active", "read.wide_radio", "hud_trend_step(", "hud_left_shown(",
+                 "menu_ant_label(", "clip_window(", "scan_hit_bits(", ".tall", ".picture_adjusted",
+                 ".filters_on", ".trying", ".clip_name", ".left_shown"):
+        assert part in now, part
+    # the trend compares readings of one picture: none, and no history, while there is none
+    assert "ic->trend.n = 0" in now and "picture ? hud_trend_step(" in now
+
+
 def test_menu_and_hud_are_drawn_at_display_resolution_on_every_path() -> None:
     """User, 2026-12-15: "The text looks a bit pixelated": it was drawn at 640x360 and enlarged."""
     disp = _source("n3_analog_disp.c")
@@ -234,3 +287,28 @@ def test_old_menu_is_gone() -> None:
     both = _source("n3_analog_disp.c") + _source("n3_dvr.h")
     for old in ("draw_quick_menu", "MENU_ROWS", "menu_cursor", "menu_open", "replay_label", "k_band_freqs"):
         assert old not in both, old
+
+
+def test_timing_line_reports_the_slowest_frame() -> None:
+    """The goggles check needs the slowest frame of each 2 s window, not only the mean."""
+    src = _source("n3_analog_disp.c")
+    assert "blit_max_us=%u work_max_us=%u" in src
+    # Each window starts again from zero, like the means.
+    assert src.count("blit_max = work_max = 0") == 3
+
+
+def test_picture_tile_counts_the_video_system() -> None:
+    """Review, 2026-12-20: NTSC or PAL picked on the Picture page still read "As it comes"."""
+    now = _function(_source("n3_analog_disp.c"), "ui_now")
+    adjusted = now[now.index(".picture_adjusted ="):]
+    assert "ic->std_mode" in adjusted[:adjusted.index(",\n")]
+
+
+def test_drawing_header_has_no_unused_constants() -> None:
+    """Review, 2026-12-20: the old list screen left constants nothing uses."""
+    head = _source("n3_ui_draw.h")
+    rest = head + "".join(_source(n) for n in ("n3_analog_disp.c", "test_n3_ui.c", "mod_n3_menu.c", "n3_hud.h"))
+    unused = [n for n in re.findall(r"^#define (UI_\w+)", head, re.M)
+              if len(re.findall(rf"\b{n}\b", rest)) < 2]
+    assert unused == []
+    assert "goggles_mv" not in head

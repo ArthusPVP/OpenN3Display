@@ -753,6 +753,8 @@ typedef struct {
     n3_menu menu;
     chan_state chan;      /* channel on now; may be one outside the grid, such as H3 */
     hud_state hud;
+    hud_trend trend;      /* the signal's last 2 s, for the arrow after the dB */
+    hud_left left;        /* smart hide of the bottom left corner */
     ui_readings read;
 } input_ctl_t;
 
@@ -790,7 +792,7 @@ static void send_analog_cmd(const char *cmd_path, const char *line)
 static struct {
     pthread_mutex_t lock;
     ui_readings r;
-} reader = { .lock = PTHREAD_MUTEX_INITIALIZER };
+} reader = { .lock = PTHREAD_MUTEX_INITIALIZER, .r.goggles_pct = -1 }; /* no battery reading yet */
 #define LOG_TAIL (256u << 10) /* holds a voltage line in 97 % of reads of a saved log; 64 KiB in 85 % */
 
 /* The last cap - 1 bytes of a file, ended with a 0 byte. Returns the length. */
@@ -871,6 +873,7 @@ static void *ui_reader_main(void *arg)
         r.have = status_tuned(text, r.name, &r.tuned);
         r.sync = status_sync(text);
         r.has_offset = status_offset(text, &r.offset_khz);
+        if (!status_ant(text, r.ant_active)) r.ant_active[0] = 0;
         r.seq++;
         if (!stat(SCAN_RESULTS_PATH, &st) && (st.st_ino != scan.st_ino || st.st_mtim.tv_sec != scan.st_mtim.tv_sec ||
                                               st.st_mtim.tv_nsec != scan.st_mtim.tv_nsec)) {
@@ -887,6 +890,7 @@ static void *ui_reader_main(void *arg)
             log_at = now_us() + (log_reads++ ? 30000000ULL : 5000000ULL);
         }
         r.goggles_mv = batt_mv(&batt, now_us());
+        r.goggles_pct = batt_pct(&batt, now_us());
         pthread_mutex_lock(&reader.lock);
         reader.r = r;
         pthread_mutex_unlock(&reader.lock);
@@ -1272,10 +1276,17 @@ static void run_action(input_ctl_t *ic, menu_action a)
     switch (a.act) {
     case ACT_NONE:
         break;
-    case ACT_TUNE:
+    case ACT_TUNE: {
         channel_set_grid(ic, a.band, a.ch, now);
         send_tune(ic, ic->chan.name, ic->chan.mhz);
+        /* Picked in the goggles: say where it went, unless a failure is still on screen. */
+        if (!(dvr_notice_text() && dvr_notice_bad)) {
+            char now_on[16];
+            snprintf(now_on, sizeof now_on, "Now on %s", ic->chan.name);
+            dvr_notify("menu tune", 0, now_on);
+        }
         break;
+    }
     case ACT_SCAN:
         chan_scan(&ic->chan, &ic->read, now);
         send_analog_cmd(ic->cmd_path, "search common\n");
@@ -1393,24 +1404,34 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     static const char *const fmt[3] = { "MP4 clean", "AVI", "MP4 + HUD" };
     static const char *const sharp[SHARPNESS_MAX + 1] = { "Off", "Low", "Medium", "High" };
     static hud_view hud;
-    static char sat[8], trying[32], bright[8], contr[8], gam[8];
+    static char sat[8], trying[32], bright[8], contr[8], gam[8], ant_label[8], left_key[32];
+    static const char *names[3];
     /* Bandwidth: the one running now, or the one picked for the next start */
     const int wide_now = ic->read.wide_radio, wide_next = ic->rf_bw == 5;
     const char *const rf_bw = wide_next == wide_now ? (wide_now ? "20 MHz" : "10 MHz")
                             : wide_next ? "20 MHz next start" : "10 MHz next start";
     const char *notice = dvr_notice_text();
     const int scanning = shm->mode == 2u && frame_age < SCAN_STEP_US, searching = scanning || ic->chan.n_tries;
-    if (ic->chan.n_tries && !notice) {
+    if (ic->chan.n_tries)
         snprintf(trying, sizeof trying, "Trying %s, %u MHz", ic->chan.tried.name, ic->chan.tried.mhz);
-        notice = trying;
-    }
     if (searching) {
         /* The search card or the channel being tried is on screen. */
         hud_tuned(&ic->hud, now);
-        hud = (hud_view){ 0, notice ? WARN_NOTICE : WARN_NONE, 0 };
+        hud = (hud_view){ .warn = notice ? WARN_NOTICE : WARN_NONE };
     } else {
         hud = hud_update(&ic->hud, shm->hsync_score, shm->signal_db, frame_age, notice != NULL, now);
     }
+    /* The arrow after the dB compares readings of one picture: none while there is none. */
+    const int picture = hud.bars > 0 && !hud.gone && !hud.card && !searching;
+    if (!picture) ic->trend.n = 0;
+    const int trend = picture ? hud_trend_step(&ic->trend, shm->signal_db, now) : 0;
+    const int waves = menu_ant_label(ic->ant_mode, ic->read.ant_active, ant_label);
+    snprintf(left_key, sizeof left_key, "%s|%d|%d|%d", ic->chan.name, ic->ant_mode, wide_now, waves);
+    const int left_shown = hud_left_shown(&ic->left, left_key, ic->menu.page != MP_CLOSED, hud.bars <= 1, now);
+    /* The clips page: up to 3 names; without any, why (recording, reading the SD), or none yet. */
+    int clip_pick = 0;
+    const unsigned n_clips = clip_window(names, &clip_pick);
+    const char *clip_note = n_clips ? NULL : clip_text();
     snprintf(sat, sizeof sat, "%d %%", ic->saturation);
     picture_adj_text(bright, sizeof bright, ic->brightness);
     picture_adj_text(contr, sizeof contr, ic->contrast);
@@ -1420,9 +1441,17 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
         .searching = scanning ? shm->freq_mhz : 0,
         .rec_s = worker ? (int)((now - started) / 1000000u)
                : shm->hud_meta & (1u << 10) ? (int)((shm->hud_meta >> 11) & 0x1fffu) : -1,
-        .goggles_mv = ic->read.goggles_mv, .status_line = ic->show_osd && !searching,
-        .notice = notice, .notice_bad = notice && notice != trying && dvr_notice_bad,
-        .clip = clip_text(),
+        .status_line = ic->show_osd && !searching,
+        .notice = notice, .notice_bad = notice && dvr_notice_bad,
+        .clip_name = { n_clips > 0 ? names[0] : NULL, n_clips > 1 ? names[1] : NULL, n_clips > 2 ? names[2] : NULL },
+        .clip_pick = clip_pick, .clip_note = clip_note,
+        .tall = !ic->aspect_16_9,
+        .picture_adjusted = ic->brightness || ic->contrast || ic->gamma || ic->sharpness || ic->fast_bw || ic->std_mode,
+        .filters_on = !!ic->despike + !!ic->mono_comb + !!ic->chroma_smooth + !!ic->weak_adapt,
+        .hits = scan_hit_bits(ic->read.hits, ic->read.n_hits),
+        .batt_pct = ic->read.goggles_pct, .trend = trend, .left_shown = left_shown,
+        .ant_label = ant_label, .ant_waves = waves, .wide = wide_now,
+        .trying = !scanning && ic->chan.n_tries ? trying : NULL,
         .value = {
             [SET_ASPECT] = ic->aspect_16_9 ? "16:9" : "4:3", [SET_SATURATION] = sat,
             [SET_BW] = ic->fast_bw ? "On" : "Off", [SET_STANDARD] = std[ic->std_mode],
@@ -1587,6 +1616,7 @@ int main(int argc, char **argv)
             plane, synth_test ? "synth-test" : shm_path);
 
     input_ctl_t ic = {0};
+    ic.read.goggles_pct = -1; /* no battery reading yet: none drawn, not "0 %" */
     input_init(&ic, cmd_path, init_band, init_ch, !no_osd);
     if (!synth_test) {
         load_and_apply_analog_conf(&ic, cli_band_set, cli_ch_set);
@@ -1606,6 +1636,7 @@ int main(int argc, char **argv)
     double cur_fps = 0.0;
     static ui_list ui;    /* the menu and HUD of the frame being made */
     uint64_t blit_us = 0, scale_us = 0, prestage_us = 0;
+    uint64_t blit_max = 0, work_max = 0, pre_since = 0;   /* slowest frame of the window */
 
     if (synth_test) {
         while (!g_stop) {
@@ -1725,6 +1756,7 @@ int main(int argc, char **argv)
             t_report = now_us();
             last_report_frames = frames;
             blit_us = scale_us = prestage_us = 0;
+            blit_max = work_max = 0;
             staged.gen = 0;
         }
         dvr_poll(&ic);
@@ -1738,6 +1770,7 @@ int main(int argc, char **argv)
                 t_report = now_us();
                 last_report_frames = frames;
                 blit_us = scale_us = prestage_us = 0;
+                blit_max = work_max = 0;
                 continue;
             }
             next_frame += delay;
@@ -1754,7 +1787,9 @@ int main(int argc, char **argv)
         uint32_t cur_commit = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
         if (cur_commit == last_commit) {
             uint32_t cur_pub = __atomic_load_n(&shm->pub_seq, __ATOMIC_ACQUIRE);
+            const uint64_t pre0 = prestage_us;
             prestage_us += try_prestage_yuv(shm, ic.aspect_16_9, ui_rows, ion_va[pending_slot], &staged);
+            pre_since += prestage_us - pre0;
             cur_commit = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
             if (cur_commit == last_commit &&
                 __atomic_load_n(&shm->pub_seq, __ATOMIC_ACQUIRE) == cur_pub) {
@@ -1807,7 +1842,7 @@ int main(int argc, char **argv)
         const uint32_t *strip = (shm->hud_meta & (1u << 10)) ? NULL : shm->ovl;
         int slot = pending_slot;
         pending_slot = -1;
-        uint64_t start_blit = now_us();
+        uint64_t start_blit = now_us(), frame_scale = 0;
         ui_draw(&ui, &view);
         if (sfmt & SHM3_FMT_YUV) {
             if (sw != CANVAS_W) _exit(1);
@@ -1828,7 +1863,8 @@ int main(int argc, char **argv)
             const uint64_t start_scale = now_us();
             render_yuv_finish(shm->pixels[sidx], sh, sstride, sfmt, ic.aspect_16_9,
                               ion_va[slot], &overlay, y_from, !staged_ok);
-            scale_us += now_us() - start_scale;
+            frame_scale = now_us() - start_scale;
+            scale_us += frame_scale;
         } else {
             if (view.searching) {
                 /* Our card replaces the receiver's, which is drawn at 640x360. */
@@ -1843,7 +1879,11 @@ int main(int argc, char **argv)
             }
         }
         staged.gen = 0; staged.done_y = 0;
-        blit_us += now_us() - start_blit;
+        const uint64_t frame_blit = now_us() - start_blit, frame_work = frame_scale + pre_since;
+        blit_us += frame_blit;
+        pre_since = 0;
+        if (frame_blit > blit_max) blit_max = frame_blit;
+        if (frame_work > work_max) work_max = frame_work;
         if (g_dl.cap) {
             /* exp_disp_latest: never stack a frame behind one already queued in VOP (n3_disp_policy.h) */
             const uint64_t w0 = now_us();
@@ -1881,6 +1921,8 @@ int main(int argc, char **argv)
             unsigned avg_scale = (unsigned)(scale_us / nrep);
             unsigned avg_work = (unsigned)((scale_us + prestage_us) / nrep);
             blit_us = scale_us = prestage_us = 0;
+            const unsigned max_blit = (unsigned)blit_max, max_work = (unsigned)work_max;
+            blit_max = work_max = 0;
             last_report_frames = frames;
             /* Phase 0: frames VIDEO0 held after each push (mean), and push-to-recycle time (mean) */
             const uint32_t n_rec = __atomic_exchange_n(&recyc_n, 0u, __ATOMIC_RELAXED);
@@ -1899,8 +1941,8 @@ int main(int argc, char **argv)
             g_dl_drops = 0;
             g_dl_wait_us = 0;
             fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u"
-                            " inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u%s\n",
-                    frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work,
+                            " blit_max_us=%u work_max_us=%u inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u%s\n",
+                    frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work, max_blit, max_work,
                     inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec,
                     rec_min == UINT64_MAX ? 0u : (unsigned)rec_min, (unsigned)lat50, (unsigned)lat95, dl);
             exp_disp_latest_update();

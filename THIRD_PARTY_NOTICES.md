@@ -92,7 +92,7 @@ the packaging machine.
 | `host/dxgi-nvenc-sender/nvEncodeAPI.h` (NVENC API 13.1) | MIT-style, NVIDIA | Reproduced in section 4.1 and kept in the header |
 | `device/pc-display/include/OMX_*.h` | MIT-style, The Khronos Group Inc. (2008) | Kept in each header |
 | `host/tools/zadig-2.9.exe` | GPL-3.0 | Section 2 |
-| `device/analog-sdr/n3_ui_font.h` (Roboto Medium 2.137 drawn as pixels, built into `n3_analog_disp`) | Apache-2.0, Copyright 2011 Google Inc. | `device/analog-sdr/LICENSE-Roboto.txt` and the header |
+| `device/analog-sdr/n3_ui_font.h` (Barlow Medium and Bold 1.422 drawn as pixels, built into `n3_analog_disp`; no font file ships) | OFL-1.1, Copyright 2017 The Barlow Project Authors | `device/analog-sdr/LICENSE-Barlow.txt` and the header |
 
 In the portable ZIP, `licenses/` holds the FFmpeg licence, its build notes with the
 source commit, the adb notice and both version outputs
@@ -271,6 +271,6 @@ Any artifact that contains our programs (the repository's `device/prebuilt/`,
 Status: the Portable ZIP copies `LICENSE`, `LICENSE-MIT` and this file, and puts
 every file of the repository it was built from into `source/`. The CI artifact
 `OpenN3Display-windows-x64` contains `OpenN3Display.exe`, `LICENSE`, `LICENSE-MIT`, this file,
-the GPL text, the Roboto licence and `SOURCE.txt` with the URL of the commit it
+the GPL text, the Barlow licence and `SOURCE.txt` with the URL of the commit it
 was built from. A single `OpenN3Display.exe` from `build_exe.ps1` without
 `-Portable` has none of these beside it: add them before you pass it on.

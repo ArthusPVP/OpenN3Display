@@ -202,13 +202,37 @@ static int svc_post(int kind) {
 static int svc_busy(void) {
     return atomic_load(&svc.busy);
 }
-/* The menu's "Play clips" row. */
+/* Why the clips page has no names: a recording runs or the SD is being read. NULL: nothing to explain. */
 static const char *clip_text(void) {
     if (worker || avi_active || (svc_busy() && svc.kind == SVC_SPAWN))
         return "Stop recording first";
     if (svc_busy())
         return svc.kind == SVC_OPEN ? "Opening..." : "Looking...";
-    return clip_count ? strrchr(clips[selected].path, '/') + 1 : "None";
+    return NULL;
+}
+
+/* The clips page shows up to 3 of count clips (newest first), with the selected one in the middle when it
+ * can be. Returns how many; *start is the first shown. A selected past the end counts as the last. */
+static unsigned clip_window_of(unsigned count, unsigned selected, unsigned *start)
+{
+    const unsigned n = count < 3 ? count : 3;
+    if (selected >= count) selected = count ? count - 1 : 0;
+    unsigned first = selected ? selected - 1 : 0;
+    if (first > count - n) first = count - n;
+    *start = first;
+    return n;
+}
+
+/* The clips page: up to 3 names around the selected clip, newest first, and which is selected.
+ * None while the SD is being read or a recording runs: clip_text() says why. */
+static unsigned clip_window(const char *names[3], int *pick) {
+    if (worker || avi_active || svc_busy())
+        return 0;
+    unsigned start = 0, n = clip_window_of(clip_count, selected, &start);
+    for (unsigned i = 0; i < n; i++)
+        names[i] = strrchr(clips[start + i].path, '/') + 1;
+    *pick = n ? (int)(selected - start) : 0;
+    return n;
 }
 
 /* The display thread is FIFO 20 on core 3 for live video. A 1080p MP4 is decoded in

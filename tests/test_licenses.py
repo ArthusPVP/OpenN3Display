@@ -11,7 +11,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 MIT, GPL = "MIT", "GPL-3.0-or-later"
 SOURCES = {".py", ".c", ".h", ".cpp", ".inc", ".ld", ".sh", ".ps1"}
-OTHERS = {"nvEncodeAPI.h", "n3_ui_font.h"}  # NVIDIA and the Roboto font
+OTHERS = {"nvEncodeAPI.h", "n3_ui_font.h"}  # NVIDIA and the Barlow font
 
 
 def _files() -> dict[Path, str]:

@@ -16,7 +16,8 @@ typedef struct {
     uint64_t tuned_at;
     int weak;
 } hud_state;
-typedef struct { int bars; hud_warn warn; int card; } hud_view;
+/* gone: no picture for HUD_NO_SIGNAL_US; weak: the picture breaks up. Both also while a notice shows. */
+typedef struct { int bars; hud_warn warn; int card, gone, weak; } hud_view;
 
 /* Levels: first guesses from saved logs, to be set on a real drone signal. The only
  * place they are written. Lock is the decoder's hsync_score, 0..100. */
@@ -63,7 +64,7 @@ static hud_view hud_update(hud_state *h, uint32_t lock, int db, uint64_t frame_a
     if (hud_for(h->bad_since, now, HUD_WEAK_US)) h->weak = 1;
     if (hud_for(h->good_since, now, HUD_GOOD_US)) h->weak = 0;
 
-    hud_view v = { 0, WARN_NONE, 0 };
+    hud_view v = { 0, WARN_NONE, 0, gone, h->weak };
     for (int i = 0; locked && i < 4; i++) v.bars += db >= k_hud_bars_db[i];
     v.card = frozen || (!h->locked_once &&
                         now - h->tuned_at >= (db >= k_hud_bars_db[0] ? HUD_CARD_STRONG_US : HUD_CARD_US));
@@ -74,13 +75,40 @@ static hud_view hud_update(hud_state *h, uint32_t lock, int db, uint64_t frame_a
     return v;
 }
 
-/* ---- goggles battery voltage ----
- * DJI's system log gets a "cur_vol:7945," line every 2 s. Its percentage stayed at 87
- * for a whole saved session, so only the voltage is used. A line counts as fresh once
- * it differs from the one seen before: the goggles clock may be wrong. */
+/* ---- goggles battery ----
+ * DJI's system log gets a "cur_vol:7945,...,capacity:87," line every 2 s. The HUD shows DJI's own
+ * percentage, as DJI's screens do. It stayed at 87 for one whole saved session while the voltage
+ * fell from 8.06 to 7.74 V: if the goggles show that again, HUD_BATT_FROM_MV 1 shows a percentage
+ * from the voltage instead. A line counts as fresh once it differs from the one seen before: the
+ * goggles clock may be wrong. */
 #define BATT_OLD_US 120000000ULL
 #define BATT_STAMP 18   /* "12-14 23:05:16.217" */
-typedef struct { char stamp[24]; int mv; uint64_t changed_at; int seen; } batt_state;
+#ifndef HUD_BATT_FROM_MV
+#define HUD_BATT_FROM_MV 0
+#endif
+/* pct: DJI's, -1 none. vpct: from the voltage for HUD_BATT_FROM_MV, moved 1 a reading; valid with mv. */
+typedef struct { char stamp[24]; int mv, pct, vpct; uint64_t changed_at; int seen; } batt_state;
+
+/* A percentage from the voltage of the goggles' 2S battery, for HUD_BATT_FROM_MV. -1: unknown. */
+static int batt_pct_from_mv(int mv)
+{
+    static const int k[][2] = { { 8400, 100 }, { 8000, 85 }, { 7600, 60 }, { 7300, 35 }, { 7000, 15 }, { 6600, 0 } };
+    if (mv <= 0) return -1;
+    if (mv >= k[0][0]) return 100;
+    for (unsigned i = 1; i < sizeof k / sizeof k[0]; i++)
+        if (mv >= k[i][0]) {
+            const int num = (mv - k[i][0]) * (k[i - 1][1] - k[i][1]), den = k[i - 1][0] - k[i][0];
+            return k[i][1] + (2 * num + den) / (2 * den);
+        }
+    return 0;
+}
+
+/* The shown percentage moves 1 a reading towards the voltage's, so it never jumps about. */
+static int batt_pct_step(int shown, int target)
+{
+    if (shown < 0 || target < 0) return target;
+    return shown + (target > shown) - (target < shown);
+}
 
 /* tail: the end of the log, not necessarily from the start of a line; ends in a 0 byte. */
 static void batt_feed(batt_state *b, const char *tail, size_t n, uint64_t now)
@@ -102,7 +130,11 @@ static void batt_feed(batt_state *b, const char *tail, size_t n, uint64_t now)
                 long mv = strtol(p + sizeof key - 1, &stop, 10);
                 if (*stop != ',' || mv < 5000 || mv > 10000) return;
                 if (b->seen && memcmp(b->stamp, text, BATT_STAMP)) {
+                    const char *c = strstr(p, "capacity:");
+                    long pct = c ? strtol(c + 9, &stop, 10) : -1;
+                    b->vpct = batt_pct_step(b->mv ? b->vpct : -1, batt_pct_from_mv((int)mv));
                     b->mv = (int)mv;
+                    b->pct = c && stop != c + 9 && (*stop == ',' || *stop == 0) && pct >= 0 && pct <= 100 ? (int)pct : -1;
                     b->changed_at = now;
                 }
                 memcpy(b->stamp, text, BATT_STAMP);
@@ -118,6 +150,53 @@ static void batt_feed(batt_state *b, const char *tail, size_t n, uint64_t now)
 static int batt_mv(const batt_state *b, uint64_t now)
 {
     return b->mv && now - b->changed_at < BATT_OLD_US ? b->mv : 0;
+}
+
+/* DJI's percentage, 0..100; -1 when unknown or too old to show. */
+static int batt_pct(const batt_state *b, uint64_t now)
+{
+    if (!batt_mv(b, now)) return -1;
+    return HUD_BATT_FROM_MV ? b->vpct : b->pct;
+}
+
+/* ---- the signal trend after the dB ----
+ * One sample each 250 ms over the last 2 s. Up or down once the oldest is 1.5 s old and 3 dB away.
+ * Decided when a sample is taken and held until the next, so a reading near 3 dB can't blink it. */
+#define HUD_TREND_US 2000000ULL
+#define HUD_TREND_MIN_US 1500000ULL
+#define HUD_TREND_STEP_US 250000ULL
+typedef struct { int db[9]; uint64_t at[9]; unsigned n; int shown; } hud_trend;
+
+static int hud_trend_step(hud_trend *t, int db, uint64_t now)
+{
+    if (t->n && now - t->at[t->n - 1] < HUD_TREND_STEP_US) return t->shown;
+    unsigned drop = 0;
+    while (drop < t->n && now - t->at[drop] > HUD_TREND_US) drop++;
+    if (t->n - drop == sizeof t->db / sizeof t->db[0]) drop++;
+    t->n -= drop;
+    memmove(t->db, t->db + drop, t->n * sizeof t->db[0]);
+    memmove(t->at, t->at + drop, t->n * sizeof t->at[0]);
+    t->db[t->n] = db;
+    t->at[t->n++] = now;
+    const int d = db - t->db[0];
+    t->shown = now - t->at[0] < HUD_TREND_MIN_US ? 0 : d >= 3 ? 1 : d <= -3 ? -1 : 0;
+    return t->shown;
+}
+
+/* ---- the bottom left corner ----
+ * Shown for 6 s after what it says changes (key: channel, antenna setting, bandwidth, antenna waves;
+ * never which antenna Auto uses), and while the menu is open or the signal is weak. */
+#define HUD_LEFT_US 6000000ULL
+typedef struct { char key[32]; uint64_t since; int have; } hud_left;
+
+static int hud_left_shown(hud_left *s, const char *key, int panel_open, int weak, uint64_t now)
+{
+    if (!s->have || strncmp(s->key, key, sizeof s->key - 1)) {
+        snprintf(s->key, sizeof s->key, "%s", key);
+        s->since = now;
+        s->have = 1;
+    }
+    return now - s->since < HUD_LEFT_US || panel_open || weak;
 }
 
 /* ---- the receiver's files ---- */
@@ -158,6 +237,19 @@ static int status_tuned(const char *status, char name[4], tuned_channel *out)
     if (b < 0 || b >= (long)sizeof bands - 1 || c < 1 || c > 8) return 0;
     snprintf(name, 4, "%c%d", bands[b], (int)(c & 15));
     *out = grid_place(name);
+    return 1;
+}
+
+/* The antenna the receiver runs now (ant_active=QUAD4R, DUAL2+3, ANT2, ANT3, RX0, RX1). */
+static int status_ant(const char *status, char out[12])
+{
+    const char *p = strstr(status, "ant_active=");
+    if (!p) return 0;
+    p += 11;
+    size_t n = strspn(p, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+");
+    if (!n || n > 11 || (p[n] && p[n] != '\n' && p[n] != '\r' && p[n] != ' ')) return 0;
+    memcpy(out, p, n);
+    out[n] = 0;
     return 1;
 }
 

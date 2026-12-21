@@ -13,13 +13,22 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
+
+# A manual run names the tag to release. Check that tag out, not the branch the run was started
+# from, so the build, the version check and the published release all belong to the same commit.
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  RELEASE_REF: ${{ inputs.tag || github.ref }}
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Verify SHA256SUMS manifests & script line endings
         run: |
@@ -33,7 +42,7 @@ jobs:
 
       - name: Verify tag matches package __version__
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
+          TAG="$RELEASE_TAG"
           VER="$(python3 -c 'import sys; sys.path.insert(0, "src"); import openn3display; print(openn3display.__version__)')"
           echo "Tag: $TAG  Package version: $VER"
           if [ "$TAG" != "v$VER" ]; then
@@ -43,12 +52,17 @@ jobs:
 
   build-and-publish:
     runs-on: windows-latest
+    timeout-minutes: 90
     needs: [verify]
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -57,7 +71,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install -e .
-          pytest -v
+          pytest -v -rs
 
       - name: Install FFmpeg and stage verified Zadig 2.9 for Portable build
         shell: pwsh
@@ -181,7 +195,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "${{ inputs.tag || github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           $assets = @(
             "dist\OpenN3Display-Portable-Windows-x64.zip",
             "dist\OpenN3Display-SingleExe-Windows-x64.zip",

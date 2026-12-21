@@ -35,7 +35,7 @@ def complete(root: str | Path, layout: update.Layout | None = None) -> bool:
         if layout.kind == "portable":
             # A local, unlisted copy must not mask a broken release. This is a
             # consistency check, not a substitute for the updater's signature check.
-            if folder != layout.target / "opendji":
+            if folder != (layout.target / "opendji").resolve(strict=True):
                 return False
             listing = layout.target / update.FILES_NAME
             if not listing.is_file() or listing.is_symlink():

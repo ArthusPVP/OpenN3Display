@@ -46,10 +46,10 @@ Neither needs a change to the goggles' system partitions while a PC is connected
 <td align="center"><b>Analog</b> with one click per channel</td>
 </tr>
 <tr>
-<td colspan="2"><img src="docs/images/goggles-analog.png" alt="Analog on the goggles: weak signal warning, menu, channel grid and picture settings"></td>
+<td colspan="2"><img src="docs/images/goggles-analog.png" alt="Analog on the goggles: status corners in flight, the first page of tiles, the channel grid and the Receiver tiles"></td>
 </tr>
 <tr>
-<td colspan="2" align="center"><b>On the goggles:</b> signal warning, in-flight menu, channel grid and picture settings</td>
+<td colspan="2" align="center"><b>On the goggles:</b> flying with the status corners, the tile menu, the channel grid and <b>Settings &gt; Receiver</b></td>
 </tr>
 </table>
 <sub>The app is shown with sample values. The goggles screens come from the real drawing code, over a painted background.</sub>
@@ -71,12 +71,13 @@ Neither needs a change to the goggles' system partitions while a PC is connected
 ### 📡 Analog FPV
 
 - **All 40 channels** (bands A, B, E, F and R), from the app or with the joystick in flight.
-- **Find my channel** searches for your drone and switches to it. With one transmitter on A1, 10 of 10 searches ended on the right channel ([test](docs/ANALOG_RESEARCH.md#324-the-new-version-on-the-goggles)).
-- **Four antennas (QuadFusion).** By default the goggles combine all four antennas into one cleaner picture. Under **Advanced > Antenna** you can choose Dual, Auto, Ant 2 or Ant 3 instead.
-- **10 or 20 MHz bandwidth**, chosen under **Advanced** in the goggles menu. 20 MHz runs at 60 fps on one antenna (Auto) and takes effect at the next start.
-- **Richer color and cleaner lines:** full saturation by default, plus filters that remove bright streaks and single-line color flashes. **Weak-signal adapt** is on by default; **Chroma smooth** can be turned on under **Advanced**.
-- **Recording to the SD card** as 1080p MP4 at about 60 fps, with AVI as a fallback. Clips can be replayed on the goggles in real time or copied to the PC.
-- **A simple HUD:** signal bars with dB and a trend arrow, goggles battery and recording time in the bottom right, and an antenna and bandwidth badge in the bottom left that hides itself. The in-flight menu is a grid of tiles. A warning shows when the signal gets weak.
+- **Find channel** (on the goggles, or **Scan channels** in the app) searches for your drone and switches to it. With one transmitter on A1, 10 of 10 searches ended on the right channel ([test](docs/ANALOG_RESEARCH.md#324-the-new-version-on-the-goggles)).
+- **Four antennas (QuadFusion).** By default the goggles combine all four antennas into one cleaner picture. Under **Settings > Receiver > Antenna** in the goggles menu you can choose Dual, Auto, 2 or 3 instead.
+- **10 or 20 MHz bandwidth**, chosen under **Settings > Receiver > Bandwidth** in the goggles menu. 20 MHz runs at 60 fps on one antenna (Auto) and takes effect at the next start (the tile shows "20 MHz next start" until then).
+- **Richer color and cleaner lines:** full saturation by default, plus filters that remove bright streaks and single-line color flashes. The four filters are under **Settings > Filters**: **Streak filter**, **Mono comb** and **Weak-signal adapt** are on by default, **Chroma smooth** can be turned on.
+- **Recording to the SD card** as 1080p MP4 at about 60 fps, with AVI as a fallback. **Settings > Recording** picks *MP4 clean*, *MP4 + HUD* (with the goggles' text in the clip) or *AVI*. The **Clips** tile replays the newest clips on the goggles in real time, and the app copies the last one to the PC.
+- **A simple HUD in the Barlow font**, drawn at the display's full 1920×1080 with its own icons. Bottom right: signal bars with dB and a trend arrow, the goggles' battery in percent, and the recording time. Bottom left: antenna, frequency and bandwidth; this corner hides itself after 6 s and comes back when the menu opens, the channel or antenna changes, or the signal gets weak. A weak signal turns the bars and dB amber; without a signal the corner reads **No signal** and a card asks whether the drone is on and on the right frequency. In 4:3 both corners stack in the black side bars.
+- **A menu of tiles** at the top left. The first page has **Channel**, **Record**, **Find channel**, **Shape**, **Colour**, **Status**, **Clips**, **Settings** and **Analog** (to leave). **Settings** opens **Picture** (brightness, contrast, sharpness, gamma, black and white, video system), **Filters**, **Receiver** (antenna, decoder, auto level, NTSC V-sign, bandwidth) and **Recording**; a helper line under these tiles says what the selected one does. **Channel** opens a grid of all 40 channels, where a dot marks the ones that stood out in the last search.
 - **Works without a PC** once installed: open **Settings > Analog** on the goggles.
 
 ### 🛟 Install and recovery
@@ -92,12 +93,12 @@ Neither needs a change to the goggles' system partitions while a PC is connected
 <br>
 
 - **Radio:** the Sparrow2 changes are in RAM only and disappear at power-off. At 10 MHz (15.36 MSPS) the radio's CP core combines all four antennas coherently (maximum-ratio combining) and streams 8-bit I/Q to the goggles. There, a NEON thread on the A55 cores runs a 9-tap 6 MHz complex IF low-pass filter, the FM demodulator and a click blanker. DUAL, AUTO, ANT2 and ANT3 stay selectable.
-- **20 MHz:** selectable in the goggles' **Advanced** menu and no longer experimental. It always runs AUTO on one antenna: 30.72 MSPS is averaged in pairs down to 15.36 MSPS, with the pipelined chord DC fit and the same A55 NEON IF filter, at 60 fps.
+- **20 MHz:** selectable under **Settings > Receiver > Bandwidth** on the goggles and no longer experimental. It always runs AUTO on one antenna: 30.72 MSPS is averaged in pairs down to 15.36 MSPS, with the pipelined chord DC fit and the same A55 NEON IF filter, at 60 fps.
 - **Dashed lines:** a DC tracker in the radio hook removes most of them. It is on by default since 16 December 2026. To turn it off, create `/data/local/tmp/odji/no_dcfit` on the goggles. Not tested yet: PAL, a start after a power-on, and an O4 link afterwards ([§33.7](docs/ANALOG_RESEARCH.md#337-the-tracker-ships-and-is-on-by-default-2026-12-16)).
 - **Decoder:** 3-line adaptive comb filter for color, NEON, 640×480 motion-adaptive deinterlacing (`ADAPTIVE`) by default: no 16.7 ms stale field on motion as with the old `WEAVE` default. The streak filter, a clamp for single-line color burst and timing outliers, and the black-and-white line comb are on by default, and the receiver queues its next radio request early (L2), which halves the radio-to-host lag. To turn L2 off, create `/data/local/tmp/odji/no_pipe_epoch`. Measured on the goggles at 60 FPS on a strong signal; not tested yet at flight range, with PAL, or glass-to-glass ([§36](docs/ANALOG_RESEARCH.md#36-phase-1--phase-2-latency-reduction-and-picture-quality--live-goggles-ab-bench-2026-12-18)).
 - **Renderer:** `n3_analog_disp` draws straight to `/dev/dji_display`. The default `HYBRID` mode needs 7.4–7.5 ms per frame in 16:9 and 9.2 ms in 4:3, of 16.7 ms available.
 - **Recording:** hardware H.264 at 12 Mbit/s. It needs an SD card, keeps 256 MiB free, and a clip survives a crash with at most about 3 s lost. Replay on the goggles decodes in several threads straight to NV12, in real time.
-- **Controls:** OK opens the menu, Back goes back, and holding Back for 1.2 s leaves Analog. The menu shows `Loading menu` until DJI's joystick is ready, about 24 s after the start.
+- **Controls:** OK opens the tile menu, the joystick moves between tiles, OK on a setting steps to its next value, Back goes up one page, and holding Back for 1.2 s leaves Analog. A push of the joystick while the menu is closed opens the channel grid straight away. The menu shows `Loading menu` until DJI's joystick is ready, about 24 s after the start; if it is not ready after 60 s, OK only starts and stops recording and channels are changed from the PC app.
 - **While Analog runs**, `dji_gfsk_agent` and `dji.media_server` are paused and started again afterwards.
 
 Measurements, dead ends and memory maps are in [ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md).

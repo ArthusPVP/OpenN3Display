@@ -3695,7 +3695,7 @@ static u32 iq_chunk(u64 rd, u64 wr)
 static void iq_demod_main(void)
 {
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0);   /* if SCHED_FIFO is refused or the budget runs out */
-    set_cpu_affinity(0x6u);   /* Cores 1-2: Core 0 stays with the USB3 reader, Core 3 with n3_analog_disp */
+    set_cpu_affinity(0x1u);   /* Core 0 below USB3 (FIFO 45): leaves Cores 1-2 free for CVBS decode + NV12 helpers */
     set_rt_fifo(38);          /* above the decode threads (30), below the USB3 reader (45) */
     n3_rt_budget rb;          /* 75 % drain, 120 ms bucket: the QUAD 10 MHz startup load stays real-time */
     n3_rt_budget_start_cap(&rb, now_us(), thread_cpu_us(), N3_RT_IQ_DRAIN_PCT, N3_RT_IQ_FULL_US);

@@ -28,9 +28,9 @@ def _func(sig: str) -> str:
     return _between(DAEMON, sig, "\n}\n")
 
 
-def test_thread_runs_off_core_0_between_the_decoders_and_the_usb_thread() -> None:
+def test_thread_runs_on_core_0_below_usb_and_above_decoders() -> None:
     main = _func("static void iq_demod_main(void)")
-    assert "set_cpu_affinity(0x6u);" in main and "set_rt_fifo(38);" in main and "rt_check(&rb, 38);" in main
+    assert "set_cpu_affinity(0x1u);" in main and "set_rt_fifo(38);" in main and "rt_check(&rb, 38);" in main
     assert "set_cpu_affinity(1u); /* Core 0 dedicated to USB3 URB reaper */" in DAEMON
     assert "set_rt_fifo(45);" in DAEMON and _func("static void par_helper_loop(int id)").count("set_rt_fifo(30);") == 1
     spawn = DAEMON.index("g_iq_thread_ok = (spawn_worker_thread(iq_demod_main, g_iq_stack + sizeof(g_iq_stack), "

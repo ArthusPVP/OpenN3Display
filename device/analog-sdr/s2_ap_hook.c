@@ -2449,6 +2449,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         if (use_cp) {
             (void)cp_exec_job(CP_OP_RESET_STATE, 0u, 0u, 0u, 0u, 1u, NULL);
             g_cp_need_reseed = 1u;
+#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
+            g_mrc4.seeded = 0u;
+#endif
         }
 #endif
     }
@@ -2844,7 +2847,8 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                     uint32_t qdc[4], qma;
                     /* 15.36 MSPS only: one 16 B slot per output sample */
                     quad_dc_probe(chunk_src, take, (int)g_cp_need_reseed, qdc, &qma);
-                    if (iq_out) mrc4_iq_weights(chunk_src, take, qdc, (int)g_cp_need_reseed);
+                    /* AGC gain steps move CH0 and CH1 together: keep smoothed MRC weights across gain steps. */
+                    if (iq_out) mrc4_iq_weights(chunk_src, take, qdc, 0);
                     if (!cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs)) { dma_frozen = 1; break; }
                     if (iq_out) {
                         mrc4_iq_load(cpc, qdc, qma);

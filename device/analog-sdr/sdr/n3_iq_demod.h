@@ -177,6 +177,9 @@ static inline int16x8_t n3_iq_fir8(const int8_t *c)
     hi = vmlal_high_n_s16(hi, x3, 330);
     lo = vmlal_n_s16(lo, vget_low_s16(x4), -40);
     hi = vmlal_high_n_s16(hi, x4, -40);
+    /* +8192 = +0.5 input LSB in Q14 (sum(h)=16384): cancels the CP's arithmetic-shift floor bias (-0.5 LSB). */
+    lo = vaddq_s32(lo, vdupq_n_s32(8192));
+    hi = vaddq_s32(hi, vdupq_n_s32(8192));
     return vcombine_s16(vrshrn_n_s32(lo, 13), vrshrn_n_s32(hi, 13));
 }
 #endif
@@ -249,8 +252,8 @@ static inline void n3_iq_demod_block(n3_iq_demod_t *st, const int8_t *src_iq,
                 const int32_t vq = h0 * pq_c[0]
                     + h1 * (pq_c[-1] + pq_c[1]) + h2 * (pq_c[-2] + pq_c[2])
                     + h3 * (pq_c[-3] + pq_c[3]) + h4 * (pq_c[-4] + pq_c[4]);
-                const int16_t yi = (int16_t)((vi + 4096) >> 13);
-                const int16_t yq = (int16_t)((vq + 4096) >> 13);
+                const int16_t yi = (int16_t)((vi + 12288) >> 13);
+                const int16_t yq = (int16_t)((vq + 12288) >> 13);
                 fi[1u + j] = yi;
                 fq[1u + j] = yq;
                 env += (uint32_t)((yi < 0 ? -yi : yi) + (yq < 0 ? -yq : yq));

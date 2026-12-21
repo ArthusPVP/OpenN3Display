@@ -305,10 +305,28 @@ static void writer_test(void) {
     assert(clip_frames("writer0.mp4") == AVC_ROLL_FRAMES);
 }
 
+/* The ring (avc_extra_size) and the writer (mp4_extra) read an encoder extra-data list the same way:
+ * whatever the ring keeps, the writer takes. An end mark whose size field is 0 or garbage ended the
+ * list for the ring but failed the recording in the writer (audit 2026-12-21). */
+static void extra_agree_test(void) {
+    static n3_mp4 m;
+    static const uint32_t end_sizes[] = {0, 7, 19, 20, 0xffffffffu};
+    for (unsigned i = 0; i < sizeof end_sizes / sizeof end_sizes[0]; i++) {
+        uint8_t list[44] = {24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 4, 0, 0, 0};
+        for (int k = 0; k < 4; k++) list[24 + k] = (uint8_t)(end_sizes[i] >> 8 * k); /* end mark: type 0 at +12 */
+        assert(avc_extra_size(list + 24, 20) == 20 && !mp4_extra(&m, list + 24, 20));
+        assert(avc_extra_size(list, sizeof list) == 44 && !mp4_extra(&m, list, 44));
+    }
+    /* A broken entry that is not the end mark is still refused by both. */
+    uint8_t bad[24] = {8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0};
+    assert(!avc_extra_size(bad, sizeof bad) && mp4_extra(&m, bad, sizeof bad) == -1);
+    assert(!m.nsps && !m.npps && !m.count);
+}
 int main(void) {
     raw_test();
     jitter_test();
     ring_test();
+    extra_agree_test();
     writer_test();
     puts("n3_avc_writer: all tests passed");
     return 0;

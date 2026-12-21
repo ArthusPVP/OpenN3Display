@@ -236,7 +236,9 @@ launch_glasses_with_menu_once() {
         rm -f "$LAUNCH_LOCK"
         claim_once "$LAUNCH_LOCK" "$boot $now" || return 0
     fi
-    wait_radio_reset || return 1
+    # A refused start must not keep the launch lock: the launcher's own UI start
+    # (glasses_up_menu) has no age rule for it and fails while it is there.
+    wait_radio_reset || { rm -f "$LAUNCH_LOCK"; return 1; }
     launch_glasses_with_menu
     i=0
     while [ "$i" -lt 50 ] && [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != 1 ]; do

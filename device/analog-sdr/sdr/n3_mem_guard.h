@@ -32,12 +32,19 @@ static inline int n3_tx_write_forbidden(uint32_t addr)
  * would turn the next capture into writes to TXDFE that the hook's own filter never sees. */
 #define N3_L1C_DUMP_BASE_PTR 0x71201ddcu
 
-/* 1 when the daemon's "w32 <addr> <val>" debug command must refuse addr: L1C ITCM, the hook's TX ranges, and the
- * dump-base pointer word (any byte of it). */
+/* The AP<->CP control page (CP_CTRL_ADDR in sdr/s2_cp_offload.h). The CP hook runs whatever job it describes and
+ * stores its output at the job's dst, which it does not check (s2_cp_hook_n3.c cp_demod_block): a written dst could
+ * aim CP stores at the TX registers. Only the two hooks write this page; the daemon only reads it (CMD_R32). */
+#define N3_CP_CTRL_PAGE     0x611ff000u
+#define N3_CP_CTRL_PAGE_END 0x61200000u
+
+/* 1 when the daemon's "w32 <addr> <val>" debug command must refuse addr: L1C ITCM, the hook's TX ranges, the
+ * dump-base pointer word (any byte of it), and the CP control page. */
 static inline int n3_w32_forbidden(uint32_t addr)
 {
     return n3_l1c_itcm_overlaps(addr, 4u) || n3_tx_write_forbidden(addr) ||
-           (addr < N3_L1C_DUMP_BASE_PTR + 4u && addr + 4u > N3_L1C_DUMP_BASE_PTR);
+           (addr < N3_L1C_DUMP_BASE_PTR + 4u && addr + 4u > N3_L1C_DUMP_BASE_PTR) ||
+           (addr < N3_CP_CTRL_PAGE_END && addr + 4u > N3_CP_CTRL_PAGE);
 }
 
 #endif

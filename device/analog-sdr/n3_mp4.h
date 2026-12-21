@@ -194,10 +194,12 @@ static uint32_t mp4_le(const uint8_t *p) {
 static int mp4_extra(n3_mp4 *m, const uint8_t *p, size_t n) {
     while (n >= 20) {
         uint32_t size = mp4_le(p), type = mp4_le(p + 12), len = mp4_le(p + 16);
-        if (size < 20 || size > n || len > size - 20)
-            return -1;
+        /* The end mark first, whatever its size field says: avc_extra_size (n3_avc.h) accepts it the
+         * same way, so a list the ring took is never refused here. */
         if (!type)
             return 0;
+        if (size < 20 || size > n || len > size - 20)
+            return -1;
         if (type == 0x7f000001)
             return mp4_nals(m, p + 20, len, 0, 1);
         p += size;

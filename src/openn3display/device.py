@@ -15,6 +15,7 @@ import threading
 import time
 from typing import Callable, Literal
 
+from . import package_check
 from .compat import check_device_compatibility, load_compatibility_manifest
 from .config import StreamConfig
 from .elf_validate import ElfValidationError, validate_executable
@@ -554,8 +555,8 @@ class DeviceController:
         global _LAST_ADB_RESTART_AT
         opendji_root = find_opendji_root(self.cfg.opendji_root)
         tools_root = Path(opendji_root) / "tools" / "root"
-        if not (tools_root / "vendor_push.py").is_file():
-            return 1, f"OpenDJI tools/root/vendor_push.py not found under {opendji_root}"
+        if not package_check.complete(opendji_root):
+            return 1, package_check.INCOMPLETE
 
         if str(tools_root) not in sys.path:
             sys.path.insert(0, str(tools_root))
@@ -732,7 +733,9 @@ class DeviceController:
             rc, err = self.run_in_dji_services(cmd, timeout=20.0)
             if rc != 0:
                 self._log(f"USB trigger returned rc={rc} ({err}); polling for ADB re-enumeration...")
-            if rc in (1, 4):  # the helper is missing, or it can't open the goggles on USB
+            if err == package_check.INCOMPLETE:
+                why = err  # keep the normal grace period for ADB that is already starting
+            elif rc in (1, 4):  # the helper is missing, or it can't open the goggles on USB
                 why = f"The app couldn't reach the goggles over USB: {err or f'code {rc}'}"
         except ImportError as exc:
             why = f"A part of the app is missing: {exc}"

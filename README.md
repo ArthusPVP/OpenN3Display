@@ -62,17 +62,21 @@ Neither needs a change to the goggles' system partitions while a PC is connected
 - **One click, or `Ctrl+Alt+S`** from inside a fullscreen simulator.
 - **Two connections.** *Fast* takes 25–30 ms and needs a one-time network setup that the app does for you. *Plug and play* needs no setup and is about 10 ms slower.
 - **NVIDIA, Intel and AMD.** The app finds the hardware encoder by itself. NVIDIA is the fastest; the 25–30 ms were measured with it.
+- **Older NVIDIA cards work too.** The sender picks the newest NVENC version your driver supports (API 12.2 to 13.1), so a GTX 970 or GTX 10xx on an older driver runs as well as a current RTX card.
 - **Checks before it starts.** USB, ADB, firmware, Analog, encoder and network are checked while the DJI screen is still on. The first problem is shown with a button that fixes it.
 - **Battery and temperature on the goggles**, not on your PC monitor.
 - **The DJI screen comes back by itself** when you stop, close the app or lose the connection.
+- **Everything in one download, and it updates itself.** The Portable and single-.exe releases include the OpenDJI helpers. **Check for updates** on the **Device** page downloads a new version, checks it and restarts the app.
 
 ### 📡 Analog FPV
 
 - **All 40 channels** (bands A, B, E, F and R), from the app or with the joystick in flight.
 - **Find my channel** searches for your drone and switches to it. With one transmitter on A1, 10 of 10 searches ended on the right channel ([test](docs/ANALOG_RESEARCH.md#324-the-new-version-on-the-goggles)).
-- **Two antennas.** The goggles combine both, and go back to the better one if that doesn't work. Under **Advanced > Antenna** you can choose AUTO, ANT2 or ANT3 instead.
-- **Recording to the SD card** as 1080p MP4 at about 60 fps, with AVI as a fallback. Clips can be replayed on the goggles (slow motion) or copied to the PC.
-- **A clear HUD:** signal bars, channel, recording time and goggles battery, plus a warning when the signal gets weak.
+- **Four antennas (QuadFusion).** By default the goggles combine all four antennas into one cleaner picture. Under **Advanced > Antenna** you can choose Dual, Auto, Ant 2 or Ant 3 instead.
+- **10 or 20 MHz bandwidth**, chosen under **Advanced** in the goggles menu. 20 MHz runs at 60 fps on one antenna (Auto) and takes effect at the next start.
+- **Richer color and cleaner lines:** full saturation by default, plus filters that remove bright streaks and single-line color flashes. **Weak-signal adapt** is on by default; **Chroma smooth** can be turned on under **Advanced**.
+- **Recording to the SD card** as 1080p MP4 at about 60 fps, with AVI as a fallback. Clips can be replayed on the goggles in real time or copied to the PC.
+- **A simple HUD:** signal bars with dB and a trend arrow, goggles battery and recording time in the bottom right, and an antenna and bandwidth badge in the bottom left that hides itself. The in-flight menu is a grid of tiles. A warning shows when the signal gets weak.
 - **Works without a PC** once installed: open **Settings > Analog** on the goggles.
 
 ### 🛟 Install and recovery
@@ -87,11 +91,12 @@ Neither needs a change to the goggles' system partitions while a PC is connected
 
 <br>
 
-- **Radio:** the Sparrow2 changes are in RAM only and disappear at power-off. 10 MHz bandwidth at 15.36 MSPS; demodulation runs on the radio's own CP core at 624 MHz. 20 MHz is an experimental bench option, off by default: it still loses a few blocks per second ([§34.9](docs/ANALOG_RESEARCH.md#349-20-mhz-3072-msps-all-findings-in-one-place)).
+- **Radio:** the Sparrow2 changes are in RAM only and disappear at power-off. At 10 MHz (15.36 MSPS) the radio's CP core combines all four antennas coherently (maximum-ratio combining) and streams 8-bit I/Q to the goggles. There, a NEON thread on the A55 cores runs a 9-tap 6 MHz complex IF low-pass filter, the FM demodulator and a click blanker. DUAL, AUTO, ANT2 and ANT3 stay selectable.
+- **20 MHz:** selectable in the goggles' **Advanced** menu and no longer experimental. It always runs AUTO on one antenna: 30.72 MSPS is averaged in pairs down to 15.36 MSPS, with the pipelined chord DC fit and the same A55 NEON IF filter, at 60 fps.
 - **Dashed lines:** a DC tracker in the radio hook removes most of them. It is on by default since 16 December 2026. To turn it off, create `/data/local/tmp/odji/no_dcfit` on the goggles. Not tested yet: PAL, a start after a power-on, and an O4 link afterwards ([§33.7](docs/ANALOG_RESEARCH.md#337-the-tracker-ships-and-is-on-by-default-2026-12-16)).
-- **Decoder:** 3-line adaptive comb filter for color, NEON, 640×480 motion-adaptive deinterlacing (`ADAPTIVE`) by default: no 16.7 ms stale field on motion as with the old `WEAVE` default. The streak filter and the black-and-white line comb are on by default, and the receiver queues its next radio request early (L2), which halves the radio-to-host lag. To turn L2 off, create `/data/local/tmp/odji/no_pipe_epoch`. Measured on the goggles at 60 FPS on a strong signal; not tested yet at flight range, with PAL, or glass-to-glass ([§36](docs/ANALOG_RESEARCH.md#36-phase-1--phase-2-latency-reduction-and-picture-quality--live-goggles-ab-bench-2026-12-18)).
+- **Decoder:** 3-line adaptive comb filter for color, NEON, 640×480 motion-adaptive deinterlacing (`ADAPTIVE`) by default: no 16.7 ms stale field on motion as with the old `WEAVE` default. The streak filter, a clamp for single-line color burst and timing outliers, and the black-and-white line comb are on by default, and the receiver queues its next radio request early (L2), which halves the radio-to-host lag. To turn L2 off, create `/data/local/tmp/odji/no_pipe_epoch`. Measured on the goggles at 60 FPS on a strong signal; not tested yet at flight range, with PAL, or glass-to-glass ([§36](docs/ANALOG_RESEARCH.md#36-phase-1--phase-2-latency-reduction-and-picture-quality--live-goggles-ab-bench-2026-12-18)).
 - **Renderer:** `n3_analog_disp` draws straight to `/dev/dji_display`. The default `HYBRID` mode needs 7.4–7.5 ms per frame in 16:9 and 9.2 ms in 4:3, of 16.7 ms available.
-- **Recording:** hardware H.264 at 12 Mbit/s. It needs an SD card, keeps 256 MiB free, and a clip survives a crash with at most about 3 s lost.
+- **Recording:** hardware H.264 at 12 Mbit/s. It needs an SD card, keeps 256 MiB free, and a clip survives a crash with at most about 3 s lost. Replay on the goggles decodes in several threads straight to NV12, in real time.
 - **Controls:** OK opens the menu, Back goes back, and holding Back for 1.2 s leaves Analog. The menu shows `Loading menu` until DJI's joystick is ready, about 24 s after the start.
 - **While Analog runs**, `dji_gfsk_agent` and `dji.media_server` are paused and started again afterwards.
 
@@ -141,7 +146,7 @@ Both end up in `dist\`.
 
 ### Update
 
-1. Unzip the new version and open it. Your settings are kept in `%USERPROFILE%\.openn3display`.
+1. On the **Device** page, click **Check for updates**, then **Update app**. The download is checked before anything changes and the app restarts. Or unzip the new version yourself and open it. Your settings are kept in `%USERPROFILE%\.openn3display`.
 2. Connect the goggles. If their version is older, the **Analog** page shows **Update now**. Don't uninstall first.
 3. Restart the goggles when asked. The app checks that Analog came back.
 

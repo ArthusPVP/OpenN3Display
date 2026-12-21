@@ -21,7 +21,9 @@ Download or build `OpenN3Display-Portable-Windows-x64.zip` and unzip it anywhere
      1. Check **Options → List All Devices** so the BULK interface appears in the list.
      2. Select **BULK Interface (Interface 4)** (`MI_04`, USB ID `2CA3 0020 04`). Leave `MI_00` (RNDIS) and `MI_08` (ADB) unchanged.
      3. Choose **WinUSB** on the right, then click **Install Driver** or **Replace Driver**.
-3. **NVIDIA GPU (recommended for `25–30 ms` `dxgi-nvenc`, works on both Optimus laptops and desktops);** Intel QSV (`qsv-zc`) and AMD AMF (`amf-d3d11`) are auto-detected automatically.
+3. **NVIDIA GPU (recommended for `25–30 ms` `dxgi-nvenc`, works on both Optimus laptops and desktops);** Intel QSV (`qsv-zc`) and AMD AMF (`amf-d3d11`) are detected automatically. `n3_dxgi_nvenc.exe` negotiates NVENC API `12.2` to `13.1` with your driver, so Maxwell and Pascal cards (GTX 970, GTX 10xx) on older drivers work as well as current RTX cards.
+
+To update the app later, open the **Device** page and click **Check for updates**, then **Update app**. The download is verified before anything changes, and your settings are kept.
 
 ---
 
@@ -112,7 +114,7 @@ python -m pip install -r requirements.txt
 python -m pip install -e .
 pytest -v
 
-# Standalone single-file exe (requires FFmpeg/ADB on target PC):
+# Standalone single-file exe (bundles the OpenDJI helpers; requires FFmpeg/ADB on target PC):
 .\build_exe.ps1
 
 # Fully self-contained portable folder + ZIP (bundles n3_dxgi_nvenc.exe, FFmpeg, ADB, Zadig 2.9, OpenDJI helpers, n3_video0_rx, mod_pc_display_exp.so):

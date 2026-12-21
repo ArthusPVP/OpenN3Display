@@ -159,7 +159,9 @@ def test_persist_reads_early_boots_once_before_counting() -> None:
     s = PERSIST_SCRIPT
     read = s.index("EARLY=$(cat /cache/upgrade_test/early_boots")
     assert s.count("EARLY=$(cat") == 1
-    assert read < s.index("# 1)") < s.index("echo $((EARLY + 1))")
+    # Issue #26: the boot is counted in section 0, in the foreground, exactly once.
+    assert s.count("echo $((EARLY + 1))") == 1
+    assert read < s.index("echo $((EARLY + 1))") < s.index("# 1)")
 
 
 # ------------------------------------------------------------------ 3) launcher start gate

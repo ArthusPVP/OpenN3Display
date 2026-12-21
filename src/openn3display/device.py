@@ -60,25 +60,45 @@ BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
 case "$BOOT_ID" in ''|*[!0-9a-f-]*) exit 0 ;; esac
 mkdir -p /data/local/tmp/odji || exit 1
 mkdir "/data/local/tmp/odji/persist_boot_${BOOT_ID}.done" 2>/dev/null || exit 0
+# /data is small: drop the markers of earlier boots and keep both logs under 512 KiB.
+for d in /data/local/tmp/odji/persist_boot_*.done; do
+  [ "$d" = "/data/local/tmp/odji/persist_boot_${BOOT_ID}.done" ] || rmdir "$d" 2>/dev/null
+done
+for f in "$LOG" "$LOG2"; do
+  [ -f "$f" ] && [ $(wc -c < "$f") -gt 524288 ] 2>/dev/null && T=$(tail -n 500 "$f") && printf '%s\\n' "$T" > "$f"
+done
 log "persist_ran_boot_${BOOT}_$(date +%s) ctx=${CTX}"
 
-# 0) Boots in a row that ended within 60 s. Read once here, before section 1 counts
-# this boot, so section 3 sees the value this boot started with.
+# 0) Boots in a row that ended within 60 s. Read once, then count this boot at once,
+# so section 3 sees the value this boot started with and a boot that ends at any point
+# still counts. Section 1's background job clears the count at 60 s.
 EARLY=$(cat /cache/upgrade_test/early_boots 2>/dev/null)
 case "$EARLY" in ''|*[!0-9]*) EARLY=0 ;; esac
+echo $((EARLY + 1)) > /cache/upgrade_test/early_boots
 
 # 1) Arm the next boot. upgrade_test clears the trigger just before it starts this
 # script, so a boot that ends before the trigger is written again loses ADB and the
-# menu (2026-12-15, boot 313, with the fixed 8 s wait used until then). Write it now
-# and check it once a second for 20 s. After 3 boots in a row that ended within 60 s,
-# wait 8 s first and skip on_boot.sh (section 3): a start that keeps failing then
-# ends in a stock boot. The count is cleared only at 60 s, so a boot that ends while
-# the menu attaches (15-30 s after boot) still counts.
+# menu (2026-12-15, boot 313; v0.6.2 field report after reboot,sysmode, where the
+# background job had not run yet). So the trigger is written here in the foreground,
+# before any background job starts, and then checked once a second for 20 s. After 3
+# boots in a row that ended within 60 s, wait 8 s first and skip on_boot.sh (section
+# 3): a start that keeps failing then ends in a stock boot. The count is cleared only
+# at 60 s, so a boot that ends while the menu attaches (15-30 s after boot) still counts.
+CMD="/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"
+LEN=$(printf '%s' "$CMD" | busybox wc -c)
+arm() {
+  [ -f /cache/upgrade_test/persist.sh ] || return 1
+  if [ "$(cat /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD 2>/dev/null)" != "$CMD" ] ||
+     ! grep -q client_saved_cmd_size /cache/upgrade_test/upgrade_info 2>/dev/null; then
+    printf '%s' "$CMD" > /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD
+    printf 'upgrade_tag:client_saved_cmd_size\\nvalue:0x%x\\n' "$LEN" > /cache/upgrade_test/upgrade_info
+    log "rearmed_boot_${BOOT}_$(date +%s) len=${LEN}"
+    sync
+  fi
+}
+[ "$EARLY" -ge 3 ] || arm
+sync
 (
-  CMD="/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"
-  LEN=$(printf '%s' "$CMD" | busybox wc -c)
-  echo $((EARLY + 1)) > /cache/upgrade_test/early_boots
-  sync
   WAITED=0
   if [ "$EARLY" -ge 3 ]; then
     log "rearm_delayed_boot_${BOOT} early_boots=${EARLY}"
@@ -87,14 +107,7 @@ case "$EARLY" in ''|*[!0-9]*) EARLY=0 ;; esac
   fi
   I=0
   while [ $I -lt 20 ]; do
-    [ -f /cache/upgrade_test/persist.sh ] || exit 0
-    if [ "$(cat /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD 2>/dev/null)" != "$CMD" ] ||
-       ! grep -q client_saved_cmd_size /cache/upgrade_test/upgrade_info 2>/dev/null; then
-      printf '%s' "$CMD" > /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD
-      printf 'upgrade_tag:client_saved_cmd_size\\nvalue:0x%x\\n' "$LEN" > /cache/upgrade_test/upgrade_info
-      log "rearmed_boot_${BOOT}_$(date +%s) len=${LEN}"
-      sync
-    fi
+    arm || exit 0
     sleep 1
     I=$((I + 1))
   done
@@ -1241,23 +1254,33 @@ class DeviceController:
             "Do NOT modify MI_00 (RNDIS) or MI_08 (ADB)."
         )
 
-    def check_persistent_root(self) -> tuple[bool, str]:
-        """Check whether `/cache/upgrade_test/persist.sh` boot persistence is armed."""
+    def _probe_persistent_root(self) -> tuple[bool, str, str]:
+        """Ask dji_services whether the trigger is armed. Returns (armed, persist.sh SHA-256, detail).
+
+        su may not read /cache/upgrade_test, so dji_services writes the result to a file in the
+        app's folder. The hash is empty if sha256sum printed none (an older probe or a failure).
+        """
         probe_out = f"{DEVICE_SCRATCH}/pchk"
-        # Keep command compact (<160 bytes) for dji_mb_ctrl payload size limit
+        # Keep the command well under dji_mb_ctrl's ~256-byte payload limit.
         cmd = (
             f"P={PERSIST_DIR}; [ -f $P/persist.sh ] && [ -f $P/UP_INFO_BLK_UP_TEST_SAVED_CMD ] && "
-            f"[ -s $P/upgrade_info ] && echo ARMED > {probe_out} || echo NO > {probe_out}"
+            f"[ -s $P/upgrade_info ] && sha256sum $P/persist.sh > {probe_out} || echo NO > {probe_out}"
         )
         rc, err = self.run_in_dji_services(cmd)
         if rc != 0:
-            return False, f"{PERSIST_UNKNOWN} (rc={rc}): {err}"
+            return False, "", f"{PERSIST_UNKNOWN} (rc={rc}): {err}"
         raw = self.shell(f"cat {probe_out} 2>/dev/null").stdout.strip()
-        if raw.startswith("ARMED"):
-            tail = self.shell(f"tail -n 3 {DEVICE_SCRATCH}/persist.log 2>/dev/null").stdout.strip()
-            summary = " | ".join(ln.strip() for ln in tail.splitlines() if ln.strip())
-            return True, f"ARMED (zero /vendor writes){(': ' + summary) if summary else ''}"
-        return False, "NOT INSTALLED"
+        m = re.match(r"([0-9a-fA-F]{64})\b", raw)
+        if not m and not raw.startswith("ARMED"):
+            return False, "", "NOT INSTALLED"
+        tail = self.shell(f"tail -n 3 {DEVICE_SCRATCH}/persist.log 2>/dev/null").stdout.strip()
+        summary = " | ".join(ln.strip() for ln in tail.splitlines() if ln.strip())
+        return True, m[1].lower() if m else "", f"ARMED (zero /vendor writes){(': ' + summary) if summary else ''}"
+
+    def check_persistent_root(self) -> tuple[bool, str]:
+        """Check whether `/cache/upgrade_test/persist.sh` boot persistence is armed."""
+        armed, _digest, detail = self._probe_persistent_root()
+        return armed, detail
 
     def persistent_root_state(self) -> PersistState:
         """Read Persistent Root's state over ADB only.
@@ -1297,28 +1320,47 @@ class DeviceController:
             suffix += 1
         dest.mkdir(parents=True, exist_ok=True)
 
-        entries: dict[str, dict[str, object]] = {}
-        for fname in ("persist.sh", "UP_INFO_BLK_UP_TEST_SAVED_CMD", "upgrade_info"):
-            remote = f"{PERSIST_DIR}/{fname}"
-            r = self.shell(
-                f'if [ -f "{remote}" ]; then echo EXISTS; cat "{remote}"; else echo ABSENT; fi',
-                timeout=8.0,
+        # su may not read /cache/upgrade_test (SELinux). dji_services copies the files into a
+        # scratch folder su can read; if that fails, try reading them directly as before.
+        names = ("persist.sh", "UP_INFO_BLK_UP_TEST_SAVED_CMD", "upgrade_info")
+        scratch = f"{DEVICE_SCRATCH}/pbak"
+        try:
+            rc, err = self.run_in_dji_services(
+                f"S={scratch}; rm -rf $S; mkdir -p $S && cd {PERSIST_DIR} && "
+                f"for f in {' '.join(names)}; do [ ! -f $f ] || cp $f $S/; done; chmod -R 755 $S"
             )
-            out = r.stdout or ""
-            if out.startswith("EXISTS"):
-                body = out[len("EXISTS"):].lstrip("\r\n").encode("utf-8", errors="replace")
-                out_f = dest / fname
-                out_f.write_bytes(body)
-                entries[fname] = {
-                    "existed": True,
-                    "size": len(body),
-                    "sha256": hashlib.sha256(body).hexdigest(),
-                }
-            else:
-                entries[fname] = {"existed": False}
+        except Exception as exc:  # noqa: BLE001 - a backup must never stop the install
+            rc, err = 1, str(exc)
+        source = scratch if rc == 0 else PERSIST_DIR
+        if rc != 0:
+            self._log(f"Warning: dji_services could not copy {PERSIST_DIR} for the backup ({err}); reading it as su")
+
+        entries: dict[str, dict[str, object]] = {}
+        try:
+            for fname in names:
+                remote = f"{source}/{fname}"
+                r = self.shell(
+                    f'if [ -f "{remote}" ]; then echo EXISTS; cat "{remote}"; else echo ABSENT; fi',
+                    timeout=8.0,
+                )
+                out = r.stdout or ""
+                if out.startswith("EXISTS"):
+                    body = out[len("EXISTS"):].lstrip("\r\n").encode("utf-8", errors="replace")
+                    out_f = dest / fname
+                    out_f.write_bytes(body)
+                    entries[fname] = {
+                        "existed": True,
+                        "size": len(body),
+                        "sha256": hashlib.sha256(body).hexdigest(),
+                    }
+                else:
+                    entries[fname] = {"existed": False}
+        finally:
+            if rc == 0:
+                self.shell(f"rm -rf {scratch}", timeout=8.0)
 
         (dest / "manifest.json").write_text(
-            json.dumps({"created_at": stamp, "persist_dir": PERSIST_DIR, "files": entries}, indent=2) + "\n",
+            json.dumps({"created_at": stamp, "persist_dir": PERSIST_DIR, "read_from": source, "files": entries}, indent=2) + "\n",
             encoding="utf-8",
         )
         (dest / "RECOVERY.txt").write_text(
@@ -1386,23 +1428,29 @@ class DeviceController:
         # Split across two short dji_services commands to stay well under dji_mb_ctrl's ~256B limit
         self._log("Installing /cache/upgrade_test/persist.sh via dji_services (zero /vendor writes)...")
         rc1, err1 = self.run_in_dji_services(
-            f"mkdir -p {PERSIST_DIR}; "
-            f"cp {DEVICE_SCRATCH}/persist.sh.stage {PERSIST_DIR}/persist.sh; "
+            f"mkdir -p {PERSIST_DIR} && "
+            f"cp {DEVICE_SCRATCH}/persist.sh.stage {PERSIST_DIR}/persist.sh && "
             f"chmod 755 {PERSIST_DIR}/persist.sh"
         )
         if rc1 != 0:
             return False, f"Failed installing persist.sh (rc={rc1}): {err1}"
 
         rc2, err2 = self.run_in_dji_services(
-            f"cp {DEVICE_SCRATCH}/blk.stage {PERSIST_DIR}/UP_INFO_BLK_UP_TEST_SAVED_CMD; "
-            f"cp {DEVICE_SCRATCH}/tag.stage {PERSIST_DIR}/upgrade_info; sync"
+            f"cp {DEVICE_SCRATCH}/blk.stage {PERSIST_DIR}/UP_INFO_BLK_UP_TEST_SAVED_CMD && "
+            f"cp {DEVICE_SCRATCH}/tag.stage {PERSIST_DIR}/upgrade_info && sync"
         )
         if rc2 != 0:
             return False, f"Failed arming upgrade_test trigger (rc={rc2}): {err2}"
 
-        armed, detail = self.check_persistent_root()
+        armed, digest, detail = self._probe_persistent_root()
         if not armed:
             return False, f"Post-install verification failed: {detail}"
+        if digest != PERSIST_HASH:
+            got = digest or "no hash"
+            return False, (
+                f"Post-install verification failed: {PERSIST_DIR}/persist.sh SHA-256 is {got}, "
+                f"expected {PERSIST_HASH}. Click Install again, or Remove to boot stock."
+            )
         self.shell(f"echo {PERSIST_HASH} $(cat /proc/sys/kernel/random/boot_id) > {PERSIST_RECORD}")
         self._log(f"Persistent root installed and verified: {detail}")
         b_note = f" Pre-install backup saved to {backup_dir}." if backup_dir else ""

@@ -219,6 +219,8 @@ def test_compatibility_manifest_and_early_abort() -> None:
 
 def test_persistent_root_backup_snapshots_existing_files(tmp_path: Path) -> None:
     dev = DeviceController(StreamConfig())
+    # dji_services unavailable: the backup falls back to reading the files as su.
+    dev.run_in_dji_services = MagicMock(return_value=(1, "no USB helper"))  # type: ignore[method-assign]
     dev.shell = MagicMock(  # type: ignore[method-assign]
         side_effect=[
             MagicMock(returncode=0, stdout="EXISTS\n#!/system/bin/sh\necho old\n", stderr=""),

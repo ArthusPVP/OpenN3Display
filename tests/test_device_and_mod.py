@@ -381,6 +381,8 @@ def test_persist_does_not_come_back_after_an_uninstall(tmp_path):
 
 
 def test_persistent_root_install_check_and_uninstall(monkeypatch, tmp_path):
+    from openn3display.device import PERSIST_HASH
+
     cfg = StreamConfig(auto_enable_adb=False)
     dev = DeviceController(cfg)
     armed_state = {"armed": False}
@@ -393,7 +395,7 @@ def test_persistent_root_install_check_and_uninstall(monkeypatch, tmp_path):
         if "ro.product.device" in cmd:
             return subprocess.CompletedProcess(["adb"], 0, "DEV=e3t_zv300\nFW1=01.00.0900\n", "")
         if "cat /data/local/tmp/odji/pchk" in cmd:
-            txt = "ARMED\n" if armed_state["armed"] else "NO\n"
+            txt = f"{PERSIST_HASH}  /cache/upgrade_test/persist.sh\n" if armed_state["armed"] else "NO\n"
             return subprocess.CompletedProcess(["adb"], 0, txt, "")
         if "tail -n 3 /data/local/tmp/odji/persist.log" in cmd:
             return subprocess.CompletedProcess(["adb"], 0, "persist_ran_boot_225\n", "")

@@ -48,6 +48,7 @@ def test_current_and_newer_still_short_circuit(monkeypatch):
 
 
 def test_connection_error_points_to_the_package(monkeypatch):
+    monkeypatch.setattr(device, "find_opendji_root", lambda *_: "")
     dev = device.DeviceController(StreamConfig())
     monkeypatch.setattr(dev, "shell", lambda *_a, **_k: Mock(returncode=1))
     ok, reason = dev.enable_adb_session(timeout_sec=0)

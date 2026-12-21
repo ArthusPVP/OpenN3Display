@@ -483,6 +483,11 @@ def test_run_in_dji_services_waits_for_adb_ready_when_connected(monkeypatch, tmp
     monkeypatch.setitem(sys.modules, "usb", fake_usb)
     monkeypatch.setitem(sys.modules, "usb.core", fake_usb_core)
     monkeypatch.setattr("openn3display.device.find_opendji_root", lambda _p="": tmp_path)
+    from openn3display.package_check import REQUIRED
+    for name in REQUIRED:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"# test fixture")
 
     dev = DeviceController(StreamConfig())
     adb_calls: list[tuple[str, ...]] = []

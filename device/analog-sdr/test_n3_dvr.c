@@ -103,14 +103,16 @@ typedef struct {
         }                                                                         \
     } while (0)
 
-/* ---- Clock: monotonic microseconds and wall seconds move together ---- */
+/* ---- Clock: monotonic microseconds and wall seconds move together, unless the
+ * test steps the wall clock (wall_offset: NTP, the RTC set late in boot) ---- */
 #define WALL_BASE 1800000000LL
 static uint64_t mono_us;
+static long long wall_offset;
 static uint64_t now_us(void) {
     return mono_us;
 }
 static time_t fake_time(time_t *t) {
-    time_t v = (time_t)(WALL_BASE + (long long)(mono_us / 1000000u));
+    time_t v = (time_t)(WALL_BASE + wall_offset + (long long)(mono_us / 1000000u));
     if (t)
         *t = v;
     return v;
@@ -565,6 +567,9 @@ static void reset(void) {
     fs_reset();
     memset(&proc, 0, sizeof proc);
     mono_us = 5000000000ULL; /* whole seconds, so wall-clock ages are exact */
+    wall_offset = 0;
+    memset(&status_watch, 0, sizeof status_watch);
+    memset(&ack_watch, 0, sizeof ack_watch);
     daemon_log[0] = 0;
     sd_present = 1;
     g_stop = 0;
@@ -625,7 +630,8 @@ static void start_mp4(const char *how, const char *aspect, const char *osd) {
 }
 
 static void test_watchdog_rule_and_status_parser(void) {
-    CHECK(!avc_watchdog_due(1, AVC_STATUS_STALE_S, 0) && avc_watchdog_due(1, AVC_STATUS_STALE_S + 1, 0));
+    CHECK(!avc_watchdog_due(1, AVC_STATUS_STALE_S * 1000000ULL, 0) &&
+          avc_watchdog_due(1, AVC_STATUS_STALE_S * 1000000ULL + 1, 0));
     CHECK(!avc_watchdog_due(0, 0, AVC_FIRST_STATUS_US) && avc_watchdog_due(0, 0, AVC_FIRST_STATUS_US + 1));
     CHECK(!avc_watchdog_due(1, 0, 3600000000ULL)); /* a fresh heartbeat counts, not the run time */
     char state[48] = "", file[40] = "";
@@ -783,7 +789,9 @@ static void test_frozen_worker_is_killed_and_falls_back_to_avi(void) {
         if (proc.kills && !kill_k)
             kill_k = k;
     }
-    CHECK(term_k == AVC_STATUS_STALE_S + 1); /* the heartbeat is 7 s old: more than 6 s */
+    /* The heartbeat is first seen at the first 1 s check; 7 s later it has kept its mtime
+     * for more than 6 s of monotonic time. */
+    CHECK(term_k == AVC_STATUS_STALE_S + 2);
     CHECK(kill_k == term_k + 4);             /* SIGTERM ignored: SIGKILL once more than 3 s passed */
     CHECK(proc.terms == 1 && proc.kills == 1 && proc.stray_signals == 0);
     CHECK(worker == 0 && proc.reaped && k - 1 == kill_k + 1);
@@ -919,15 +927,16 @@ static void test_guard_attach_refresh_and_loss(void) {
     }
     CHECK(fs_locks("analog-on") == 1 && fs_total_locks() == 1 && fs_open_fds() == 1);
     CHECK(fs_mtime("analog-on") == fake_time(NULL));
-    /* The menu stops answering: lost once the answer is more than 3 s old. */
-    time_t acked = fs_mtime("analog-ack");
+    /* The menu stops answering: lost once the answer kept its mtime for more than 3 s
+     * of monotonic time (the 0.5 s check period rounds that up to 3.5 s). */
+    const uint64_t acked_us = ack_watch.changed_us;
     int alive;
     do {
         advance_ms(500);
         alive = guard_alive();
-        CHECK(!alive || fake_time(NULL) - acked <= 3);
+        CHECK(!alive || mono_us - acked_us <= GUARD_ACK_STALE_US);
     } while (alive);
-    CHECK(fake_time(NULL) - acked == 4);
+    CHECK(ack_watch.changed_us == acked_us && mono_us - acked_us == GUARD_ACK_STALE_US + 500000);
     CHECK(guard_alive() == 1); /* inside the 0.5 s period the last verdict is not repeated... */
     advance_ms(500);
     CHECK(guard_alive() == 0); /* ...but the next check finds it still lost */
@@ -985,6 +994,119 @@ static void test_guard_lock_is_best_effort_and_follows_a_new_lease(void) {
     CHECK(fs_locks("analog-on") == 1 && fs_total_locks() == 1 && fs_open_fds() == 1);
 }
 
+/* ---- Issue #27: staleness on the monotonic clock, MP4 clip numbers ---- */
+static void test_mtime_watch_is_monotonic(void) {
+    mtime_watch w;
+    mtime_watch_reset(&w, 1000);
+    CHECK(mtime_watch_age(&w, 100, 0, 7, 2000) == 0); /* first sighting */
+    CHECK(mtime_watch_age(&w, 100, 0, 7, 2000 + GUARD_ACK_STALE_US) == GUARD_ACK_STALE_US);
+    CHECK(mtime_watch_age(&w, 100, 0, 7, 2000 + GUARD_ACK_STALE_US + 1) > GUARD_ACK_STALE_US);
+    /* Touched after the wall clock jumped an hour ahead: a change, so fresh again. */
+    CHECK(mtime_watch_age(&w, 3700, 0, 7, 5000000) == 0);
+    /* ...and back by two hours: an earlier mtime is a change as well. */
+    CHECK(mtime_watch_age(&w, 3700 - 7200, 0, 7, 6000000) == 0);
+    CHECK(mtime_watch_age(&w, 3700 - 7200, 0, 7, 6000000 + AVC_STATUS_STALE_S * 1000000ULL) ==
+          AVC_STATUS_STALE_S * 1000000ULL);
+    CHECK(avc_watchdog_due(1, mtime_watch_age(&w, 3700 - 7200, 0, 7, 6000001 + AVC_STATUS_STALE_S * 1000000ULL), 0));
+    /* Within the same second: nanoseconds or a new inode (renamed into place) count. */
+    CHECK(mtime_watch_age(&w, 3700 - 7200, 1, 7, 20000000) == 0);
+    CHECK(mtime_watch_age(&w, 3700 - 7200, 1, 8, 21000000) == 0);
+    CHECK(mtime_watch_age(&w, 3700 - 7200, 1, 8, 22000000) == 1000000);
+    /* A reset (new worker, guard attached) starts over at the next sighting. */
+    mtime_watch_reset(&w, 30000000);
+    CHECK(mtime_watch_age(&w, 3700 - 7200, 1, 8, 30000500) == 0);
+}
+
+static void test_watchdog_ignores_wall_clock_steps(void) {
+    proc.honours_term = 1;
+    start_mp4("start mp4\n", "1", "0");
+    for (int k = 1; k <= 12; k++) { /* healthy worker: a heartbeat every second */
+        advance_ms(1000);
+        worker_status(1, CLIP1, 0, "recording");
+        if (k == 4)
+            wall_offset += 3600; /* stepped ahead between the heartbeat and the check */
+        dvr_poll(&ic);
+        CHECK(proc.terms == 0 && worker == proc.pid && !term_sent);
+    }
+    /* Stepped back two hours, one more heartbeat, then the worker hangs: by the wall
+     * clock that heartbeat never ages past 6 s, yet the watchdog still fires on time. */
+    wall_offset -= 7200;
+    worker_status(1, CLIP1, 0, "recording");
+    int term_k = 0;
+    for (int k = 1; k <= 30 && !term_k; k++) {
+        advance_ms(1000);
+        dvr_poll(&ic);
+        if (proc.terms)
+            term_k = k;
+    }
+    CHECK(term_k == AVC_STATUS_STALE_S + 2 && term_sent);
+    CHECK(!strcmp(notice(), "Recording stalled, restarting"));
+}
+
+static void test_guard_ignores_wall_clock_steps(void) {
+    guard_attach("lease-7\n");
+    for (int i = 0; i < 16; i++) { /* the menu answers every 0.5 s */
+        advance_ms(500);
+        fs_touch("analog-ack");
+        if (i == 5)
+            wall_offset += 3600; /* the ack is now an hour "old" by the wall clock */
+        if (i == 11)
+            wall_offset -= 7200;
+        CHECK(guard_alive() == 1 && guard_on);
+    }
+    /* Stepped back after the last answer, then the menu stops answering. */
+    wall_offset -= 3600;
+    int checks = 0, alive;
+    do {
+        advance_ms(500);
+        alive = guard_alive();
+    } while (alive && ++checks < 40);
+    CHECK(!alive && mono_us - ack_watch.changed_us == GUARD_ACK_STALE_US + 500000);
+}
+
+/* What avc_open() does after reading the folder: O_EXCL decides, taken[] stands in for it. */
+static int slot_scan(int after_highest, const unsigned char *taken, int *tries) {
+    const int first = avc_slot_first(after_highest);
+    *tries = 0;
+    for (int i = first; i; i = avc_slot_next(first, i)) {
+        CHECK(i >= 1 && i <= AVC_SLOT_MAX);
+        ++*tries;
+        if (!taken[i])
+            return i;
+    }
+    return 0;
+}
+static void test_clip_numbers_wrap_after_9999(void) {
+    static unsigned char taken[AVC_SLOT_MAX + 1];
+    int tries;
+    CHECK(avc_slot_first(0) == 1 && avc_slot_first(1) == 1 && avc_slot_first(42) == 42);
+    CHECK(avc_slot_first(AVC_SLOT_MAX) == AVC_SLOT_MAX && avc_slot_first(AVC_SLOT_MAX + 1) == 1);
+    CHECK(avc_slot_next(1, AVC_SLOT_MAX) == 0 && avc_slot_next(5000, AVC_SLOT_MAX) == 1);
+    CHECK(avc_slot_next(5000, 4999) == 0 && avc_slot_next(5000, 5000) == 5001);
+    /* DJI_9999.MP4 present: the highest number + 1 is 10000, so the search starts at 0001. */
+    memset(taken, 0, sizeof taken);
+    taken[AVC_SLOT_MAX] = taken[1] = taken[2] = 1;
+    CHECK(slot_scan(AVC_SLOT_MAX + 1, taken, &tries) == 3 && tries == 3);
+    /* 9000..9999 and 0001..0010 taken: past 9999 the search wraps to the numbers below. */
+    memset(taken, 0, sizeof taken);
+    for (int i = 9000; i <= AVC_SLOT_MAX; i++)
+        taken[i] = 1;
+    for (int i = 1; i <= 10; i++)
+        taken[i] = 1;
+    CHECK(slot_scan(9000, taken, &tries) == 11 && tries == 1000 + 11);
+    /* Only one number free, just below where the search starts. */
+    memset(taken, 1, sizeof taken);
+    taken[4999] = 0;
+    CHECK(slot_scan(5000, taken, &tries) == 4999 && tries == AVC_SLOT_MAX);
+    /* Every number taken: each one is tried once, then the search ends. */
+    taken[4999] = 1;
+    CHECK(slot_scan(5000, taken, &tries) == 0 && tries == AVC_SLOT_MAX);
+    CHECK(slot_scan(1, taken, &tries) == 0 && tries == AVC_SLOT_MAX);
+    /* Unchanged below 9999: the number after the highest one. */
+    memset(taken, 0, sizeof taken);
+    CHECK(slot_scan(43, taken, &tries) == 43 && tries == 1);
+}
+
 #define RUN(fn)                     \
     do {                            \
         reset();                    \
@@ -1013,6 +1135,10 @@ int main(void) {
     RUN(test_guard_lost_without_ack_or_lease);
     RUN(test_guard_handoff_for_sparrow2_reset);
     RUN(test_guard_lock_is_best_effort_and_follows_a_new_lease);
+    RUN(test_mtime_watch_is_monotonic);
+    RUN(test_watchdog_ignores_wall_clock_steps);
+    RUN(test_guard_ignores_wall_clock_steps);
+    RUN(test_clip_numbers_wrap_after_9999);
     printf("n3_dvr: %d scenarios passed\n", passed);
     return 0;
 }

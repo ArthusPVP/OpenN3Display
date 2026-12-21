@@ -954,12 +954,13 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->reopen_at = now_us() + 1000000ULL;
 }
 
+/* A failed write or close (full /data, I/O error) leaves the last good analog.conf in place. */
 static void save_analog_conf(const input_ctl_t *ic)
 {
     const char *tmp = ANALOG_CONF_PATH ".tmp";
     FILE *fp = fopen(tmp, "w");
     if (!fp) return;
-    fprintf(fp,
+    int bad = fprintf(fp,
             "conf_v=%d\nband=%c\nch=%d\nstd=%d\nfast_bw=%d\npreset=%d\nauto_level=%d\n"
             "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\ndvr_mode=%d\n"
             "brightness=%d\ncontrast=%d\ngamma=%d\nsharpness=%d\ndespike=%d\nmono_comb=%d\n"
@@ -968,9 +969,10 @@ static void save_analog_conf(const input_ctl_t *ic)
             ic->fast_bw, ic->preset, ic->auto_level,
             ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation, dvr_mode,
             ic->brightness, ic->contrast, ic->gamma, ic->sharpness, ic->despike, ic->mono_comb,
-            ic->chroma_smooth, ic->weak_adapt, ic->rf_bw);
-    fclose(fp);
-    (void)rename(tmp, ANALOG_CONF_PATH);
+            ic->chroma_smooth, ic->weak_adapt, ic->rf_bw) < 0;
+    bad |= ferror(fp) != 0;
+    bad |= fclose(fp) != 0;
+    if (bad || rename(tmp, ANALOG_CONF_PATH)) unlink(tmp);
 }
 
 /* For the next start: the renderer reads analog.conf, Settings > Analog reads choice.conf. */

@@ -197,6 +197,10 @@ DVR_SCENARIOS = (
     "test_guard_lost_without_ack_or_lease",
     "test_guard_handoff_for_sparrow2_reset",
     "test_guard_lock_is_best_effort_and_follows_a_new_lease",
+    "test_mtime_watch_is_monotonic",
+    "test_watchdog_ignores_wall_clock_steps",
+    "test_guard_ignores_wall_clock_steps",
+    "test_clip_numbers_wrap_after_9999",
 )
 
 

@@ -37,7 +37,7 @@
 #define MP4_SLOT_A 512u
 #define MP4_SLOT_B (MP4_FRONT / 2u)
 #define MP4_TIMESCALE 90000u
-#define MP4_SKIP 1                      /* mp4_nals: frame dropped, waiting for an IDR */
+#define MP4_SKIP 1                      /* mp4_nals: nothing written (waiting for an IDR, or no picture) */
 typedef struct {
     FILE *file;
     unsigned count, bytes, nsps, npps, keys;
@@ -136,8 +136,9 @@ static int mp4_put_nal(n3_mp4 *m, const uint8_t *p, size_t len, unsigned *bytes)
     return 0;
 }
 /* Caller supplies one complete frame or a config block. Returns 0 when the
- * frame was written, MP4_SKIP when a segment still waits for its first IDR,
- * -1 on a malformed unit, a full file or a write error. */
+ * frame was written, MP4_SKIP when a segment still waits for its first IDR or
+ * the buffer holds no picture (no VCL NAL unit), -1 on a malformed unit, a full
+ * file or a write error. */
 static int mp4_nals(n3_mp4 *m, const uint8_t *p, size_t n, uint32_t ticks, int config) {
     if (m->count >= MP4_MAX || !n || n > 4096 * 1024 || m->bytes > MP4_BYTES_MAX - n - 1024 ||
         annex_start(p, n, 0) != 0)
@@ -166,7 +167,11 @@ static int mp4_nals(n3_mp4 *m, const uint8_t *p, size_t n, uint32_t ticks, int c
     }
     if (config)
         return 0;
-    if (!vcl || !m->nsps || !m->npps || (m->count && ticks <= m->times[m->count - 1]))
+    /* Valid NAL units but no picture (SEI, AUD, parameter sets): nothing to write.
+     * The parameter sets were kept above for the next IDR. */
+    if (!vcl)
+        return MP4_SKIP;
+    if (!m->nsps || !m->npps || (m->count && ticks <= m->times[m->count - 1]))
         return -1;
     if (!m->count && !key)
         return MP4_SKIP;

@@ -129,7 +129,11 @@ static void dec_case(const char *key, const gen_t *g, double secs)
     out("dec.field", k, hs.f, hs.fields);
     out("dec.native", k, hs.n, hs.fields);
     out("dec.canvas", k, hs.c, hs.fields);
-    const uint64_t st = fnv(fnv(FNV0, &r, sizeof r - sizeof r.conc), &g_cov, sizeof g_cov);
+    /* Preserve the recorded layout without hashing struct padding or test-only counters. */
+    const int32_t stats[] = {r.fields, r.il, r.par_ok, r.par_seen, r.corrections, 0};
+    const int32_t coverage[] = {g_cov.field, g_cov.next, g_cov.fbad, g_cov.steps,
+                               g_cov.bad, g_cov.smin, g_cov.smax, g_cov.max_rows};
+    const uint64_t st = fnv(fnv(FNV0, stats, sizeof stats), coverage, sizeof coverage);
     out("dec.stats", k, st, (long)(r.conc * 1e6));
 }
 

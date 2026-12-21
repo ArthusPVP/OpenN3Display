@@ -1850,6 +1850,88 @@ static void draw_osd_640(u32 *dst, int cvbs_ok, const char *band_lbl, u32 ch_num
 
 /* DVR copies the already-rendered SHM3 rows (~0.15-0.3 ms) and wakes the low-priority
  * worker thread so floating-point scaling & JPEG compression never delay demod or OLED. */
+#if N3_CVBS_SYNC_DIAGNOSTICS
+static void sync_log_end(char *log, char *p)
+{
+    *p++ = '\n';
+    *p = 0;
+    out_str(log);
+}
+
+static void log_hsync_step(u64 now, u32 epoch)
+{
+    static u32 last_reset, last_acq, last_vertical, last_bar, last_fit;
+    static u64 last_bar_us, last_clock_us;
+    const cvbs_timing_t timing = cvbs_timing(g_cv);
+    const u32 acq = cvbs_stats(g_cv)->reacq;
+    const int reset = timing.resets != last_reset;
+    const int vertical = timing.vertical_realigns != last_vertical;
+    const int bar = timing.blanking_corrections != last_bar && now - last_bar_us >= 500000ULL;
+    if (reset || acq != last_acq || vertical || bar) {
+        char log[384], *p = log;
+        p = buf_u64(buf_str(p, "[hsync] us="), now);
+        p = buf_u64(buf_str(p, " epoch="), epoch);
+        p = buf_u64(buf_str(p, " acq="), acq);
+        p = buf_u64(buf_str(p, " reset="), timing.resets);
+        if (reset) {
+            static const char *const reason[] = {"external", "new_grid", "ring"};
+            p = buf_str(p, " cause="); p = buf_str(p, reason[timing.reset_reason]);
+        }
+        if (vertical) {
+            p = buf_s64(buf_str(p, " V_shift_lines="), timing.vertical_shift_lines);
+        }
+        if (bar) {
+            p = buf_s64(buf_str(p, " bar_phase_ns="), timing.blanking_phase_ns);
+            p = buf_s64(buf_str(p, " bar_delta_ns="), timing.blanking_delta_ns);
+            p = buf_u64(buf_str(p, " coast_clock="), timing.stable_clock_used);
+            last_bar = timing.blanking_corrections;
+            last_bar_us = now;
+        }
+        sync_log_end(log, p);
+    }
+    const cvbs_clock_fit_t *fit = &timing.clock_fit;
+    if (timing.has_grid && fit->inliers && fit->sequence != last_fit &&
+        now - last_clock_us >= 2000000ULL) {
+        char log[208], *p = log;
+        p = buf_u64(buf_str(p, "[hsync-clock] us="), now);
+        p = buf_u64(buf_str(p, " epoch="), epoch);
+        p = buf_s64(buf_str(p, " observed_ppb="), fit->observed_ppb);
+        p = buf_s64(buf_str(p, " applied_ppb="), fit->applied_ppb);
+        p = buf_s64(buf_str(p, " trusted_ppb="), timing.trusted_ppb);
+        p = buf_u64(buf_str(p, " residual_rms_ns="), fit->residual_rms_ns);
+        sync_log_end(log, p);
+        last_clock_us = now;
+        last_fit = fit->sequence;
+    }
+    last_reset = timing.resets;
+    last_acq = acq;
+    last_vertical = timing.vertical_realigns;
+}
+
+static void log_abnormal_field(const cvbs_out_t *o, u64 now, u32 epoch, u32 seq, int late)
+{
+    static u64 last_report;
+    static int was_late;
+    const int close_changed = late != was_late;
+    was_late = late;
+    if ((!late && !o->mono_rows && o->hsync_on_time >= 70) ||
+        (!close_changed && now - last_report < 500000ULL))
+        return;
+    char log[320], *p = log;
+    p = buf_u64(buf_str(p, "[hsync-field] us="), now);
+    p = buf_u64(buf_str(p, " epoch="), epoch);
+    p = buf_u64(buf_str(p, " display_seq="), seq);
+    p = buf_u64(buf_str(p, " start_sample="), o->field_start_sample);
+    p = buf_u64(buf_str(p, " end_sample="), o->field_end_sample);
+    p = buf_u64(buf_str(p, " parity="), o->field_parity);
+    p = buf_u64(buf_str(p, " H_pct="), o->hsync_on_time);
+    p = buf_u64(buf_str(p, " mono_rows="), o->mono_rows);
+    if (late) p = buf_str(p, " deadline");
+    sync_log_end(log, p);
+    last_report = now;
+}
+#endif /* N3_CVBS_SYNC_DIAGNOSTICS */
+
 static void dvr_submit_shm_video(const void *src_pixels, u32 rows, u32 src_fmt,
                                  int cvbs_ok, const char *band_lbl, u32 ch_num,
                                  u32 freq_mhz, s32 sig_db, u32 ant_sel,
@@ -4449,6 +4531,9 @@ static void demod_worker_main(void)
         n3_freeze_max(&fz.dec, t1 - t0);
         p_steps++;
         p_err[o.err & 7]++;
+#if N3_CVBS_SYNC_DIAGNOSTICS
+        log_hsync_step(t1, cur_epoch);
+#endif
         if (o.err == CVBS_E_WEAK || o.err == CVBS_E_SLIP) field_poor++;
         const cvbs_stats_t *st = cvbs_stats(g_cv);
 
@@ -4480,6 +4565,9 @@ static void demod_worker_main(void)
             g_last_pk_iq = cur_pk;
             __atomic_store_n(&g_pipe_click_x1000, clk, __ATOMIC_RELAXED);
             g_on_time_ref = !late;
+#if N3_CVBS_SYNC_DIAGNOSTICS
+            log_abnormal_field(&o, t1, cur_epoch, g_shm_seq_counter + 1, late);
+#endif
             const u32 fnum = ++g_pipe_frames;
             /* field's last samples in: stamped on the slot (lat_us=) and timed below (arr2buf_us=) */
             const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;
@@ -4613,7 +4701,8 @@ static void demod_worker_main(void)
                     }
                 }
             }
-            if (lost_us > 120000ULL && !n3_video_lock_recent(&video_lock, t1) &&
+            if (lost_us > 120000ULL && !cvbs_has_grid(g_cv) &&
+                !n3_video_lock_recent(&video_lock, t1) &&
                 t1 - snow_us >= 33000ULL) {   /* ~30 FPS static keeps the E3T cool */
                 __atomic_store_n(&g_st_on_time, 0u, __ATOMIC_RELAXED);
                 snow_us = t1;

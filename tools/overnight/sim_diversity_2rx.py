@@ -12,9 +12,10 @@ This model compares it, at the same per-branch CNR, against:
 
     mrc     coherent maximal-ratio: per job, c = sum a b* over probes, y = a + sqrt(Pb/Pa) e^{j arg c} b,
             then ONE IF filter and ONE lag-1 discriminator on y. Weights from total power (no noise estimate)
-    mrc_q14 as mrc, the weight clamped to |w| <= 2 (Q14 in one packed register; CP body 14 B larger than mode 1)
+    mrc_q14 as mrc, the weight clamped to |w| <= 2 (Q14 in one packed register; CP body 18 B larger than mode 1)
     mrc_q15 as mrc, the weight clamped to |w| <= 1 (Q15; equal gain when B is the stronger branch). Its CP body is
-            2 B SMALLER than mode 1 (pkhtb asr #16 packs the rotated sample in one instruction)
+            2 B larger than mode 1 (pkhtb asr #16 packs the rotated sample in one instruction), both calling the
+            shared step helper (`bl 80f`) as the shipped mode 0/1 does; the CP hook has 4 B free
     egc     equal gain: y = a + e^{j arg c} b
     egc_q4  the AP fallback's law (burst_pack_fm_dual, 10.24 MSPS): pick a branch when it has twice the power,
             else a +/- b or a +/- jb, the quadrant of c
@@ -347,8 +348,50 @@ def step64_lines(src: str, tmp: str) -> list[str]:
     return [ln for ln in _c_asm_strings(body) if ln]
 
 
-def mode1_body(src: str | None = None) -> list[str]:
-    """The shipped mode 0/1 loop (label 20 to its bne), CP_STEP64 expanded, IF filter on (CP_NO_IF_LPF unset)."""
+# Since the CP ITCM trade (ANALOG_RESEARCH 34.8) modes 0..5 call one shared CP_STEP64("r3") at label 80 with
+# `bl 80f` instead of expanding it per sample. The helper parks lr at [sp, #32], runs the step with r3 as its temp
+# and returns with `ldr pc, [sp, #32]`.
+HELPER_RET = 0xA500_A500   # stands for the return address `bl` leaves in lr (r14); a Thumb-2 immediate, never data
+
+
+def helper_lines(src: str) -> list[str]:
+    """The shared step helper between `80:` and its return, checked against the call contract above."""
+    start = src.index('"80:\\n\\t"')
+    end = src.index('"ldr     pc,  [sp, #32]\\n\\t"', start)
+    seg = src[start:end]
+    lines: list[str] = []
+    for raw in seg.splitlines():
+        sm = re.search(r'CP_STEP64\("(r\d+)"\)', raw)
+        if sm:
+            if sm.group(1) != "r3":
+                raise RuntimeError(f"helper temp is {sm.group(1)}, the bodies assume r3")
+            lines.extend(step64_lines(src, "r3"))
+            continue
+        for st in _c_asm_strings(raw.split("/*")[0]):
+            lines.extend(x.strip() for x in st.split("\\n") if x.strip())
+    lines = [ln for ln in lines if ln and ln != "80:"]
+    if not lines or lines[0].split() != ["str", "lr,", "[sp,", "#32]"]:
+        raise RuntimeError(f"helper does not start by saving lr at [sp, #32]: {lines[:1]}")
+    return lines[1:]
+
+
+def expand_calls(body: list[str], src: str) -> list[str]:
+    """`bl 80f` as the core runs it: lr gets the return address, the helper stores it at [sp, #32] (clobbering
+    that slot) and runs CP_STEP64 with r3 as temp (clobbering r3, r14). So a body that kept anything live in r3,
+    r14 or [sp, #32] across a call computes different bytes here, as on the goggles."""
+    step = helper_lines(src)
+    out: list[str] = []
+    for ln in body:
+        if ln.split()[:2] == ["bl", "80f"]:
+            out += [f"mov     r14, #{HELPER_RET:#x}", "str     r14, [sp, #32]", *step]
+        else:
+            out.append(ln)
+    return out
+
+
+def mode1_body(src: str | None = None, calls: bool = False) -> list[str]:
+    """The shipped mode 0/1 loop (label 20 to its bne), IF filter on (CP_NO_IF_LPF unset). Each `bl 80f` is
+    expanded to what the core executes (expand_calls), or kept as written with calls=True (encoded size)."""
     src = src if src is not None else CP_SRC.read_text(encoding="utf-8")
     start = src.index('"20:\\n\\t"')
     end = src.index('"b.w     90f\\n\\t"', start)
@@ -362,7 +405,8 @@ def mode1_body(src: str | None = None) -> list[str]:
         code = raw.split("/*")[0]
         for s in _c_asm_strings(code):
             out.extend(x.strip() for x in s.split("\\n") if x.strip())
-    return [ln for ln in out if ln]
+    out = [ln for ln in out if ln]
+    return out if calls else expand_calls(out, src)
 
 
 ROT_Q14 = """smusd   r2,  {B},  r14
@@ -379,16 +423,23 @@ pkhtb   {B},  r12, r2, asr #16
 sadd16  {A},  {A},  {B}"""
 
 
-def coherent_body(src: str | None = None, q: int = 15) -> list[str]:
+def coherent_body(src: str | None = None, q: int = 15, calls: bool = False) -> list[str]:
     """Mode-1 replacement: rotate-and-add B into A with w (packed wr | wi << 16 at state +0x1c, the slot of
-    raw_prev_b, which this body no longer needs), then mode 0's IF filter and single discriminator."""
+    raw_prev_b, which this body no longer needs), then mode 0's IF filter and single discriminator.
+    calls=False expands CP_STEP64 inline with r6 as temp. calls=True writes it as the shipped mode 0/1 does: `bl 80f`
+    to the shared helper, a0 (r3) parked at [sp, #0] around the first call (prev_za is consumed by then, and the
+    loop end rewrites the slot); expand_calls() turns that into what the core executes."""
     src = src if src is not None else CP_SRC.read_text(encoding="utf-8")
-    step = "\n".join(step64_lines(src, "r6"))
     rot_t = ROT_Q15 if q == 15 else ROT_Q14
     rot = "\n".join(rot_t.replace("{B}", b).replace("{A}", a)
                     for a, b in (("r3", "r4"), ("r5", "r6"), ("r7", "r8"), ("r9", "r10")))
-    body = (COHERENT_BODY.replace("{STEP_R6}", step).replace("{ROTATE}", rot)
-            .replace("{BSUB}", "ssub16 " if q == 15 else "shsub16"))
+    body = COHERENT_BODY.replace("{ROTATE}", rot).replace("{BSUB}", "ssub16 " if q == 15 else "shsub16")
+    if calls:
+        first = body.index("{STEP_R6}")
+        body = (body[:first] + "str     r3,  [sp, #0]\nbl      80f\nldr     r3,  [sp, #0]"
+                + body[first + len("{STEP_R6}"):]).replace("{STEP_R6}", "bl      80f")
+    else:
+        body = body.replace("{STEP_R6}", "\n".join(step64_lines(src, "r6")))
     return [ln.strip() for ln in body.splitlines() if ln.strip()]
 
 
@@ -422,7 +473,9 @@ def thumb_bytes(body: list[str]) -> int | None:
     objcopy = _tool("arm-none-eabi-objcopy")
     if not as_ or not objcopy:
         return None
-    asm = ".syntax unified\n.thumb\n.text\n" + "\n".join(body) + "\n"
+    # `bl 80f` resolves to the shared helper, which is not part of the body: an empty label after it
+    asm = ".syntax unified\n.thumb\n.text\n" + "\n".join(body) + "\n" + ("80:\n" if any(
+        ln.split()[:2] == ["bl", "80f"] for ln in body) else "")
     with tempfile.TemporaryDirectory() as td:
         s, o, b = Path(td) / "b.s", Path(td) / "b.o", Path(td) / "b.bin"
         s.write_text(asm, encoding="utf-8")
@@ -557,11 +610,15 @@ def cost_model() -> dict:
     """Loop bodies only. The cycle estimate adds the model's difference to mode 1's goggles figure (28.36 cycles per
     sample, 8,192-sample jobs, ANALOG_RESEARCH 34.10): both bodies read the same 32 B line per turn."""
     src = CP_SRC.read_text(encoding="utf-8")
-    bodies = {"mode1": mode1_body(src), "coh_q14": coherent_body(src, 14), "coh_q15": coherent_body(src, 15)}
+    # Sizes as encoded (each body calls the shared step helper like the shipped mode 0/1); cycles and instruction
+    # counts on what the core executes, the helper expanded at every call.
+    bodies = {"mode1": mode1_body(src, calls=True), "coh_q14": coherent_body(src, 14, calls=True),
+              "coh_q15": coherent_body(src, 15, calls=True)}
     res: dict = {"mode1_measured": 28.36}
     for k, body in bodies.items():
-        res[k + "_insns_per_4"] = sum(1 for ln in body if not ln.endswith(":"))
-        res[k + "_mca"] = mca_cycles_per_sample(body)
+        run = expand_calls(body, src)
+        res[k + "_insns_per_4"] = sum(1 for ln in run if not ln.endswith(":"))
+        res[k + "_mca"] = mca_cycles_per_sample(run)
         res[k + "_bytes"] = thumb_bytes(body)
     for k in ("coh_q14", "coh_q15"):
         if res[k + "_mca"] is not None and res["mode1_mca"] is not None:

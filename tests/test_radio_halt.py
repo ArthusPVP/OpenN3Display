@@ -395,7 +395,8 @@ def test_other_tunes_are_ordinary_retunes() -> None:
     """Channel changes, fine tuning, set-nf and the DUAL heal tune a radio that is already up:
     no wait, both hops, as verified in AR section 20.3."""
     assert DAEMON.count("g_first_tune = ") == 4             # set and cleared around the two first tunes
-    assert DAEMON.count("n3_tune_and_clock(") == 9          # the definition and 8 calls (incl. the QUAD switch)
+    # the definition and 9 calls (incl. the QUAD switch and the 10 MHz QUAD ring-rate retune, quad_rate_action)
+    assert DAEMON.count("n3_tune_and_clock(") == 10
     assert "static u32 first_tune_no(void) { return g_start_tries ? g_start_tries : 1u; }" in DAEMON
 
 

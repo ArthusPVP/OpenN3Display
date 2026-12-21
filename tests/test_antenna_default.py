@@ -77,6 +77,7 @@ STATE = r'''
 #include <stdint.h>
 typedef uint32_t u32; typedef uint64_t u64;
 #define ODJI_CAP_QUAD (1u << 5)
+#define ODJI_CAP_IQ_MRC (1u << 6)   /* ant_in_use: QUAD at 20 MHz only as coherent I/Q */
 static int g_dual_fallback, g_dual_crashed, g_spec_pending, g_rf_gain_idx = 12, g_video_mode = 0;
 static u32 g_rf_bw = 4u, g_hook_caps = ODJI_CAP_QUAD, g_cp_ready = 1u, g_ant_probe_idx, g_ant_probe_rem, g_bb_tx_diag, g_stream_err_site, g_auto_ant_idx;
 static u64 clock_us = 10000000ULL;

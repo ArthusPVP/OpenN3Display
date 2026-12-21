@@ -42,6 +42,7 @@ typedef struct {
     int64_t lam;                     /* line index, INT64_MIN = empty */
     int     ok;                      /* 0 = in a hole / not available */
     int     dead;                    /* not ok because it was received, but holds no signal */
+    int     bbad;                    /* lone burst outlier (cvbs_line_chroma_ref): chroma muted, out of the comb */
     int   nclk, nin;               /* FM clicks removed / input samples (noise telemetry) */
     float nzy;                     /* weak_adapt / chroma_smooth: mean |px - pedestal| on the porch after the burst */
 } cvbs_aline_t;
@@ -168,6 +169,7 @@ void   cvbs_line_init(cvbs_t *d);
 void   cvbs_line_grid(cvbs_t *d);
 void   cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc);
 void   cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc);
+void   cvbs_line_flag_ahead(cvbs_t *d, int64_t lam);
 void   cvbs_line_render(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvbs_scr_t *sc, uint32_t *dst,
                         uint8_t *yh, int tnr);
 int    cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, const float *s, const float *u,
@@ -175,9 +177,9 @@ int    cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, c
 void   cvbs_sharpen_chunk_f32(const float *y, float *Y, float thr, float k, float pmax);   /* test hook */
 
 /* Despiker (cfg.despike), thresholds as fractions of the picture span (blank .. white). */
-#define DSP_MIN   0.25f              /* both notched line differences at least this large ... */
+#define DSP_MIN   0.14f              /* both notched line differences at least this large (~31 Y codes) ... */
 #define DSP_AGREE 0.06f              /* ... and within this of each other (the lines above and below agree) */
-#define DSP_RUN   6                  /* flagged pixels in a row, one sign: FM streaks are dashes, noise is not */
+#define DSP_RUN   4                  /* flagged pixels in a row, one sign: FM streaks are dashes, noise is not */
 #define DSP_EXT   2                  /* corrected run widened by this much each side (soft dash ends) */
 #define DSP_PREV  0.125f             /* persistence gate: the same outlier in the last same-parity field (output) */
 #define DSP_OSD_HI 188               /* OSD stroke guard, BT.709 Y codes (as n3_scale_yuv.h): a bright pixel ... */

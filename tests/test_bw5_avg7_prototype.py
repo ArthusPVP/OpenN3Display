@@ -60,6 +60,11 @@ def _with_mode7():
     # mode 5 ends in "b.w 90f" and mode 6 falls through into 90, so the block goes in front of label 60,
     # which now starts with the dispatch: mode >= 6 reaches it through "bhi.w 60f"
     dispatch = _parse(["cmp r4, #7", "beq.w 70b"])
+    # the shipped dispatch sends mode > 6 to "85:" (mode 8, 20 MHz I/Q, or on to the QUAD mode 7 at 70); this
+    # candidate takes the number 7 itself, so its bhi goes to the nearest 70 again, which is the spliced one
+    hi = [k for k in range(p60) if code[k] == ("bhi.w", ["85f"])]
+    assert len(hi) == 1
+    code = code[:hi[0]] + [("bhi.w", ["70f"])] + code[hi[0] + 1:]
     new = code[:p60] + block + dispatch + code[p60:]
     lab: dict[str, list[int]] = {}
     for name, pos in labels.items():

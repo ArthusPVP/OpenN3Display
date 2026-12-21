@@ -528,6 +528,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         d->rowc[r].blank = d->black_at[lam & (NAL - 1)];
         cvbs_line_chroma_ref(d, lam, &d->rowc[r]);
     }
+    for (int k = 1; k <= cd; k++) cvbs_line_flag_ahead(d, row_lam(d, r1 - 1) + k);   /* the comb look-ahead lines */
     d->grain_prev = 0;                               /* HYBRID grain filter: the last field of this parity */
     for (int k = 1; k <= 2 && d->yuv && !d->cfg.no_tnr && d->yh_ok[d->par & 1]; k++) {
         int p;

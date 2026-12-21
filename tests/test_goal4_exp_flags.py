@@ -4,8 +4,9 @@
 ODJI_DIR/no_<name> at start, or for the session with analog.cmd set-<name> 0 (the goggles menu's Advanced rows send
 set-chroma-smooth / set-weak-adapt).
 
-The decoder library itself is unchanged: its cvbs_cfg_t fields stay 0 unless a caller sets them (and are ignored
-without the ext magic), and with both off its output stays byte-identical to main. The identity itself is the
+The decoder library itself is unchanged by them: its cvbs_cfg_t fields stay 0 unless a caller sets them (and are
+ignored without the ext magic), and with both off its output stays byte-identical to main, apart from the noisy
+cases the v0.6.2 despiker moved on purpose (V062_DESPIKER_CASES). The identity itself is the
 golden-hash check in sdr/cvbs/test_cvbs_quality.c (suite cvbs_quality in test_analog_native.py). This file checks
 the wiring and, when the main ref is there, rebuilds main's decoder and compares hashes. Offline checks only."""
 
@@ -202,5 +203,37 @@ def test_default_output_hashes_match_main(tmp_path: Path) -> None:
         run = subprocess.run([str(exe), "hash"], cwd=tmp_path, capture_output=True, check=True,
                              timeout=300 if extra else 120)
         outs.append([ln for ln in run.stdout.decode().splitlines() if ln.startswith("hash case")])
-    assert outs[0] and outs[0] == outs[1]
+    main_h, tree_h = _hashes(outs[0]), _hashes(outs[1])
+    assert main_h and sorted(main_h) == sorted(tree_h)
     assert not any("garbage" in ln for ln in outs[1])
+    # Every case matches the stored v0.6.2 table, the one the cvbs_quality suite enforces in-binary
+    assert tree_h == _stored_golden()
+    # and stays byte-identical to main, except the noisy cases the v0.6.2 despiker moved on purpose (empty once
+    # main has it)
+    moved = {i for i in tree_h if tree_h[i] != main_h[i]}
+    assert moved <= V062_DESPIKER_CASES, sorted(moved - V062_DESPIKER_CASES)
+
+
+# Noisy cases whose output the v0.6.2 despiker (DSP_MIN 0.14f, DSP_RUN 4, cvbs_int.h) changed, as listed at GOLDEN[]
+# in test_cvbs_quality.c. The quiet cases 0/1/6/7/10 must still equal main's decoder byte for byte; the hash
+# fixture keeps sat_pct 60, and the lone burst outlier rule flags no line in any case.
+V062_DESPIKER_CASES = {2, 3, 4, 5, 8, 9}
+
+
+def _hashes(lines: list[str]) -> dict[int, tuple[int, int]]:
+    out = {}
+    for ln in lines:
+        m = re.match(r"hash case\s+(\d+): ([0-9a-f]{16})\s+(\d+) fields", ln)
+        assert m, ln
+        out[int(m[1])] = (int(m[2], 16), int(m[3]))
+    return out
+
+
+def _stored_golden() -> dict[int, tuple[int, int]]:
+    src = (CVBS / "test_cvbs_quality.c").read_text(encoding="utf-8")
+    h = re.search(r"static const uint64_t GOLDEN\[NHCASE\] = \{(.*?)\};", src, re.S)[1]
+    f = re.search(r"static const int GOLDEN_FIELDS\[NHCASE\] = \{(.*?)\};", src, re.S)[1]
+    hs = [int(v, 16) for v in re.findall(r"0x([0-9a-f]+)ull", h)]
+    fs = [int(v) for v in re.findall(r"\d+", f)]
+    assert len(hs) == len(fs) == 11
+    return {i: (hs[i], fs[i]) for i in range(len(hs))}

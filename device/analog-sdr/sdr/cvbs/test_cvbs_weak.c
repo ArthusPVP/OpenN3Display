@@ -198,6 +198,75 @@ static void test_colour_ends_with_the_signal(void)
         }
 }
 
+/* The Sparrow2 RFIC DC update (every 1.000 ms, ~16 lines) can land on a line's H sync and burst: that one line arrives
+ * off in timing, its burst and its chroma turned by the same angle, while the lines around it are fine. The burst PLL
+ * skips such a burst, but the line itself, and the comb of the lines above and below it, must not draw it in false
+ * colour (a full-width green / magenta stripe). Per row of the bars: decoded chroma against the truth, turned by
+ * the field's mean hue and scaled by its gain; "off" is the part that is not the true hue (missing colour is not). */
+typedef struct { int n; double worst, sum; int rows, grey; } glitch_t;
+static void glitch_rows(const cvbs_t *d, int idx, void *ctx)
+{
+    glitch_t *c = ctx;
+    int rows, par;
+    const uint8_t *f = (const uint8_t *)cvbs_field(d, &rows, &par);
+    if (idx < SETTLED || !cvbs_stats(d)->color) return;
+    c->n++;
+    double lre[CVBS_H_MAX], lim[CVBS_H_MAX], tt[CVBS_H_MAX], fre = 0.0, fim = 0.0, ftt = 0.0;
+    const int r0 = 8, r1 = rows / 3 - 8;
+    for (int y = r0; y < r1; y++) {
+        const uint8_t *cb = f + y * CVBS_YUV_ROW + CVBS_W, *cr = cb + CVBS_W / 2;
+        lre[y] = lim[y] = tt[y] = 0.0;
+        for (int b = 1; b < 7; b++) {
+            const float *t = BARS_LOW[b];
+            const double ty = 0.2126 * t[0] + 0.7152 * t[1] + 0.0722 * t[2];
+            const double tu = 224.0 * (t[2] - ty) / 1.8556, tv = 224.0 * (t[0] - ty) / 1.5748;
+            double u = 0.0, v = 0.0;
+            for (int x = b * 40 + 10; x < b * 40 + 30; x++) { u += (cb[x] - 128) / 20.0; v += (cr[x] - 128) / 20.0; }
+            lre[y] += u * tu + v * tv;
+            lim[y] += v * tu - u * tv;
+            tt[y] += tu * tu + tv * tv;
+        }
+        fre += lre[y]; fim += lim[y]; ftt += tt[y];
+    }
+    const double fm = sqrt(fre * fre + fim * fim), gain = fm / ftt;
+    if (gain < 1e-6) return;
+    for (int y = r0; y < r1; y++) {                            /* w: this row in units of the field's chroma */
+        const double wr = (lre[y] * fre + lim[y] * fim) / fm / tt[y] / gain, wi = (lim[y] * fre - lre[y] * fim) / fm / tt[y] / gain;
+        const double along = wr > 0.0 ? wr : 0.0, off = sqrt((wr - along) * (wr - along) + wi * wi);
+        if (off > c->worst) c->worst = off;
+        c->sum += off;
+        c->rows++;
+        c->grey += sqrt(wr * wr + wi * wi) < 0.5;
+    }
+}
+
+static void test_one_line_glitch(void)
+{
+    for (int pal = 0; pal < 2; pal++) {
+        const double fsc = pal ? CVBS_STD_PAL_BG.fsc : CVBS_STD_NTSC_M.fsc;
+        for (int deg = 0; deg <= 120; deg += 60) {
+            const gen_t g = { pal ? &CVBS_STD_PAL_BG : &CVBS_STD_NTSC_M, 15.36e6, 0, 0.6, 0, 3 };
+            glitch_t c = { 0 };
+            bars = BARS_LOW;
+            g_seed = 777u;
+            g_glitch_every = deg ? 16 : 0;
+            g_glitch_dt = deg / (360.0 * fsc);
+            run(&g, (long)(0.4 * g.fs), glitch_rows, &c);
+            g_glitch_every = 0;
+            g_glitch_dt = 0.0;
+            const double mean = c.rows ? c.sum / c.rows : 1.0;
+            printf("%s one-line timing glitch %3d deg every 16 lines: %d fields, false colour worst row %.3f, mean %.4f, "
+                   "grey rows %d of %d\n", std_name[pal], deg, c.n, c.worst, mean, c.grey, c.rows);
+            CHECK(c.n >= (pal ? 7 : 10), "%s glitch %d deg: colour in %d fields", std_name[pal], deg, c.n);
+            /* no row in false colour: the glitched line is grey or right, its comb neighbours stay right */
+            CHECK(c.worst < 0.25, "%s glitch %d deg: a row %.2f of its chroma off the true hue", std_name[pal], deg, c.worst);
+            /* only the glitched lines lose colour: at most one row in 16 (plus rounding), none on a clean signal */
+            CHECK(deg ? c.grey * 14 <= c.rows : c.grey == 0, "%s glitch %d deg: %d of %d rows grey", std_name[pal], deg,
+                  c.grey, c.rows);
+        }
+    }
+}
+
 int main(void)
 {
     const cvbs_std_t *S[2] = { &CVBS_STD_NTSC_M, &CVBS_STD_PAL_BG };
@@ -224,6 +293,7 @@ int main(void)
     test_colour_holds();
     test_colour_stays_off();
     test_colour_ends_with_the_signal();
+    test_one_line_glitch();
     for (unsigned k = 0; k < 8; k++) {                  /* no carrier: the picture must stay off */
         gen_t g = { S[k & 1], 15.36e6, -60, 0.6, 0, 0 };
         g_seed = 4242u + 7919u * k;

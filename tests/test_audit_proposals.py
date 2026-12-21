@@ -94,7 +94,8 @@ def _daemon_quad_requests() -> tuple[str, str]:
     hook = (ROOT / "s2_ap_hook.c").read_text(encoding="utf-8")
     ant = daemon[daemon.index("static u32 ant_in_use(u32 ant)"):daemon.index("/* QUAD at 10 MHz asks for L1C's 4 RX chains.")]
     flags = daemon[daemon.index("            if (cur_vmode == 1) {\n"):daemon.index("#ifdef N3_FAST_GAIN_BENCH\n            if (!is_probe")]
-    refuse = "if (quad_mrc && (bw5 || !use_cp || decim2_bw || !(hook_caps() & ODJI_CAP_QUAD))) {"
+    # rate_bad: the cold-start ring rate check (a radio state, not the request; the daemon retunes on it)
+    refuse = "if (rate_bad || (quad_mrc && (bw5 || !use_cp || decim2_bw || !(hook_caps() & ODJI_CAP_QUAD))) ||"
     assert refuse in hook and "const int decim2_bw     = (flags & 2u) ? 1 : 0;" in hook
     return ant, flags
 
@@ -108,6 +109,7 @@ def test_quad_request_is_never_refused_at_10_mhz(tmp_path: Path) -> None:
 #include <stdio.h>
 typedef unsigned int u32;
 #define ODJI_CAP_QUAD (1u << 5)
+#define ODJI_CAP_IQ_MRC (1u << 6)   /* not read by ant_in_use: 20 MHz is always AUTO */
 #define ANT_DUAL 5u
 #define ANT_QUAD 6u
 static int g_dual_fallback, g_video_mode;

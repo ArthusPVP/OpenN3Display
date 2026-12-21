@@ -206,7 +206,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2", "cmd_reader", "mem_guard"])
+@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -253,6 +253,8 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [sdr / "test_sdr_command_reader.c"]
     elif suite == "mem_guard":  # L1C ITCM range refused by the daemon's readmem and w32 (n3_mem_guard.h)
         sources = [sdr / "test_n3_mem_guard.c"]
+    elif suite == "iq_pipeline":  # QUAD I/Q: coherent MRC weights (n3_mrc4_iq.h) + A55 IF LPF / FM detector (n3_iq_demod.h)
+        sources = [sdr / "test_n3_iq_pipeline.c"]
     exe = tmp_path / f"test_{suite}.exe"
     # CI sets N3_TEST_CFLAGS (e.g. ASan/UBSan) on top of the default -O3.
     extra = os.environ.get("N3_TEST_CFLAGS", "").split()

@@ -738,7 +738,7 @@ def test_site16_eproto_clears_halt_and_retries() -> None:
     daemon = _read("s2_sdr_daemon_n3.c")
     assert "#define USBDEVFS_CLEAR_HALT       0x80045515UL" in daemon
     fb = daemon[daemon.index("Fallback for non-2048 B USB framing"):]
-    fb = fb[:fb.index("bb_ring_push(s_fb_chunk")]
+    fb = fb[:fb.index("bb_stream_push(s_fb_chunk")]
     assert "(n == -71 || n == -32) && halt_clears < 3u" in fb
     assert fb.index("USBDEVFS_CLEAR_HALT") < fb.index("STREAM_FAIL(16u, n)")
     assert "usb_halt_clears=" in daemon

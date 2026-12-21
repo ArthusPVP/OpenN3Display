@@ -200,6 +200,10 @@ static double (*g_cnr_at)(double);
 static double g_tilt;                    /* drift of all levels along a field (AC-coupled transmitter), +- codes */
 static double g_detune;                  /* raw steps of 60 kHz that the transmitter is above the tuning */
 static double g_gap;                     /* lines missing from the stream after 0.15 s, without a mark */
+/* one-line timing glitch (the Sparrow2 RFIC DC update landing on a line's H sync and burst): every g_glitch_every
+ * lines, line n with n % g_glitch_every == 7 arrives g_glitch_dt seconds late, sync, burst and picture alike. 0 = off. */
+static int g_glitch_every;
+static double g_glitch_dt;
 /* decoder settings on top of run()'s own (g_tune_on): preset, deint, mode, auto_level, no_tnr and the picture tuning */
 static int g_tune_on;
 static cvbs_cfg_t g_tune;
@@ -216,8 +220,8 @@ static struct { int field, next, fbad, steps, bad, smin, smax, max_rows; } g_cov
 
 /* The same signal is generated once for back-to-back runs that differ only in the decoder settings. The key is
  * everything the generator reads (a time-varying CNR, g_cnr_at, may depend on more: never cached). */
-static struct { const cvbs_std_t *S; double fs, cnr, att, tilt, detune, gap; int picture; long n; unsigned seed;
-                const float (*bars)[3]; int ok, cpm_on, cpm_lpf, cpm_shift; } g_sig_key;
+static struct { const cvbs_std_t *S; double fs, cnr, att, tilt, detune, gap, glitch_dt; int picture; long n; unsigned seed;
+                const float (*bars)[3]; int ok, cpm_on, cpm_lpf, cpm_shift, glitch_every; } g_sig_key;
 
 /* g_cpm: one sample through the CP front end, i / q at unit carrier amplitude; returns the output code */
 static struct { int zr, zi, fr, fi, out, ma, es, cnt; long k; } g_cps;
@@ -262,11 +266,14 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
                        g_sig_key.cnr == g->cnr_db && g_sig_key.att == g->chroma_att && g_sig_key.picture == g->picture &&
                        g_sig_key.n == n && g_sig_key.seed == g_seed && g_sig_key.bars == bars && g_sig_key.tilt == g_tilt &&
                        g_sig_key.detune == g_detune && g_sig_key.gap == g_gap && g_sig_key.cpm_on == g_cpm.on &&
-                       g_sig_key.cpm_lpf == g_cpm.if_lpf && g_sig_key.cpm_shift == g_cpm.click_shift;
+                       g_sig_key.cpm_lpf == g_cpm.if_lpf && g_sig_key.cpm_shift == g_cpm.click_shift &&
+                       g_sig_key.glitch_every == g_glitch_every && g_sig_key.glitch_dt == g_glitch_dt;
     g_sig_key.ok = 0;
     memset(&g_cps, 0, sizeof g_cps);
     for (long k = 0; k < n && !cached; k++) {
-        double code = blank + gain * level(g, 3e-3 + k / g->fs + (k >= (long)(0.15 * g->fs) ? g_gap / g->S->fh : 0.0));
+        double tk = 3e-3 + k / g->fs + (k >= (long)(0.15 * g->fs) ? g_gap / g->S->fh : 0.0);
+        if (g_glitch_every > 0 && (long)floor(tk * g->S->fh) % g_glitch_every == 7) tk -= g_glitch_dt;
+        double code = blank + gain * level(g, tk);
         code += g_tilt * sin(2 * M_PI * g->S->fh * 2.0 / (g->S->id == CVBS_PAL ? 625 : 525) * k / g->fs);
         if (g_cnr_at && k % 1024 == 0) sig_n = pow(10.0, -g_cnr_at(k / g->fs) / 20.0) / sqrt(2.0);
         if (sig_n > 0.0) {
@@ -288,6 +295,7 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
         g_sig_key.picture = g->picture; g_sig_key.n = n; g_sig_key.seed = g_seed; g_sig_key.bars = bars;
         g_sig_key.tilt = g_tilt; g_sig_key.detune = g_detune; g_sig_key.gap = g_gap; g_sig_key.ok = 1;
         g_sig_key.cpm_on = g_cpm.on; g_sig_key.cpm_lpf = g_cpm.if_lpf; g_sig_key.cpm_shift = g_cpm.click_shift;
+        g_sig_key.glitch_every = g_glitch_every; g_sig_key.glitch_dt = g_glitch_dt;
     }
     cvbs_t *d = calloc(1, cvbs_sizeof());
     cvbs_cfg_t cfg = { (uint32_t)g->fs, CVBS_AUTO, CVBS_MODE_COLOR, CVBS_DEINT_BOB, 0, 1, 0 };

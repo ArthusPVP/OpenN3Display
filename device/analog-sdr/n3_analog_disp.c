@@ -928,7 +928,7 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->vsign_pos = 1;    /* +1 (SMPTE 170M) */
     ic->aspect_16_9 = 1;  /* 16:9 FULL */
     ic->show_osd = show_osd;
-    ic->saturation = 60;
+    ic->saturation = 100; /* standard level: 60 looked dull indoors on the live picture */
     ic->brightness = ic->contrast = ic->gamma = 0;   /* picture tuning: levels neutral */
     ic->sharpness = 0;
     ic->despike = MENU_DESPIKE_DEFAULT;               /* the filters on, as in the receiver */

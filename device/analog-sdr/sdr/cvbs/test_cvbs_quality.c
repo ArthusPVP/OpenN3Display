@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* test_cvbs_quality.c - offline picture-quality bench of the composite decoder on synthetic NTSC / PAL, scored against
- * the clean decode of the shipped settings (HYBRID, ADAPTIVE, despike, mono comb, saturation 60 %), plus the
+ * the clean decode of the shipped settings (HYBRID, ADAPTIVE, despike, mono comb, saturation 100 %), plus the
  * byte-identity check that keeps every opt-in experiment out of the default output. Uses the generator of test_cvbs.c,
  * with its libm calls replaced by the decoder's own cvbs_math.h (the decoder uses no libm), so the input bytes and the
  * golden hashes below do not depend on the C library.
@@ -56,7 +56,7 @@ static void q_cfg(cvbs_cfg_t *c)
     c->preset = g_qc->preset;
     c->deint = g_qc->deint;
     c->mode = CVBS_MODE_COLOR;
-    c->sat_pct = 60;
+    c->sat_pct = 100;
     c->no_tnr = 0;
     c->auto_level = 0;
     c->channel_filter = g_qfilter;
@@ -360,7 +360,7 @@ static void h_cfg(cvbs_cfg_t *c)
     c->preset = g_hc->preset;
     c->deint = g_hc->deint;
     c->mode = CVBS_MODE_COLOR;
-    c->sat_pct = 60;
+    c->sat_pct = 60;                     /* fixed for the golden hashes (the shipped default is 100 since 2026-12-20) */
     c->channel_filter = g_hc->filter;
     c->auto_level = c->no_tnr = 0;
     c->ext_magic = g_hc->ext ? CVBS_CFG_EXT_MAGIC : 0u;
@@ -386,12 +386,13 @@ static uint64_t hash_case(const hcase_t *h, int *fields)
     return r;
 }
 
-/* FNV-1a of every output (field rows, native rows, 640x360 canvas) of each case, made with main's decoder sources
- * (2fa8927, gcc -O3 x86-64; the decoder is libm-free and needs no FMA contraction for these to hold) */
+/* FNV-1a of every output (field rows, native rows, 640x360 canvas) of each case, updated for the despiker at
+ * DSP_MIN=0.14f, DSP_RUN=4 (2026-12-20: cases 0/1/6/7/10 byte-identical to main; the noisy cases 2..5/8/9 change
+ * with the despiker). The lone burst outlier rule (cvbs_line_chroma_ref) flags no line in any case: same hashes. */
 static const uint64_t GOLDEN[NHCASE] = {
-    0xd27a6419470710b8ull, 0xfbd403a37478d100ull, 0xdd9529bf3db6d1cfull, 0x1349eed59dfd5844ull,
-    0x96125f9f9c80c251ull, 0xec50c3f640857bcbull, 0xc32bc756f84a76a6ull, 0xf6d28ed804e4979full,
-    0x35b3f4b5abe59c7cull, 0x771fe023e8ea7642ull, 0xad3a3f9de4712fabull,
+    0xd27a6419470710b8ull, 0xfbd403a37478d100ull, 0xc0031e1635aaa393ull, 0x0496634f7934718bull,
+    0x19a91752e0d8cb0aull, 0x0cd6426991205ab6ull, 0xc32bc756f84a76a6ull, 0xf6d28ed804e4979full,
+    0x37563ef326c5630eull, 0x50246f80bd68da82ull, 0xad3a3f9de4712fabull,
 };
 static const int GOLDEN_FIELDS[NHCASE] = { 16, 14, 13, 13, 13, 12, 16, 14, 16, 14, 16 };
 

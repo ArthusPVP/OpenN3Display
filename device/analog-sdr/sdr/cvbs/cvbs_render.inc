@@ -95,11 +95,14 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
     const float *line = a->px;
     if (d->cfg.despike && up && dn && sc && cvbs_despike_line(d, lam, rc->blank, color, a->px, up->px, dn->px, sc, sc->raw))
         line = sc->raw;
-    /* comb (comb_): 3-line, 2-line or 1-D. Missing neighbour: an infinite mismatch. */
-    const float *u = up ? up->px + PXO : a->px + PXO, *w = dn ? dn->px + PXO : a->px + PXO;
+    /* comb (comb_): 3-line, 2-line or 1-D. Missing neighbour: an infinite mismatch. In colour, a lone burst outlier
+     * (bbad: its chroma is turned) is missing too, on its own row (1-D) and as the neighbour of another. */
+    const int cbad = color && a->bbad;
+    const cvbs_aline_t *cu = up && !cbad && !(color && up->bbad) ? up : 0, *cw = dn && !cbad && !(color && dn->bbad) ? dn : 0;
+    const float *u = cu ? cu->px + PXO : a->px + PXO, *w = cw ? cw->px + PXO : a->px + PXO;
     const CF huge = (CF)60000.0f;
-    const CF bu = up ? (CF)0 : huge, bd = dn ? (CF)0 : huge;
-    const int both_lines = up && dn;
+    const CF bu = cu ? (CF)0 : huge, bd = cw ? (CF)0 : huge;
+    const int both_lines = cu && cw;
     float Tf = 0.05f * spanf;
     if (d->wa & WA_COMB) Tf = Tf > WA_COMB_K * d->nz_f ? Tf : WA_COMB_K * d->nz_f;   /* noise is no mismatch */
     const CF T = (CF)Tf, iT2 = (CF)(1.0f / (2.0f * Tf));

@@ -247,7 +247,7 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
     cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
     if (a->lam == lam) return;
     a->lam = lam;
-    a->ok = a->dead = 0;
+    a->ok = a->dead = a->bbad = 0;
     const cvbs_std_t *S = d->std;
     const double pp = d->pp;
     const double pos0 = cvbs_gt(d, lam) + S->act_us0 * d->spu + (0.5 - PXO) * pp, pend = pos0 + (PX_N - 1) * pp;
@@ -394,7 +394,38 @@ static inline float cosang(float ar, float ai, float br, float bi)
  * EMA over lines against burst noise, but the burst also steps (the camera's line timing jumps across a hole and
  * wanders, by up to ~1 sample = 84 deg NTSC): a burst > 30 deg off the reference whose next two lines agree with
  * it is a step, taken at once (an EMA would smear it into a fading hue streak); off alone, an outlier, skipped.
- * After 8 skipped in a row, plain EMA again, so a burst that turned to noise still reaches the colour killer. */
+ * After 8 skipped in a row, plain EMA again, so a burst that turned to noise still reaches the colour killer.
+ * A lone outlier (the line before was taken, the next one agrees with the reference) is a line whose timing was hit,
+ * by the Sparrow2 RFIC DC update every 1.000 ms landing on its H sync and burst: its chroma is turned like its burst.
+ * That line is drawn without colour and left out of its neighbours' comb (bbad), or it and both comb neighbours turn
+ * into full-width green / magenta stripes. */
+/* lone burst outlier at lam against the reference as it stands: off by > 30 deg, the line before and (if loaded)
+ * the line after within 30 deg of it. Only while steps are told from chance (clear burst or AGREE_STEP), and only a
+ * burst of its usual size: a line hit in timing keeps it, while a line without a burst or one in the noise does not. */
+static int lone_outlier(const cvbs_t *d, int64_t lam, float br, float bi, int prev_ok)
+{
+    const cvbs_aline_t *a = slot(d, lam);
+    float r, i, s;
+    if (!a || !(d->ref_mag > 2.6f * d->porch_amp || d->agree > AGREE_STEP)) return 0;
+    const float rm = m_sqrtf(d->ref_re * d->ref_re + d->ref_im * d->ref_im);
+    const float bmag = m_sqrtf(a->bre * a->bre + a->bim * a->bim);
+    if (bmag < 0.7f * d->ref_mag || bmag > 1.4f * d->ref_mag || rm <= 0.05f * bmag ||
+        cosang(br, bi, d->ref_re, d->ref_im) >= 0.866f)
+        return 0;
+    if (prev_ok < 0) prev_ok = burst_axis(d, lam - 1, &r, &i, &s) && cosang(r, i, d->ref_re, d->ref_im) > 0.866f;
+    if (!prev_ok) return 0;
+    return !burst_axis(d, lam + 1, &r, &i, &s) || cosang(r, i, d->ref_re, d->ref_im) > 0.866f;
+}
+
+/* The comb look-ahead lines after a strip are rendered as neighbours before their own row's burst is taken (next
+ * strip): flag them now against the reference at the strip's end. Their own row decides again (it may be a step). */
+void cvbs_line_flag_ahead(cvbs_t *d, int64_t lam)
+{
+    float br, bi, sw;
+    if (!burst_axis(d, lam, &br, &bi, &sw)) return;
+    d->al[lam & (NAL - 1)].bbad = lone_outlier(d, lam, br, bi, -1);
+}
+
 void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
 {
     const cvbs_std_t *S = d->std;
@@ -425,7 +456,7 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
         /* Noisy bursts: no steps, and an average over more lines, or the hue changes from line to line. */
         const int clear = d->ref_mag > 2.6f * d->porch_amp;
         const float k = clear ? 0.15f : clampf(0.03f + (d->agree - 0.6f) * (0.12f / 0.35f), 0.03f, 0.15f);
-        int ema = 1;
+        int ema = 1, bbad = 0;
         if ((clear || d->agree > AGREE_STEP) && rm > 0.05f * bmag && cosang(br, bi, d->ref_re, d->ref_im) < 0.866f && d->burst_rej < 8) {
             float r1, i1, r2, i2, s1, s2;
             ema = 0;
@@ -435,6 +466,7 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
                 d->ref_re = sr * m; d->ref_im = si * m;          /* step: new direction, same magnitude */
                 d->burst_rej = 0;
             } else {
+                bbad = lone_outlier(d, lam, br, bi, d->burst_rej == 0);   /* the line before taken, the next agrees */
                 d->burst_rej++;
             }
         }
@@ -443,6 +475,7 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
             d->ref_im += (bi - d->ref_im) * k;
             d->burst_rej = 0;
         }
+        d->al[lam & (NAL - 1)].bbad = bbad;
         d->ref_mag = 0.85f * d->ref_mag + 0.15f * bmag;
         d->porch_amp = 0.85f * d->porch_amp + 0.15f * a->porch_amp;
     }
@@ -465,9 +498,9 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
     rc->rim = d->ref_im / rmag;
     float g = (float)S->burst_amp * span / rmag;
     if (g > 4.0f) g = 4.0f;
-    g *= (float)(d->cfg.sat_pct > 0 ? d->cfg.sat_pct : 60) * 0.01f;   /* standard level looks garish on FPV cameras */
+    g *= (float)(d->cfg.sat_pct > 0 ? d->cfg.sat_pct : 100) * 0.01f;  /* 0 = the standard (burst-referenced) level */
     if (S->id != CVBS_PAL && d->cfg.ntsc_vsign < 0) sw = -1.0f;
-    rc->gu = -2.0f * g / span;
+    rc->gu = a->bbad ? 0.0f : -2.0f * g / span;
     rc->gv = rc->gu * sw;
 }
 

@@ -563,6 +563,17 @@ Fail-on-main evidence for each fix:
 | `052a65e` | `test_debug_memory_commands_never_touch_l1c_itcm`, `sdr/test_n3_mem_guard.c` | pin fails; C test cannot build (no guard) | pass |
 | `b221903` | `sdr/test_n3_gain_map.c::test_display_atten` | 24 dB at index 0 instead of 49 (and no gain-path argument) | passes |
 
+### 11.1 Golden refresh for the v0.6.2 decoder defaults
+
+`tools/audit/golden/expected_sdr.txt` was rewritten from the full matrix (`golden_sdr.exe`, MinGW gcc -O3, x86-64) after
+three intended decoder changes in `sdr/cvbs/`: the despiker at `DSP_MIN 0.14f` / `DSP_RUN 4` (`cvbs_int.h`), the
+default saturation 0 = 100 % (`cvbs.h`, `cvbs_render.inc`) and the lone burst-outlier rule (`cvbs_line.c`,
+`bbad`). 1,488 of 3,273 lines moved, all of them decoder stages: 496 each of `dec.native`, `dec.field` and
+`dec.canvas`. No radio-side stage (`rate`, `ring_snap`, `scan_slot`, `gain_map`, ...) and no renderer line
+(`expected_disp.txt`) moved. `tests/test_goal4_exp_flags.py::test_default_output_hashes_match_main` now checks the tree
+against the `GOLDEN[]` table of `test_cvbs_quality.c` and against main's decoder for every case except the six noisy
+ones the despiker moved (2, 3, 4, 5, 8, 9).
+
 ## 12. Commits
 
 `git log --oneline origin/main..HEAD` before this report's own commit (the report is the next commit on the branch):

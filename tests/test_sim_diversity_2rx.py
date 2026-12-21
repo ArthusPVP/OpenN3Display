@@ -77,10 +77,48 @@ def _rings(sim, n: int = 256, theta: float = 1.1, seed: int = 3, noise: float = 
 
 
 def test_mode1_body_is_extracted_from_the_shipped_hook(sim) -> None:
+    src = sim.CP_SRC.read_text(encoding="utf-8")
+    shipped = sim.mode1_body(src, calls=True)
+    # four samples per turn, each through the shared step helper (one `bl 80f` per sample)
+    assert sum(1 for ln in shipped if ln.split()[:2] == ["bl", "80f"]) == 4
+    assert not any(ln.startswith("clz") for ln in shipped)
+    step = sim.helper_lines(src)
+    assert step == sim.step64_lines(src, "r3")    # the helper is exactly CP_STEP64 with r3 as temp
     body = sim.mode1_body()
     insns = [ln for ln in body if not ln.endswith(":")]
-    assert len(insns) == 119                      # four samples per turn
+    assert len(insns) == 127                      # 4 x (16-instruction step + lr into r14 + its save) + 55
+    assert sum(1 for ln in insns if ln.startswith("clz")) == 4
     assert any(ln.startswith("smlsdx") for ln in insns) and any(ln.startswith("smlad") for ln in insns)
+
+
+def test_helper_calls_clobber_what_the_core_clobbers(sim, rate30) -> None:
+    """expand_calls() writes lr into r14 and [sp, #32] like the core: a body that kept outw in [sp, #32] across a
+    call would emit lr instead of the FM byte. The shipped mode 1 does not, so it still matches the reference."""
+    _, _, dual, _ = _rings(sim)
+    st = [1, 1, 0, 0, 0, 0, 0, 0]
+    turns = len(dual) // 8
+    src = sim.CP_SRC.read_text(encoding="utf-8")
+    shipped = sim.mode1_body(src, calls=True)
+    i = shipped.index("str     r2,  [sp, #32]")      # outw = y0, written after the first call returns
+    j = next(k for k in range(i + 1, len(shipped)) if shipped[k].split()[:2] == ["bl", "80f"])
+    broken = shipped[:i] + shipped[i + 1:j + 1] + [shipped[i]] + shipped[j + 1:]   # store before the next call
+    ok = sim.run_body(sim.expand_calls(shipped, src), dual, turns, st, sim.cp_lut64())[0]
+    bad = sim.run_body(sim.expand_calls(broken, src), dual, turns, st, sim.cp_lut64())[0]
+    assert ok == rate30.run_kernel(dual, turns, st, 1)[0]
+    assert bad != ok
+
+
+def test_coherent_body_in_call_form_runs_as_the_inline_one(sim) -> None:
+    _, _, dual, single = _rings(sim)
+    src, lut = sim.CP_SRC.read_text(encoding="utf-8"), sim.cp_lut64()
+    for q in (14, 15):
+        calls = sim.coherent_body(src, q, calls=True)
+        assert sum(1 for ln in calls if ln.split()[:2] == ["bl", "80f"]) == 4
+        for words in (single, dual):
+            st = [1, 1, 0, 0, 0, 0, 0, sim._pack(20000, -9000)]
+            inline = sim.run_body(sim.coherent_body(src, q), words, len(words) // 8, st, lut)
+            called = sim.run_body(sim.expand_calls(calls, src), words, len(words) // 8, st, lut)
+            assert called == inline
 
 
 @pytest.mark.parametrize("mode", [0, 1])
@@ -135,8 +173,12 @@ def test_cost_model_q15_fits_the_cp_itcm(sim) -> None:
         if not sim._tool(tool):
             pytest.skip(f"{tool} not installed")
     r = sim.cost_model()
-    assert r["mode1_bytes"] == 420
-    assert r["coh_q15_delta_bytes"] <= 0          # CP ITCM has 8 B free (6,904 of 6,912)
+    assert r["mode1_bytes"] == 220                # the shipped loop with its four `bl 80f`, helper not included
+    # The Q15 body in the same call form must fit the CP ITCM that is still free (6,912 B, linker script)
+    cp_free = 6912 - (SDR.parent / "prebuilt" / "analog" / "s2_cp_hook_n3.bin").stat().st_size
+    assert 0 <= cp_free <= 8
+    assert r["coh_q15_delta_bytes"] <= cp_free
+    assert r["coh_q15_bytes"] < r["coh_q14_bytes"]
     assert r["coh_q15_mca"] == pytest.approx(r["mode1_mca"], abs=0.05)
     assert r["coh_q14_delta_bytes"] > 8           # the Q14 rotate does not fit
 

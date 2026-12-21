@@ -140,7 +140,7 @@ def test_l2_pipelines_the_sync_path_and_falls_back() -> None:
 PERF_FIELDS = ["mode", "fp16", "std", "il", "clr", "di", "ant", "fps", "dec_us", "steps", "par", "ren_us", "di_us",
                "arr2buf_us", "q_us", "late", "conc%", "err", "clk", "burst%", "L", "reacq", "slips", "holes", "ovr",
                "dup", "txw", "m7lag_us", "pf", "cp", "dcfit", "bw5v2", "usb_ms", "rtdrop", "freezes", "freeze_max_ms",
-               "restarts", "poll_ms", "majflt", "l2"]   # bw5v2 only while the opt-in 20 MHz rules are sent
+               "restarts", "poll_ms", "majflt", "l2", "iqdrop", "iqpk_kb"]   # bw5v2 only while the opt-in 20 MHz rules are sent
 
 
 def test_perf_line_keeps_its_fields_and_adds_di_us() -> None:
@@ -279,7 +279,7 @@ static int failures;
 static input_ctl_t fresh(void)
 {
     input_ctl_t ic = { .ch_idx = 0, .preset = 1, .ant_mode = ANT_DUAL, .vsign_pos = 1, .aspect_16_9 = 1,
-                       .saturation = 60, .despike = MENU_DESPIKE_DEFAULT, .mono_comb = MENU_MONO_COMB_DEFAULT,
+                       .saturation = 100, .despike = MENU_DESPIKE_DEFAULT, .mono_comb = MENU_MONO_COMB_DEFAULT,
                        .chroma_smooth = MENU_CHROMA_SMOOTH_DEFAULT, .weak_adapt = MENU_WEAK_ADAPT_DEFAULT,
                        .rf_bw = MENU_RF_BW_DEFAULT, .cmd_path = "analog.cmd" };
     sent[0] = 0;
@@ -325,7 +325,7 @@ int main(void)
     ic = fresh();
     put(NULL);
     load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(neutral(&ic) && !sent_tuning() && strstr(sent, "set-sat 60\n"));
+    CHECK(neutral(&ic) && !sent_tuning() && strstr(sent, "set-sat 100\n"));
     /* Saved choices are loaded and sent; a saved filter off is a choice too. */
     ic = fresh();
     put("conf_v=2\nbrightness=5\ncontrast=-10\ngamma=20\nsharpness=2\ndespike=0\nmono_comb=0\n");

@@ -1,7 +1,7 @@
 # OpenN3Display — Expert Knowledge Transfer & Reverse-Engineering Playbook
 
 > **Audience:** Developers and AI agents picking up **OpenN3Display** on **DJI Goggles N3 (`ro.product.device = e3t_zv300`, external fw `01.00.0900` / `01.00.09.00`)** on **Windows (PowerShell 5.1)**.
-> **Goal:** Transfer the complete operational, hardware, firmware, display, and debugging expertise acquired from initial `VIDEO0` bring-up (`v0.1.0`) through the UI guard, MP4 recording, the guided install and the DC tracker shipped on 2026-12-16 (`22e259f`, ANALOG_RESEARCH §33.7) — so future work stays **non-blocking, reversible, and empirically grounded**.
+> **Goal:** Transfer the complete operational, hardware, firmware, display, and debugging expertise acquired from initial `VIDEO0` bring-up (`v0.1.0`) through the UI guard, MP4 recording, the guided install, the DC tracker (`22e259f`, ANALOG_RESEARCH §33.7) and the coherent 4-antenna receiver of **v0.6.2** (ANALOG_RESEARCH §39) — so future work stays **non-blocking, reversible, and empirically grounded**.
 
 ---
 
@@ -41,7 +41,7 @@
 8. **Preserve license boundaries:** GPL-3.0-or-later, with the MIT files from other projects kept as they are. `THIRD_PARTY_NOTICES.md` §1 has the full list; `tests/test_licenses.py` checks the file headers against it.
    - **GPL-3.0-or-later, our own code:** `src/openn3display/` except `elf_validate.py`, `host/dxgi-nvenc-sender/` except NVIDIA's `nvEncodeAPI.h`, `device/video0-rx/`, everything in `device/analog-sdr/` that is not named below, `tests/`, `tools/`, `build_exe.ps1`.
    - **GPL-3.0-or-later, from AnalG3N:** `device/analog-sdr/s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, `sdr/*`. Never include these in `n3_analog_disp.c`, `mod_n3_menu.c`, `n3_video0_rx.c` or `n3_dxgi_nvenc.cpp`: those programs use closed DJI or NVIDIA libraries under a linking permission (`THIRD_PARTY_NOTICES.md` §1.1) that covers only our own code.
-   - **MIT:** code from OpenDJI and djAI (`device/pc-display/`, `device/api.h`, `device/scripts/`, `elf_validate.py`, `n3_mjdec.h`). The font `n3_ui_font.h` is Apache-2.0.
+   - **MIT:** code from OpenDJI and djAI (`device/pc-display/`, `device/api.h`, `device/scripts/`, `elf_validate.py`, `n3_mjdec.h`). The font `n3_ui_font.h` is Barlow, OFL-1.1 (`LICENSE-Barlow.txt`), made by `make_ui_font.ps1`.
 
 ---
 
@@ -80,7 +80,7 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
    - Disassemble dumps using NDK `llvm-objdump -D -b binary -m arm --triple=thumbv7em-none-eabi`.
    - Find exact N3 targets via Thumb-2 byte signatures (see `device/analog-sdr/n3_lk_probe.py` and `docs/ANALOG_RESEARCH.md` §5, §10, §11):
      - **L1C2 2-word Mute-Lock:** `0x73029d94` (`0x09122217 → 0x22022217`) + `0x73029db0` (`0x7320d040 → 0x7320e040`) stopped 320/480 ms idle-scan blind windows (`0%` mute).
-     - **CP 624 MHz DSP Offload:** Unique `wfi; b.n .-2` (`30bf fde7`) at `0x70003bc6`, patched via two verified `mw` writes (`0x70003bc4`/`0x70003bc8`) to `b.w 0x0006e500` (`s2_cp_hook_n3.bin`, unused `0x7006c000..0x7006ffff`).
+     - **CP 624 MHz DSP Offload:** Unique `wfi; b.n .-2` (`30bf fde7`) at `0x70003bc6`, patched via two verified `mw` writes (`0x70003bc4`/`0x70003bc8`) to `b.w 0x0006e500` (`s2_cp_hook_n3.bin`, 6,912 B slot). Only `0x7006e500..0x7006ffff` is proven free on the N3; the wider "unused `0x7006c000..0x7006ffff`" was never dumped (ANALOG_RESEARCH §37.3).
      - **24 KiB USB TX Pool:** Matched `f_bulk` write `@0xb138` to `USB_POOL_GET=0x000279df` / `USB_POOL_PUT=0x00027aaf` (+0xd0 delta), cutting USB holes from `~300–500 / 10s` to `+2 / 10s`.
      - **44 dB HW RFIC AGC:** Located `RFIC_LUT=0x73002e34`, `RFIC_LUT_PTR=0x71273d84`, and 26 SPI templates (`0x71266000..0x71273fc0`), plus `2.5 s` anti-hunting hysteresis with a locked picture (`sdr/n3_agc_step.h`; quick steps down while there is none, and after a lock until the overload has cleared once).
 3. **Zero-Collision SHARERAM Mapping & Eagle DSP `0xc44b` Zero-Seize:**
@@ -115,7 +115,7 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 | 4R Wakeup Stub | `0x7305b41e → 0x73068040..0x7306807b`, request `0x7124fff4` (L1C `0x2004fff4`) | `num_rx_ant=4` only while the AP hook's request word is set (QUAD at 10 MHz, `CMD_TUNE_5G` a1 `ODJI_TUNE_QUAD4R`); otherwise stock 2R. 4R doubles L1C's buffers to `0x73277fff`, so the hook moves its ring to `0x73280000` (AR §37.6) |
 | CP 624 MHz Hook | `0x70003bc6 → 0x7006e500` (`MPU R10+R11`) | L1D-cached SHARERAM (`0x731d8000..0x733bffff`), `[1,1]/2 shadd16` on |
 | SHARERAM IQ Ring | `0x73240000..0x7330bfff` (`0x000cc000` B = `835,584 B`) | 100% zero-collision window above stock RXDFE (`0x73202000..0x7323bfff`) |
-| SHARERAM IQ Ring at `bw=5` | `0x73280000..0x73309fff` (`0x0008a000` B), in the shipped AP hook since 2026-12-16 | Stock buffers at `bw=5` end at `0x73277fff`, inside the 10 MHz ring. Both shipped hooks support 20 MHz since ANALOG_RESEARCH §34.8, but the daemon stays at 10 MHz without the `bw5_experimental` flag (why: §34.9) |
+| SHARERAM IQ Ring at `bw=5` | `0x73280000..0x73309fff` (`0x0008a000` B), in the shipped AP hook since 2026-12-16 | Stock buffers at `bw=5` end at `0x73277fff`, inside the 10 MHz ring. Both shipped hooks support 20 MHz. The daemon picks it once at start (`pick_startup_bw`) from **Settings > Receiver > Bandwidth** (`set-bw 5`, or `rf_bw=5` in `analog.conf`; guarded sessions included) or from the bench flag `bw5_experimental` (unguarded only). 20 MHz always runs one antenna (`AUTO`) through `CP_OP_IQ_30M_PAIR` (ANALOG_RESEARCH §39.4) |
 | L1C slot bandwidths | `0x7125331c` (bytes 0, 1, 2: number of slots, slot 0, slot 1) | Stock `0x00050402`. Only byte 2 is written. At 20 MHz the tune must land on slot 1 (`sdr/n3_scan_slot.h`, ANALOG_RESEARCH §34.2; 20 of 20 on the goggles) |
 | RF gain registers | page 0 (`r7c` = 0), `r25` ANT2, `r2d` ANT3 | Only bits 4:0 change the level, 2 to 3 dB per code; 7:5 do nothing on the N3. Pulse `r21`/`r29` (`0x7d`, `0x7c`) after every change, or some starts stay noisy at low gain. `r7c` is the page select, not a gain (ANALOG_RESEARCH §34.7) |
 | Ring rate word | `0x6118001c` (`g_diag[7]`), `readmem 6118001c 4` | Bytes per 2^20 cycles: ~206,488 = 15.36 MSPS × 8 B, ~412,977 = 30.72 MSPS. Raw value since the hook of 2026-12-16; older hooks store a filtered value that hides 2x |
@@ -135,7 +135,11 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 | Channel shown in the menu and HUD | `n3_channel.h` | Our own change wins for 10 s. Another channel in `analog.status` is taken over after two reads. The receiver drops commands sent during a scan, so the menu takes no keys then; only holding Back works |
 | What a search ends on | `n3_channel.h` | The scan measures strength only. The channels that stood out (at most 6) and the old channel are tuned until one shows a picture. The receiver then goes 3 MHz below it, because `carrier_khz` in `analog.status` tells how far the drone is only when tuned below the drone (ANALOG_RESEARCH §32.3), and the search moves to the drone's channel. Without any picture the old channel comes back. Sync quality does not identify a channel: 5 MHz below the right one it is 100 % |
 | Drawing the menu and HUD | `n3_ui_draw.h` | Positions are in 640x360 units, pixels are drawn at 1920x1080 on rows in normal memory. Never blend in the display's own memory: it is not cached |
-| `site=5` recovery | `l1c_c001_queue_frozen()` | Frozen or unreadable queue: Sparrow2 reset. Healthy queue: one in-place re-arm, then reset. `0xe0000006` at `bw=5`: reset to 10 MHz |
+| `site=5` recovery | `l1c_c001_queue_frozen()`, `quad_rate_action()` | Frozen or unreadable queue: Sparrow2 reset. Healthy queue: one in-place re-arm, then reset. `0xe0000006` at `bw=5`: reset to 10 MHz. `0xe0000006` on a 10 MHz QUAD cold start (ring armed at 7.68 MSPS, caught by `iq_probe_rate()`): up to 2 in-place retunes, then one antenna (ANALOG_RESEARCH §39.3) |
+| Hook capabilities (v0.6.2) | PING status `ODJI_CAP_*`; CP `bench[CP_CAPS3_WORD]` | `ODJI_CAP_QUAD` (`1<<5`); `ODJI_CAP_IQ_MRC` (`1<<6`) and `ODJI_CAP_IQ_PAIR` (`1<<7`) only when the CP reports `'CIQ2'` (`0x32514943`). CP ops 8 `CP_OP_MRC4_IQ_15M`, 9 `CP_OP_IQ_30M_PAIR`. Opt-out file `no_iq_mrc` |
+| Hook sizes (v0.6.2) | `device/prebuilt/analog/` | `s2_ap_hook.bin` 24,549 / 24,576 B ITCM, `s2_cp_hook_n3.bin` 6,904 / 6,912 B |
+| CP cache for I/Q output | MPU R12 `0x61180000..0x611fffff` (`RASR 0x030b0025`), R13 `cp_ctrl_t` non-cacheable | Write-Back Write-Allocate. Output cleaned with `SCB_DCCMVAC`; invalidations over 8 KiB by set/way (`SCB_DCCISW`) |
+| A55 I/Q demod | `g_iq_ring` (1 MiB SPSC), `iq_demod_main` | The USB3 reader (Core 0, `SCHED_FIFO 45`) only copies. Demod on Cores 1-2, `SCHED_FIFO 38`, 75 % / 120 ms RT budget, `sdr/n3_iq_demod.h` (ANALOG_RESEARCH §39.2) |
 | Boot Persistence | `/cache/upgrade_test/persist.sh` + `/data/dji/on_boot.sh` | Runs in `start_dji_system`; claims each `boot_id` once |
 
 ---
@@ -162,7 +166,9 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 | Enabling `N3_FAST_GAIN_BENCH` or stripping `shadd16` under `bw=5` | `holes=8 → 93` (`5–8%` conc) or `hsync=0%` (`27.2 FPS`) | Keep `N3_FAST_GAIN_BENCH` disabled; keep `shadd16` (`#ifndef CP_NO_IF_LPF`) enabled |
 | L3: 8 KiB sync stream reads on the N3 path instead of 16 KiB (Phase 2 bench W5, 2026-12-18) | About +0.5 ms decode CPU (`dec_us` 8717–8974 vs 8332–8488), fps 59.5–59.8, and no `m7lag_us` gain (1500–2000) | Keep 16 KiB reads; the option (`set-read-8k`, `n3_read_8k`, `l3=`) was removed (ANALOG_RESEARCH §36) |
 | L4: 6 or 8 decoder strips per field instead of 4 (Phase 2 bench W3/W4, 2026-12-18) | `dec_us` ~13 ms, above the 10.5 ms RT ceiling → `rtdrop=1` (RT throttle), 55–58 fps | Keep `c.n_strips = CVBS_STRIPS` (4); the option (`set-strips`, `strips=`) was removed (ANALOG_RESEARCH §36) |
-| "QuadFusion": 4-antenna MRC on N3 (G3's `mrc4.c` idea) | The N3's `za530_lite` has only 2 active RX chains (`RXDFE2/3`); 4 chains would also mean a 3.4 ms ring wrap, CP M7 at 100–113 % and only 20 B of CP ITCM free | Do not build it; `DUAL` already combines the two chains there are (ANALOG_RESEARCH §36.2) |
+| "QuadFusion" judged on the old assumptions (§36.2: 2 chains only, 16 B a sample) | **Superseded.** All 4 chains run once the 4R stub requests them (ANALOG_RESEARCH §37.5). The ring carries i8x4, and reading it as int16 drove the gain to `idx=0` (§37.6). Coherent QUAD4R is the v0.6.2 default at 10 MHz (§39.1) | Read QUAD as i8x4 (`RXDFE_CFG_I8X4`), never as int16. Never run QUAD at 20 MHz: 491.52 MB/s laps the 565,248 B ring in 1.15 ms (202 holes/s, §39.4) |
+| 20 MHz with `dc_fit = 0` or odd-sample dropping (old mode 6) | Dark herring-bone bands every 4.00 ms, and aliasing above 7.68 MHz | Pair-average (`CP_OP_IQ_30M_PAIR`) with the chord DC fit on (ANALOG_RESEARCH §39.4) |
+| FM demodulation on the USB3 reader thread | Core 0 at 85.5 %, ~35 holes/s: a 32 KiB tile held the endpoint unread across a 1 ms AP tick | Keep the demod on `iq_demod_main` (Cores 1-2); the reader only copies (ANALOG_RESEARCH §39.2) |
 | Synchronous `double` scaling on `demod_worker` or `SCHED_FIFO` on `dvr_worker_main` | Halves FPS (`60 → 30/40 FPS`), starves `n3_analog_disp` (`scale_us 0.87 → 18.3 ms`) | Keep DVR worker as background CFS (`nice +10`, Cores 1–3) using integer LUT scaling |
 | Putting IPC in `/tmp`, calling `pidof` from `su`, pushing CRLF `.sh`, or testing `dji_services` `/vendor` without LF/ELF checks | Enforcing SELinux denials, `hidepid=2` misses, `\r` shell failures, or brick risk | Use `/data/local/tmp/odji/`, `getprop`/`0x1c00`, strict LF checks (`build_userspace.ps1`), `elf_validate.py` |
 
@@ -221,12 +227,52 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
   - `bundle.py` (compares the goggles with this app's files, staged copy and swap of `/data/dji/analog`, undo), `install.py` (`Installer`: Install / Update / Repair as steps, restart check), `stream_checks.py` (checks made while the DJI screen is still on), `usb_state.py` (finds the goggles on USB without a driver or ADB).
   - Guided install order: backup, copy, check, switch (files + menu), Persistent Root last. A failure before the switch changes nothing in use. The window never goes through the USB helper to read status, because that restarts ADB.
   - Tests never reach real goggles: `tests/conftest.py` blocks adb and the Windows permission prompt, `tests/fake_goggles.py` runs the device scripts in a temp folder, `tests/fake_app.py` runs the window's logic without a window.
-  - `streamer.py`, `child_process.py` (the sender ends with the app, also after a crash), `hotkey.py` (Ctrl+Alt+S on its own thread), `gpu_probe.py`, `mod_manager.py` (read-only `/vendor` + `vendor_2` partition backup and SHA-256 manifest check; it writes nothing to the goggles, and the menu's `/vendor` install lives in `analog.py`), `elf_validate.py`, `diagnostics.py`.
+  - `streamer.py`, `child_process.py` (the sender ends with the app, also after a crash), `hotkey.py` (Ctrl+Alt+S on its own thread), `gpu_probe.py`, `mod_manager.py` (read-only `/vendor` + `vendor_2` partition backup and SHA-256 manifest check; it writes nothing to the goggles, and the menu's `/vendor` install lives in `analog.py`), `elf_validate.py`, `diagnostics.py`, `headtracking.py` (passive pre-log head-tracking decoder from PR #18; CLI `tools/read_headtracking.py`, notes in `docs/HEADTRACKING_PRELOG.md`).
   - Run every adb command through `DeviceController.adb` / `shell`, or build it with `adb_command`. They pick the goggles when several devices are on adb. Never call `adb_exe` directly.
   - Never wait for a worker on the Tk thread. A worker's `after()` returns only once that thread has handled it, so both would wait for each other. Closing uses `DeviceTaskRunner.begin_shutdown` and looks again every 50 ms.
 - **Host Native Sender (`host/dxgi-nvenc-sender/`):** `n3_dxgi_nvenc.cpp`, `nvEncodeAPI.h`, `build.ps1`.
 - **Device `VIDEO0` PC Receiver (`device/video0-rx/`):** `n3_video0_rx.c`, `v0_link.h` (shared link logic and the 1 MiB `V0_MAX_AU_BYTES` limit, also used by the sender; `test_video0_rx.c`), `v0_rx_serve.h` (TCP framing loop behind a decoder-ops table; `test_video0_rx_framing.c` runs it over real loopback sockets) (`libduml_hal.so` + `/dev/vdec0` + `plane 5 gfx0` HUD).
 - **Device Analog SDR & Menu (`device/analog-sdr/`):**
-  - **Radio firmware (`arm-none-eabi-gcc` via `build_hooks.ps1`, GPL-3.0-or-later):** `s2_ap_hook.c` / `.ld`, `s2_ring_snap.h` (+ `test_ring_snap.c`), `s2_cp_hook_n3.c` / `.ld`, `atan2_6x6_itcm.h`, `sdr/s2_cp_offload.h`, `sdr/s2_dcf.h`, `sdr/s2_rate.h`, `sdr/n3_path_align.h`, `sdr/n3_scan_slot.h`, `sdr/n3_gain_map.h` (also used by the daemon), `sdr/n3_fast_gain.h`.
-  - **Userspace SDR + CVBS + DVR (`clang`, GPL-3.0-or-later):** `s2_sdr_daemon_n3.c`, `sdr/cvbs/*` (`cvbs.c`, `cvbs_sync.c`, `cvbs_line.c`, `cvbs_field.c`, `cvbs_yuv.c`, `cvbs_render.inc`, `channel.h`, `test_cvbs.c`), `sdr/dvr_mjpeg.h`, `sdr/test_dvr_mjpeg.c`, `sdr/sdr_gain.h` (gain command parsing; there is no `sdr/gain_ctl.h`), `sdr/n3_agc_step.h`, `sdr/video_lock.h`, `sdr/sdr_shm3.h`, `sdr/sdr_command_reader.h`.
+  - **Radio firmware (`arm-none-eabi-gcc` via `build_hooks.ps1`, GPL-3.0-or-later):** `s2_ap_hook.c` / `.ld`, `s2_ring_snap.h` (+ `test_ring_snap.c`), `s2_cp_hook_n3.c` / `.ld`, `atan2_6x6_itcm.h`, `sdr/s2_cp_offload.h`, `sdr/s2_dcf.h`, `sdr/s2_rate.h`, `sdr/n3_path_align.h`, `sdr/n3_scan_slot.h`, `sdr/n3_gain_map.h` (also used by the daemon), `sdr/n3_fast_gain.h`, `sdr/n3_mrc4_iq.h` (coherent 4-antenna MRC weights).
+  - **Userspace SDR + CVBS + DVR (`clang`, GPL-3.0-or-later):** `s2_sdr_daemon_n3.c`, `sdr/n3_iq_demod.h` (A55 IF filter, FM discriminator and click blanker; `sdr/test_n3_iq_pipeline.c`), `sdr/n3_rt_budget.h`, `sdr/cvbs/*` (`cvbs.c`, `cvbs_sync.c`, `cvbs_line.c`, `cvbs_field.c`, `cvbs_yuv.c`, `cvbs_render.inc`, `channel.h`, `test_cvbs.c`), `sdr/dvr_mjpeg.h`, `sdr/test_dvr_mjpeg.c`, `sdr/sdr_gain.h` (gain command parsing; there is no `sdr/gain_ctl.h`), `sdr/n3_agc_step.h`, `sdr/video_lock.h`, `sdr/sdr_shm3.h`, `sdr/sdr_command_reader.h`.
   - **Display + Menu + DVR, launchers and LK loader (GPL-3.0-or-later):** `n3_analog_disp.c`, `n3_shm.h` (finds the shared picture), `n3_menu.h` (pages and keys), `n3_hud.h` (bars, warnings, log and status parsing), `n3_channel.h` (channel memory, scan result), `n3_ui_draw.h`, `n3_ui_font.h` (Barlow, OFL-1.1), `n3_conf.h`, `test_n3_ui.c`, `n3_scale_yuv.h` (clean-room rewrite), `n3_overlay_yuv.h`, `n3_guard.h`, `n3_avc.h`, `n3_avc_queue.h`, `n3_dvr.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h` (MIT, adapted from djAI), `test_n3_media.c`, `test_n3_scale_yuv.c`, `test_n3_overlay_yuv.c`, `mod_n3_menu.c`, `n3_lk_probe.py`, `n3_lk_load.{h,c}` (LK loader, default on N3), `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`, `s2_rf_switch.sh`, `build_userspace.ps1`.
+
+---
+
+## 7. Shipped State (v0.6.2) & Pending Live Hardware Tests (`dev`)
+
+### 7.1 What v0.6.2 ships
+
+| Item | Value |
+|---|---|
+| Version | `0.6.2` (`pyproject.toml`, `src/openn3display/__init__.py`) |
+| Radio hooks | `s2_ap_hook.bin` 24,549 / 24,576 B ITCM, `s2_cp_hook_n3.bin` 6,904 / 6,912 B, both RAM-only |
+| Antenna default | `QUAD4R` at 10 MHz: coherent 4-antenna MRC on the CP, int8 I/Q to the A55 (`ANT_DEFAULT = ANT_QUAD`, ANALOG_RESEARCH §39.1). Falls back to `DUAL` without `ODJI_CAP_QUAD`, and to one antenna after repeated rate refusals (§39.3) |
+| Bandwidth | 10 MHz default. 20 MHz from **Settings > Receiver > Bandwidth**, next start, always `AUTO` on one antenna, pair-averaged (§39.4) |
+| Picture defaults | `sat=100`, `weak_adapt=1`, `chroma_smooth=0`, despiker `DSP_MIN=0.14f` / `DSP_RUN=4`, single-line burst clamp on (§39.5) |
+| Goggles UI | Barlow font (OFL-1.1), tile menu, status corners (ANALOG_RESEARCH §38) |
+| Live 4-mode matrix | 10 MHz QUAD4R / DUAL / AUTO and 20 MHz AUTO: 60.0 fps, `hsync=100%`, `ovr=0`, `rtdrop=0` (A1 5865 MHz, §39.6) |
+
+### 7.2 Pending live hardware tests (`dev`)
+
+Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7). Run each inside one radio bring-up where it is an A/B (§4 measurement rule), and end in `STOCK_DIGITAL` (§1 rule 7).
+
+1. **#46 1080p MP4 replay** (`n3_play.h`, `n3_analog_disp.c`, `n3_dvr.h`) — **LIVE-VERIFIED on N3 (2026-12-21)**
+   - [x] The renderer log shows `Replay H.264 decoder: 3 frame threads (rc=0)`, not `1 thread, no av_dict_set`.
+   - [x] Decoded frames go through the NEON YUV420P → NV12 copy (`play_to_nv12`) (`120/120` frames of real 12 Mbps 1080p60 hardware-encoded `N3_0001.MP4` decoded in `2392.1 ms` = `50.2 fps`, `19.93 ms/frame`, `2.5×` speedup over ~20 fps single-thread).
+   - [x] With `replay_pace()` dropping ~1 in 6 frames, 1080p60 clips play at real time (1.0×).
+2. **#25 recovery and boot-loop guards** (`n3_menu_supervisor.sh`, `device.py` `PERSIST_SCRIPT`, `n3_analog_launcher.sh`)
+   - [ ] Menu UI that fails to bind `0x1c00` within 10 s: the supervisor logs the fallback and the stock UI comes back.
+   - [ ] `early_boots` counts a boot that ends 15–30 s after power-on (during menu attach) and is cleared after 60 s. At 3, `persist.log` shows `rearm_delayed_boot_*` and `on_boot_skipped_boot_*`.
+   - [ ] With a goggles-started session running, `openn3display analog-start` from the PC is refused (`n3_analog_launcher.sh` exits 3), and the session keeps running.
+   - [ ] A signal sent during `do_recover()` does not stop or repeat the recovery.
+   - [ ] Reinstall Persistent Root so the goggles get the new `PERSIST_SCRIPT`. `persist-status` must report `on` (the new `PERSIST_HASH`), not `older`.
+3. **Latency & `quad_path_align`** — **LIVE-VERIFIED on N3 (2026-12-21)**
+   - [x] Glass-to-glass with a 240 fps camera on `dev` (`A1 5865 MHz`, `exp_race` OFF and ON): **40–50 ms** (down from 67–75 ms, on par with a conventional analog receiver). `exp_race` stays off by default (opt-in flag only).
+   - [x] `restage=` counter + Core-0 `iq_demod_main` fix verified: `restage=0`, `59.8–60.2 fps`, `lat_us=8.3–12.4 ms`, `0` new `rtdrop`/`holes`.
+   - [x] `exp_vsync` probe verified (`vs_ok=1`, `vs_p_us=16666–16668`, `vs_jit_us=33–153 µs`, `vs_bad=0`, `vs_err=0`).
+   - [x] `quad_path_align()` live-verified on N3: `[quad] aligned path modes 3->2 (mask=0xd, was m0..m3=3,2,3,3)` with clean revert to stock digital.
+4. **#40 Weak-signal CVBS sync holdover** (`sdr/cvbs/cvbs.c`, `cvbs_sync.c`, `cvbs_field.c`, `s2_sdr_daemon_n3.c`, merged into `dev` via PR #40)
+   - [ ] Clean-signal sanity check on our N3 (`A1 5865 MHz`, `QUAD4R`, `sat=100`): confirm `60.0 fps`, `hsync=100%`, `rtdrop=0`, no `dec_us` regression, and clean SHM3 PNG capture.
+   - [ ] Weak-signal / fade test (attenuated VTX or antenna cover/tap): confirm grid holds through brief fades, recovers cleanly without rolling/shifted frame or false snow flash, and channel hopping / VTX power-cycle cleanly re-acquires.
+   - [ ] PAL sync holdover and longer (>2 s) fade recovery (only synthetic-tested in PR #40 so far).

@@ -490,7 +490,9 @@ guard_leave() {
         tries=$((tries+1))
     done
     if [ -e "$ACK" ]; then
-        echo "ERROR: guard did not release, requesting UI restart" >&2
+        # WARN, not ERROR: the UI is stopped below and the caller goes on; the PC app
+        # reads an ERROR: line in the start log as a failed start (audit S8).
+        echo "WARN: guard did not release, requesting UI restart" >&2
         wait_glasses_stopped || return 1
         rm -f "$ACK"
     fi
@@ -961,7 +963,20 @@ restore_glasses_ui() {
     setprop dji.glasses_service 1
 }
 
+# A signal during recovery used to run the caller's trap, which calls do_recover
+# again: the new call blocks on flock -x 9 while this same shell holds the lock
+# from the first, so recovery never finished. Ignore INT/TERM/HUP while it runs,
+# then put the default action back (every caller either had the default or exits
+# right after).
 do_recover() {
+    trap '' INT TERM HUP
+    do_recover_locked "$@"
+    recover_rc=$?
+    trap - INT TERM HUP
+    return "$recover_rc"
+}
+
+do_recover_locked() {
     # Canonical single-owner recovery state machine:
     #   TEARDOWN_DAEMONS (DVFS + display + SDR daemon) -> RESTORE_SPARROW2 -> VERIFY_UI (0x1c00)
     no_ui=0
@@ -1089,6 +1104,18 @@ case "$cmd" in
             echo "ERROR: Analog session already active"
             exit 3
         fi
+        # A session started from Settings > Analog runs as start_dji_system, where su cannot
+        # see its processes. Its markers are not a failed clean-up: do_recover below would
+        # reset the radio under it. start-menu and synth-menu are that session's own start
+        # (n3_menu_supervisor.sh writes MENU_SESSION just before it runs them).
+        case "$cmd" in
+            start|synth|scan)
+                if mark_is_ours "$MENU_SESSION"; then
+                    echo "ERROR: Analog session already active"
+                    exit 3
+                fi
+                ;;
+        esac
         if [ -e "$GFSK_MARK" ] || [ -e "$PERF_MARK" ] || [ -e "$MEDIA_MARK" ] || [ -e "$LEASE" ] || [ -e "$ACK" ]; then
             do_recover || exit 1
         fi
@@ -1282,13 +1309,14 @@ case "$cmd" in
             wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; do_recover --revert; exit 1; }
         fi
         ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; do_recover --revert; exit 1; }
-        /data/local/tmp/s2_usb3_ctl bw 4 >/dev/null 2>&1
+        # USB3_CTL follows CUR_CTX above: the bundle copy in /data/dji/analog for su, /vendor in the UI context.
+        "$USB3_CTL" bw 4 >/dev/null 2>&1
         for pair in "R1:5658:0x09a8" "R2:5695:0x09cd" "R3:5732:0x09f2" "R4:5769:0x0a17" "R5:5806:0x0a3c" "R6:5843:0x0a61" "R7:5880:0x0a86" "R8:5917:0x0aab"; do
             ch="${pair%%:*}"
             rest="${pair#*:}"
             mhz="${rest%%:*}"
             nf="${rest#*:}"
-            line="$(/data/local/tmp/s2_usb3_ctl scan "$nf" 2>&1 | head -n 1)"
+            line="$("$USB3_CTL" scan "$nf" 2>&1 | head -n 1)"
             echo "$ch $mhz $line"
         done
         trap - INT TERM HUP
@@ -1296,7 +1324,7 @@ case "$cmd" in
         ;;
     status)
         sp_ok="NO"
-        /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1 && sp_ok="YES"
+        "$USB3_CTL" ping >/dev/null 2>&1 && sp_ok="YES"
         disp_ok="NO"
         disp_running && disp_ok="YES"
         echo "sparrow2_hook=$sp_ok"

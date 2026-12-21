@@ -329,7 +329,8 @@ def _boot(tmp_path, *, ends_after=None, clears_at=(0,), uninstall_at=None):
     up = tmp_path / "up"
     up.mkdir(exist_ok=True)
     (up / "persist.sh").touch()
-    part = PERSIST_SCRIPT[PERSIST_SCRIPT.index("# 1)"):PERSIST_SCRIPT.index("# 2)")]
+    # Section 0 reads the early-boot count that section 1 updates.
+    part = PERSIST_SCRIPT[PERSIST_SCRIPT.index("# 0)"):PERSIST_SCRIPT.index("# 2)")]
     part = part.replace("/cache/upgrade_test/", "./up/").replace(">/dev/null 2>&1 </dev/null &", "")
     # The stored command has to keep its real path.
     part = re.sub(r'CMD="[^"]*"', 'CMD="/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"', part)
@@ -380,6 +381,8 @@ def test_persist_does_not_come_back_after_an_uninstall(tmp_path):
 
 
 def test_persistent_root_install_check_and_uninstall(monkeypatch, tmp_path):
+    from openn3display.device import PERSIST_HASH
+
     cfg = StreamConfig(auto_enable_adb=False)
     dev = DeviceController(cfg)
     armed_state = {"armed": False}
@@ -392,7 +395,7 @@ def test_persistent_root_install_check_and_uninstall(monkeypatch, tmp_path):
         if "ro.product.device" in cmd:
             return subprocess.CompletedProcess(["adb"], 0, "DEV=e3t_zv300\nFW1=01.00.0900\n", "")
         if "cat /data/local/tmp/odji/pchk" in cmd:
-            txt = "ARMED\n" if armed_state["armed"] else "NO\n"
+            txt = f"{PERSIST_HASH}  /cache/upgrade_test/persist.sh\n" if armed_state["armed"] else "NO\n"
             return subprocess.CompletedProcess(["adb"], 0, txt, "")
         if "tail -n 3 /data/local/tmp/odji/persist.log" in cmd:
             return subprocess.CompletedProcess(["adb"], 0, "persist_ran_boot_225\n", "")

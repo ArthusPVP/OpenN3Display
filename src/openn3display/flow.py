@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-from . import __version__
+from . import __version__, package_check
 from .install import MIN_BATTERY, Goggles, Outcome, Step
 from .stream_checks import ANALOG_IS_ON, CHECKS
 from .usb_state import UsbState
@@ -196,8 +196,18 @@ def zadig_view(*, step: int | None = None) -> View:
     )
 
 
+def _incomplete_app(*, step: int | None = None, note: str = "", back: str = "home") -> View:
+    return View(
+        "Check the PC app", package_check.INCOMPLETE, step=step, note=note,
+        buttons=(("Open releases", "open_releases", "main"), ("Save report", "report", "ghost"),
+                 ("Back", back, "ghost")),
+    )
+
+
 def connect_view(m: Model, *, guided: bool = True) -> View:
     step = 0 if guided else None
+    if m.connect == "failed" and m.connect_error == package_check.INCOMPLETE:
+        return _incomplete_app(step=step)
     if m.connect == "failed" and m.adb_came_on:
         return View(
             "Couldn't read the goggles",
@@ -317,6 +327,8 @@ def _install_rows(m: Model) -> tuple[Row, ...]:
 def _failed_view(m: Model) -> View:
     out = m.outcome or Outcome(False, "")
     again = (("Try again", "install", "main"), ("Save report", "report", "ghost"), ("Back", "home", "ghost"))
+    if not out.failed and out.message == package_check.INCOMPLETE:
+        return _incomplete_app(step=1, note=PENDING if out.undo_pending else UNCHANGED)
     if not out.failed:
         note = PENDING if out.undo_pending else UNCHANGED
         return View("Can't start yet", last_line(out.message), step=1, note=note, buttons=again)
@@ -535,6 +547,8 @@ def stream_view(m: Model) -> View | None:
 def _stream_failed(m: Model) -> View:
     bad = next((k for k, (state, _) in m.checks.items() if state == "fail"), "switch")
     why = last_line(m.checks.get(bad, ("", ""))[1] or m.stream_error)
+    if bad == "adb" and why == package_check.INCOMPLETE:
+        return _incomplete_app(back="stream_back")
     at = [k for k, _ in CHECKS].index(bad)
     rows = tuple(
         Row("done", t) if i < at else Row("bad", t, why, "Stopped") if i == at else Row("todo", t, "", "Not started")

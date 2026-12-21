@@ -36,7 +36,8 @@ def _run(tmp_path: Path, code: str) -> str:
     src, exe = tmp_path / "t.c", tmp_path / "t.exe"
     src.write_text(code, encoding="utf-8")
     subprocess.run([gcc, "-std=gnu11", "-Wall", "-Wno-unused-function", "-Wno-unused-variable",
-                    "-Werror=implicit-function-declaration", src, "-o", exe], check=True, timeout=90)
+                    "-Werror=implicit-function-declaration", f"-I{ROOT / 'sdr'}", src, "-o", exe],
+                   check=True, timeout=90)
     return subprocess.run([exe], check=True, timeout=30, capture_output=True, text=True).stdout
 
 
@@ -47,8 +48,10 @@ RADIO = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int32_t s32;
+typedef uint8_t u8; typedef uint16_t u16; typedef int16_t s16; typedef uint32_t u32; typedef int32_t s32;
 typedef unsigned long long u64; typedef long long s64;
+#include "n3_path_align.h"
+static void quad_path_align(int fd) { (void)fd; }
 #define CMD_PING 1u
 #define CMD_R32 2u
 #define CMD_W32 3u

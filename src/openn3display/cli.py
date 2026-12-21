@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from . import __version__
-from .analog import AnalogController
+from .analog import FPV_BANDS, AnalogController
 from .config import VALID_ENCODER_MODES, VALID_TRANSPORT_MODES, StreamConfig, load_settings
 from .device import DeviceController
 from .gpu_probe import detect_best_encoder
@@ -17,6 +17,31 @@ from .install import Installer, steps
 from .mod_manager import ModManager, verify_vendor_backups
 from .stream_checks import CHECKS
 from .streamer import StreamWorker
+
+
+SYNTH_MAX_SEC = 600
+
+
+def _band(text: str) -> str:
+    band = text.strip().upper()
+    if band not in FPV_BANDS:
+        raise argparse.ArgumentTypeError(f"{text!r} is no band; use one of {', '.join(FPV_BANDS)}")
+    return band
+
+
+def _whole(low: int, high: int):  # noqa: ANN202
+    """A whole number from ``low`` to ``high``; argparse refuses anything else before any work starts."""
+
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+        if not low <= value <= high:
+            raise argparse.ArgumentTypeError(f"{value} is not between {low} and {high}")
+        return value
+
+    return parse
 
 
 def _analog_version(cfg: StreamConfig, *, update: bool, reinstall: bool) -> int:
@@ -94,16 +119,18 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("analog-install-menu", help="Install native DJI Settings > Analog menu (/vendor/mod_n3_menu.so + supervisor)")
     sub.add_parser("analog-remove-menu", help="Remove /vendor/mod_n3_menu.so and restore 100%% stock DJI UI")
     sub.add_parser("analog-uninstall-all", help="Auto-detect and remove all OpenN3Display files so goggles boot 100%% stock")
+    bands = f"Band: {', '.join(FPV_BANDS)} (default R)"
     p_as = sub.add_parser("analog-start", help="Start live 5.8 GHz Sparrow2 Analog FPV on goggles")
-    p_as.add_argument("--band", default="R")
-    p_as.add_argument("--ch", type=int, default=5)
+    p_as.add_argument("--band", type=_band, default="R", help=bands)
+    p_as.add_argument("--ch", type=_whole(1, 8), default=5, help="Channel 1 to 8 (default 5)")
     sub.add_parser("analog-stop", help="Stop Analog FPV and restore stock Digital O4 UI")
     p_at = sub.add_parser("analog-tune", help="Tune live Analog FPV channel")
-    p_at.add_argument("--band", default="R")
-    p_at.add_argument("--ch", type=int, default=5)
+    p_at.add_argument("--band", type=_band, default="R", help=bands)
+    p_at.add_argument("--ch", type=_whole(1, 8), default=5, help="Channel 1 to 8 (default 5)")
     sub.add_parser("analog-scan", help="Scan 5.8 GHz Raceband R1-R8 RSSI on Sparrow2 ANT2+ANT3")
     p_asy = sub.add_parser("analog-synth", help="Run 1080p60 synthetic color-bars test on goggles")
-    p_asy.add_argument("--duration", type=int, default=6)
+    p_asy.add_argument("--duration", type=_whole(1, SYNTH_MAX_SEC), default=6,
+                       help=f"Seconds, 1 to {SYNTH_MAX_SEC} (default 6)")
     p_advr = sub.add_parser("analog-dvr", help="Control or pull on-goggles AVI, MP4 or MOV DVR recordings")
     p_advr.add_argument("action", choices=["start", "stop", "toggle", "list", "pull"])
     p_advr.add_argument("--out-dir", default=None)

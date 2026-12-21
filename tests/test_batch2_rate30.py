@@ -1304,7 +1304,7 @@ def test_ap_hook_streams_iq_through_the_cp_ops() -> None:
             "                                     (hook_caps() & ODJI_CAP_IQ_MRC)) ? 1 : 0;") in fn
     # weights between the probe and the flush (overlapping the CP), params only after the CP is done with seg[]
     q = fn[fn.index("quad_dc_probe(chunk_src, take, (int)g_cp_need_reseed, qdc, &qma);"):]
-    assert (q.index("mrc4_iq_weights(chunk_src, take, qdc, (int)g_cp_need_reseed);")
+    assert (q.index("mrc4_iq_weights(chunk_src, take, qdc, 0);")
             < q.index("cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs)") < q.index("mrc4_iq_load(cpc, qdc, qma);"))
     # 2 output bytes a sample everywhere the CP path converts bytes <-> samples
     for t in ("use_cp ? (total_out_bytes >> osh)", "use_cp ? (rem_out >> osh)", "use_cp ? (slot_rem_out >> osh)",

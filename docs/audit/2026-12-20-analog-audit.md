@@ -574,6 +574,23 @@ default saturation 0 = 100 % (`cvbs.h`, `cvbs_render.inc`) and the lone burst-ou
 against the `GOLDEN[]` table of `test_cvbs_quality.c` and against main's decoder for every case except the six noisy
 ones the despiker moved (2, 3, 4, 5, 8, 9).
 
+### 11.2 PAL despiker guard (2026-12-21)
+
+In PAL (`comb_d = 2`) `cvbs_despike_line()` compared a line only with `lam +- 2`, so a moving 2- or 3-row bar looked
+like a one-line streak and was notched. It now also needs the line to differ, with the same sign and by more than
+`DSP_MIN`, from `lam - 1` and `lam + 1`; if either is not loaded, nothing on the line is flagged. NTSC (`comb_d = 1`)
+runs the old loop unchanged. New test: `test_despike_pal_bar` in `test_cvbs.c` (moving 2- and 3-row bars untouched,
+the one-line PAL dash still removed, residual as before).
+
+`expected_sdr.txt` rewritten from the full matrix (MinGW gcc -O3, x86-64): 486 of 3,273 lines moved, 162 each of
+`dec.field`, `dec.native` and `dec.canvas`, all `pal/` cases with noise: `s0/cnr4`, `s0/cnr6`, `s11/cnr4..20`,
+`s12/cnr6..10`, `s13/cnr4..8`, `gap37`, `gap263`, `tilt6`, `detune2`, `cpm8`, `fs7680`. No `ntsc/` line, no `cnr0`
+line, no radio-side or renderer line moved, and every moved line keeps its field count. `GOLDEN[]` in
+`test_cvbs_quality.c`: cases 3 and 5 (noisy PAL), both already in `V062_DESPIKER_CASES`. Full PAL quality bench
+(`test_cvbs_quality full std=pal`, HEAD against the tree): 32 of 193 rows changed, PSNR equal or +0.1 dB, streaks a
+field mostly lower (scene 11 CNR 20 shipped 1.80 -> 1.27, WA CNR 8 13.47 -> 8.87), a few slightly higher (scene 11
+CNR 14 shipped 28.40 -> 28.73). Offline only; not yet run on the goggles.
+
 ## 12. Commits
 
 `git log --oneline origin/main..HEAD` before this report's own commit (the report is the next commit on the branch):

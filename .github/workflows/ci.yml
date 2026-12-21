@@ -15,16 +15,26 @@ permissions:
 jobs:
   c-unit-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # test_host.sh and test_pc_omx.sh call gcc with fixed flags and ignore CFLAGS, so they are
+      # compiled here with the same sources and defines plus the sanitizers.
       - name: Run C AU parser & fake-OMX host tests (with ASan + UBSan)
+        working-directory: device/pc-display
         run: |
-          CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" bash device/pc-display/test_host.sh
-          CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" bash device/pc-display/test_pc_omx.sh
+          set -e
+          SAN="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          gcc -O2 -Wall -Wextra $SAN -I.. -DODJI_PC_DISPLAY_TEST \
+              -o "$RUNNER_TEMP/odji_pc_display_test" test_pc_display.c pc_display.c
+          "$RUNNER_TEMP/odji_pc_display_test"
+          gcc -O2 -Wall -Wextra -Wno-cpp $SAN -I include -I . -DODJI_OMX_TEST \
+              -o "$RUNNER_TEMP/odji_test_pc_omx" test_pc_omx.c pc_omx.c
+          "$RUNNER_TEMP/odji_test_pc_omx"
 
       - name: Set up Python (native suite runner)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -43,8 +53,9 @@ jobs:
 
   manifests:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Committed binaries must match their manifests. (The manifests are written
       # by the build scripts, so this proves integrity, not source provenance;
@@ -64,15 +75,17 @@ jobs:
 
   python-matrix-tests:
     runs-on: windows-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        # 3.14 is the version of the local development environment.
+        python-version: ["3.10", "3.11", "3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -83,13 +96,20 @@ jobs:
           pip install -e .
           python -m build --wheel
 
+      # test_default_output_hashes_match_main builds the decoder from main's sources and skips
+      # when the checkout has no main ref, which a shallow checkout of any other ref lacks.
+      - name: Fetch main for the golden-output comparison
+        shell: bash
+        run: git rev-parse --verify --quiet "main^{commit}" >/dev/null || git fetch --no-tags --depth=1 origin main:main
+
       - name: Run Python unit tests
-        run: pytest -v
+        run: pytest -v -rs
 
   build-native-sender:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Compile n3_dxgi_nvenc.cpp (MinGW-w64) and run CLI smoke tests
         shell: pwsh
@@ -144,12 +164,13 @@ jobs:
 
   test-and-build:
     runs-on: windows-latest
+    timeout-minutes: 60
     needs: [c-unit-tests, manifests, python-matrix-tests, build-native-sender]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -160,7 +181,7 @@ jobs:
           pip install -e .
 
       - name: Run Python unit tests
-        run: pytest -v
+        run: pytest -v -rs
 
       - name: Build OpenN3Display.exe
         shell: pwsh
@@ -183,7 +204,7 @@ jobs:
           "Corresponding source: ${{ github.server_url }}/${{ github.repository }}/tree/${{ github.sha }}" | Add-Content SOURCE.txt
 
       - name: Upload Windows Executable Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: OpenN3Display-windows-x64
           # The app and the goggles programs in it are GPL-3.0-or-later: ship the licence

@@ -103,3 +103,36 @@ def test_format_label_names_one_format() -> None:
     control = _function(_source("n3_dvr.h"), "record_control")
     assert "if (mode != 1) {" in control
     assert '"MP4 CLEAN / AVI"' not in _source("n3_analog_disp.c")
+
+
+def test_mp4_replay_keeps_real_time_speed() -> None:
+    """Issue #46: 1080p60 MP4 clips replayed at ~20 fps (1/3 speed) on one A55 core."""
+    play, disp = _source("n3_play.h"), _source("n3_analog_disp.c")
+    # Frame threads by name through an AVDictionary (no AVCodecContext offsets); without
+    # av_dict_set the decoder still opens, single-threaded.
+    opened = _function(play, "h264_open")
+    assert '"av_dict_set"' in opened and '"av_dict_free"' in opened
+    assert '"threads", REPLAY_DECODE_THREADS' in opened and '"thread_type", "frame"' in opened
+    assert "threaded ? &opts : NULL" in opened
+    assert opened.index("dict_free(&opts); /* avcodec_open2") > opened.index("int rc = start(")
+    # Its threads would inherit the display thread's single core.
+    assert opened.index("sched_setaffinity(0, sizeof wide") < opened.index("int rc = start(")
+    assert opened.index("sched_setaffinity(0, sizeof pinned") > opened.index("int rc = start(")
+    assert "CPU_SET(0," not in opened
+    sym = _function(play, "av_util_sym")
+    assert "RTLD_DEFAULT" in sym and '"libavutil.so"' in sym
+    # Frame threads answer got == 0 at first; the end of the clip drains them.
+    frame = _function(play, "replay_frame")
+    assert "for (int got = 0; !got;)" in frame and "(!len && !got)" in frame
+    # 1920x1080 4:2:0 straight into the NV12 surface: no 640x360 ARGB round trip for MP4.
+    assert "play_to_nv12(v->data, v->stride, 1920, 1080, nv12" in frame
+    assert "mjd_clamp8" not in frame and "canvas[" not in frame
+    assert "vst2q_u8" in _function(play, "play_uv_row")
+    # The loop draws only pictures that are on time and leaves AVI on its 640x360 path.
+    loop = disp[disp.index("        if (playing) {"):disp.index("channel_follow(&ic, shm->freq_mhz")]
+    pace = loop.index("replay_pace(now, &next_frame, replay_period, &replay_dropped)")
+    assert pace < loop.index("replay_frame(&player, show,") < loop.index("if (!show) continue;")
+    assert "if (got == 1) render_nv12(work_canvas" in loop
+    assert loop.index('ui_banner(&ui, "Playing a clip') < loop.index("replay_frame(")
+    assert "usleep(5000); continue;" not in loop
+    assert "replay_dropped = replay_period = 0;" in _function(_source("n3_dvr.h"), "dvr_collect")

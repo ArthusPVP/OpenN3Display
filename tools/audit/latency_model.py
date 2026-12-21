@@ -269,12 +269,155 @@ def model(seconds: float = 60.0, seeds: int = 6) -> dict:
     return out
 
 
+# ---------------------------------------------------------------- vsync-aware present (overnight 2026-12-21)
+#
+# The policies above push a frame when it is complete and let the refresh pick it up. With the refresh times known
+# (the exp_vsync probe: duss_hal_display_wait_sync_signal timestamps) the renderer can do better:
+#
+#   RACE     push the surface before the refresh latch while its lower strips are still being decoded, when every
+#            strip is predicted to be rendered before the scan reaches its first display row ("beam racing"). The
+#            VIDEO0 surfaces are uncached ION memory (n3_ui_draw.h), so rows written after the push reach the scan.
+#            A strip that is late shows the surface's previous contents (NBUFS fields old): counted as a tear.
+#   GENLOCK  the panel refresh locked to the field rate at the best phase (FIELD present). Needs a panel timing
+#            change that has never been tried on the N3 (AGENT_KT 4: mode-sets blank the G3 for 20-110 ms).
+#   GL_RACE  both.
+#
+# Prediction: strip k of field i is expected one field period after strip k of field i-1, plus RACE_MARGIN_US.
+
+RACE_WAKE_US = 150.0     # strip published -> its first display row in the surface (renderer wake + first rows)
+RACE_DECIDE_US = 200.0   # decision this long before the latch deadline
+RACE_MARGIN_US = 1000.0  # added to every predicted strip time
+STRIP_ROWS = [int(1080 * k / 4) for k in range(4)]
+
+
+def _beam(v: float, row: int) -> float:
+    return v + SCAN_START_US + row * DISP_LINE_US
+
+
+def run_race(s: Std, seed: int, seconds: float, policy: str, margin_us: float = RACE_MARGIN_US) -> dict:
+    """RACE, GENLOCK, GL_RACE and the FIELD reference under a latest-wins VOP, one seed."""
+    rng = random.Random(seed)
+    n = int(seconds * 1e6 / s.field_us)
+    fields = make_fields(s, rng, n + 2, False)
+    race = policy in ("RACE", "GL_RACE")
+    spike = [SPIKE_US if rng.random() < SPIKE_P else 0.0 for _ in range(n + 2)]
+    ready_field = [fields[i].commit + max(300.0, rng.gauss(POST_US, POST_SD_US)) + spike[i] for i in range(n + 2)]
+    # rows of strip k are in the surface once the strip is published (k < 3) or committed (k = 3); a renderer
+    # spike delays the last strip
+    strip_ready = [[fd.strips[k] + RACE_WAKE_US for k in range(3)] + [fd.commit + RACE_WAKE_US + spike[i]]
+                   for i, fd in enumerate(fields)]
+    if policy in ("GENLOCK", "GL_RACE"):
+        period = s.field_us
+        if policy == "GENLOCK":
+            need = sorted(ready_field[i] + LATCH_US - fields[i].start for i in range(n))
+        else:
+            need = sorted(max(strip_ready[i][k] - (SCAN_START_US + STRIP_ROWS[k] * DISP_LINE_US) for k in range(4))
+                          + margin_us - fields[i].start for i in range(n))
+        phase = need[int(0.99 * (len(need) - 1))]      # refresh this long after a field starts: 99 % make it
+    else:
+        period, phase = VSYNC_US, rng.uniform(0.0, VSYNC_US)
+
+    def vk(t: float) -> int:       # index of the first refresh at or after t
+        return int(-(-(t - phase) // period))
+
+    def vt(k: int) -> float:
+        return phase + k * period
+
+    shown = []           # (field, refresh index it is latched at, raced), in push order
+    k_prev = -(1 << 60)
+    races = late = 0
+    for i in range(1, n):
+        k_norm = vk(ready_field[i] + LATCH_US)       # latest-wins: the next latch after the frame is complete
+        pick = (k_norm, False)
+        if race:
+            # k_prev itself is allowed: a newer field may replace a complete frame still waiting for that latch
+            # (latest-wins), never a raced one (two fields never race into one refresh: they are 16.7 ms apart)
+            for k in range(max(vk(fields[i].start), k_prev), k_norm):
+                d = vt(k) - LATCH_US - RACE_DECIDE_US
+                ok = True
+                for q in range(4):
+                    known = strip_ready[i][q] if strip_ready[i][q] <= d else (
+                        strip_ready[i - 1][q] + s.field_us + margin_us)
+                    if known > _beam(vt(k), STRIP_ROWS[q]):
+                        ok = False
+                        break
+                if ok:
+                    races += 1
+                    late += any(strip_ready[i][q] > _beam(vt(k), STRIP_ROWS[q]) for q in range(4))
+                    pick = (k, True)
+                    break
+        shown.append((i, pick[0], pick[1]))
+        k_prev = max(k_prev, pick[0])
+
+    shown.sort(key=lambda e: (e[1], e[0]))
+    drops = sum(1 for a, b in zip(shown, shown[1:]) if a[1] == b[1])
+    samples, tears, refreshes, repeats = [], 0, 0, 0
+    j = -1
+    for k in range(vk(fields[3].start), vk(fields[n - 1].start)):
+        while j + 1 < len(shown) and shown[j + 1][1] <= k:
+            j += 1
+        if j < 0:
+            continue
+        i, k_latch, raced = shown[j]
+        first = k_latch == k
+        repeats += not first
+        refreshes += 1
+        v = vt(k)
+        lat, torn = [], False
+        for y in SAMPLE_ROWS:
+            row = int(y * s.rows / 1080)
+            q = min(3, y * 4 // 1080)
+            src = fields[i]
+            if raced and first and strip_ready[i][q] > _beam(v, STRIP_ROWS[q]):
+                src, torn = fields[max(0, i - NBUFS)], True
+            lat.append(_beam(v, y) - src.captured(s, row))
+        tears += torn
+        samples.append(sum(lat) / len(lat))
+    return {"samples": samples, "refreshes": refreshes, "tears": tears, "repeats": repeats,
+            "races": races, "late": late, "drops": drops, "fields": n}
+
+
+RACE_POLICIES = ("FIELD", "RACE", "GENLOCK", "GL_RACE")
+
+
+def race_model(seconds: float = 60.0, seeds: int = 6, margin_us: float = RACE_MARGIN_US) -> dict:
+    out = {}
+    for s in (NTSC, PAL):
+        for p in RACE_POLICIES:
+            runs = [run_race(s, 3000 + k, seconds, p, margin_us) for k in range(seeds)]
+            smp = [x for r in runs for x in r["samples"]]
+            ref = sum(r["refreshes"] for r in runs)
+            out[f"{s.name}/{p}"] = {
+                "mean_ms": statistics.fmean(smp) / 1000.0, "p50_ms": pct(smp, 50) / 1000.0,
+                "p95_ms": pct(smp, 95) / 1000.0, "max_ms": max(smp) / 1000.0,
+                "tear_pct": 100.0 * sum(r["tears"] for r in runs) / ref,
+                "repeat_pct": 100.0 * sum(r["repeats"] for r in runs) / ref,
+                "race_pct": 100.0 * sum(r["races"] for r in runs) / sum(r["fields"] for r in runs),
+                "drop_pct": 100.0 * sum(r["drops"] for r in runs) / sum(r["fields"] for r in runs),
+            }
+    return out
+
+
 def main(argv: list | None = None) -> dict:
     ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     ap.add_argument("--seconds", type=float, default=60.0)
     ap.add_argument("--seeds", type=int, default=6)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--race", action="store_true", help="vsync-aware present: RACE, GENLOCK, GL_RACE (latest-wins)")
+    ap.add_argument("--margin-us", type=float, default=RACE_MARGIN_US)
     a = ap.parse_args(argv)
+    if a.race:
+        out = race_model(a.seconds, a.seeds, a.margin_us)
+        if a.json:
+            print(json.dumps(out, indent=1))
+            return out
+        print(f"race model: {a.seconds:g} s x {a.seeds} seeds, margin {a.margin_us:g} us; ms; latest-wins VOP")
+        print(f"{'case':16s} {'mean':>6s} {'p50':>6s} {'p95':>6s} {'max':>6s} {'tear%':>6s} {'rep%':>5s} {'race%':>6s}"
+              f" {'drop%':>6s}")
+        for k, r in out.items():
+            print(f"{k:16s} {r['mean_ms']:6.2f} {r['p50_ms']:6.2f} {r['p95_ms']:6.2f} {r['max_ms']:6.2f} "
+                  f"{r['tear_pct']:6.2f} {r['repeat_pct']:5.1f} {r['race_pct']:6.1f} {r['drop_pct']:6.2f}")
+        return out
     out = model(a.seconds, a.seeds)
     if a.json:
         print(json.dumps(out, indent=1))

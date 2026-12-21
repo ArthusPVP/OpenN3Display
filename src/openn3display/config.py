@@ -24,6 +24,21 @@ _HOST_RE = re.compile(r"\A[A-Za-z0-9._-]{1,253}\Z")
 _RATE_RE = re.compile(r"\A[1-9]\d*[kKmM]\Z")
 
 
+def _check_types(obj: object, ints: tuple[str, ...], bools: tuple[str, ...], texts: tuple[str, ...] = ()) -> None:
+    """A hand-edited settings file can hold 5572.0, "false" or null. Refuse them here, where the
+    file is read, instead of failing later on the goggles' port format or the monitor list."""
+    for name in ints:
+        value = getattr(obj, name)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{name} must be a whole number, not {value!r}")
+    for name in bools:
+        if not isinstance(getattr(obj, name), bool):
+            raise ValueError(f"{name} must be true or false, not {getattr(obj, name)!r}")
+    for name in texts:
+        if not isinstance(getattr(obj, name), str):
+            raise ValueError(f"{name} must be text, not {getattr(obj, name)!r}")
+
+
 def _rate_to_bps(rate: str) -> int:
     s = rate.strip().upper()
     if s.endswith("M"):
@@ -62,6 +77,7 @@ class OmxConfig:
         return args
 
     def validate(self) -> None:
+        _check_types(self, ("in_buf", "main_buf"), ("disable_reorder", "tcp_nodelay", "skip_sub"))
         if not (3 <= self.in_buf <= 16):
             raise ValueError("in_buf must be between 3 (VC8000D nBufferCountMin) and 16")
         if not (3 <= self.main_buf <= 16):
@@ -114,6 +130,12 @@ class StreamConfig:
         return self.max_fps if self.max_fps > 0 else self.fps
 
     def validate(self) -> None:
+        _check_types(
+            self,
+            ("port", "output_idx", "fps", "width", "height", "gop", "video0_max_queued"),
+            ("dup_frames", "use_experimental_mod", "auto_start_device", "auto_enable_adb", "show_hud"),
+            ("host", "bitrate", "bufsize", "ffmpeg_path", "adb_path", "opendji_root", "backup_dir", "csv_log_path"),
+        )
         if not _HOST_RE.fullmatch(self.host):
             raise ValueError(f"Invalid host: {self.host!r}")
         if not (1 <= self.port <= 65535):
@@ -220,7 +242,8 @@ def load_settings(
         return StreamConfig()
     cfg, bad = StreamConfig(), []
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
+        # utf-8-sig: Notepad and PowerShell 5.1 (Set-Content -Encoding UTF8) start the file with a BOM.
+        data = json.loads(target.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
             raise ValueError(f"Expected JSON object in {target}, got {type(data).__name__}")
         cfg, bad = _usable_settings(data)

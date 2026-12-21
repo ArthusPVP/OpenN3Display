@@ -126,15 +126,14 @@ on_interrupt() {
 }
 
 # Strict key=value parser for optional hex-only .conf files (never executes shell code)
+# A value is 1 to 8 hex digits with an optional 0x, the rule lk_hex_value() in
+# n3_lk_load.h applies: "x", "12x4" or a 9-digit value never reaches an LK command.
 is_hex_token() {
-    case "$1" in
-        ""|*[![:xdigit:]xX]*) return 1 ;;
-        0[xX]*)
-            rest="${1#0[xX]}"
-            [ -n "$rest" ] && case "$rest" in *[![:xdigit:]]*) return 1 ;; *) return 0 ;; esac
-            ;;
-        *) return 0 ;;
+    rest="${1#0[xX]}"
+    case "$rest" in
+        ""|*[![:xdigit:]]*) return 1 ;;
     esac
+    [ "${#rest}" -le 8 ]
 }
 
 load_hex_conf() {
@@ -539,9 +538,11 @@ cmd_setup() {
             PROFILE_NAME="Goggles 3"
             ;;
         e3t_zv300)
-            if [ -n "$fw_ver" ] && [ "$fw_ver" != "01.00.0900" ] && [ "${ALLOW_UNVERIFIED_FW:-0}" != "1" ]; then
-                log_msg "ABORT: unsupported N3 firmware '$fw_ver' (verified: 01.00.0900); refusing to touch Sparrow2 RF"
-                popup_set "ERROR" "0" "UNSUPPORTED FIRMWARE ($fw_ver)" "VERIFIED: N3 01.00.0900 ONLY"
+            # A version that cannot be read is not a verified one (audit S10): the
+            # compiled loader refuses it too, and its failure must not open the shell path.
+            if [ "$fw_ver" != "01.00.0900" ] && [ "${ALLOW_UNVERIFIED_FW:-0}" != "1" ]; then
+                log_msg "ABORT: unsupported N3 firmware '${fw_ver:-unknown}' (verified: 01.00.0900); refusing to touch Sparrow2 RF"
+                popup_set "ERROR" "0" "UNSUPPORTED FIRMWARE (${fw_ver:-UNKNOWN})" "VERIFIED: N3 01.00.0900 ONLY"
                 popup_dwell 2000
                 popup_clear
                 return 1

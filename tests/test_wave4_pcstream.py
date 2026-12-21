@@ -346,6 +346,45 @@ def test_single_gpu_cursor_staging_grows_instead_of_capping_at_128() -> None:
     assert "kCursorStageMax" in SENDER_SRC
 
 
+# ------------------------------- audit 2026-12-21: monitor index, pacer slack, queue rule
+
+
+def test_sender_counts_monitors_over_all_adapters() -> None:
+    """--output N is the N-th desktop monitor over all adapters, like the app's monitor
+    list (SM_CMONITORS). A per-adapter index never reached a monitor on the NVIDIA GPU
+    of an Optimus laptop whose panel is on the iGPU."""
+    init = SENDER_SRC[SENDER_SRC.index("bool init_dxgi("):SENDER_SRC.index("bool init_video_processor(")]
+    assert "EnumOutputs(static_cast<UINT>(cfg.output_idx)" not in SENDER_SRC
+    assert "od.AttachedToDesktop" in init and "desktop_outputs++ == cfg.output_idx" in init
+    # NVENC runs on the NVIDIA adapter that owns the chosen output (zero-copy), else the first one.
+    match = init[init.index("desktop_outputs++ == cfg.output_idx"):init.index("fac->Release();")]
+    assert "if (desc.VendorId == 0x10DE)" in match and "nv_adapter = ad;" in match
+    assert "cap_output_local = oi;" in match
+    assert "nv_adapter = first_nv;" in init and "safe_release(first_nv);" in init
+    # A lost duplication comes back on the same output of the capture adapter.
+    reacq = SENDER_SRC[SENDER_SRC.index("bool reacquire_duplication("):SENDER_SRC.index("bool init_nvenc(")]
+    assert "EnumOutputs(cap_output_local, &out)" in reacq
+    assert "cfg.output_idx" not in reacq
+
+
+def test_pacer_lets_a_slightly_fast_desktop_through() -> None:
+    """A 60.02 Hz panel against the default cap of 60 held each capture a little
+    longer every frame, up to 16.6 ms (simulated in test_video0_rx.c)."""
+    assert re.search(r"#define V0_PACE_SLACK_DIV\s+128u", LINK_H)
+    pacer = LINK_H[LINK_H.index("static inline int v0_pace_ready("):LINK_H.index("static inline void v0_pace_mark(")]
+    assert pacer.count("v0_pace_due_us(p)") == 2  # readiness and the wait use the same deadline
+    test_c = (RX_DIR / "test_video0_rx.c").read_text(encoding="utf-8")
+    assert "test_pacer_near_rate();" in test_c and "test_max_queued_rule();" in test_c
+
+
+def test_receiver_rejects_max_queued_one_like_the_host() -> None:
+    """One display slot freezes the picture; the host config already refuses it."""
+    main = RX_SRC[RX_SRC.index("int main("):]
+    assert "!v0_max_queued_ok(max_queued, MAX_FRM_BUFS)" in main
+    assert re.search(r"static inline int v0_max_queued_ok\(int max_queued, int max_bufs\)", LINK_H)
+    assert "max_queued == 0 || (max_queued >= 2 && max_queued <= max_bufs)" in LINK_H
+
+
 # ----------------------------------------------- NVENC API negotiation (#22, #24, #30)
 
 NVENC_VER_H = SENDER_DIR / "nvenc_api_ver.h"

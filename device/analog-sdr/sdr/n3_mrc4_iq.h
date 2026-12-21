@@ -164,15 +164,23 @@ static inline void n3_mrc4_update_weights(
         }
     }
 
-    int32_t norm = 0;
+    int32_t norm = 0, max_other = 0;
     for (uint32_t c = 0u; c < 4u; c++) {
         st->cr[c] = ref_changed ? cr_acc[c] : (st->cr[c] + ((cr_acc[c] - st->cr[c]) >> 5));
         st->ci[c] = ref_changed ? ci_acc[c] : (st->ci[c] + ((ci_acc[c] - st->ci[c]) >> 5));
-        int32_t ar = n3_mrc4_abs32(st->cr[c]);
-        int32_t ai = n3_mrc4_abs32(st->ci[c]);
-        int32_t mag = (ar > ai) ? (ar + (ai >> 1)) : (ai + (ar >> 1));
-        norm += mag;
+        if (c != best) {
+            int32_t ar = n3_mrc4_abs32(st->cr[c]);
+            int32_t ai = n3_mrc4_abs32(st->ci[c]);
+            int32_t mag = (ar > ai) ? (ar + (ai >> 1)) : (ai + (ar >> 1));
+            norm += mag;
+            if (mag > max_other) max_other = mag;
+        }
     }
+    /* Reference chain c==best has E|z_ref|^2 = |h_r|^2 + sigma^2 (noise-biased at low SNR).
+     * Use the strongest unbiased cross-correlation max_other as its weight when other chains
+     * carry signal, falling back to cr[best] only when all other chains are silent. */
+    const int32_t ref_w = (max_other > 0) ? max_other : st->cr[best];
+    norm += n3_mrc4_abs32(ref_w);
 
     int32_t wr[4], wi[4];
     if (norm < 16) {
@@ -186,8 +194,9 @@ static inline void n3_mrc4_update_weights(
         uint32_t sh = 0u;
         while (div > 0x7fffff) { div >>= 1; sh++; }
         for (uint32_t c = 0u; c < 4u; c++) {
-            wr[c] = ((st->cr[c] >> sh) * 256) / div;
-            wi[c] = ((st->ci[c] >> sh) * 256) / div;
+            const int32_t rc = (c == best) ? ref_w : st->cr[c];
+            wr[c] = ((rc >> sh) * 256) / div;
+            wi[c] = (c == best) ? 0 : (((st->ci[c] >> sh) * 256) / div);
         }
     }
 

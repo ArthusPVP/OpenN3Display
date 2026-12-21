@@ -174,6 +174,7 @@ stop_glasses_clean() {
 }
 
 launch_glasses_with_menu() {
+    MENU_PRELOADED=0
     if [ -f "$NO_MENU" ] || [ ! -f /vendor/mod_n3_menu.so ]; then
         setprop dji.glasses_service 1
         return
@@ -183,6 +184,7 @@ launch_glasses_with_menu() {
     case "$ctx" in
         *start_dji_system*|*dji_services*)
             LD_PRELOAD=/vendor/mod_n3_menu.so /system/bin/dji_glasses -g -f >/data/dji/glasses_menu.log 2>&1 &
+            MENU_PRELOADED=1
             ;;
         *)
             if [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ]; then
@@ -234,14 +236,33 @@ launch_glasses_with_menu_once() {
         rm -f "$LAUNCH_LOCK"
         claim_once "$LAUNCH_LOCK" "$boot $now" || return 0
     fi
-    wait_radio_reset || return 1
+    # A refused start must not keep the launch lock: the launcher's own UI start
+    # (glasses_up_menu) has no age rule for it and fails while it is there.
+    wait_radio_reset || { rm -f "$LAUNCH_LOCK"; return 1; }
     launch_glasses_with_menu
     i=0
     while [ "$i" -lt 50 ] && [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != 1 ]; do
         sleep 0.2
         i=$((i + 1))
     done
-    [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != 1 ] || note_glasses_bound
+    if [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = 1 ]; then
+        note_glasses_bound
+    else
+        # The UI did not bind: without this the goggles stay with no UI until a
+        # reboot. Stop the preloaded instance this call started (never a stock one
+        # init is still bringing up), then hand the UI back to init.
+        log "Warning: menu UI did not bind 0x1c00 in 10 s; falling back to stock UI"
+        if [ "${MENU_PRELOADED:-0}" = 1 ]; then
+            pkill -x dji_glasses 2>/dev/null || true
+            i=0
+            while [ "$i" -lt 15 ] && pgrep -x dji_glasses >/dev/null 2>&1; do
+                sleep 0.2
+                i=$((i + 1))
+            done
+            pkill -9 -x dji_glasses 2>/dev/null || true
+        fi
+        setprop dji.glasses_service 1
+    fi
     rm -f "$LAUNCH_LOCK"
 }
 

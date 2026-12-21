@@ -21,7 +21,7 @@
  * those symbols the row falls back to the list type used since the first version.
  *
  * Safety:
- *   - Kill switch: /data/local/tmp/odji/no_menu disables all hooks immediately.
+ *   - Opt-out flag: /data/local/tmp/odji/no_menu turns all hooks off at once.
  *   - Crash guard (check_crash_guard): a dji_glasses start less than 30 s
  *     after the previous recorded start counts as a quick restart. The third
  *     consecutive quick restart stands the hooks down so the stock UI always

@@ -16,6 +16,7 @@ static pid_t worker;
 static int fallback, playing, avi_active, avi_error, avi_was, user_stop, term_sent;
 static uint64_t started, guard_check, next_frame, watchdog_at, term_at;
 static unsigned seen_segment;
+static unsigned replay_dropped, replay_period; /* replay_pace() state (n3_play.h) */
 static replay player;
 static struct {
     char path[160];
@@ -324,11 +325,51 @@ static int avc_status_read(char *state, size_t cap, unsigned *segment, char *fil
 }
 /* Continuous watchdog: the worker rewrites avc.status at least once a second,
  * capture gap or not. 8 s without a first status or 6 s without a fresh one
- * means it hangs (SD I/O, OMX): SIGTERM, then SIGKILL 3 s later. */
+ * (both on the monotonic clock, see mtime_watch below) means it hangs (SD I/O,
+ * OMX): SIGTERM, then SIGKILL 3 s later. */
 #define AVC_FIRST_STATUS_US 8000000ULL
 #define AVC_STATUS_STALE_S 6
-static int avc_watchdog_due(int have, time_t age_s, uint64_t since_start_us) {
-    return have ? age_s > AVC_STATUS_STALE_S : since_start_us > AVC_FIRST_STATUS_US;
+
+/* ---- Freshness of a file another process keeps touching (avc.status, analog-ack) ----
+ * Judged on the monotonic clock only: the file's mtime and inode are compared with the
+ * values seen last, never with time(NULL). A wall-clock step (NTP, the RTC set late in
+ * boot) then neither ends a healthy recording or guarded session nor hides a stale one. */
+#if defined(__linux__) || defined(__ANDROID__)
+#define N3_ST_MTIME_NSEC(st) ((long)(st)->st_mtim.tv_nsec)
+#else
+#define N3_ST_MTIME_NSEC(st) 0L /* MinGW host tests: whole seconds */
+#endif
+typedef struct {
+    int seen;
+    int64_t sec;
+    long nsec;
+    uint64_t ino;
+    uint64_t changed_us; /* now_us() of the last change, the first sighting or the reset */
+} mtime_watch;
+static void mtime_watch_reset(mtime_watch *w, uint64_t now) {
+    w->seen = 0;
+    w->changed_us = now;
+}
+/* Microseconds of monotonic time the file has kept this mtime and inode. Any change
+ * counts, also to an earlier mtime (the wall clock was set back). */
+static uint64_t mtime_watch_age(mtime_watch *w, int64_t sec, long nsec, uint64_t ino, uint64_t now) {
+    if (!w->seen || sec != w->sec || nsec != w->nsec || ino != w->ino) {
+        w->seen = 1;
+        w->sec = sec;
+        w->nsec = nsec;
+        w->ino = ino;
+        w->changed_us = now;
+    }
+    return now > w->changed_us ? now - w->changed_us : 0;
+}
+static uint64_t mtime_watch_stat_age(mtime_watch *w, const struct stat *st, uint64_t now) {
+    return mtime_watch_age(w, (int64_t)st->st_mtime, N3_ST_MTIME_NSEC(st), (uint64_t)st->st_ino, now);
+}
+
+static mtime_watch status_watch; /* avc.status of the current worker; reset when one starts */
+/* unchanged_us: how long avc.status has kept its mtime (mtime_watch_age). */
+static int avc_watchdog_due(int have, uint64_t unchanged_us, uint64_t since_start_us) {
+    return have ? unchanged_us > AVC_STATUS_STALE_S * 1000000ULL : since_start_us > AVC_FIRST_STATUS_US;
 }
 static void dvr_collect(input_ctl_t *ic) {
     int kind = atomic_exchange(&svc.done, 0);
@@ -341,6 +382,7 @@ static void dvr_collect(input_ctl_t *ic) {
             playing = 1;
             (void)display_thread_sched(0);
             next_frame = now_us();
+            replay_dropped = replay_period = 0;
             ic->menu.page = MP_CLOSED;
         } else {
             end_replay();
@@ -353,6 +395,7 @@ static void dvr_collect(input_ctl_t *ic) {
             seen_segment = 0;
             term_sent = 0;
             watchdog_at = started + 1000000ULL;
+            mtime_watch_reset(&status_watch, started);
         } else {
             if (svc.spawn_pid > 0)
                 worker = svc.spawn_pid; /* stopped while spawning: let it exit and reap it */
@@ -415,7 +458,8 @@ static void dvr_poll(input_ctl_t *ic) {
             if (term_sent) {
                 if (now - term_at > 3000000ULL)
                     kill(worker, SIGKILL);
-            } else if (avc_watchdog_due(have, have ? time(NULL) - st.st_mtime : 0, now - started)) {
+            } else if (avc_watchdog_due(have, have ? mtime_watch_stat_age(&status_watch, &st, now) : 0,
+                                        now - started)) {
                 kill(worker, SIGTERM);
                 term_sent = 1;
                 term_at = now;
@@ -455,6 +499,8 @@ static void dvr_poll(input_ctl_t *ic) {
  * the lease fresh and returns to O4 if the acknowledgement goes stale.
  * Without a matching lease and ack this is a legacy (UI stopped) session. */
 static int guard_on;
+#define GUARD_ACK_STALE_US 3000000ULL /* the menu rewrites analog-ack every 0.5 s (n3_guard.h) */
+static mtime_watch ack_watch;          /* reset when the guard attaches or is handed off */
 static int guard_matched(void) {
     char lease[96], ack[96];
     int fd = open(AVC_LEASE, O_RDONLY | O_CLOEXEC);
@@ -500,11 +546,13 @@ static int guard_alive(void) {
         if (!guard_matched())
             return 1;
         guard_on = 1;
+        mtime_watch_reset(&ack_watch, now);
         fprintf(stderr, "UI guard attached\n");
     }
     if (access(GUARD_HANDOFF, F_OK) == 0) {
         /* Back to a legacy (UI stopped) session; guarded again once lease and ack match. */
         guard_on = 0;
+        mtime_watch_reset(&ack_watch, now);
         if (lease_lock_fd >= 0) {
             close(lease_lock_fd);
             lease_lock_fd = -1;
@@ -514,7 +562,8 @@ static int guard_alive(void) {
     }
     lease_lock_hold(); /* retried every check until it is taken */
     struct stat st;
-    if (stat(AVC_ACK, &st) || time(NULL) - st.st_mtime > 3 || utimensat(AT_FDCWD, AVC_LEASE, NULL, 0)) {
+    if (stat(AVC_ACK, &st) || mtime_watch_stat_age(&ack_watch, &st, now) > GUARD_ACK_STALE_US ||
+        utimensat(AT_FDCWD, AVC_LEASE, NULL, 0)) {
         fprintf(stderr, "UI guard lost; returning to O4\n");
         return 0;
     }

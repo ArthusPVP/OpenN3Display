@@ -2,6 +2,28 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.6.3] — (2026-12-21)
+
+- **Analog: lower glass-to-glass latency (`40–50 ms`) & stutter elimination (`s2_sdr_daemon`, `n3_analog_disp`).**
+  - **Core-0 I/Q demod pinning (`s2_sdr_daemon_n3.c`):** Moved `iq_demod_main` (`SCHED_FIFO 38`) off Cores 1–2 (where it contended with CVBS decode and NV12 scaling helpers) onto Core 0 below the USB3 reader (`SCHED_FIFO 45`). Live on N3 (`QUAD4R` 10 MHz): jumped from `48–55 fps / 26–39 ms lat_us / restage=74–100 / rtdrop=13` to **`59.8–60.2 fps / 8.3–12.4 ms lat_us / restage=0 / 0 new rtdrop / 0 new holes`**, cutting 240 fps glass-to-glass latency to **40–50 ms** (on par with a conventional analog receiver).
+  - **64-row chunked pre-staging (`n3_analog_disp.c`):** Pre-stages ready YUV strips in 64-row chunks while the field is still decoding and reports `restage=` on the `shm3:` status line.
+  - **Opt-in vsync / beam-racing telemetry (`n3_vsync.h`, `n3_analog_disp.c`):** Added opt-in developer flags `/data/local/tmp/odji/exp_vsync`, `exp_race`, and `exp_helper_cores` (all **OFF by default**, zero overhead when absent).
+  - **Per-session `Quality` preset & L2 auto-retry:** `Quality` stays per-session so a cold restart never traps the goggles in a slow mode.
+- **Analog: RF/MRC/DC noise & 4-antenna `QUAD` reliability fixes (`s2_ap_hook.bin`, `s2_sdr_daemon`).**
+  - **Unbiased MRC4 reference weight (`sdr/n3_mrc4_iq.h`):** Computes the reference chain weight from the strongest non-reference chain magnitude instead of the noise-biased self-dot product (`+1.25 to +4.0 dB` at weak SNR).
+  - **Clean AGC gain-step transitions (`s2_ap_hook.c`):** Stops cold-reseeding coherent MRC4 weights on every AGC gain step, eliminating 1-field sparkle bursts (`24,573 / 24,576 B`).
+  - **Exact CP half-LSB DC bias cancellation (`sdr/n3_iq_demod.h`):** Adds `+8192` Q14 rounding in the 9-tap NEON/scalar IF FIR to cancel the CP `asr #8` `-0.5 LSB` floor DC.
+  - **4-antenna `QUAD` path-mode alignment & cold-start rate recovery (`s2_sdr_daemon_n3.c`):** Before a 10 MHz `QUAD4R` tune, `quad_path_align()` shifts any mode-3 chains (`RX0`/`RX1`) to mode 2 over `CMD_R32`/`CMD_W32` (0 hook bytes) with readback verification, rollback on mismatch, and restore on revert to stock digital (live-verified on N3: `[quad] aligned path modes 3->2 (mask=0xd, was m0..m3=3,2,3,3)`). Keeps `quad_path_mode_check()` as a `DUAL` safety net if taps cannot be moved, and performs one orderly Sparrow2 reset on cold-start ring-rate refusal before the first picture (mid-flight stays reset-free).
+  - **PAL despiker immediate-neighbor guard (`sdr/cvbs/cvbs_line.c`):** Requires immediate-neighbor agreement on PAL so moving 2–3 row horizontal bars are not notched (NTSC byte-identical).
+  - **Weak-signal CVBS sync holdover (PR #40):** Preserves horizontal/vertical sync tracking through brief signal fades without false snow flashes.
+- **Analog DVR: 1080p60 MP4 replay at 1.0× real time (GitHub issue #46, `n3_play.h`, `n3_dvr.h`).**
+  - Requests 3 H.264 frame decode threads across Cores 1–3, decodes YUV420P directly into NV12 via NEON (`play_to_nv12`), and adds `replay_pace()` frame pacing so 1080p60 clips play at real time instead of ~0.33× slow motion. Live-verified on N3 (`Replay H.264 decoder: 3 frame threads (rc=0)`, `50.2 fps` decode on 12 Mbps 1080p60, `2.5×` faster).
+- **Persistence, DVR, PC app & tooling hardening:**
+  - **OpenDJI preflight check (PR #44):** Validates bundled/installed OpenDJI files before guided installation and reports missing or damaged packages cleanly.
+  - **Head-tracking harness (PR #18):** Added head-tracking integration harness.
+  - **Persistence & DVR safety (#25, #26, #27):** Foreground synchronous re-arm with SHA-256 install check, `dji_services` backup, monotonic DVR watchdog/guard staleness, `DJI_9999` wrap, safe `analog.conf` save, and 29 host/PC-streaming/script bug fixes.
+  - **Docs:** Refreshed `README.md`, `docs/SETUP.md`, and `docs/images/goggles-analog.png` to match the new Barlow/tile goggles UI.
+
 ## [0.6.2] — (2026-12-20)
 
 - **Analog: coherent 4-antenna MRC I/Q pipeline (`QUAD4R` default at 10 MHz) & A55 NEON IF LPF (`s2_cp_hook_n3.bin`, `s2_ap_hook.bin`, `s2_sdr_daemon`).**

@@ -269,6 +269,40 @@ static void writer_test(void) {
     buffer bad = frame(1, 100);
     bad.nOffset = bad.nAllocLen;
     assert(avc_queue_output(&wr.ring, &bad) < 0);
+    bad = frame(1, 100);
+    bad.pBuffer = NULL;
+    assert(avc_queue_output(&wr.ring, &bad) < 0);
+
+    /* Issue #27: an empty output buffer is nothing to write, not an error; nothing is queued. */
+    const unsigned tail0 = atomic_load(&wr.ring.tail);
+    buffer empty = frame(3, 100);
+    empty.nFilledLen = 0;
+    assert(avc_queue_output(&wr.ring, &empty) == AVC_QUEUE_EMPTY);
+    empty.nOffset = empty.nAllocLen; /* at the very end, still in bounds */
+    assert(avc_queue_output(&wr.ring, &empty) == AVC_QUEUE_EMPTY);
+    empty.nFlags = OMX_BUFFERFLAG_EXTRADATA | OMX_BUFFERFLAG_EOS;
+    assert(avc_queue_output(&wr.ring, &empty) == AVC_QUEUE_EMPTY);
+    assert(atomic_load(&wr.ring.tail) == tail0);
+
+    /* Issue #27: buffers without a picture (SEI, AUD, parameter sets alone) in an active
+     * recording, and one before the first IDR, never end it; every picture is in the file. */
+    static uint8_t sei[] = {0, 0, 0, 1, 0x06, 0x05, 0x01, 0x00, 0x80};
+    static uint8_t aud[] = {0, 0, 0, 1, 0x09, 0xf0};
+    static uint8_t sets[] = {0, 0, 0, 1, 0x67, 100, 0, 52, 1, 0, 0, 0, 1, 0x68, 1}; /* as in frame(0) */
+    uint8_t *const extras[] = {sei, aud, sets};
+    const unsigned extra_len[] = {sizeof sei, sizeof aud, sizeof sets};
+    writer_begin();
+    for (unsigned i = 0; i < 90; i++) {
+        if (i % 10 == 0 || i == 1) {
+            buffer x = {.pBuffer = extras[i / 10 % 3], .nAllocLen = extra_len[i / 10 % 3],
+                        .nFilledLen = extra_len[i / 10 % 3], .nTimeStamp = 1000 + i * 16683ll};
+            while (!avc_queue_output(&wr.ring, &x)) usleep(1000);
+        }
+        buffer b = frame(i, 500);
+        while (!avc_queue_output(&wr.ring, &b)) usleep(1000);
+    }
+    writer_end();
+    assert(!wr.failed && !wr.full && wr.kept && clip_frames("writer0.mp4") == 90);
 
     /* Rollover at an IDR, nothing lost between the files. */
     writer_begin();
@@ -305,10 +339,28 @@ static void writer_test(void) {
     assert(clip_frames("writer0.mp4") == AVC_ROLL_FRAMES);
 }
 
+/* The ring (avc_extra_size) and the writer (mp4_extra) read an encoder extra-data list the same way:
+ * whatever the ring keeps, the writer takes. An end mark whose size field is 0 or garbage ended the
+ * list for the ring but failed the recording in the writer (audit 2026-12-21). */
+static void extra_agree_test(void) {
+    static n3_mp4 m;
+    static const uint32_t end_sizes[] = {0, 7, 19, 20, 0xffffffffu};
+    for (unsigned i = 0; i < sizeof end_sizes / sizeof end_sizes[0]; i++) {
+        uint8_t list[44] = {24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 4, 0, 0, 0};
+        for (int k = 0; k < 4; k++) list[24 + k] = (uint8_t)(end_sizes[i] >> 8 * k); /* end mark: type 0 at +12 */
+        assert(avc_extra_size(list + 24, 20) == 20 && !mp4_extra(&m, list + 24, 20));
+        assert(avc_extra_size(list, sizeof list) == 44 && !mp4_extra(&m, list, 44));
+    }
+    /* A broken entry that is not the end mark is still refused by both. */
+    uint8_t bad[24] = {8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0};
+    assert(!avc_extra_size(bad, sizeof bad) && mp4_extra(&m, bad, sizeof bad) == -1);
+    assert(!m.nsps && !m.npps && !m.count);
+}
 int main(void) {
     raw_test();
     jitter_test();
     ring_test();
+    extra_agree_test();
     writer_test();
     puts("n3_avc_writer: all tests passed");
     return 0;

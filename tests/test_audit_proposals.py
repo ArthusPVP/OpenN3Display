@@ -112,7 +112,7 @@ typedef unsigned int u32;
 #define ODJI_CAP_IQ_MRC (1u << 6)   /* not read by ant_in_use: 20 MHz is always AUTO */
 #define ANT_DUAL 5u
 #define ANT_QUAD 6u
-static int g_dual_fallback, g_video_mode;
+static int g_dual_fallback, g_video_mode, g_quad_pa_fallback;
 static u32 g_rf_bw = 4u, g_hook_caps = ODJI_CAP_QUAD, g_cp_ready;
 static int g_locked_ntsc = 1;
 #define FM_FIELD_NTSC_B 1u

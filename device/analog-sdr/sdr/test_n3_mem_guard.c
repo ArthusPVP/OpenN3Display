@@ -46,6 +46,12 @@ int main(void)
     CHECK(n3_w32_forbidden(0x71201ddcu) && n3_w32_forbidden(0x71201ddeu) && n3_w32_forbidden(0x71201dd9u));
     CHECK(!n3_w32_forbidden(0x71201dd8u) && !n3_w32_forbidden(0x71201de0u));
     CHECK(!n3_w32_forbidden(0x73029db0u) && !n3_w32_forbidden(0x7124fff4u) && !n3_w32_forbidden(0x50020000u));
+    /* the CP control page: the CP hook stores at a job's dst unchecked, so no word of the page may be written,
+     * including a word that only overlaps its first or last byte; its neighbours stay writable */
+    CHECK(n3_w32_forbidden(0x611ff000u) && n3_w32_forbidden(0x611ff00cu) && n3_w32_forbidden(0x611ff050u));
+    CHECK(n3_w32_forbidden(0x611ff06cu) && n3_w32_forbidden(0x611ffffcu));
+    CHECK(n3_w32_forbidden(0x611feffdu) && n3_w32_forbidden(0x611fffffu));
+    CHECK(!n3_w32_forbidden(0x611feffcu) && !n3_w32_forbidden(0x61200000u) && !n3_w32_forbidden(0x61180000u));
     /* every address the hook itself refuses is refused here too */
     for (uint32_t a = 0x52070000u; a < 0x520b0000u; a += 4u)
         CHECK(n3_w32_forbidden(a) == (a >= 0x52080000u && a < 0x520a0000u));

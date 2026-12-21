@@ -174,8 +174,10 @@ def test_shm3_line_keeps_its_fields_and_adds_the_timing() -> None:
     fmt = fmt[:fmt.index("\\n\"")]
     keys = re.findall(r"([\w]+)=", fmt)
     assert keys == ["frames", "fps", "freq", "rssi", "hsync", "mode", "blit_us", "fmt", "scale_us", "work_us",
-                    "blit_max_us", "work_max_us", "inflight", "recyc_us", "recyc_n", "recyc_min_us", "lat_us"]
+                    "blit_max_us", "work_max_us", "inflight", "recyc_us", "recyc_n", "recyc_min_us", "lat_us",
+                    "restage"]
     assert "lat_us=%u/%u" in fmt  # p50/p95 of push - slot ts_us over the 2 s window
+    assert "restage=%u%s%s" in fmt  # frames scaled from row 0 at commit; then the two opt-in experiment strings
 
 
 def test_latency_is_field_arrival_to_push() -> None:
@@ -248,10 +250,22 @@ HARNESS = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+/* Failures save_analog_conf must survive (issue #27): a write error, a failed close, a failed rename. */
+static int fail_write, fail_close, fail_rename;
+static int test_ferror(FILE *f) { return fail_write || (ferror)(f); }
+static int test_fclose(FILE *f) { int r = (fclose)(f); return fail_close ? EOF : r; }
+static int test_rename(const char *from, const char *to)
+{
+    if (fail_rename) return -1;
 #ifdef _WIN32
-static int test_rename(const char *from, const char *to) { remove(to); return (rename)(from, to); }
-#define rename(a, b) test_rename(a, b)
+    remove(to);
 #endif
+    return (rename)(from, to);
+}
+#define ferror(f) test_ferror(f)
+#define fclose(f) test_fclose(f)
+#define rename(a, b) test_rename(a, b)
 #define ANALOG_CONF_PATH "analog.conf"
 #define ANALOG_CONF_VERSION 3
 @DEFINES@
@@ -322,6 +336,16 @@ int main(void)
     put("conf_v=1\npreset=0\n");
     load_and_apply_analog_conf(&ic, 0, 0);
     CHECK(neutral(&ic) && !sent_tuning() && ic.preset == 1);
+    /* A saved QUALITY (the older decoder: 36 fps, lat_us ~40 ms) is never restored at start. */
+    ic = fresh();
+    put("conf_v=3\npreset=0\n");
+    load_and_apply_analog_conf(&ic, 0, 0);
+    CHECK(ic.preset == 1 && strstr(sent, "set-preset 1\n"));
+    ic = fresh();
+    ic.preset = 0;   /* whatever the caller had: a saved HYBRID is HYBRID */
+    put("conf_v=3\npreset=1\n");
+    load_and_apply_analog_conf(&ic, 0, 0);
+    CHECK(ic.preset == 1);
     ic = fresh();
     put(NULL);
     load_and_apply_analog_conf(&ic, 0, 0);
@@ -390,6 +414,29 @@ int main(void)
     CHECK(f && fread(text, 1, sizeof text - 1, f) > 0);
     if (f) fclose(f);
     CHECK(strncmp(text, "conf_v=3\n", 9) == 0);
+    /* A failed write, close or rename leaves the last good analog.conf and no .tmp behind. */
+    for (int how = 0; how < 3; how++) {
+        put("conf_v=3\nbrightness=5\n");
+        ic = fresh();
+        ic.brightness = -15;
+        fail_write = how == 0;
+        fail_close = how == 1;
+        fail_rename = how == 2;
+        save_analog_conf(&ic);
+        fail_write = fail_close = fail_rename = 0;
+        FILE *g = fopen(ANALOG_CONF_PATH, "r");
+        char kept[256] = { 0 };
+        CHECK(g && fread(kept, 1, sizeof kept - 1, g) > 0);
+        if (g) fclose(g);
+        CHECK(strcmp(kept, "conf_v=3\nbrightness=5\n") == 0);
+        CHECK(access(ANALOG_CONF_PATH ".tmp", F_OK) != 0);
+    }
+    ic = fresh();
+    ic.brightness = -15;
+    save_analog_conf(&ic); /* and the next good save replaces it */
+    back = fresh();
+    load_and_apply_analog_conf(&back, 0, 0);
+    CHECK(back.brightness == -15 && access(ANALOG_CONF_PATH ".tmp", F_OK) != 0);
     /* One menu step, round at the ends; the text the menu shows */
     CHECK(picture_adj_step(0, 1) == 5 && picture_adj_step(0, -1) == -5);
     CHECK(picture_adj_step(20, 1) == -20 && picture_adj_step(-20, -1) == 20);

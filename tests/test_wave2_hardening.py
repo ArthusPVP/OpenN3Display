@@ -670,7 +670,9 @@ def test_hybrid_default_with_one_time_migration_and_full_height_quality_mp4() ->
     assert "ic->preset = 1;" in disp
     assert "#define ANALOG_CONF_VERSION 3" in disp
     load = _c_func(disp, "static void load_and_apply_analog_conf(")
-    assert "if (saved_preset >= 0 && conf_v >= 2) ic->preset = saved_preset;" in load
+    assert "if (saved_preset == 1 && conf_v >= 2) ic->preset = 1;" in load
+    # a saved QUALITY (36 fps, lat_us ~40 ms) is never restored at start: no session inherits it by accident
+    assert "ic->preset = saved_preset" not in load and "ic->preset = 0" not in load
     # Decoder preferences reach the daemon even without a conf file.
     assert "while (fp && fgets(" in load and "if (!fp) return;" not in load
     assert "conf_v=%d" in _c_func(disp, "static void save_analog_conf(")

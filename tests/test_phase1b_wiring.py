@@ -324,6 +324,16 @@ int main(void)
     put("conf_v=1\npreset=0\n");
     load_and_apply_analog_conf(&ic, 0, 0);
     CHECK(neutral(&ic) && !sent_tuning() && ic.preset == 1);
+    /* A saved QUALITY (the older decoder: 36 fps, lat_us ~40 ms) is never restored at start. */
+    ic = fresh();
+    put("conf_v=3\npreset=0\n");
+    load_and_apply_analog_conf(&ic, 0, 0);
+    CHECK(ic.preset == 1 && strstr(sent, "set-preset 1\n"));
+    ic = fresh();
+    ic.preset = 0;   /* whatever the caller had: a saved HYBRID is HYBRID */
+    put("conf_v=3\npreset=1\n");
+    load_and_apply_analog_conf(&ic, 0, 0);
+    CHECK(ic.preset == 1);
     ic = fresh();
     put(NULL);
     load_and_apply_analog_conf(&ic, 0, 0);

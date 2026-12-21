@@ -1382,8 +1382,13 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
     }
     if (fp) fclose(fp);
     /* Confs written before conf_v=2 saved the old QUALITY default, not a choice:
-     * move them to HYBRID once; conf_v=2 saved chroma_smooth=1 as v0.6.0's default. */
-    if (saved_preset >= 0 && conf_v >= 2) ic->preset = saved_preset;
+     * move them to HYBRID once; conf_v=2 saved chroma_smooth=1 as v0.6.0's default.
+     * A saved QUALITY is not restored either: it is the older decoder, kept to compare, and decodes at about
+     * 36 fps with lat_us near 40 ms (ANALOG_RESEARCH section 37), so a comparison left on must not become every
+     * later session's picture. It still works for the session it is chosen in (Settings > Decoder). */
+    if (saved_preset == 1 && conf_v >= 2) ic->preset = 1;
+    if (saved_preset == 0 && conf_v >= 2)
+        fprintf(stderr, "n3_analog_disp: saved preset=Quality not restored at start (Hybrid; Quality is per session)\n");
     if (conf_v >= 2 && (saved_rf_bw == 4 || saved_rf_bw == 5)) ic->rf_bw = saved_rf_bw;
     if (saved_chroma >= 0 && conf_v >= ANALOG_CONF_VERSION) ic->chroma_smooth = saved_chroma;
     /* Always push the decoder preferences (defaults when there is no conf), so the

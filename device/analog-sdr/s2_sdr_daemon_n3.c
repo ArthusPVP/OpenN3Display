@@ -574,6 +574,15 @@ static struct odji_req     g_spec_req;
 static int g_spec_pending  = 0; /* request queued at the M7; its header + data not read yet */
 static int g_spec_urb_live = 0; /* OUT URB submitted, not reaped yet */
 static int g_spec_disabled = 0; /* set if a queued request never reached the M7 */
+/* A request that never reached the M7 turns L2 off only for a while: on again after 10 s, then after 20 s, then
+ * off until the link reopens; a minute without another miss starts the count again. A miss stalls the stream for
+ * SPEC_HDR_TMO_MS and is resent (spec_read_hdr), so the protocol stays in step whichever way it goes, and the
+ * worst case is two more of those stalls a session, against L2 lost for the whole session before. */
+#define SPEC_RETRY_MAX     2u
+#define SPEC_RETRY_BASE_US 10000000ULL
+#define SPEC_RETRY_QUIET_US 60000000ULL
+static u32 g_spec_miss_n;        /* misses in the current run of them */
+static u64 g_spec_miss_us;       /* the last miss (0: L2 is not off for a miss) */
 static int g_spec_sent_ok  = 0; /* the queued request's OUT transfer completed in full */
 #define SPEC_HDR_TMO_MS 500u     /* a queued epoch's header normally follows within a few ms */
 
@@ -3793,8 +3802,18 @@ static void bb_resume_worker(void)
 /* Stream exact `total` bytes directly from USB 3.0 Bulk IN into g_bb_ring as EVERY 2048 B
  * (133 us!) async URB completes! Remembers 2048 B CherryUSB framing after first transfer so
  * subsequent epochs skip the sync probe and launch all 16 async URBs immediately! */
+/* L2 was turned off for a missing request: back on once its backoff has passed (SPEC_RETRY_MAX times). */
+static void spec_retry_check(u64 now)
+{
+    if (!g_spec_disabled || !g_spec_miss_us || g_spec_miss_n == 0u || g_spec_miss_n > SPEC_RETRY_MAX) return;
+    if (now - g_spec_miss_us < (SPEC_RETRY_BASE_US << (g_spec_miss_n - 1u))) return;
+    g_spec_disabled = 0;
+    err_str("s2_sdr_daemon: L2 epoch pipelining back on after a missing request\n");
+}
+
 static void spec_submit(int fd, const struct odji_req *next)
 {
+    if (next && g_spec_disabled && g_spec_miss_us) spec_retry_check(now_us());
     if (!next || g_spec_disabled || g_spec_pending || g_spec_urb_live) return;
     g_spec_req = *next;
     g_spec_sent_ok = 0;
@@ -3831,7 +3850,15 @@ static int spec_read_hdr(int fd, struct odji_rsp *rsp, u32 tmo)
     if (rc == 0) return 0;
     if (g_spec_sent_ok) return bulk_read_exact(fd, (u8 *)rsp, sizeof(*rsp), tmo);
     g_spec_disabled = 1;
-    err_str("s2_sdr_daemon: queued epoch request never reached the M7 -> pipelining off\n");
+    {
+        const u64 t = now_us();
+        if (!g_spec_miss_us || t - g_spec_miss_us > SPEC_RETRY_QUIET_US) g_spec_miss_n = 0u;
+        g_spec_miss_n++;
+        g_spec_miss_us = t;
+    }
+    err_str(g_spec_miss_n <= SPEC_RETRY_MAX
+            ? "s2_sdr_daemon: queued epoch request never reached the M7 -> pipelining off for a while\n"
+            : "s2_sdr_daemon: queued epoch request never reached the M7 -> pipelining off until the link reopens\n");
     if (bulk_xfer(fd, EP_OUT, &g_spec_req, sizeof(g_spec_req), 2000) != (s64)sizeof(g_spec_req)) return -1;
     return bulk_read_exact(fd, (u8 *)rsp, sizeof(*rsp), tmo);
 }
@@ -3849,6 +3876,7 @@ static void pipe_epoch_fallback(void)
 {
     if (g_spec_disabled) return;
     g_spec_disabled = 1;
+    g_spec_miss_us = 0ULL;   /* off until the link reopens, not on a timer */
     err_str("s2_sdr_daemon: stream read failed with L2 epoch pipelining -> pipelining off until the link reopens\n");
 }
 

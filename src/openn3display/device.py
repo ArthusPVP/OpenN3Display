@@ -62,21 +62,28 @@ mkdir -p /data/local/tmp/odji || exit 1
 mkdir "/data/local/tmp/odji/persist_boot_${BOOT_ID}.done" 2>/dev/null || exit 0
 log "persist_ran_boot_${BOOT}_$(date +%s) ctx=${CTX}"
 
+# 0) Boots in a row that ended within 60 s. Read once here, before section 1 counts
+# this boot, so section 3 sees the value this boot started with.
+EARLY=$(cat /cache/upgrade_test/early_boots 2>/dev/null)
+case "$EARLY" in ''|*[!0-9]*) EARLY=0 ;; esac
+
 # 1) Arm the next boot. upgrade_test clears the trigger just before it starts this
 # script, so a boot that ends before the trigger is written again loses ADB and the
 # menu (2026-12-15, boot 313, with the fixed 8 s wait used until then). Write it now
-# and check it once a second. After 3 boots in a row that ended within 20 s, wait 8 s
-# first: a start that keeps failing then ends in a stock boot.
+# and check it once a second for 20 s. After 3 boots in a row that ended within 60 s,
+# wait 8 s first and skip on_boot.sh (section 3): a start that keeps failing then
+# ends in a stock boot. The count is cleared only at 60 s, so a boot that ends while
+# the menu attaches (15-30 s after boot) still counts.
 (
   CMD="/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"
   LEN=$(printf '%s' "$CMD" | busybox wc -c)
-  EARLY=$(cat /cache/upgrade_test/early_boots 2>/dev/null)
-  case "$EARLY" in ''|*[!0-9]*) EARLY=0 ;; esac
   echo $((EARLY + 1)) > /cache/upgrade_test/early_boots
   sync
+  WAITED=0
   if [ "$EARLY" -ge 3 ]; then
     log "rearm_delayed_boot_${BOOT} early_boots=${EARLY}"
     sleep 8
+    WAITED=8
   fi
   I=0
   while [ $I -lt 20 ]; do
@@ -91,6 +98,8 @@ log "persist_ran_boot_${BOOT}_$(date +%s) ctx=${CTX}"
     sleep 1
     I=$((I + 1))
   done
+  sleep $((60 - 20 - WAITED))
+  [ -f /cache/upgrade_test/persist.sh ] || exit 0
   echo 0 > /cache/upgrade_test/early_boots
   sync
 ) >/dev/null 2>&1 </dev/null &
@@ -117,7 +126,9 @@ log "persist_ran_boot_${BOOT}_$(date +%s) ctx=${CTX}"
 # 3) Optional standalone user boot hook (/data/dji/on_boot.sh)
 (
   sleep 10
-  if [ -f /data/dji/on_boot.sh ]; then
+  if [ "$EARLY" -ge 3 ]; then
+    log "on_boot_skipped_boot_${BOOT} early_boots=${EARLY}"
+  elif [ -f /data/dji/on_boot.sh ]; then
     log "on_boot_start_boot_${BOOT}"
     /system/bin/sh /data/dji/on_boot.sh >> "$LOG" 2>&1
     log "on_boot_rc_$?_boot_${BOOT}"

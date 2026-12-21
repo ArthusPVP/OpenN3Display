@@ -961,7 +961,20 @@ restore_glasses_ui() {
     setprop dji.glasses_service 1
 }
 
+# A signal during recovery used to run the caller's trap, which calls do_recover
+# again: the new call blocks on flock -x 9 while this same shell holds the lock
+# from the first, so recovery never finished. Ignore INT/TERM/HUP while it runs,
+# then put the default action back (every caller either had the default or exits
+# right after).
 do_recover() {
+    trap '' INT TERM HUP
+    do_recover_locked "$@"
+    recover_rc=$?
+    trap - INT TERM HUP
+    return "$recover_rc"
+}
+
+do_recover_locked() {
     # Canonical single-owner recovery state machine:
     #   TEARDOWN_DAEMONS (DVFS + display + SDR daemon) -> RESTORE_SPARROW2 -> VERIFY_UI (0x1c00)
     no_ui=0
@@ -1089,6 +1102,18 @@ case "$cmd" in
             echo "ERROR: Analog session already active"
             exit 3
         fi
+        # A session started from Settings > Analog runs as start_dji_system, where su cannot
+        # see its processes. Its markers are not a failed clean-up: do_recover below would
+        # reset the radio under it. start-menu and synth-menu are that session's own start
+        # (n3_menu_supervisor.sh writes MENU_SESSION just before it runs them).
+        case "$cmd" in
+            start|synth|scan)
+                if mark_is_ours "$MENU_SESSION"; then
+                    echo "ERROR: Analog session already active"
+                    exit 3
+                fi
+                ;;
+        esac
         if [ -e "$GFSK_MARK" ] || [ -e "$PERF_MARK" ] || [ -e "$MEDIA_MARK" ] || [ -e "$LEASE" ] || [ -e "$ACK" ]; then
             do_recover || exit 1
         fi

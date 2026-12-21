@@ -247,7 +247,7 @@ run_sh() {{ echo "setup $2" >> ./calls; }}
 
 def test_recovery_still_pings_before_it_decides_to_revert() -> None:
     """A wrong marker must never leave a hooked radio behind: only the check after a revert trusts it."""
-    rec = _func(_read("n3_analog_launcher.sh"), "do_recover")
+    rec = _func(_read("n3_analog_launcher.sh"), "do_recover_locked")
     before, after = rec.split('s2_rf_switch.sh" revert', 1)
     assert '[ "$force_revert" -eq 1 ] || hook_live; then' in before and "hook_mark" not in before
     assert '[ "$(hook_mark)" != other ] && hook_live' in after

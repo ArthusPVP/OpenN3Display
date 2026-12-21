@@ -329,7 +329,8 @@ def _boot(tmp_path, *, ends_after=None, clears_at=(0,), uninstall_at=None):
     up = tmp_path / "up"
     up.mkdir(exist_ok=True)
     (up / "persist.sh").touch()
-    part = PERSIST_SCRIPT[PERSIST_SCRIPT.index("# 1)"):PERSIST_SCRIPT.index("# 2)")]
+    # Section 0 reads the early-boot count that section 1 updates.
+    part = PERSIST_SCRIPT[PERSIST_SCRIPT.index("# 0)"):PERSIST_SCRIPT.index("# 2)")]
     part = part.replace("/cache/upgrade_test/", "./up/").replace(">/dev/null 2>&1 </dev/null &", "")
     # The stored command has to keep its real path.
     part = re.sub(r'CMD="[^"]*"', 'CMD="/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"', part)

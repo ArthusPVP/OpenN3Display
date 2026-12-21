@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * test_video0_rx.c — Host unit test for v0_link.h (latest-frame mailbox, IDR
- * gate, back-channel codec, reconnect session policy, sender pacer and IDR
- * policy, oversize AU policy). Builds with any host C compiler; no Android
- * headers. The socket-level framing loop is tested in test_video0_rx_framing.c.
+ * test_video0_rx.c — Host unit test for v0_link.h (latest-frame mailbox and its
+ * --max-queued rule, IDR gate, back-channel codec, reconnect session policy,
+ * sender pacer and IDR policy, oversize AU policy). Builds with any host C
+ * compiler; no Android headers. The socket-level framing loop is tested in
+ * test_video0_rx_framing.c.
  *
  * License: GPL-3.0-or-later, see LICENSE.
  */
@@ -349,6 +350,80 @@ static void test_pacer(void)
     fprintf(stderr, "pacer: caps hold on 60-240 Hz desktops\n");
 }
 
+/* Ideal timer: a held capture is encoded the moment the pacer allows it unless a
+ * newer capture arrives first (newest wins). Returns encodes per second; *max_hold
+ * is the longest time a capture waited for its encode. */
+static double run_pacer_hold(double hz, int cap, double seconds, uint64_t *max_hold)
+{
+    v0_pace_t p;
+    v0_pace_init(&p, cap);
+    const double period = 1e6 / hz;
+    const long n = (long)(seconds * hz);
+    long encoded = 0;
+    *max_hold = 0;
+    for (long k = 0; k < n; k++) {
+        const uint64_t arrive = (uint64_t)((double)k * period);
+        const uint64_t next = (uint64_t)((double)(k + 1) * period);
+        uint64_t t = arrive;
+        if (!v0_pace_ready(&p, t)) {
+            /* The wait the sender passes to AcquireNextFrame is long enough. */
+            CHECK(v0_pace_ready(&p, t + 1000ULL * v0_pace_wait_ms(&p, t)));
+            while (t < next && !v0_pace_ready(&p, t)) t += 10;
+        }
+        if (t >= next) continue;                       /* superseded by a newer capture */
+        if (t - arrive > *max_hold) *max_hold = t - arrive;
+        v0_pace_mark(&p, t);
+        encoded++;
+    }
+    return (double)encoded / seconds;
+}
+
+/* A "60 Hz" panel that really runs at 60.02-60.2 Hz against the default cap of 60:
+ * every capture used to land just before its slot and was held, the hold growing
+ * each frame to a whole frame (16.6 ms at 60.05 Hz) and starting again. Now such a
+ * desktop is encoded on arrival, while a clearly faster one is still capped. */
+static void test_pacer_near_rate(void)
+{
+    static const struct { double hz; int cap; } near[] = {
+        { 60.02, 60 }, { 60.05, 60 }, { 60.2, 60 }, { 120.05, 120 }, { 144.1, 144 },
+    };
+    for (unsigned i = 0; i < sizeof near / sizeof *near; i++) {
+        uint64_t hold;
+        double fps = run_pacer_hold(near[i].hz, near[i].cap, 120.0, &hold);
+        if (hold >= 100 || fps < near[i].hz - 0.1)
+            fprintf(stderr, "pacer: %.2f Hz cap %d -> %.2f fps, max hold %u us\n",
+                    near[i].hz, near[i].cap, fps, (unsigned)hold);
+        CHECK(hold < 100);                             /* encoded on arrival */
+        CHECK(fps > near[i].hz - 0.1);                 /* no capture dropped */
+    }
+    static const struct { double hz; int cap; } fast[] = {
+        { 61.0, 60 }, { 75.0, 60 }, { 144.0, 60 }, { 165.0, 120 }, { 240.0, 120 },
+    };
+    for (unsigned i = 0; i < sizeof fast / sizeof *fast; i++) {
+        uint64_t hold;
+        double fps = run_pacer_hold(fast[i].hz, fast[i].cap, 20.0, &hold);
+        const double cap = fast[i].cap;
+        if (fps > cap * (1.0 + 1.0 / V0_PACE_SLACK_DIV) + 0.05 || fps < cap - 1.0)
+            fprintf(stderr, "pacer: %.1f Hz cap %d -> %.2f fps\n", fast[i].hz, fast[i].cap, fps);
+        CHECK(fps <= cap * (1.0 + 1.0 / V0_PACE_SLACK_DIV) + 0.05);
+        CHECK(fps >= cap - 1.0);
+    }
+    /* Uncapped never waits. */
+    v0_pace_t u;
+    v0_pace_init(&u, 0);
+    v0_pace_mark(&u, 1000);
+    CHECK(v0_pace_ready(&u, 1001) && v0_pace_wait_ms(&u, 1001) == 0);
+}
+
+static void test_max_queued_rule(void)
+{
+    CHECK(v0_max_queued_ok(0, 16));                    /* no cap */
+    CHECK(!v0_max_queued_ok(1, 16));                   /* would freeze the picture */
+    CHECK(v0_max_queued_ok(2, 16) && v0_max_queued_ok(3, 16) && v0_max_queued_ok(16, 16));
+    CHECK(!v0_max_queued_ok(17, 16));
+    CHECK(!v0_max_queued_ok(-1, 16));
+}
+
 /* ---------------------------------------------------------- sender IDR policy */
 static void encode_n(v0_idr_policy_t *p, int n, int *idrs)
 {
@@ -468,6 +543,8 @@ int main(void)
     test_mailbox();
     test_session();
     test_pacer();
+    test_pacer_near_rate();
+    test_max_queued_rule();
     test_idr_policy();
     if (g_fail) {
         fprintf(stderr, "test_video0_rx: %d failure(s)\n", g_fail);

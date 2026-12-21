@@ -244,6 +244,15 @@ static inline int v0_present_room(int in_flight, int max_queued)
     return max_queued <= 0 || in_flight < max_queued;
 }
 
+/* --max-queued: 0 (no cap) or 2..max_bufs. 1 freezes the picture: the frame on
+ * screen leaves the display queue only when the next one replaces it, so with a
+ * single slot nothing is ever pushed again (the host's StreamConfig has the same
+ * rule). */
+static inline int v0_max_queued_ok(int max_queued, int max_bufs)
+{
+    return max_queued == 0 || (max_queued >= 2 && max_queued <= max_bufs);
+}
+
 /* ------------------------------------------ receiver: session / reconnect
  * The receiver keeps its display and decoder for the life of the process (DUSS
  * HAL teardown is not safe to run in-process), keeps the listening socket open,
@@ -304,7 +313,17 @@ static inline int v0_sess_next(const v0_sess_t *s, uint64_t now_us, int stop, in
 /* ------------------------------------------------ sender: frame pacer
  * Caps the encode rate (e.g. 60 fps on a 144 Hz desktop) without adding a queue:
  * a frame captured too early is held and replaced by any newer capture, and is
- * encoded as soon as the minimum interval has elapsed. */
+ * encoded as soon as the minimum interval has elapsed.
+ *
+ * A capture may come up to 1/V0_PACE_SLACK_DIV of an interval early. A "60 Hz"
+ * panel often runs a little fast (60.02 Hz); against the default cap of 60 each
+ * of its captures then lands a few microseconds before its slot and was held.
+ * The hold grew by the rate difference on every frame, up to a whole frame
+ * (16.7 ms) before encoding, and started again. With the slack such a desktop is
+ * encoded as it arrives, at its own rate (at most 0.8 % above the cap). A clearly
+ * faster one (75, 144 Hz) is still held to the cap. */
+
+#define V0_PACE_SLACK_DIV 128u
 
 typedef struct {
     uint64_t min_interval_us; /* 0 = uncapped */
@@ -319,16 +338,22 @@ static inline void v0_pace_init(v0_pace_t *p, int max_fps)
     p->has_last = 0;
 }
 
+/* Time after the last encode from which the next capture may be encoded. */
+static inline uint64_t v0_pace_due_us(const v0_pace_t *p)
+{
+    return p->min_interval_us - p->min_interval_us / V0_PACE_SLACK_DIV;
+}
+
 static inline int v0_pace_ready(const v0_pace_t *p, uint64_t now_us)
 {
-    return !p->has_last || p->min_interval_us == 0 || now_us - p->last_us >= p->min_interval_us;
+    return !p->has_last || p->min_interval_us == 0 || now_us - p->last_us >= v0_pace_due_us(p);
 }
 
 /* Milliseconds to wait before the pacer allows the next encode (0 = now). */
 static inline uint32_t v0_pace_wait_ms(const v0_pace_t *p, uint64_t now_us)
 {
     if (v0_pace_ready(p, now_us)) return 0;
-    uint64_t left = p->min_interval_us - (now_us - p->last_us);
+    uint64_t left = v0_pace_due_us(p) - (now_us - p->last_us);
     return (uint32_t)((left + 999ULL) / 1000ULL);
 }
 
@@ -336,7 +361,9 @@ static inline uint32_t v0_pace_wait_ms(const v0_pace_t *p, uint64_t now_us)
  * the desktop's refresh grid, so an encode is normally up to one refresh period
  * late; the cadence must survive that or the rate falls to a whole divisor of the
  * refresh (144 Hz at a cap of 60 gave 50 fps, and 72 at 120). Only a real gap, two
- * intervals or more behind, restarts it, so nothing bursts after a stall. */
+ * intervals or more behind, restarts it, so nothing bursts after a stall. An early
+ * encode (inside the slack) moves the cadence to it, so a desktop slightly faster
+ * than the cap keeps being encoded on arrival. */
 static inline void v0_pace_mark(v0_pace_t *p, uint64_t now_us)
 {
     if (p->has_last && p->min_interval_us && now_us - p->last_us < 3 * p->min_interval_us) {

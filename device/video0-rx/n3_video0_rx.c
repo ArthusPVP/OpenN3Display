@@ -1190,8 +1190,9 @@ int main(int argc, char **argv)
                 return 2;
             }
         } else if (strcmp(argv[i], "--max-queued") == 0 && i + 1 < argc) {
-            if (parse_int_range(argv[++i], 0, MAX_FRM_BUFS, &max_queued) != 0) {
-                fprintf(stderr, "invalid --max-queued (must be 0..%d)\n", MAX_FRM_BUFS);
+            if (parse_int_range(argv[++i], 0, MAX_FRM_BUFS, &max_queued) != 0 ||
+                !v0_max_queued_ok(max_queued, MAX_FRM_BUFS)) {
+                fprintf(stderr, "invalid --max-queued (must be 0 for no cap, or 2..%d)\n", MAX_FRM_BUFS);
                 return 2;
             }
         } else if (strcmp(argv[i], "--hud") == 0) {

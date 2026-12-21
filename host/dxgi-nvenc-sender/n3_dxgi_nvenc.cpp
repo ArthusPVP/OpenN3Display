@@ -48,7 +48,7 @@
 #include "nvenc_api_ver.h"
 #include "../../device/video0-rx/v0_link.h"
 
-#define N3_SENDER_VERSION "0.4.1"
+#define N3_SENDER_VERSION "0.4.2"
 
 // Re-stamping with the header's own API must give back every *_VER macro unchanged.
 static_assert(n3_nvenc_api(NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION) == NVENCAPI_VERSION, "API bits");
@@ -169,6 +169,7 @@ struct DxgiNvenc {
     ID3D11Device* cap_dev = nullptr;
     ID3D11DeviceContext* cap_ctx = nullptr;
     IDXGIOutputDuplication* dupl = nullptr;
+    UINT cap_output_local = 0; // the chosen output's index on its own adapter (cap_dev's)
     bool dual_adapter = false;
     ID3D11Texture2D* cap_stage = nullptr; // CPU-read staging on iGPU (Optimus only)
     ID3D11Texture2D* nv_upload = nullptr; // BGRA upload target on NVIDIA GPU (Optimus only)
@@ -282,33 +283,56 @@ struct DxgiNvenc {
         LUID nv_luid{};
         LUID cap_luid{};
 
-        // Pass 1: find NVIDIA adapter (and prefer NVIDIA-attached desktop output if present)
+        // Pass 1: --output N is the N-th desktop output counted over all adapters,
+        // the same count as the app's monitor list (SM_CMONITORS). On an Optimus
+        // laptop the panel hangs off the iGPU and an external monitor often off the
+        // NVIDIA GPU; a per-adapter index could never reach that monitor. NVENC runs
+        // on the NVIDIA adapter that owns the chosen output (zero-copy) when there is
+        // one, else on the first NVIDIA adapter.
+        IDXGIAdapter1* first_nv = nullptr;
+        LUID first_nv_luid{};
+        int desktop_outputs = 0;
         for (UINT ai = 0;; ++ai) {
             IDXGIAdapter1* ad = nullptr;
-            if (fac->EnumAdapters1(ai, &ad) == DXGI_ERROR_NOT_FOUND) break;
+            if (FAILED(fac->EnumAdapters1(ai, &ad)) || !ad) break;
             DXGI_ADAPTER_DESC1 desc{};
             ad->GetDesc1(&desc);
-            if (desc.VendorId == 0x10DE && !nv_adapter) {
-                nv_adapter = ad;
-                nv_adapter->AddRef();
-                nv_luid = desc.AdapterLuid;
+            if (desc.VendorId == 0x10DE && !first_nv) {
+                first_nv = ad;
+                first_nv->AddRef();
+                first_nv_luid = desc.AdapterLuid;
             }
-            if (!chosen_output) {
+            for (UINT oi = 0; !chosen_output; ++oi) {
                 IDXGIOutput* out = nullptr;
-                if (SUCCEEDED(ad->EnumOutputs(static_cast<UINT>(cfg.output_idx), &out)) && out) {
+                if (FAILED(ad->EnumOutputs(oi, &out)) || !out) break;
+                DXGI_OUTPUT_DESC od{};
+                const bool on_desktop = SUCCEEDED(out->GetDesc(&od)) && od.AttachedToDesktop;
+                if (on_desktop && desktop_outputs++ == cfg.output_idx) {
                     IDXGIOutput1* out1 = nullptr;
                     if (SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&out1))) && out1) {
                         cap_adapter = ad;
                         cap_adapter->AddRef();
                         cap_luid = desc.AdapterLuid;
+                        cap_output_local = oi;
                         chosen_output = out1;
+                        if (desc.VendorId == 0x10DE) {
+                            nv_adapter = ad;
+                            nv_adapter->AddRef();
+                            nv_luid = desc.AdapterLuid;
+                        }
                     }
-                    out->Release();
                 }
+                out->Release();
             }
             ad->Release();
         }
         fac->Release();
+        if (!nv_adapter && first_nv) {
+            nv_adapter = first_nv;
+            nv_luid = first_nv_luid;
+            first_nv = nullptr;
+        }
+        safe_release(first_nv);
 
         if (!nv_adapter) {
             safe_release(chosen_output);
@@ -320,7 +344,8 @@ struct DxgiNvenc {
             safe_release(chosen_output);
             safe_release(cap_adapter);
             safe_release(nv_adapter);
-            std::fprintf(stderr, "No desktop output %d found for DXGI Desktop Duplication\n", cfg.output_idx);
+            std::fprintf(stderr, "No desktop output %d found for DXGI Desktop Duplication (%d on the desktop)\n",
+                         cfg.output_idx, desktop_outputs);
             return false;
         }
 
@@ -508,7 +533,7 @@ struct DxgiNvenc {
         if (FAILED(hr) || !ad) return false;
 
         IDXGIOutput* out = nullptr;
-        hr = ad->EnumOutputs(static_cast<UINT>(cfg.output_idx), &out);
+        hr = ad->EnumOutputs(cap_output_local, &out);
         ad->Release();
         if (FAILED(hr) || !out) return false;
 

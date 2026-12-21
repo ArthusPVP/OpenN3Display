@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 param(
-    [string]$Ndk = "$env:USERPROFILE\AppData\Local\Android\Sdk\ndk\26.1.10909125"
+    [string]$Ndk = "$env:USERPROFILE\AppData\Local\Android\Sdk\ndk\26.1.10909125",
+    [switch]$SyncTroubleshooting
 )
 $ErrorActionPreference = 'Stop'
 $bin = Join-Path $Ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin'
@@ -11,13 +12,20 @@ try {
     $out = 'device/prebuilt/analog'
     New-Item -ItemType Directory -Force build | Out-Null
     $syncBundle = Test-Path -LiteralPath "$out/SHA256SUMS.txt"
-    if (-not $syncBundle) {
+    $daemonDefines = @()
+    if ($SyncTroubleshooting) {
+        # Never replace the release bundle with a diagnostic build.
+        $daemonDefines = @('-DN3_CVBS_SYNC_DIAGNOSTICS=1')
+        $syncBundle = $false
+        $out = 'build/analog-troubleshoot'
+        New-Item -ItemType Directory -Force $out | Out-Null
+    } elseif (-not $syncBundle) {
         # Source-only copies bundled with the portable executable.
         $out = 'build/analog'
         New-Item -ItemType Directory -Force $out | Out-Null
     }
     # Only build the userspace programs. Never stage experimental hooks.
-    & "$bin\clang.exe" --target=aarch64-linux-gnu -mcpu=cortex-a53 -mtune=cortex-a55 -mno-outline-atomics -O3 -Wall -Wextra -Werror=incompatible-pointer-types `
+    & "$bin\clang.exe" @daemonDefines --target=aarch64-linux-gnu -mcpu=cortex-a53 -mtune=cortex-a55 -mno-outline-atomics -O3 -Wall -Wextra -Werror=incompatible-pointer-types `
         -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static '-Wl,--build-id=none' `
         '-Wl,-z,noseparate-code' '-Wl,-z,max-page-size=4096' -I "$d/sdr" -o build/daemon.elf `
         "$d/s2_sdr_daemon_n3.c" "$c/cvbs.c" "$c/cvbs_sync.c" "$c/cvbs_line.c" "$c/cvbs_field.c" "$c/cvbs_yuv.c"

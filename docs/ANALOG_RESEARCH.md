@@ -1,5 +1,8 @@
 # 5.8 GHz Native Analog FPV Research — DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`)
 
+See [Analog CVBS sync through weak signal](ANALOG_SYNC_HOLDOVER.md) for the
+holdover design, N3 bench history and opt-in synchronization diagnostics.
+
 This document consolidates all verified hardware, firmware, RF/SDR, and display-pipeline research across **AnalG3N** (`v9.1`, `d5e3ef1`), **OpenDJI** (`f528130`), **free-visor** (`451448c`), **OpenGoggles** (`42fcb01`), **OpenG3** (`d2660cd`), and **tinkerglass** (`0134fcd`) to serve as the technical foundation for adding **receive-only 5.8 GHz analog FPV reception** to DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`).
 
 > **How to read this:** it is a lab log in order of time. §1 to §4 describe the state before the work started, and later sections replace earlier ones. The current state (2026-12-16) is receive-only analog at 59.9–60.0 fps on the N3, with both radio hooks, MP4 recording, the in-flight menu, the DC tracker, the in-band gain and DUAL as the default antenna setting. Newest results: §29 to §34. What has only been tested on a PC so far is listed in §34.8.

@@ -1,91 +1,107 @@
 <div align="center">
 
-<img src="docs/images/banner.svg" alt="OpenN3Display: your PC screen and 5.8 GHz analog video on DJI Goggles N3" width="100%">
+<img src="docs/images/banner.svg" alt="OpenN3Display: 5.8 GHz analog FPV on DJI Goggles N3 with the built-in 4-antenna radio, plus PC streaming over USB" width="100%">
 
 <br><br>
 
-[![CI](https://github.com/nitinbngowda/OpenN3Display/actions/workflows/ci.yml/badge.svg)](https://github.com/nitinbngowda/OpenN3Display/actions/workflows/ci.yml)
+![Analog](https://img.shields.io/badge/analog-60%20fps-4cc38a)
+![Analog latency](https://img.shields.io/badge/analog%20latency-40--50%20ms-4cc38a)
 ![Goggles](https://img.shields.io/badge/goggles-DJI%20N3-2a2d32)
 ![Firmware](https://img.shields.io/badge/firmware-01.00.0900-f0b64a)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-6aa9ff)
 ![PC streaming latency](https://img.shields.io/badge/PC%20streaming-25--30%20ms-4cc38a)
-![Analog](https://img.shields.io/badge/analog-60%20fps-4cc38a)
+[![CI](https://github.com/nitinbngowda/OpenN3Display/actions/workflows/ci.yml/badge.svg)](https://github.com/nitinbngowda/OpenN3Display/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-8b909a)](#license)
 
 [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/nitinbn)
 
-**[Quick start](#quick-start)** · **[Features](#features)** · **[How it works](#how-it-works)** · **[Documentation](#documentation)** · **[Uninstall](#uninstall)** · **[Support](#support-the-project)**
+**[Quick start](#quick-start)** · **[Analog FPV](#analog-fpv)** · **[PC streaming](#pc-display-streaming)** · **[Safety](#compatibility-and-safety)** · **[Uninstall](#uninstall)** · **[Documentation](#documentation)** · **[Support](#support-the-project)**
+
+<br>
+
+**Fly analog drones, whoops and VTXs with the goggles' own radio.**
+
+<img src="docs/images/goggles-analog.png" alt="Analog on the goggles: status corners in flight, the first page of tiles, the channel grid and the Receiver tiles" width="100%">
+
+<sub>On the goggles: flying with the status corners, the tile menu, the channel grid and <b>Settings &gt; Receiver</b>. Drawn by the real goggles code over a painted background.</sub>
 
 </div>
 
 ---
 
-OpenN3Display does two things with your DJI Goggles N3:
+## Why pilots use it
 
-| Mode | What you get |
+| | |
 |---|---|
-| 🖥️ **PC screen on the goggles** | Plug in USB-C, click **Start streaming** and fly your simulator in the goggles. 1080p at 60 fps, **25–30 ms** from screen to goggles. |
-| 📡 **Analog FPV without a module** | The goggles' own radio receives 5.8 GHz analog video at **59.9–60.0 fps** in color. It only receives; transmitting is blocked in software. |
+| 📡 **4 antennas, combined** | QuadFusion (`QUAD4R`) joins all four antenna inputs into one cleaner picture. It is the default at 10 MHz. |
+| ⚡ **60 fps, about 40–50 ms** | Glass-to-glass latency measured with a 240 fps camera in v0.6.3, on par with a conventional analog receiver. |
+| 🎛️ **Native goggles menu & HUD** | Tile menu and corner HUD in the Barlow font, driven with the goggles' 5D joystick. No PC in flight. |
+| 🔎 **All 40 channels + Find channel** | Bands A, B, E, F and R. **Find channel** searches the band and switches to your drone. |
+| 🎥 **Onboard DVR** | Records 1080p MP4 at about 60 fps to the SD card (AVI as a fallback) and replays clips on the goggles. |
+| 🪂 **Standalone** | Once installed, open **Settings > Analog** on the goggles and fly. No cable, no PC. |
+| ↩️ **Reversible** | No `/system` or `/boot` writes. `/vendor` is backed up before the menu is added, and one click returns the goggles to stock. |
 
-Neither needs a change to the goggles' system partitions while a PC is connected. To use Analog without a PC, the app adds a menu to the goggles, and you can remove it again.
+It only receives: transmitting is blocked in software. **PC Display Streaming** is the second feature: your Windows screen or simulator in the goggles over USB at **25–30 ms** ([more](#pc-display-streaming)).
 
 > [!IMPORTANT]
 > This works on **firmware `01.00.0900` only**. Don't update the goggles to `01.00.1000` or later: that closes the access the app needs.
 > The project is unofficial and not connected to DJI. Use it at your own risk and read [Safety & Recovery](docs/SAFETY.md) first.
 
-## Screenshots
+## Quick start
+
+### Analog FPV in 3 steps
+
+1. **Download** `OpenN3Display-Portable-Windows-x64.zip` from [Releases](https://github.com/nitinbngowda/OpenN3Display/releases) and unzip it anywhere. Python, FFmpeg and ADB are not needed, and the app updates itself with signed releases.
+2. **Connect** the goggles (firmware `01.00.0900`, battery at 40 % or more) with USB-C, open `OpenN3Display.exe`, then on the **Analog** page click **Install Analog**. Restart the goggles when asked.
+3. **Unplug and fly.** On the goggles, open **Settings > Analog**, press OK for the tile menu, and pick your channel or use **Find channel**.
+
+<details>
+<summary><b>What you need, and the one-time USB driver</b></summary>
+
+<br>
+
+- DJI Goggles N3 on firmware `01.00.0900`, with **Settings > About > OTG Wired Connection** set to **OFF**
+- A Windows 10 or 11 PC (x64) and a USB-C cable
+- For recording: an SD card in the goggles
+
+If the app asks for it, click **Install driver**. In Zadig, check **Options → List All Devices** and install **WinUSB** only for **BULK Interface (Interface 4)**. Then click **Connect** in OpenN3Display.
+
+The [setup guide](docs/SETUP.md) explains every step.
+
+</details>
+
+**PC screen instead?** Connect the same way, open **Stream** and click **Start streaming**. Nothing needs to be installed on the goggles for that.
+
+## Analog FPV
 
 <div align="center">
-<table>
-<tr>
-<td width="50%"><img src="docs/images/app-stream.png" alt="The Stream page with connection, bitrate and encoder"></td>
-<td width="50%"><img src="docs/images/app-analog.png" alt="The Analog page while receiving on channel R5"></td>
-</tr>
-<tr>
-<td align="center"><b>Stream</b> your PC screen</td>
-<td align="center"><b>Analog</b> with one click per channel</td>
-</tr>
-<tr>
-<td colspan="2"><img src="docs/images/goggles-analog.png" alt="Analog on the goggles: status corners in flight, the first page of tiles, the channel grid and the Receiver tiles"></td>
-</tr>
-<tr>
-<td colspan="2" align="center"><b>On the goggles:</b> flying with the status corners, the tile menu, the channel grid and <b>Settings &gt; Receiver</b></td>
-</tr>
-</table>
-<sub>The app is shown with sample values. The goggles screens come from the real drawing code, over a painted background.</sub>
+<img src="docs/images/app-analog.png" alt="The Analog page while receiving on channel R5" width="70%"><br>
+<sub>The <b>Analog</b> page in the PC app: one click per channel while tethered (shown with sample values).</sub>
 </div>
 
-## Features
+### Receiver
 
-### 🖥️ PC streaming
-
-- **One click, or `Ctrl+Alt+S`** from inside a fullscreen simulator.
-- **Two connections.** *Fast* takes 25–30 ms and needs a one-time network setup that the app does for you. *Plug and play* needs no setup and is about 10 ms slower.
-- **NVIDIA, Intel and AMD.** The app finds the hardware encoder by itself. NVIDIA is the fastest; the 25–30 ms were measured with it.
-- **Older NVIDIA cards work too.** The sender picks the newest NVENC version your driver supports (API 12.2 to 13.1), so a GTX 970 or GTX 10xx on an older driver runs as well as a current RTX card.
-- **Checks before it starts.** USB, ADB, firmware, Analog, encoder and network are checked while the DJI screen is still on. The first problem is shown with a button that fixes it.
-- **Battery and temperature on the goggles**, not on your PC monitor.
-- **The DJI screen comes back by itself** when you stop, close the app or lose the connection.
-- **Everything in one download, and it updates itself.** The Portable and single-.exe releases include the OpenDJI helpers. **Check for updates** on the **Device** page downloads a new version, checks it and restarts the app.
-
-### 📡 Analog FPV
-
+- **Four antennas (QuadFusion).** By default the goggles combine all four antennas into one cleaner picture. Under **Settings > Receiver > Antenna** in the goggles menu you can choose Dual, Auto, 2 or 3 instead.
+- **10 or 20 MHz bandwidth**, chosen under **Settings > Receiver > Bandwidth** in the goggles menu. 10 MHz is the default. 20 MHz runs at 60 fps on one antenna (Auto) and takes effect at the next start (the tile shows "20 MHz next start" until then).
 - **All 40 channels** (bands A, B, E, F and R), from the app or with the joystick in flight.
 - **Find channel** (on the goggles, or **Scan channels** in the app) searches for your drone and switches to it. With one transmitter on A1, 10 of 10 searches ended on the right channel ([test](docs/ANALOG_RESEARCH.md#324-the-new-version-on-the-goggles)).
-- **Four antennas (QuadFusion).** By default the goggles combine all four antennas into one cleaner picture. Under **Settings > Receiver > Antenna** in the goggles menu you can choose Dual, Auto, 2 or 3 instead.
-- **10 or 20 MHz bandwidth**, chosen under **Settings > Receiver > Bandwidth** in the goggles menu. 20 MHz runs at 60 fps on one antenna (Auto) and takes effect at the next start (the tile shows "20 MHz next start" until then).
+
+### Picture
+
+- **Motion-adaptive deinterlacing** by default, so there is no stale field on motion.
 - **Richer color and cleaner lines:** full saturation by default, plus filters that remove bright streaks and single-line color flashes. The four filters are under **Settings > Filters**: **Streak filter**, **Mono comb** and **Weak-signal adapt** are on by default, **Chroma smooth** can be turned on.
-- **Recording to the SD card** as 1080p MP4 at about 60 fps, with AVI as a fallback. **Settings > Recording** picks *MP4 clean*, *MP4 + HUD* (with the goggles' text in the clip) or *AVI*. The **Clips** tile replays the newest clips on the goggles in real time, and the app copies the last one to the PC.
+- **Picture controls** under **Settings > Picture**: brightness, contrast, sharpness, gamma, black and white, and video system. **Shape** switches between 16:9 and 4:3.
+
+### Goggles menu and HUD
+
 - **A simple HUD in the Barlow font**, drawn at the display's full 1920×1080 with its own icons. Bottom right: signal bars with dB and a trend arrow, the goggles' battery in percent, and the recording time. Bottom left: antenna, frequency and bandwidth; this corner hides itself after 6 s and comes back when the menu opens, the channel or antenna changes, or the signal gets weak. A weak signal turns the bars and dB amber; without a signal the corner reads **No signal** and a card asks whether the drone is on and on the right frequency. In 4:3 both corners stack in the black side bars.
-- **A menu of tiles** at the top left. The first page has **Channel**, **Record**, **Find channel**, **Shape**, **Colour**, **Status**, **Clips**, **Settings** and **Analog** (to leave). **Settings** opens **Picture** (brightness, contrast, sharpness, gamma, black and white, video system), **Filters**, **Receiver** (antenna, decoder, auto level, NTSC V-sign, bandwidth) and **Recording**; a helper line under these tiles says what the selected one does. **Channel** opens a grid of all 40 channels, where a dot marks the ones that stood out in the last search.
-- **Works without a PC** once installed: open **Settings > Analog** on the goggles.
+- **A menu of tiles** at the top left. The first page has **Channel**, **Record**, **Find channel**, **Shape**, **Colour**, **Status**, **Clips**, **Settings** and **Analog** (to leave). **Settings** opens **Picture**, **Filters**, **Receiver** (antenna, decoder, auto level, NTSC V-sign, bandwidth) and **Recording**; a helper line under these tiles says what the selected one does. **Channel** opens a grid of all 40 channels, where a dot marks the ones that stood out in the last search.
+- **Controls:** OK opens the tile menu, the joystick moves between tiles, OK on a setting steps to its next value, Back goes up one page, and holding Back for 1.2 s leaves Analog. A push of the joystick while the menu is closed opens the channel grid straight away.
 
-### 🛟 Install and recovery
+### Recording (DVR)
 
-- **Install, Update or Repair.** The app compares the goggles with its own files and offers only what is needed. Updates keep your channel, settings and recordings.
-- **Undo built in.** The vendor partitions are backed up before they are changed, every file is verified, and a failed switch puts the old version back.
-- **One click to remove everything** and return to stock.
-- **Support report** as a ZIP from the **Logs** page, without your Windows user name.
+- **Recording to the SD card** as 1080p MP4 at about 60 fps, with AVI as a fallback. **Settings > Recording** picks *MP4 clean*, *MP4 + HUD* (with the goggles' text in the clip) or *AVI*.
+- **The Clips tile** replays the newest clips on the goggles in real time, and the app copies the last one to the PC.
 
 <details>
 <summary><b>Technical details of Analog</b></summary>
@@ -94,94 +110,35 @@ Neither needs a change to the goggles' system partitions while a PC is connected
 
 - **Radio:** the Sparrow2 changes are in RAM only and disappear at power-off. At 10 MHz (15.36 MSPS) the radio's CP core combines all four antennas coherently (maximum-ratio combining) and streams 8-bit I/Q to the goggles. There, a NEON thread on the A55 cores runs a 9-tap 6 MHz complex IF low-pass filter, the FM demodulator and a click blanker. DUAL, AUTO, ANT2 and ANT3 stay selectable.
 - **20 MHz:** selectable under **Settings > Receiver > Bandwidth** on the goggles and no longer experimental. It always runs AUTO on one antenna: 30.72 MSPS is averaged in pairs down to 15.36 MSPS, with the pipelined chord DC fit and the same A55 NEON IF filter, at 60 fps.
+- **Latency:** in v0.6.3 the I/Q demodulator moved to its own core, which brought the goggles to 59.8–60.2 fps with 8.3–12.4 ms capture-to-display time and 40–50 ms glass-to-glass (240 fps camera). Details in the [changelog](CHANGELOG.md).
 - **Dashed lines:** a DC tracker in the radio hook removes most of them. It is on by default since 16 December 2026. To turn it off, create `/data/local/tmp/odji/no_dcfit` on the goggles. Not tested yet: PAL, a start after a power-on, and an O4 link afterwards ([§33.7](docs/ANALOG_RESEARCH.md#337-the-tracker-ships-and-is-on-by-default-2026-12-16)).
-- **Decoder:** 3-line adaptive comb filter for color, NEON, 640×480 motion-adaptive deinterlacing (`ADAPTIVE`) by default: no 16.7 ms stale field on motion as with the old `WEAVE` default. The streak filter, a clamp for single-line color burst and timing outliers, and the black-and-white line comb are on by default, and the receiver queues its next radio request early (L2), which halves the radio-to-host lag. To turn L2 off, create `/data/local/tmp/odji/no_pipe_epoch`. Measured on the goggles at 60 FPS on a strong signal; not tested yet at flight range, with PAL, or glass-to-glass ([§36](docs/ANALOG_RESEARCH.md#36-phase-1--phase-2-latency-reduction-and-picture-quality--live-goggles-ab-bench-2026-12-18)).
+- **Decoder:** 3-line adaptive comb filter for color, NEON, 640×480 motion-adaptive deinterlacing (`ADAPTIVE`) by default: no 16.7 ms stale field on motion as with the old `WEAVE` default. The streak filter, a clamp for single-line color burst and timing outliers, and the black-and-white line comb are on by default, and the receiver queues its next radio request early (L2), which halves the radio-to-host lag. To turn L2 off, create `/data/local/tmp/odji/no_pipe_epoch`. Measured on the goggles at 60 FPS on a strong signal; not tested yet at flight range or with PAL ([§36](docs/ANALOG_RESEARCH.md#36-phase-1--phase-2-latency-reduction-and-picture-quality--live-goggles-ab-bench-2026-12-18)).
 - **Renderer:** `n3_analog_disp` draws straight to `/dev/dji_display`. The default `HYBRID` mode needs 7.4–7.5 ms per frame in 16:9 and 9.2 ms in 4:3, of 16.7 ms available.
 - **Recording:** hardware H.264 at 12 Mbit/s. It needs an SD card, keeps 256 MiB free, and a clip survives a crash with at most about 3 s lost. Replay on the goggles decodes in several threads straight to NV12, in real time.
-- **Controls:** OK opens the tile menu, the joystick moves between tiles, OK on a setting steps to its next value, Back goes up one page, and holding Back for 1.2 s leaves Analog. A push of the joystick while the menu is closed opens the channel grid straight away. The menu shows `Loading menu` until DJI's joystick is ready, about 24 s after the start; if it is not ready after 60 s, OK only starts and stops recording and channels are changed from the PC app.
+- **Menu start:** the menu shows `Loading menu` until DJI's joystick is ready, about 24 s after the start; if it is not ready after 60 s, OK only starts and stops recording and channels are changed from the PC app.
 - **While Analog runs**, `dji_gfsk_agent` and `dji.media_server` are paused and started again afterwards.
 
 Measurements, dead ends and memory maps are in [ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md).
 
 </details>
 
-## Quick start
+## PC Display Streaming
 
-### What you need
+<div align="center">
+<img src="docs/images/app-stream.png" alt="The Stream page with connection, bitrate and encoder" width="70%"><br>
+<sub>The <b>Stream</b> page in the PC app (shown with sample values).</sub>
+</div>
 
-- DJI Goggles N3 on firmware `01.00.0900`, with **Settings > About > OTG Wired Connection** set to **OFF**
-- A Windows 10 or 11 PC (x64) and a USB-C cable
-- For recording: an SD card in the goggles
+Plug in USB-C, click **Start streaming** and fly your simulator in the goggles: **1080p at 60 fps, 25–30 ms** from screen to goggles. Nothing is written to `/vendor`.
 
-### Portable app (recommended)
-
-1. Get `OpenN3Display-Portable-Windows-x64.zip` from [Releases](https://github.com/nitinbngowda/OpenN3Display/releases), or [build it](#build-the-app), and unzip it anywhere. Python, FFmpeg and ADB are not needed.
-2. Switch on the goggles, plug in the USB cable and open `OpenN3Display.exe`.
-3. If prompted, click **Install driver**. In Zadig, check **Options → List All Devices** and install **WinUSB** only for **BULK Interface (Interface 4)**. Then click **Connect** in OpenN3Display.
-4. **PC screen:** open **Stream** and click **Start streaming**.<br>
-   **Analog:** open **Analog**, click **Install** and restart the goggles when asked. The battery must be at 40 % or more.
-
-The [setup guide](docs/SETUP.md) explains every step.
-
-### From source
-
-```powershell
-git clone https://github.com/nitinbngowda/OpenN3Display.git
-cd OpenN3Display
-python -m pip install -r requirements.txt
-python -m pip install -e .
-python -m openn3display
-```
-
-### Build the app
-
-```powershell
-# Portable folder and ZIP with everything inside
-.\build_exe.ps1 -Portable
-
-# Single .exe that uses the FFmpeg and ADB on your PC
-.\build_exe.ps1
-```
-
-Both end up in `dist\`.
-
-### Update
-
-1. On the **Device** page, click **Check for updates**, then **Update app**. The download is checked before anything changes and the app restarts. Or unzip the new version yourself and open it. Your settings are kept in `%USERPROFILE%\.openn3display`.
-2. Connect the goggles. If their version is older, the **Analog** page shows **Update now**. Don't uninstall first.
-3. Restart the goggles when asked. The app checks that Analog came back.
-
-PC streaming needs no update step: its receiver is copied again at each start.
-
-## Command line
-
-The same functions are available as `openn3display <command>`:
-
-| Task | Commands |
-|---|---|
-| Stream | `stream`, `probe-gpu`, `restore` |
-| Goggles | `status`, `enable-adb`, `install-persist`, `uninstall-persist`, `persist-status` |
-| Backups | `backup-vendor`, `verify-backups` |
-| Install Analog | `analog-status`, `analog-update`, `analog-install`, `analog-install-menu`, `analog-remove-menu`, `analog-uninstall`, `analog-uninstall-all` |
-| Use Analog | `analog-start`, `analog-stop`, `analog-tune`, `analog-scan`, `analog-dvr`, `analog-synth` |
-
-Examples are in the [setup guide](docs/SETUP.md#4-headless-cli-usage).
-
-## How it works
-
-```mermaid
-flowchart LR
-    subgraph PC["Windows PC"]
-        A["Desktop<br/>(DXGI capture)"] --> B["Color conversion<br/>(D3D11, on the GPU)"] --> C["H.264 encoder<br/>(NVENC, 1.5-2.1 ms)"]
-    end
-    subgraph G["DJI Goggles N3"]
-        D["n3_video0_rx"] --> E["Hardware decoder<br/>(2-5 ms)"] --> F["Display plane VIDEO0<br/>+ battery overlay"]
-        R["5.8 GHz radio<br/>(Sparrow2, receive only)"] --> S["s2_sdr_daemon<br/>(video decoder)"] --> T["n3_analog_disp<br/>(scaling, menu, HUD)"] --> U["Display<br/>+ MP4 recording"]
-    end
-    C -->|"USB, TCP port 5572"| D
-```
-
-The upper path is PC streaming, the lower one is Analog. Only one of them runs at a time.
+- **One click, or `Ctrl+Alt+S`** from inside a fullscreen simulator.
+- **Two connections.** *Fast* (USB network, RNDIS) takes 25–30 ms and needs a one-time network setup that the app does for you. *Plug and play* (ADB) needs no setup and is about 10 ms slower.
+- **NVIDIA, Intel and AMD.** The app finds the hardware encoder by itself (NVENC, Quick Sync or AMF). NVIDIA is the fastest; the 25–30 ms were measured with it.
+- **Older NVIDIA cards work too.** The sender picks the newest NVENC version your driver supports (API 12.2 to 13.1), so a GTX 970 or GTX 10xx on an older driver runs as well as a current RTX card, up to the RTX 50 series.
+- **Higher frame rates** such as 120 fps can be set with `--fps` and `--max-fps` on the command line; 60 fps is the default.
+- **Checks before it starts.** USB, ADB, firmware, Analog, encoder and network are checked while the DJI screen is still on. The first problem is shown with a button that fixes it.
+- **Battery and temperature on the goggles**, not on your PC monitor.
+- **The DJI screen comes back by itself** when you stop, close the app or lose the connection.
 
 <details>
 <summary><b>How the latency went from 95 ms to 25 ms</b></summary>
@@ -205,6 +162,87 @@ The result varies by a few milliseconds because the PC monitor and the goggles r
 
 </details>
 
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph G["DJI Goggles N3"]
+        R["5.8 GHz radio<br/>(Sparrow2, receive only)"] --> S["s2_sdr_daemon<br/>(video decoder)"] --> T["n3_analog_disp<br/>(scaling, menu, HUD)"] --> U["Display<br/>+ MP4 recording"]
+        D["n3_video0_rx"] --> E["Hardware decoder<br/>(2-5 ms)"] --> F["Display plane VIDEO0<br/>+ battery overlay"]
+    end
+    subgraph PC["Windows PC"]
+        A["Desktop<br/>(DXGI capture)"] --> B["Color conversion<br/>(D3D11, on the GPU)"] --> C["H.264 encoder<br/>(NVENC, 1.5-2.1 ms)"]
+    end
+    C -->|"USB, TCP port 5572"| D
+```
+
+The radio path is Analog, the PC path is streaming. Only one of them runs at a time.
+
+## Install, update and recovery
+
+- **Install, Update or Repair.** The app compares the goggles with its own files and offers only what is needed. Updates keep your channel, settings and recordings.
+- **Undo built in.** The vendor partitions are backed up before they are changed, every file is verified, and a failed switch puts the old version back.
+- **Everything in one download, and it updates itself.** The Portable and single-.exe releases include the OpenDJI helpers. **Check for updates** on the **Device** page downloads a new version, checks its signature, and restarts the app.
+- **Support report** as a ZIP from the **Logs** page, without your Windows user name.
+
+### Update
+
+1. On the **Device** page, click **Check for updates**, then **Update app**. The download is checked before anything changes and the app restarts. Or unzip the new version yourself and open it. Your settings are kept in `%USERPROFILE%\.openn3display`.
+2. Connect the goggles. If their version is older, the **Analog** page shows **Update now**. Don't uninstall first.
+3. Restart the goggles when asked. The app checks that Analog came back.
+
+PC streaming needs no update step: its receiver is copied again at each start.
+
+### From source
+
+```powershell
+git clone https://github.com/nitinbngowda/OpenN3Display.git
+cd OpenN3Display
+python -m pip install -r requirements.txt
+python -m pip install -e .
+python -m openn3display
+```
+
+### Build the app
+
+```powershell
+# Portable folder and ZIP with everything inside
+.\build_exe.ps1 -Portable
+
+# Single .exe that uses the FFmpeg and ADB on your PC
+.\build_exe.ps1
+```
+
+Both end up in `dist\`.
+
+### Command line
+
+The same functions are available as `openn3display <command>`:
+
+| Task | Commands |
+|---|---|
+| Use Analog | `analog-start`, `analog-stop`, `analog-tune`, `analog-scan`, `analog-dvr`, `analog-synth` |
+| Install Analog | `analog-status`, `analog-update`, `analog-install`, `analog-install-menu`, `analog-remove-menu`, `analog-uninstall`, `analog-uninstall-all` |
+| Stream | `stream`, `probe-gpu`, `restore` |
+| Goggles | `status`, `enable-adb`, `install-persist`, `uninstall-persist`, `persist-status` |
+| Backups | `backup-vendor`, `verify-backups` |
+
+Examples are in the [setup guide](docs/SETUP.md#4-headless-cli-usage).
+
+## Compatibility and safety
+
+| Firmware | Status |
+|---|---|
+| `01.00.0900` (`01.00.09.00`) | ✅ Supported |
+| `01.00.1000` and later | ❌ Not supported. Don't update: it closes the access the app needs. |
+
+- **No changes to `/system`, `/boot` or the bootloader.** The radio changes live in RAM only and are gone at power-off.
+- **PC streaming writes nothing to `/vendor`.** Only the optional **Settings > Analog** menu is added to `/vendor`, after a backup of the vendor partitions, with every file verified.
+- **The app refuses unknown firmware** before it installs anything.
+- **Receive only.** Transmitting is blocked in software.
+
+What is written where, the backups and the way back to stock are in [Safety & Recovery](docs/SAFETY.md).
+
 ## Uninstall
 
 Click **Uninstall** on the **Device** page, or run `openn3display analog-uninstall-all`. Then restart the goggles. That removes the Analog menu, its files and Persistent Root. Recordings stay on the goggles.
@@ -226,6 +264,7 @@ If you only streamed your PC screen, nothing starts with the goggles. A small re
 | [Streaming research](docs/RESEARCH.md) | Latency measurements, display and encoder findings |
 | [Hardware census](docs/HARDWARE_AND_HEADTRACKING.md) | What is inside the N3, and head tracking |
 | [References](docs/REFERENCES.md) | Every project and tool this builds on |
+| [Third-party notices](THIRD_PARTY_NOTICES.md) | Every file and its license |
 | [Contributing](CONTRIBUTING.md) | Safety, licensing and tests |
 
 ## Support the project

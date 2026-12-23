@@ -492,6 +492,7 @@ def test_run_in_dji_services_waits_for_adb_ready_when_connected(monkeypatch, tmp
         path.write_bytes(b"# test fixture")
 
     dev = DeviceController(StreamConfig())
+    monkeypatch.setattr("openn3display.device.sys.platform", "win32")  # the adb-server cycle is Windows-only
     adb_calls: list[tuple[str, ...]] = []
     state_count = {"n": 0}
 

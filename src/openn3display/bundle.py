@@ -34,6 +34,9 @@ ANALOG_FILES = (
     "mod_n3_menu.so",
     "n3_lk_load",
     "analog.stamp",
+    "bg_aurora.jpg",
+    "bg_stars.jpg",
+    "bg_contours.jpg",
 )
 # Every bundle since v0.3.4 has these. An install without one of them is damaged;
 # an install that only lacks a later addition is just older.

@@ -12,12 +12,13 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import colorchooser, filedialog, messagebox
 import traceback
 from typing import Any, Callable
 
@@ -26,7 +27,7 @@ from .analog import AnalogController
 from .config import StreamConfig, load_settings, save_settings
 from .device import DeviceController, stop_bundled_adb_server
 from .diagnostics import RotatingLogWriter, export_support_bundle, log_file_path
-from .flow import Live, Model, Strip, app_update_notice, device_rows, last_line, side
+from .flow import Live, Model, Strip, allowed, app_update_notice, device_rows, last_line, side
 from .gpu_probe import detect_best_encoder
 from .hotkey import GlobalHotkey
 from .install import MIN_BATTERY, Goggles, Installer, Outcome, steps
@@ -39,6 +40,7 @@ from .usb_state import UsbState, goggles_on_usb
 
 PAGES = ("Analog", "Stream", "Device", "Logs")
 WATCH_MS = 1500
+BATTERY_TICKS = 42  # about a minute; a multiple of the 3 ticks between two looks
 CLIPS_DIR = Path.home() / "Videos" / "OpenN3Display"
 
 
@@ -69,7 +71,11 @@ def read_goggles(cfg: StreamConfig) -> Reading:
 
 def monitor_count() -> int:
     if sys.platform != "win32":
-        return 1
+        try:  # the list streamer.py picks from, so the numbers mean the same monitors
+            out = subprocess.run(["wf-recorder", "-L"], capture_output=True, text=True, timeout=2).stdout
+        except (OSError, subprocess.SubprocessError):
+            return 1
+        return max(1, len(re.findall(r"^\s*\d+\.\s*Name:", out, re.MULTILINE)))
     return max(1, ctypes.windll.user32.GetSystemMetrics(80))  # SM_CMONITORS
 
 
@@ -80,14 +86,17 @@ class OpenN3DisplayApp(tk.Tk):
         self.configure(bg=BG)
         self.theme = Theme(self)
         px = self.theme.px
-        # Leave room for the title bar and the taskbar; pages scroll when they don't fit.
-        width, height = min(px(880), self.winfo_screenwidth()), min(px(670), self.winfo_screenheight() - px(90))
-        self.geometry(f"{width}x{height}")
-        self.minsize(width, min(height, px(520)))
-        self._dark_title_bar()
-
         settings_warnings: list[str] = []
         self.cfg = load_settings(on_warn=settings_warnings.append)
+        # Leave room for the title bar and the taskbar; pages scroll when they don't fit.
+        room_w, room_h = self.winfo_screenwidth(), self.winfo_screenheight() - px(90)
+        width, height = min(px(880), room_w), min(px(670), room_h)
+        least = min(height, px(520))
+        self.geometry(f"{min(max(self.cfg.window_width, width), room_w)}x"
+                      f"{min(max(self.cfg.window_height or height, least), room_h)}")
+        self.minsize(width, least)
+        self._dark_title_bar()
+
         self.cfg.receiver_backend = "video0"
         self.cfg.auto_start_device = self.cfg.auto_enable_adb = True
 
@@ -105,11 +114,12 @@ class OpenN3DisplayApp(tk.Tk):
         self._hotkey = GlobalHotkey()
 
         self.m = Model()
-        self._page = "Analog"
+        self._page = self.cfg.last_page if self.cfg.last_page in PAGES else "Analog"
         self._recent_log: list[str] = []
         self._status_epoch = 0  # a reading started before the last change is dropped
         self._lost = 0  # missed answers in a row
         self._ticks = 0
+        self._hotkey_at = -1000  # time of the last key press of Ctrl+Alt+S in this window
         self._restart_boot_id = ""
         self._restart_since = 0.0
         self._render_pending = False
@@ -128,6 +138,14 @@ class OpenN3DisplayApp(tk.Tk):
         self._register_global_hotkey()
         self.bind("<Configure>", self._on_root_configure)
         self.bind_all("<MouseWheel>", self._on_wheel)
+        if self.tk.call("tk", "windowingsystem") == "x11":
+            self.bind_all("<Button-4>", self._on_wheel)
+            self.bind_all("<Button-5>", self._on_wheel)
+        if sys.platform != "win32":  # there GlobalHotkey has it
+            for key in "sS":  # S with Caps Lock
+                self.bind(f"<Control-Alt-{key}>", self._on_window_hotkey)
+        self.bind("<Control-KeyPress>", self._on_page_key)
+        self.bind("<F5>", lambda _e: allowed(self.m, "refresh") and self._act("refresh"))
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._drain_queues)
         self.after(200, self._watch)
@@ -151,24 +169,23 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _build_ui(self) -> None:
         t, px = self.theme, self.theme.px
-        header = tk.Frame(self, bg=BG, height=px(64))
-        header.pack(fill="x", padx=(px(24), px(16)))
-        header.pack_propagate(False)
-        Text(header, __app_name__, t.name).pack(side="left")
-        self._nav: dict[str, Button] = {}
-        nav = tk.Frame(header, bg=BG)
-        nav.pack(side="right")
-        for name in PAGES:
-            b = Button(nav, t, name, lambda n=name: self._select_page(n), kind="nav", height=44, pad=18,
-                       font=t.label_bold)
-            b.pack(side="left", padx=(px(2), 0))
-            self._nav[name] = b
         self._main = tk.Frame(self, bg=BG)
         self._main.pack(fill="both", expand=True)
-        self._side = SidePanel(self._main, t)
-        self._side.pack(side="left", fill="y", padx=(px(16), 0), pady=(0, px(16)))
+        left = tk.Frame(self._main, bg=BG, width=px(236))
+        left.pack(side="left", fill="y", padx=(px(16), 0), pady=px(16))
+        left.pack_propagate(False)
+        Text(left, __app_name__, t.name).pack(anchor="w", padx=px(14), pady=(px(6), px(16)))
+        self._nav: dict[str, Button] = {}
+        for name in PAGES:
+            b = Button(left, t, name, lambda n=name: self._select_page(n), kind="nav", height=40, pad=14,
+                       font=t.label_bold, left=True)
+            b.pack(fill="x", pady=(0, px(4)))
+            self._nav[name] = b
+        self._side = SidePanel(left, t)
+        self._side.pack(side="bottom", fill="x")
+        left.bind("<Configure>", lambda e: self._side.fit(e.height - px(230)))
         self._holder = tk.Frame(self._main, bg=BG)
-        self._holder.pack(side="left", fill="both", expand=True, padx=(px(14), px(16)), pady=(0, px(16)))
+        self._show_holder()
         self._analog = AnalogPage(self._holder, t, self._act, self._on_pick_channel)
         self._analog.choose("R", 5)
         self._stream = StreamPage(self._holder, t, self._act, self._change_settings, self.cfg, monitor_count())
@@ -177,6 +194,10 @@ class OpenN3DisplayApp(tk.Tk):
             "Analog": self._analog, "Stream": self._stream,
             "Device": DevicePage(self._holder, t, self._act), "Logs": self._logs,
         }
+
+    def _show_holder(self) -> None:
+        gap = self.theme.px(16)
+        self._holder.pack(side="left", fill="both", expand=True, padx=gap, pady=gap)
 
     def _select_page(self, name: str) -> None:
         self._page = name
@@ -205,6 +226,12 @@ class OpenN3DisplayApp(tk.Tk):
         if not isinstance(event.widget, tk.Text):
             self._pages[self._page].wheel(event)
 
+    def _on_page_key(self, event: tk.Event) -> None:
+        """Ctrl+1 to Ctrl+4. By the key's place: on a French keyboard the 1 key types "&"."""
+        i = event.keycode - (0x31 if sys.platform == "win32" else 10)
+        if 0 <= i < len(PAGES):
+            self._select_page(PAGES[i])
+
     def _on_root_configure(self, event: tk.Event) -> None:
         """Hide the page while the window is being resized, so dragging stays smooth."""
         if event.widget is not self:
@@ -227,8 +254,7 @@ class OpenN3DisplayApp(tk.Tk):
         if self._destroyed or not self._resize_hidden:  # it stays open while closing waits for a task
             return
         self._resize_hidden = False
-        px = self.theme.px
-        self._holder.pack(side="left", fill="both", expand=True, padx=(px(14), px(16)), pady=(0, px(16)))
+        self._show_holder()
 
     def report_callback_exception(self, exc: Any, val: Any, tb: Any) -> None:
         """Errors in the window go to the log; the packaged app has no console."""
@@ -309,11 +335,18 @@ class OpenN3DisplayApp(tk.Tk):
             self._stream.show_stats(latest)
 
     def _register_global_hotkey(self) -> None:
-        """Ctrl+Alt+S starts and stops the stream, also inside a full-screen game."""
+        """Ctrl+Alt+S starts and stops the stream, on Windows also inside a full-screen game."""
         self._hotkey.stop()  # a shortcut that is still registered would refuse its own successor
         self._hotkey = GlobalHotkey()
-        if not self._hotkey.start() and sys.platform == "win32":
-            self._log("Ctrl+Alt+S doesn't work now: another program, or a second copy of this app, uses it.")
+        if not self._hotkey.start():
+            self._log("Ctrl+Alt+S doesn't work now: another program, or a second copy of this app, uses it."
+                      if sys.platform == "win32" else "Ctrl+Alt+S works while this window is in front.")
+
+    def _on_window_hotkey(self, event: tk.Event) -> None:
+        """A held key repeats, and the repeat would stop the stream it just started."""
+        held, self._hotkey_at = event.time - self._hotkey_at < 1000, event.time
+        if not held:
+            self._on_hotkey()
 
     def _on_hotkey(self) -> None:
         if self._streaming:
@@ -354,6 +387,8 @@ class OpenN3DisplayApp(tk.Tk):
             "bars": self._on_analog_bars,
             "record": self._on_analog_record,
             "copy_clip": self._on_analog_copy_clip,
+            "picture": self._on_send_picture,
+            "color": self._on_send_color,
             "open_clips": lambda: self._open_folder(CLIPS_DIR),
             "open_logs": lambda: self._open_folder(log_file_path().parent),
             "clear_logs": self._logs.clear,
@@ -435,6 +470,7 @@ class OpenN3DisplayApp(tk.Tk):
     def _watch_goggles(self, epoch: int, known: bool, quiet: bool, net: bool, tick: int) -> None:
         usb = goggles_on_usb()
         status: dict[str, Any] | None = None
+        battery: int | None = None
         answers = True
         if known:
             if usb != "absent" and tick % 3 == 0:
@@ -443,14 +479,17 @@ class OpenN3DisplayApp(tk.Tk):
                 answers = status is not None
                 # The USB network needs a few seconds to return after ADB was turned on.
                 net = net or (answers and ctl.dev.ping_host())
+                # Not during Analog: this reads megabytes of log on the goggles.
+                if status and not status.get("analog_running") and tick % BATTERY_TICKS == 0:
+                    battery = ctl.dev.read_telemetry().battery_percent
         elif quiet and usb != "absent":
             # ADB is already on after a restart with Persistent Root, or from an earlier session.
             # One try per tick: the watch comes back in WATCH_MS anyway.
             answers = DeviceController(self.cfg).adb_answers()
-        self._safe_after(0, lambda: self._seen(epoch, usb, known, quiet, answers, net, status))
+        self._safe_after(0, lambda: self._seen(epoch, usb, known, quiet, answers, net, status, battery))
 
     def _seen(self, epoch: int, usb: UsbState, known: bool, quiet: bool, answers: bool, net: bool,
-              status: dict[str, Any] | None) -> None:
+              status: dict[str, Any] | None, battery: int | None = None) -> None:
         if epoch != self._status_epoch or not self._fsm.is_idle:
             return
         m = self.m
@@ -465,6 +504,9 @@ class OpenN3DisplayApp(tk.Tk):
                 self._lost = 0
                 m.fast_ready = net
                 self._show_live(live_from(status), bool(status.get("dji_screen")))
+                if battery is not None and m.goggles is not None:
+                    m.goggles = replace(m.goggles, battery=battery)
+                    self._leave_battery_card()
             elif usb == "absent" or not answers:
                 self._lost += 1
                 if self._lost >= 2:  # USB drops for a moment when Analog starts or stops
@@ -494,10 +536,15 @@ class OpenN3DisplayApp(tk.Tk):
         self._lost = 0
         m.goggles, m.fast_ready, m.connect, m.connect_error = r.goggles, r.fast_ready, "", ""
         self._show_live(r.live, r.dji_screen)
-        if m.setup == "battery" and (r.goggles.battery or 0) >= MIN_BATTERY:
-            m.setup = ""
+        self._leave_battery_card()
         self._update_steps()
         self._render()
+
+    def _leave_battery_card(self) -> None:
+        """Go on once the goggles are charged enough."""
+        m = self.m
+        if m.setup == "battery" and m.goggles is not None and (m.goggles.battery or 0) >= MIN_BATTERY:
+            m.setup = ""
 
     def _update_steps(self) -> None:
         """Keep the list while an install runs or its result is on screen."""
@@ -753,7 +800,7 @@ class OpenN3DisplayApp(tk.Tk):
     # ------------------------------------------------------------ Analog --
 
     def _analog_op(self, busy: str, badge: str, call: Callable[[AnalogController], tuple[bool, str]], failed: str,
-                   after: Callable[[], None] | None = None) -> None:
+                   after: Callable[[], None] | None = None, page: str = "Analog") -> None:
         """Run one Analog command, then show what the goggles are doing."""
         cfg = self.cfg
         self.m.analog_busy = busy
@@ -771,7 +818,7 @@ class OpenN3DisplayApp(tk.Tk):
                     on = self.m.live
                     if busy == "tune" and on.running and on.channel:
                         self._analog.choose(on.channel[0], int(on.channel[1:]))
-                    self._notify(failed, last_line(msg), page="Analog")
+                    self._notify(failed, last_line(msg), page=page)
                 elif after is not None:
                     after()
 
@@ -844,6 +891,23 @@ class OpenN3DisplayApp(tk.Tk):
                 self._notify("No clips yet", "There are no recordings on the goggles.", page="Analog")
 
         self._analog_op("copy", "Copying the last clip", copy, "The clip wasn't copied", after=after)
+
+    def _on_send_picture(self) -> None:
+        name = filedialog.askopenfilename(
+            parent=self, title="Choose a picture for the goggles' home screen",
+            filetypes=[("Pictures", "*.jpg *.jpeg *.png *.webp *.bmp *.JPG *.JPEG *.PNG"), ("All files", "*")])
+        if name:
+            self._analog_op("picture", "Home screen picture", lambda c: c.send_background(Path(name)),
+                            "The picture wasn't sent", page="Device", after=lambda: self._notify(
+                                "Your picture is on the goggles", "It shows on the home screen.", page="Device"))
+
+    def _on_send_color(self) -> None:
+        _, color = colorchooser.askcolor(parent=self, title="Choose a color for the goggles' menus")
+        if color:
+            self._analog_op("color", "Menu color", lambda c: c.send_menu_color(int(color[1:], 16)),
+                            "The color wasn't sent", page="Device", after=lambda: self._notify(
+                                "Your color is on the goggles",
+                                "It is behind the menus, as a deep shade so the text stays easy to read.", page="Device"))
 
     # ------------------------------------------------------------ Stream --
 
@@ -1017,7 +1081,7 @@ class OpenN3DisplayApp(tk.Tk):
                     if answers:
                         break
                     time.sleep(0.5)
-                msg = "Windows saved the address, but the goggles don't answer yet. Unplug them, plug them in again, then check."
+                msg = "The address is saved, but the goggles don't answer yet. Unplug them, plug them in again, then check."
 
             def show() -> None:
                 self.m.fast_ready = answers
@@ -1288,7 +1352,7 @@ class OpenN3DisplayApp(tk.Tk):
 
             def done() -> None:
                 self._open_folder(path.parent, select=path)
-                self._notify("Report saved", f"{path.name} is selected in the folder that just opened.", page=page)
+                self._notify("Report saved", f"{path.name} is in the folder that just opened.", page=page)
 
             self._safe_after(0, done)
 
@@ -1305,6 +1369,7 @@ class OpenN3DisplayApp(tk.Tk):
             return
         if self._closing:
             return
+        self._remember_window()
         self._hotkey.stop()
         self._stop_worker()
         if self._tasks.has_active_exclusive:
@@ -1314,6 +1379,16 @@ class OpenN3DisplayApp(tk.Tk):
         self._tasks.begin_shutdown()
         self._close_by = time.monotonic() + 45.0
         self._wait_closed()
+
+    def _remember_window(self) -> None:
+        """The next start opens on this page, at this size."""
+        width, height = self._last_win_size
+        cfg = replace(self.cfg, last_page=self._page, window_width=width, window_height=height)
+        if cfg != self.cfg:
+            try:
+                save_settings(cfg)
+            except OSError as exc:
+                self._log(f"Couldn't save the window size: {exc}")
 
     def _wait_closed(self) -> None:
         """Close once the last task has ended. Waiting here for its thread could block both:

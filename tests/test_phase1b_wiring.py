@@ -137,7 +137,7 @@ def test_l2_pipelines_the_sync_path_and_falls_back() -> None:
     assert read.count("spec_submit(fd, next)") == 3
 
 
-PERF_FIELDS = ["mode", "fp16", "std", "il", "clr", "di", "ant", "fps", "dec_us", "steps", "par", "ren_us", "di_us",
+PERF_FIELDS = ["mode", "fp16", "std", "il", "clr", "di", "ant", "fps", "dec_us", "method", "noise10", "steps", "par", "ren_us", "di_us",
                "arr2buf_us", "q_us", "late", "conc%", "err", "clk", "burst%", "L", "reacq", "slips", "holes", "ovr",
                "dup", "txw", "m7lag_us", "pf", "cp", "dcfit", "bw5v2", "usb_ms", "rtdrop", "freezes", "freeze_max_ms",
                "restarts", "poll_ms", "majflt", "l2", "iqdrop", "iqpk_kb"]   # bw5v2 only while the opt-in 20 MHz rules are sent
@@ -278,7 +278,7 @@ static int dvr_mode;
 typedef struct {
     int band_idx, ch_idx, std_mode, fast_bw, preset, auto_level, ant_mode, vsign_pos, aspect_16_9, show_osd;
     int saturation, brightness, contrast, gamma, sharpness, despike, mono_comb;
-    int chroma_smooth, weak_adapt, rf_bw;
+    int chroma_smooth, weak_adapt, rf_bw, method;
     const char *cmd_path;
 } input_ctl_t;
 static char sent[4096];
@@ -409,6 +409,18 @@ int main(void)
     CHECK(back.brightness == -20 && back.contrast == 20 && back.gamma == -5 && back.sharpness == 3);
     CHECK(back.despike == 0 && back.mono_comb == 0 && back.chroma_smooth == 0 && back.weak_adapt == 0);
     CHECK(back.rf_bw == 5 && !strstr(sent, "set-bw"));
+    /* Method: Standard is not sent; a chosen one is saved and sent; an unknown number is Standard. */
+    CHECK(back.method == METHOD_STANDARD && !strstr(sent, "set-method"));
+    ic.method = METHOD_CLEAN;
+    save_analog_conf(&ic);
+    back = fresh();
+    load_and_apply_analog_conf(&back, 0, 0);
+    CHECK(back.method == METHOD_CLEAN && strstr(sent, "set-method 2\n"));
+    put("conf_v=3\nmethod=9\n");
+    back = fresh();
+    load_and_apply_analog_conf(&back, 0, 0);
+    CHECK(back.method == METHOD_STANDARD && !strstr(sent, "set-method"));
+    save_analog_conf(&ic);
     FILE *f = fopen(ANALOG_CONF_PATH, "r");
     char text[1024] = { 0 };
     CHECK(f && fread(text, 1, sizeof text - 1, f) > 0);
@@ -462,6 +474,7 @@ def conf_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
     defines += "\n" + "\n".join(re.search(rf"^#define {n} .*$", MENU, re.M)[0]
                                 for n in ("MENU_DESPIKE_DEFAULT", "MENU_MONO_COMB_DEFAULT", "MENU_CHROMA_SMOOTH_DEFAULT",
                                           "MENU_WEAK_ADAPT_DEFAULT", "MENU_RF_BW_DEFAULT"))
+    defines += "\n" + re.search(r"^enum \{ METHOD_STANDARD, .*$", MENU, re.M)[0]
     functions = "\n\n".join(_function(DISP, n) for n in (
         "picture_adj_load", "picture_adj_step", "picture_adj_text", "send_picture_tuning", "save_analog_conf",
         "load_and_apply_analog_conf"))

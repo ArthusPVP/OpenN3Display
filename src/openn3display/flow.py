@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import sys
 from typing import Literal
 
 from . import __version__, package_check
@@ -508,6 +509,19 @@ def version_strip(m: Model) -> Strip | None:
     return None
 
 
+def picture_strip(m: Model) -> Strip | None:
+    """The user's own home screen picture and menu color. The ready-made ones are chosen on the goggles."""
+    g = m.goggles
+    if g is None or g.action != "current" or g.pc_only:
+        return None
+    return Strip(
+        "Look of the goggles",
+        "Sending it." if m.analog_busy in ("picture", "color") else
+        "Your own home picture and menu color. More in Settings > Look and sound on the goggles.",
+        (("Choose picture", "picture"), ("Choose menu color", "color")),
+    )
+
+
 def tuner_note(m: Model) -> str:
     if m.analog_busy:
         return {
@@ -518,6 +532,8 @@ def tuner_note(m: Model) -> str:
             "copy": "Copying the last clip to this PC.",
             "tune": "Changing channel.",
             "record": "Asking the recorder.",
+            "picture": "Sending your picture to the goggles.",
+            "color": "Sending your color to the goggles.",
         }[m.analog_busy]
     if m.live.running:
         signal = f"Signal {m.live.signal_db} dB. ".replace("-", "−") if m.live.signal_db is not None else ""
@@ -619,7 +635,7 @@ def _stream_failed(m: Model) -> View:
 
 ENCODER_NAMES = {
     "dxgi-nvenc": "NVIDIA, direct capture",
-    "d3d11-nvenc": "NVIDIA, D3D11",
+    "d3d11-nvenc": "NVIDIA, D3D11" if sys.platform == "win32" else "NVIDIA",
     "nvenc-cpu": "NVIDIA, through the CPU",
     "qsv-zc": "Intel",
     "amf-d3d11": "AMD",

@@ -35,7 +35,7 @@ static double q_pow(double b, double e) { return m_exp(e * m_ln(b)); }
 #undef atan2
 
 /* ---------------------------------------------------------------- settings under test */
-typedef struct { const char *name; int preset, deint, despike, mono_comb, weak, chroma; } qcfg_t;
+typedef struct { const char *name; int preset, deint, despike, mono_comb, weak, chroma, lcore, sharp; } qcfg_t;
 static const qcfg_t QCFG[] = {
     { "D",     CVBS_PRESET_HYBRID, CVBS_DEINT_ADAPTIVE, 1, 1, 0, 0 },     /* shipped (Phase 2) */
     { "D-ds",  CVBS_PRESET_HYBRID, CVBS_DEINT_ADAPTIVE, 0, 1, 0, 0 },
@@ -45,6 +45,9 @@ static const qcfg_t QCFG[] = {
     { "WA",    CVBS_PRESET_HYBRID, CVBS_DEINT_ADAPTIVE, 1, 1, 1, 0 },     /* set-weak-adapt 1 */
     { "CS",    CVBS_PRESET_HYBRID, CVBS_DEINT_ADAPTIVE, 1, 1, 0, 1 },     /* set-chroma-smooth 1 */
     { "WA+CS", CVBS_PRESET_HYBRID, CVBS_DEINT_ADAPTIVE, 1, 1, 1, 1 },
+    { "CLEAN", CVBS_PRESET_HYBRID, CVBS_DEINT_ADAPTIVE, 1, 1, 1, 1, 1, 0 },   /* set-method 2 */
+    { "SHARP", CVBS_PRESET_HYBRID, CVBS_DEINT_ADAPTIVE, 1, 1, 1, 0, 1, 2 },   /* set-method 3 */
+    { "SH2",   CVBS_PRESET_HYBRID, CVBS_DEINT_ADAPTIVE, 1, 1, 1, 0, 0, 2 },   /* set-sharpness 2 alone */
 };
 #define NQCFG (int)(sizeof QCFG / sizeof *QCFG)
 
@@ -64,8 +67,11 @@ static void q_cfg(cvbs_cfg_t *c)
     c->despike = (uint8_t)g_qc->despike;
     c->mono_comb = (uint8_t)g_qc->mono_comb;
     c->contrast = c->brightness = c->gamma = 0;
-    c->sharpness = 0;
+    c->sharpness = (uint8_t)g_qc->sharp;
     c->n_strips = CVBS_STRIPS;
+#ifdef CVBS_LUMA_CORE
+    c->luma_core = (uint8_t)g_qc->lcore;
+#endif
 #ifdef CVBS_EXP_FLAGS
     c->weak_adapt = (uint8_t)(g_qc->weak && g_qraw_weak >= 0 ? g_qraw_weak : g_qc->weak);
     c->chroma_smooth = (uint8_t)(g_qc->chroma && g_qraw_chroma >= 0 ? g_qraw_chroma : g_qc->chroma);
@@ -372,6 +378,9 @@ static void h_cfg(cvbs_cfg_t *c)
     c->weak_adapt = c->chroma_smooth = 0;
     if (!g_hc->ext && g_h_exp) c->weak_adapt = c->chroma_smooth = 0xa5;   /* garbage without the magic: ignored */
 #endif
+#ifdef CVBS_LUMA_CORE
+    c->luma_core = !g_hc->ext && g_h_exp ? 0xa5 : 0;
+#endif
 }
 
 static uint64_t hash_case(const hcase_t *h, int *fields)
@@ -390,11 +399,13 @@ static uint64_t hash_case(const hcase_t *h, int *fields)
  * DSP_MIN=0.14f, DSP_RUN=4 (2026-12-20: cases 0/1/6/7/10 byte-identical to main; the noisy cases 2..5/8/9 change
  * with the despiker). The lone burst outlier rule (cvbs_line_chroma_ref) flags no line in any case: same hashes.
  * 2026-12-21: the PAL despiker also needs lam +- 1 to differ (moving 2-/3-row bars are no streak): the noisy PAL
- * cases 3 and 5 moved; every NTSC case and the clean PAL cases are unchanged. */
+ * cases 3 and 5 moved; every NTSC case and the clean PAL cases are unchanged.
+ * 2026-12-24: the new luma / chroma split and the ELA range (docs/ANALOG_RESEARCH.md 42) moved every case. Computed on
+ * Linux, where the values before that came out as stored. */
 static const uint64_t GOLDEN[NHCASE] = {
-    0xd27a6419470710b8ull, 0xfbd403a37478d100ull, 0xc0031e1635aaa393ull, 0xd9493a800448d95aull,
-    0x19a91752e0d8cb0aull, 0x7a8612e394d6d144ull, 0xc32bc756f84a76a6ull, 0xf6d28ed804e4979full,
-    0x37563ef326c5630eull, 0x50246f80bd68da82ull, 0xad3a3f9de4712fabull,
+    0xdcd3b75c495a892eull, 0x1468c4aa3af367ceull, 0x67e6ebc9812f62e6ull, 0xcbbb6adcde373c63ull,
+    0x8f6c7c72e518ce8dull, 0xb5d48a6078d19d21ull, 0x79215c2d9435e13aull, 0x15479b34272fd752ull,
+    0x32259212fe7627f4ull, 0x535d3d5998af2e67ull, 0x4396ef68ca495547ull,
 };
 static const int GOLDEN_FIELDS[NHCASE] = { 16, 14, 13, 13, 13, 12, 16, 14, 16, 14, 16 };
 
@@ -420,14 +431,14 @@ static int test_identity(int print_only)
 #  endif
         if (!print_only && check_gold && GOLDEN[i] && (h[0] != GOLDEN[i] || nf[0] != GOLDEN_FIELDS[i])) {
             gold_bad++;
-            printf("  FAIL: case %d differs from main's decoder: %016llx (%d fields), main %016llx (%d)\n", i,
+            printf("  FAIL: case %d differs from the stored decoder output: %016llx (%d fields), stored %016llx (%d)\n", i,
                    (unsigned long long)h[0], nf[0], (unsigned long long)GOLDEN[i], GOLDEN_FIELDS[i]);
         }
 #endif
     }
     if (!print_only) {
         CHECK(!bad, "experiment fields without the magic changed the output in %d cases", bad);
-        CHECK(!gold_bad, "%d of %d default-output cases are no longer byte-identical to main", gold_bad, NHCASE);
+        CHECK(!gold_bad, "%d of %d default-output cases differ from the stored ones", gold_bad, NHCASE);
     }
     return bad + gold_bad;
 }
@@ -665,6 +676,43 @@ static int qcfg_index(const char *name)
 }
 
 static const char *const QSTD[2] = { "NTSC", "PAL" };
+
+/* picture 15: how much of a 2 / 3 MHz line pattern is left (1 = all), and the grain on the even grey under it */
+typedef struct { double amp[2], var; int n; } fine_t;
+static void fine_cb(const cvbs_t *d, int idx, void *ctx)
+{
+    fine_t *a = (fine_t *)ctx;
+    int rows, par;
+    const uint8_t *f = (const uint8_t *)cvbs_field(d, &rows, &par);
+    if (idx < 6) return;
+    for (int b = 0; b < 2; b++) {
+        const double w = 2.0 * M_PI * (2.0 + b) * d->std->act_us / 640.0;
+        double re = 0.0, im = 0.0, n = 0.0;
+        for (int y = 12; y < rows / 2 - 12; y++)
+            for (int x = 320 * b + 40; x < 320 * b + 280; x++, n += 1.0) {
+                re += f[y * YR + x] * q_cos(w * x);
+                im += f[y * YR + x] * q_sin(w * x);
+            }
+        a->amp[b] += 2.0 * sqrt(re * re + im * im) / n / (0.12 * 219.0);
+    }
+    double s = 0.0, s2 = 0.0, n = 0.0;
+    for (int y = rows / 2 + 12; y < rows - 12; y++)
+        for (int x = 40; x < CVBS_W - 40; x++, n += 1.0) { const double v = f[y * YR + x]; s += v; s2 += v * v; }
+    a->var += s2 / n - s / n * (s / n);
+    a->n++;
+}
+static fine_t fine_run(int pal, int cnr, const char *cfg)
+{
+    gen_t g = { q_std(pal), 15.36e6, cnr, 0.6, 0, 15 };
+    fine_t a = { { 0, 0 }, 0, 0 };
+    g_qc = &QCFG[qcfg_index(cfg)];
+    g_cfg_fix = q_cfg;
+    g_seed = 99u;
+    run(&g, (long)(0.3 * g.fs), fine_cb, &a);
+    g_cfg_fix = 0;
+    if (a.n) { a.amp[0] /= a.n; a.amp[1] /= a.n; a.var = sqrt(a.var / a.n); }
+    return a;
+}
 /* short decodes at 8 dB: what the flags are for, and no colour on the black-and-white chart */
 static void test_exp_effect(void)
 {
@@ -685,6 +733,55 @@ static void test_exp_effect(void)
         make_ref(pal, 13);
         const qres_t m = score_run(pal, 13, 8, &QCFG[WACS], 0, 31u);
         CHECK(m.tinted == 0, "%s: black-and-white chart in colour in %d fields with weak_adapt + chroma_smooth", QSTD[pal], m.tinted);
+    }
+    g_secs = secs;
+}
+#endif
+
+#ifdef CVBS_LUMA_CORE
+/* Settings > Method: what Clean and Sharp buy and cost against Standard, with the numbers of ANALOG_RESEARCH.md section 40 */
+static void test_methods(void)
+{
+    static uint8_t y[CVBS_W], in[CVBS_W + 4];
+    int bad = 0;
+    for (int n = 0; n < 480; n++) {                          /* the 16-bit row filter against plain 32-bit arithmetic */
+        const int t = 1 + n % LUMA_CORE_MAX, slope = 128 / t + 1;
+        for (int x = 0; x < CVBS_W; x++)
+            in[x + 2] = y[x] = n & 1 ? (uint8_t)krand() : (uint8_t)clampi(128 + (int)(krand() % (4 * t + 1)) - 2 * t, 0, 255);
+        in[0] = in[1] = in[2];
+        in[CVBS_W + 2] = in[CVBS_W + 3] = in[CVBS_W + 1];
+        cvbs_luma_core_row(y, t);
+        for (int x = 0; x < CVBS_W; x++) {
+            const int b = (in[x] + 4 * in[x + 1] + 6 * in[x + 2] + 4 * in[x + 3] + in[x + 4] + 8) >> 4, h = in[x + 2] - b;
+            int w = clampi(abs(h) - t, 0, t) * slope;
+            w = w > 128 ? 128 : w;
+            const int want = clampi(b + ((h * w + 64) >> 7), 0, 255);
+            bad += y[x] != want || (abs(h) >= 2 * t && y[x] != in[x + 2]);
+        }
+    }
+    CHECK(!bad, "luma_core row: %d pixels off", bad);
+
+    const double secs = g_secs;
+    g_secs = 0.4;
+    const qcfg_t *std = &QCFG[qcfg_index("WA")], *clean = &QCFG[qcfg_index("CLEAN")];
+    for (int pal = 0; pal < 2; pal++) {
+        make_ref(pal, 0);
+        for (int cnr = 8; cnr <= 20; cnr += 6) {
+            const qres_t s = score_run(pal, 0, cnr, std, 0, 31u), c = score_run(pal, 0, cnr, clean, 0, 31u);
+            printf("%s %2d dB bars: luma PSNR Standard %.1f Clean %.1f dB, chroma %.1f -> %.1f dB, hue sd %.1f -> %.1f deg\n",
+                   QSTD[pal], cnr, s.psnr_n, c.psnr_n, s.psnr_c, c.psnr_c, s.hue_sd, c.hue_sd);
+            CHECK(c.psnr_n > s.psnr_n + 1.5 && c.psnr_c > s.psnr_c + 1.0 && c.hue_sd < s.hue_sd,
+                  "%s %d dB: Clean is not cleaner than Standard", QSTD[pal], cnr);
+        }
+        const fine_t s = fine_run(pal, 26, "WA"), c = fine_run(pal, 26, "CLEAN");
+        const fine_t h = fine_run(pal, 26, "SHARP"), h2 = fine_run(pal, 26, "SH2");
+        printf("%s 26 dB, 2 / 3 MHz lines left and grain: Standard %.2f %.2f %.2f, Clean %.2f %.2f %.2f, Sharp %.2f %.2f %.2f, "
+               "sharpness 2 alone %.2f %.2f %.2f\n", QSTD[pal], s.amp[0], s.amp[1], s.var, c.amp[0], c.amp[1], c.var, h.amp[0],
+               h.amp[1], h.var, h2.amp[0], h2.amp[1], h2.var);
+        CHECK(c.amp[0] > 0.95 * s.amp[0] && c.amp[1] > 0.95 * s.amp[1] && c.var < 0.8 * s.var,
+              "%s: Clean loses detail or keeps the grain on a strong signal", QSTD[pal]);
+        CHECK(h.amp[0] > 1.15 * s.amp[0] && h.amp[1] > 1.5 * s.amp[1], "%s: Sharp shows no more detail than Standard", QSTD[pal]);
+        CHECK(h.var < 0.9 * h2.var && h.amp[1] > 0.95 * h2.amp[1], "%s: Sharp is no better than sharpness 2 alone", QSTD[pal]);
     }
     g_secs = secs;
 }
@@ -712,14 +809,17 @@ static void parfor_tiny(int n, cvbs_slice_fn fn, void *ctx)
         for (int s = k - 1; s >= 0; s--)
             if ((s & 1) == pass) fn(cut[s], cut[s + 1], s % 3, ctx);
 }
-/* 0 off, 1 chroma_smooth, 2 + parfor_reversed, 3 weak_adapt + chroma_smooth, 4 + parfor_reversed,
- * 5 chroma_smooth + parfor_tiny, 6 weak_adapt + chroma_smooth + parfor_tiny */
+/* 0 off, 1 chroma_smooth, 2 + parfor_reversed, 3 all of the Clean method (weak_adapt + chroma_smooth + luma_core),
+ * 4 + parfor_reversed, 5 chroma_smooth + parfor_tiny, 6 Clean + parfor_tiny */
 static int g_cs_mode;
 static void cs_cfg(cvbs_cfg_t *c)
 {
     h_cfg(c);
     c->chroma_smooth = (uint8_t)(g_cs_mode >= 1);
     c->weak_adapt = (uint8_t)(g_cs_mode >= 3 && g_cs_mode != 5);
+#ifdef CVBS_LUMA_CORE
+    c->luma_core = c->weak_adapt;
+#endif
     c->parfor = g_cs_mode == 2 || g_cs_mode == 4 ? parfor_reversed : g_cs_mode >= 5 ? parfor_tiny : 0;
 }
 static void test_cs_parallel(void)
@@ -757,10 +857,22 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "hash")) { test_identity(1); return 0; }
     if (argc > 1 && !strcmp(argv[1], "full")) { bench(argc, argv); return 0; }
     if (argc > 1 && !strcmp(argv[1], "replay")) { replay(argc, argv); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "fine")) {
+        for (int pal = 0; pal < 2; pal++)
+            for (int cnr = 26; cnr >= 8; cnr -= 6)
+                for (int i = 5; i < NQCFG; i++) {
+                    const fine_t a = fine_run(pal, cnr, QCFG[i].name);
+                    printf("%-4s %2d dB %-6s 2 MHz %.2f  3 MHz %.2f  grain %.2f\n", QSTD[pal], cnr, QCFG[i].name, a.amp[0], a.amp[1], a.var);
+                }
+        return 0;
+    }
     test_identity(0);
 #ifdef CVBS_EXP_FLAGS
     test_exp_kernels();
     test_exp_effect();
+#endif
+#ifdef CVBS_LUMA_CORE
+    test_methods();
 #endif
 #ifdef CVBS_CS_KERNELS
     test_cs_parallel();

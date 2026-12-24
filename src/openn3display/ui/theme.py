@@ -14,10 +14,10 @@ from . import sprites
 BG, CARD, SOFT, RAISE, LINE = "#0e0f11", "#17181b", "#1f2125", "#2a2d32", "#2c2f35"
 FG, SUB, MUTED = "#f3f4f6", "#a4a9b2", "#8b909a"
 BLUE, OK, AMBER, RED = "#6aa9ff", "#4cc38a", "#f0b64a", "#ff7b72"
-INK = "#111214"  # text on light buttons
 INK_BLUE = "#0b1626"  # text on blue
 INK_RED = "#1d0b09"  # text on red
 
+Font = tuple[str, int] | tuple[str, int, str]  # family, size, "bold"
 TONES = {"sub": SUB, "ok": OK, "blue": BLUE, "amber": AMBER, "red": RED}
 
 
@@ -45,23 +45,29 @@ class Theme:
         self.scale = max(1.0, min(3.0, dpi / 96.0))
         known = set(tkfont.families(root))
 
-        def family(*names: str) -> str:
-            return next((n for n in names if n in known), "TkDefaultFont")
+        def family(*names: str, default: str = "TkDefaultFont") -> str:
+            return next((n for n in names if n in known), default)
 
-        text = family("Segoe UI Variable Text", "Segoe UI")
-        strong = family("Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI")
-        display = family("Segoe UI Variable Display Semib", "Segoe UI Variable Display Semibold", "Segoe UI Semibold")
-        mono = family("Cascadia Mono", "Consolas", "Courier New")
+        text = family("Segoe UI Variable Text", "Segoe UI", "Inter", "Noto Sans")
+        mono = family("Cascadia Mono", "Consolas", default=tkfont.nametofont("TkFixedFont", root).actual("family"))
+
+        def heavy(size: int, *names: str) -> Font:
+            """A semibold family, which only Windows has, or else the bold weight of the text font."""
+            name = family(*names, default="")
+            return (name, -self.px(size)) if name else (text, -self.px(size), "bold")
+
+        strong = ("Segoe UI Variable Text Semibold", "Segoe UI Semibold")
+        display = ("Segoe UI Variable Display Semib", "Segoe UI Variable Display Semibold", "Segoe UI Semibold")
         # Negative sizes are pixels, which keeps the layout the same at every scaling.
         self.small = (text, -self.px(13))
         self.body = (text, -self.px(15))
         self.label = (text, -self.px(14))
-        self.label_bold = (strong, -self.px(14))
-        self.small_bold = (strong, -self.px(13))
-        self.bold = (strong, -self.px(15))
-        self.name = (display, -self.px(17))
-        self.title = (display, -self.px(28))
-        self.channel = (display, -self.px(44))
+        self.label_bold = heavy(14, *strong)
+        self.small_bold = heavy(13, *strong)
+        self.bold = heavy(15, *strong)
+        self.name = heavy(17, *display)
+        self.title = heavy(28, *display)
+        self.channel = heavy(44, *display)
         self.mono = (mono, -self.px(13))
         self._corners: dict[tuple[int, str, str, str], tk.PhotoImage] = {}
         self._pictures: dict[str, tk.PhotoImage] = {}

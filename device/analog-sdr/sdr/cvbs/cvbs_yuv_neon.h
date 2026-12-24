@@ -18,7 +18,8 @@ static inline uint8_t ela_px_c(const uint8_t *A, const uint8_t *B, int x)
         int e = __builtin_abs(A[xa] - B[xb]) + (k < 0 ? -k : k) * 2;
         if (e < be) { be = e; bd = k; }
     }
-    return (uint8_t)((A[x + bd] + B[x - bd] + 1) >> 1);
+    const int lo = A[x] < B[x] ? A[x] : B[x], hi = A[x] < B[x] ? B[x] : A[x], v = (A[x + bd] + B[x - bd] + 1) >> 1;
+    return (uint8_t)(v < lo ? lo : v > hi ? hi : v);
 }
 
 /* ELA, 16 px per pass. Per direction k = -2 .. 2 (in the reference's order): cost |A[x+k] - B[x-k]| + 2|k| in 16 bits
@@ -47,7 +48,9 @@ static void ela_row_neon(const uint8_t *A, const uint8_t *B, uint8_t *o)
             eh = vminq_u16(eh, nh);
             best = vbslq_u8(m, vrhaddq_u8(a, b), best);
         }
-        vst1q_u8(o + x, best);
+        a = vld1q_u8(A + x);
+        b = vld1q_u8(B + x);
+        vst1q_u8(o + x, vminq_u8(vmaxq_u8(best, vminq_u8(a, b)), vmaxq_u8(a, b)));
         if (x == W - 18) break;
     }
     for (int c = W; c < RB; c += 16) vst1q_u8(o + c, vrhaddq_u8(vld1q_u8(A + c), vld1q_u8(B + c)));

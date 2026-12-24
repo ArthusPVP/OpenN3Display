@@ -106,3 +106,20 @@ def test_restore_dhcp_uses_nmcli_reapply_on_linux(monkeypatch: pytest.MonkeyPatc
                         seen.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""))
     ok, _msg = dev.restore_windows_rndis_dhcp()
     assert ok and any(c[0] == "nmcli" and "delete" in c for c in seen)
+
+
+def test_monitors_are_counted_from_the_list_the_streamer_uses(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openn3display import app
+
+    monkeypatch.setattr("openn3display.app.sys.platform", "linux")
+    two = "1. Name: eDP-1 Description: Panel  (eDP-1)\n2. Name: HDMI-A-1 Description: Screen (HDMI-A-1)\n"
+    for listing, count in ((two, 2), ("", 1)):
+        monkeypatch.setattr("openn3display.app.subprocess.run",
+                            lambda *_a, _out=listing, **_k: subprocess.CompletedProcess([], 0, _out, ""))
+        assert app.monitor_count() == count
+
+    def missing(*_a: object, **_k: object) -> None:
+        raise FileNotFoundError("wf-recorder")
+
+    monkeypatch.setattr("openn3display.app.subprocess.run", missing)
+    assert app.monitor_count() == 1

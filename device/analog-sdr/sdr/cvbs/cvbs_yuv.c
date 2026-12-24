@@ -178,6 +178,26 @@ void cvbs_grain_q(const cvbs_t *d, int *qy, int *qc)
     *qy = *qc = clampi((int)(256.0f * WA_GRAIN_N0 / n), WA_GRAIN_QMIN, 256);
 }
 
+/* 16-bit lanes throughout (|h| * w <= 255 * 128), so the compiler vectorises it: ~4,000 A55 cycles a row. */
+void cvbs_luma_core_row(uint8_t *y, int t)
+{
+    int16_t in[CVBS_W + 4];
+    const int16_t thr = (int16_t)t, slope = (int16_t)(128 / t + 1);
+    for (int i = 0; i < CVBS_W; i++) in[i + 2] = y[i];
+    in[0] = in[1] = in[2];
+    in[CVBS_W + 2] = in[CVBS_W + 3] = in[CVBS_W + 1];
+    for (int i = 0; i < CVBS_W; i++) {
+        const int16_t b = (int16_t)((uint16_t)(in[i] + in[i + 4] + 4 * (in[i + 1] + in[i + 3]) + 6 * in[i + 2] + 8) >> 4);
+        const int16_t h = (int16_t)(in[i + 2] - b);
+        int16_t w = (int16_t)((h < 0 ? -h : h) - thr);
+        w = w < 0 ? 0 : w > thr ? thr : w;
+        w = (int16_t)(w * slope);
+        w = w > 128 ? 128 : w;
+        const int16_t v = (int16_t)(b + (int16_t)((int16_t)(h * w + 64) >> 7));
+        y[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+    }
+}
+
 /* ---------------------------------------------------------------- chroma_smooth: vertical chroma average
  * At 8 dB the decoded colour turns from line to line (NTSC ~9 deg, PAL ~17 deg in test_cvbs_weak.c): chroma noise, and
  * in PAL the line-alternating phase error a PAL delay line would cancel. Field rows are consecutive lines (in PAL with
@@ -470,7 +490,9 @@ void cvbs_conceal_yuv(cvbs_t *d, int a, int b)
 /* ---------------------------------------------------------------- native rows (deinterlacers on YUV) */
 static int full_frame(const cvbs_t *d) { return d->cfg.deint != CVBS_DEINT_BOB; }
 
-/* missing frame row between YUV rows A (above) and B: edge-directed on Y (+-2 px), chroma averaged */
+/* missing frame row between YUV rows A (above) and B: edge-directed on Y (+-2 px), chroma averaged. Never darker or
+ * brighter than the pixels right above and below: on strokes and bars a few px wide a slanted pair often matches better
+ * than the vertical one (two gaps, or the next bar), which left dots in every other row. */
 void cvbs_ela_row_ref(const uint8_t *A, const uint8_t *B, uint8_t *o)
 {
     for (int x = 0; x < W; x++) {
@@ -481,7 +503,8 @@ void cvbs_ela_row_ref(const uint8_t *A, const uint8_t *B, uint8_t *o)
             int e = __builtin_abs(A[xa] - B[xb]) + (k < 0 ? -k : k) * 2;
             if (e < be) { be = e; bd = k; }
         }
-        o[x] = (uint8_t)((A[x + bd] + B[x - bd] + 1) >> 1);
+        const int lo = A[x] < B[x] ? A[x] : B[x], hi = A[x] < B[x] ? B[x] : A[x];
+        o[x] = (uint8_t)clampi((A[x + bd] + B[x - bd] + 1) >> 1, lo, hi);
     }
     for (int x = W; x < RB; x++) o[x] = (uint8_t)((A[x] + B[x] + 1) >> 1);
 }

@@ -6,7 +6,7 @@ set-chroma-smooth / set-weak-adapt).
 
 The decoder library itself is unchanged by them: its cvbs_cfg_t fields stay 0 unless a caller sets them (and are
 ignored without the ext magic), and with both off its output stays byte-identical to main, apart from the noisy
-cases the v0.6.2 despiker moved on purpose (V062_DESPIKER_CASES). The identity itself is the
+cases moved on purpose (MOVED_CASES). The identity itself is the
 golden-hash check in sdr/cvbs/test_cvbs_quality.c (suite cvbs_quality in test_analog_native.py). This file checks
 the wiring and, when the main ref is there, rebuilds main's decoder and compares hashes. Offline checks only."""
 
@@ -135,6 +135,33 @@ def test_menu_defaults_match_the_receiver() -> None:
         assert "send_analog_cmd(ic->cmd_path, cmd);" in case       # live, this session
 
 
+def test_methods_go_on_top_of_the_users_settings() -> None:
+    """Settings > Method. test_cvbs_quality.c has what Clean and Sharp do to the picture; Standard changes nothing."""
+    names = re.search(r"enum \{ METHOD_STANDARD, (METHOD_\w+), (METHOD_\w+), (METHOD_\w+), METHODS \};", MENU)
+    assert names and f"enum {{ {names[1]} = 1, {names[2]}, {names[3]} }};" in DAEMON      # the same numbers
+    assert re.search(r"^static int g_method = 0;", DAEMON, re.M)
+    assert "g_method = clamp_int(parse_dec(line + 11), 0, METHOD_SHARP);" in DAEMON and len("set-method ") == 11
+    cfg = _function(DAEMON, "demod_ensure_config")
+    top = cfg[cfg.index("c.luma_core  ="):cfg.index("cvbs_init(g_cv, &c)")]
+    assert cfg.index("c.chroma_smooth = (u8)(g_chroma_smooth") < cfg.index("c.luma_core  =")
+    # every line of it needs Clean or Sharp, and none writes a setting back
+    assert "c.luma_core  = (u8)(g_method == METHOD_CLEAN || g_method == METHOD_SHARP);" in top
+    assert "if (g_method == METHOD_CLEAN) c.despike = c.weak_adapt = c.chroma_smooth = 1;" in top
+    assert "if (g_method == METHOD_SHARP && c.sharpness < 2) c.sharpness = 2;" in top
+    assert not re.search(r"\bg_(?!method\b|cv)\w+\s*=(?!=)", top)
+    # switching never touches the radio: the command only stores the number
+    cmd = DAEMON[DAEMON.index('starts_with(line, "set-method ")'):]
+    assert cmd[:cmd.index("} else if")].count(";") == 1
+
+
+def test_method_is_saved_and_an_unknown_one_is_standard() -> None:
+    assert "rf_bw=%d\\nmethod=%d\\n" in _function(DISP, "save_analog_conf")
+    assert "ic->method = METHOD_STANDARD;" in _function(DISP, "input_init")
+    assert "if (value > METHOD_STANDARD && value < METHODS) ic->method = value;" in _function(DISP, "load_and_apply_analog_conf")
+    assert 'if (ic->method) p += snprintf(p, (size_t)(end - p), "set-method %d\\n", ic->method);' in \
+        _function(DISP, "send_picture_tuning")
+
+
 def test_raw_decoder_defaults_stay_off() -> None:
     """Only the daemon turns the filters on; the library never does, so its golden hashes keep meaning 'off'."""
     lib = "".join((CVBS / n).read_text(encoding="utf-8") for n in ("cvbs.c", "cvbs_sync.c", "cvbs_line.c",
@@ -206,18 +233,16 @@ def test_default_output_hashes_match_main(tmp_path: Path) -> None:
     main_h, tree_h = _hashes(outs[0]), _hashes(outs[1])
     assert main_h and sorted(main_h) == sorted(tree_h)
     assert not any("garbage" in ln for ln in outs[1])
-    # Every case matches the stored v0.6.2 table, the one the cvbs_quality suite enforces in-binary
+    # Every case matches the stored table, the one the cvbs_quality suite enforces in-binary
     assert tree_h == _stored_golden()
-    # and stays byte-identical to main, except the noisy cases the v0.6.2 despiker moved on purpose (empty once
-    # main has it)
+    # and stays byte-identical to main, except the cases moved on purpose (empty once main has the change)
     moved = {i for i in tree_h if tree_h[i] != main_h[i]}
-    assert moved <= V062_DESPIKER_CASES, sorted(moved - V062_DESPIKER_CASES)
+    assert moved <= MOVED_CASES, sorted(moved - MOVED_CASES)
 
 
-# Noisy cases whose output the v0.6.2 despiker (DSP_MIN 0.14f, DSP_RUN 4, cvbs_int.h) changed, as listed at GOLDEN[]
-# in test_cvbs_quality.c. The quiet cases 0/1/6/7/10 must still equal main's decoder byte for byte; the hash
-# fixture keeps sat_pct 60, and the lone burst outlier rule flags no line in any case.
-V062_DESPIKER_CASES = {2, 3, 4, 5, 8, 9}
+# The luma / chroma split of docs/ANALOG_RESEARCH.md 42 moved every case, as noted at GOLDEN[] in test_cvbs_quality.c.
+# Once main has it this is the empty set again: from then on a change to the default picture has to be listed here.
+MOVED_CASES = set(range(11))
 
 
 def _hashes(lines: list[str]) -> dict[int, tuple[int, int]]:

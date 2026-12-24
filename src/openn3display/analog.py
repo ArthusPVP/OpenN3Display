@@ -14,6 +14,8 @@ from __future__ import annotations
 import hashlib
 import re
 import subprocess
+import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -24,7 +26,7 @@ from .bundle import ANALOG_FILES, DEVICE_ANALOG_HOME, SUMS_NAME, Installed
 from .compat import check_device_compatibility
 from .config import StreamConfig
 from .device import PERSIST_UNKNOWN, DeviceController
-from .paths import bundled_analog_dir
+from .paths import bundled_analog_dir, find_ffmpeg
 
 FPV_BANDS: dict[str, list[int]] = {
     "R": [5658, 5695, 5732, 5769, 5806, 5843, 5880, 5917],
@@ -263,6 +265,29 @@ def verify_analog_bundle(bundle_dir: Path | None = None) -> tuple[bool, str]:
     if (d / STAMP_NAME).read_bytes() != analog_stamp_text(d).encode("ascii"):
         return False, f"{STAMP_NAME} does not describe the bundled binaries; rerun build_userspace.ps1"
     return True, f"All {len(ANALOG_FILES)} N3 analog assets verified"
+
+
+PICTURE_LIMIT = 8 << 20  # picture_ok() in n3_look.h refuses more
+
+
+def convert_picture(image: Path, out: Path, ffmpeg: str) -> str:
+    """Make the picture the goggles' home screen can show: 1920x1080, filled and cropped, plain JPEG. "" or why not."""
+    try:
+        r = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(image), "-map", "0:v:0",
+             "-vf", "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1",
+             # The goggles' JPEG chip refuses the way ffmpeg stores 4:4:4 (seen 2026-12-23). 4:2:0 loads.
+             "-frames:v", "1", "-pix_fmt", "yuvj420p", "-huffman", "default", "-q:v", "3", "-f", "mjpeg", str(out)],
+            capture_output=True, text=True, errors="replace", timeout=30.0,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+    except FileNotFoundError:
+        return "ffmpeg is missing. Install it, then try again."
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"ffmpeg didn't work: {exc}"
+    if r.returncode or not out.is_file() or not out.stat().st_size:
+        return "This file can't be read as a picture."
+    return "" if out.stat().st_size <= PICTURE_LIMIT else "The picture is too large."
 
 
 class AnalogController:
@@ -1303,6 +1328,54 @@ class AnalogController:
             for path in sorted(files, key=lambda key: files[key][0], reverse=True)
         ]
         return True, clips, f"Found {len(clips)} DVR clip(s)" if clips else "No DVR clips found on goggles"
+
+    @staticmethod
+    def _look_script(**keys: int) -> str:
+        """Shell lines that set these keys in look.conf, in its folder, and keep the others."""
+        return (
+            f"{{ grep -vE '^({'|'.join(keys)})=' look.conf 2>/dev/null; "
+            + "".join(f"echo {key}={value:d}; " for key, value in keys.items())
+            + "} > look.conf.pc && chmod 666 look.conf.pc && mv look.conf.pc look.conf"
+        )
+
+    def send_menu_color(self, rgb: int) -> tuple[bool, str]:
+        """Put the user's own color behind the goggles' menus. It shows within a second."""
+        if not 0 <= rgb <= 0xFFFFFF:
+            return False, "This is not a color."
+        if not self._has_adb():
+            return False, "ADB not connected"
+        # 9 is "My color" (n3_accent.h)
+        r = self.dev.shell(f"[ -f /vendor/mod_n3_menu.so ] && cd {DEVICE_ANALOG_HOME} || exit 1; "
+                           + self._look_script(my_color=rgb, panel=9))
+        if r.returncode:
+            return False, "Install or update Analog on the goggles first."
+        return True, "Your color is on the goggles' menus."
+
+    def send_background(self, image: Path) -> tuple[bool, str]:
+        """Put the user's own picture on the goggles' home screen. DJI's picture files are never written."""
+        if not self._has_adb():
+            return False, "ADB not connected"
+        # Only our menu shows it, and the pictures came with the same version.
+        if self.dev.shell(f"[ -f {DEVICE_ANALOG_HOME}/bg_stars.jpg ] && [ -f /vendor/mod_n3_menu.so ]").returncode:
+            return False, "Install or update Analog on the goggles first."
+        with tempfile.TemporaryDirectory() as tmp:
+            picture = Path(tmp) / "bg_mine.jpg"
+            why = convert_picture(image, picture, find_ffmpeg(self.cfg.ffmpeg_path))
+            if why:
+                return False, why
+            digest = hashlib.sha256(picture.read_bytes()).hexdigest()
+            r = self.dev.adb("push", str(picture), f"{DEVICE_ANALOG_HOME}/bg_mine.jpg.new", timeout=30.0)
+            if r.returncode:
+                return False, (r.stderr or r.stdout).strip() or "The picture could not be copied."
+        r = self.dev.shell(
+            f"cd {DEVICE_ANALOG_HOME} || exit 1; "
+            f'if [ "$(sha256sum bg_mine.jpg.new | cut -d " " -f1)" != {digest} ]; then rm -f bg_mine.jpg.new; exit 1; fi; '
+            "chmod 644 bg_mine.jpg.new && mv bg_mine.jpg.new bg_mine.jpg || exit 1; "
+            + self._look_script(picture=4)  # "My picture" (n3_look.h)
+        )
+        if r.returncode:
+            return False, "The picture did not arrive complete. Try again."
+        return True, "Your picture is on the goggles' home screen."
 
     def pull_dvr_clip(
         self, remote_path: str | None = None, local_dir: Path | None = None

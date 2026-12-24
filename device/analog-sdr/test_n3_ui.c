@@ -83,7 +83,7 @@ static const menu_page_t OPEN_PAGES[] = { MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTU
                                           MP_CLIPS, MP_ASK_SCAN, MP_ASK_LEAVE };
 enum { N_OPEN = sizeof OPEN_PAGES / sizeof OPEN_PAGES[0] };
 /* The keys after the first OK that reach each of them: D down, R right, O OK. */
-static const char *const OPEN_PATH[N_OPEN] = { "", "O", "DDDDO", "DDDDOO", "DDDDORO", "DDDDODO", "DDDRO", "DRO", "DDDDRO" };
+static const char *const OPEN_PATH[N_OPEN] = { "", "O", "DDDDO", "DDDDODO", "DDDDODRO", "DDDDODDO", "DDDRO", "DRO", "DDDDRO" };
 
 /* Joystick ready, menu closed, tuned to A1 (band 4), time 10 s. */
 static n3_menu ready(void)
@@ -192,9 +192,10 @@ static void menu_tiles(void)
             CHECK(menu_cols(MP_MAIN, r) == (main_tiles[r][1] == TILE_NONE ? 1 : 2));
         }
     CHECK(menu_tile(MP_MAIN, 5, 0) == TILE_NONE && menu_tile(MP_MAIN, -1, 0) == TILE_NONE);
-    CHECK(menu_rows(MP_MORE) == 3 && menu_tile(MP_MORE, 0, 0) == TILE_PICTURE && menu_tile(MP_MORE, 0, 1) == TILE_FILTERS);
-    CHECK(menu_tile(MP_MORE, 1, 0) == TILE_RECEIVER && menu_tile(MP_MORE, 1, 1) == SET_FORMAT);
-    CHECK(menu_tile(MP_MORE, 2, 0) == TILE_BACK && menu_cols(MP_MORE, 2) == 1);
+    CHECK(menu_rows(MP_MORE) == 4 && menu_tile(MP_MORE, 0, 0) == SET_METHOD && menu_cols(MP_MORE, 0) == 1);
+    CHECK(menu_tile(MP_MORE, 1, 0) == TILE_PICTURE && menu_tile(MP_MORE, 1, 1) == TILE_FILTERS);
+    CHECK(menu_tile(MP_MORE, 2, 0) == TILE_RECEIVER && menu_tile(MP_MORE, 2, 1) == SET_FORMAT);
+    CHECK(menu_tile(MP_MORE, 3, 0) == TILE_BACK && menu_cols(MP_MORE, 3) == 1);
     CHECK(menu_rows(MP_PICTURE) == 4 && menu_tile(MP_PICTURE, 0, 0) == SET_BRIGHTNESS && menu_tile(MP_PICTURE, 0, 1) == SET_CONTRAST);
     CHECK(menu_tile(MP_PICTURE, 1, 0) == SET_SHARPNESS && menu_tile(MP_PICTURE, 1, 1) == SET_GAMMA);
     CHECK(menu_tile(MP_PICTURE, 2, 0) == SET_BW && menu_tile(MP_PICTURE, 2, 1) == SET_STANDARD);
@@ -242,8 +243,10 @@ static void menu_tiles(void)
                 if (kind >= SET_COUNT) continue;
                 found[kind]++;
                 m = at_page(OPEN_PAGES[i]);
-                while (m.row != r) menu_key(&m, MK_DOWN, 11 * S);
-                while (m.col != c) menu_key(&m, MK_RIGHT, 11 * S);
+                /* a set number of keys: on a wrong page a "while" here would never end */
+                for (int k = 0; k < r; k++) menu_key(&m, MK_DOWN, 11 * S);
+                for (int k = 0; k < c; k++) menu_key(&m, MK_RIGHT, 11 * S);
+                CHECK(m.row == r && m.col == c);
                 menu_action a = menu_key(&m, MK_OK, 11 * S);
                 CHECK(a.act == ACT_SET && a.set == (menu_setting_t)kind && a.delta == 1 && m.page == OPEN_PAGES[i]);
                 CHECK(act(&m, MK_LEFT, 11 * S) == ACT_NONE && act(&m, MK_RIGHT, 11 * S) == ACT_NONE);
@@ -1062,7 +1065,7 @@ static ui_view view(menu_page_t page)
                       .status_line = 1, .clip_name = { "DJI_0005.MP4" }, .filters_on = 4,
                       .batt_pct = 82, .ant_label = "Quad", .ant_waves = 2, .left_shown = 1,
                       .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Quality", "Off", "Quad", "+1",
-                                 "-20", "+20", "Medium", "-20", "Off", "Off", "20 MHz next start", "Off", "Off" } };
+                                 "-20", "+20", "Medium", "-20", "Off", "Off", "20 MHz next start", "Off", "Off", "Clean" } };
 }
 
 static unsigned draw_checked(const ui_view *v, overlay_rect r[3])
@@ -1169,12 +1172,15 @@ static void draw_pages(void)
     draw_checked(&v, r);
     CHECK(drew("Picture") && drew("As it comes") && drew("Filters") && drew("All on") && drew("Receiver") &&
           drew("Quad") && drew("Recording") && drew("MP4 + HUD") && drew("Settings") && drew("Back"));
+    CHECK(drew("Method") && drew("Clean") && drew("Least grain, softer when weak"));
+    g_m.row = 1;
+    draw_checked(&v, r);
     CHECK(drew("Brightness, contrast and more"));
     v.picture_adjusted = 1;
     v.filters_on = 3;
     draw_checked(&v, r);
     CHECK(drew("Adjusted") && drew("3 of 4 on") && !drew("All on"));
-    g_m.row = 2;
+    g_m.row = 3;
     draw_checked(&v, r);
     CHECK(drew("Back to the first page"));
     v = view(MP_PICTURE);
@@ -1249,6 +1255,45 @@ static void draw_pages(void)
     CHECK(drew("Leave Analog?") && drew("Stay") && drew("Leave"));
 }
 
+/* The menu colours (n3_accent.h): one on what is selected, one behind everything, nothing moved, the recording dot
+ * still red. None chosen: as before. */
+static void draw_colours(void)
+{
+    static const menu_page_t pages[] = { MP_MAIN, MP_CHANNEL, MP_MORE, MP_CLIPS, MP_ASK_SCAN, MP_LOADING, MP_NOSTICK };
+    static const struct { uint32_t accent, panel; } pick[] = { { 0xFF6AA9FFu, 0 }, { 0, 0xFF00050Bu }, { 0xFF101060u, 0xFF40050Bu } };
+    static ui_list plain, tinted;
+    const overlay_px white = overlay_px_of(UI_WHITE), panel = overlay_px_of(UI_PANEL), red = overlay_px_of(UI_RED);
+#define IS(it, px) (!memcmp(&(it)->color, &(px), sizeof (px)))
+    for (unsigned p = 0; p < sizeof pages / sizeof pages[0]; p++)
+        for (unsigned k = 0; k < sizeof pick / sizeof pick[0]; k++) {
+            ui_view v = view(pages[p]);
+            v.rec_s = 5;
+            v.status_line = 0;
+            v.clip_name[1] = "DJI_0004.MP4";
+            CHECK(v.accent == 0 && v.panel == 0);
+            ui_draw(&plain, &v);
+            v.accent = pick[k].accent;
+            v.panel = pick[k].panel;
+            ui_draw(&tinted, &v);
+            const overlay_px on = overlay_px_of(v.accent ? v.accent : UI_WHITE), behind = overlay_px_of(v.panel ? v.panel : UI_PANEL);
+            int picked = 0, panels = 0, reds = 0;
+            CHECK(plain.count == tinted.count);
+            for (unsigned i = 0; i < plain.count; i++) {
+                const ui_item *a = &plain.item[i], *b = &tinted.item[i];
+                CHECK(a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h && a->text == b->text);
+                if (a->text) continue;
+                if (IS(a, white)) { picked++; CHECK(IS(b, on)); }
+                if (IS(a, panel)) { panels++; CHECK(IS(b, behind)); }
+                if (IS(a, red)) { reds++; CHECK(IS(b, red)); }
+            }
+            CHECK(picked >= 1 && panels >= 1);
+            CHECK(reds == (pages[p] == MP_MAIN || pages[p] == MP_NOSTICK));
+        }
+#undef IS
+    /* text on the selected tile: dark on a light colour, white on a dark one of the user's own */
+    CHECK(ui_on(0xFFFFCC00u) == UI_INK && ui_on(0xFFFF7A70u) == UI_INK && ui_on(0xFF101060u) == UI_WHITE);
+}
+
 /* The helper line under More and its groups follows the selected tile and its value. */
 static void draw_help(void)
 {
@@ -1257,6 +1302,7 @@ static void draw_help(void)
     static const char *const values[SET_COUNT][5] = {
         [SET_ANTENNA] = { "Auto", "2", "3", "Dual", "Quad" }, [SET_SHARPNESS] = { "Off", "Low", "Medium", "High" },
         [SET_STANDARD] = { "Auto", "NTSC", "PAL" }, [SET_FORMAT] = { "MP4 clean", "AVI", "MP4 + HUD" },
+        [SET_METHOD] = { "Standard", "Low delay", "Clean", "Sharp" },
         [SET_DECODER] = { "Hybrid", "Quality" }, [SET_VSIGN] = { "+1", "-1" },
         [SET_RF_BW] = { "10 MHz", "20 MHz", "10 MHz next start", "20 MHz next start" },
         [SET_BRIGHTNESS] = { "-20", "0", "+20" }, [SET_CONTRAST] = { "-20", "0", "+20" }, [SET_GAMMA] = { "-5", "0" },
@@ -1282,9 +1328,9 @@ static void draw_help(void)
             }
     /* the Recording tile while a recording runs: its value stays, the line says why */
     ui_view v = view(MP_MORE);
-    g_m.row = 1;
+    g_m.row = 2;
     g_m.col = 1;
-    CHECK(menu_tile(MP_MORE, 1, 1) == SET_FORMAT);
+    CHECK(menu_tile(MP_MORE, 2, 1) == SET_FORMAT);
     v.value[SET_FORMAT] = "AVI";
     v.rec_s = 30;
     draw_checked(&v, r);
@@ -1710,6 +1756,7 @@ static void suite_draw(void)
     draw_banner();
     draw_pages();
     draw_help();
+    draw_colours();
     draw_hud();
     draw_card();
     draw_search();

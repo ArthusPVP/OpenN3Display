@@ -72,6 +72,17 @@ def test_settings_write_one_conf_key_each() -> None:
         assert forbidden not in _source("n3_conf.h")
 
 
+def test_look_page_rows_and_its_own_settings_file() -> None:
+    src = _source("mod_n3_menu.c")
+    page = src[src.index('g_ew_str("Look and sound"), ID_LOOK_MENU'):]
+    titles = ["Home picture", "Menu background", "Highlight color", "Button sounds", "Sound volume"]
+    at = [page.index(f'"{t}"') for t in titles]
+    assert at == sorted(at)
+    look = _source("n3_look.h")
+    assert set(re.findall(r'conf_set_int\(PATH_LOOK_CONF, "(\w+)"', look)) == {"picture", "panel", "color", "sound", "volume"}
+    assert "PATH_ANALOG_CONF" not in look
+
+
 def test_settings_stand_down_row_by_row() -> None:
     """A missing row type never takes the whole page, or Start Analog, with it."""
     src = _source("mod_n3_menu.c")
@@ -157,17 +168,25 @@ def test_settings_send_what_the_old_menu_sent() -> None:
         "set-brightness %d", "set-contrast %d", "set-gamma %d", "set-sharpness %d", "set-despike %d",
         "set-mono-comb %d",
         # Advanced: the two weak-signal filters (live) and the Bandwidth for the next start
-        "set-chroma-smooth %d", "set-weak-adapt %d", "set-bw %d"}
+        "set-chroma-smooth %d", "set-weak-adapt %d", "set-bw %d", "set-method %d"}
     assert "k_ant_cmds[ic->ant_mode]" in setting and "save_analog_conf(ic);" in setting
     assert re.search(r"if \(!worker && !avi_active\) dvr_mode = ", setting)
     for kind in ("SET_ASPECT", "SET_SATURATION", "SET_BW", "SET_STANDARD", "SET_STATUS_LINE", "SET_FORMAT",
                  "SET_DECODER", "SET_AUTOLEVEL", "SET_ANTENNA", "SET_VSIGN", "SET_BRIGHTNESS", "SET_CONTRAST",
                  "SET_SHARPNESS", "SET_GAMMA", "SET_DESPIKE", "SET_MONO_COMB", "SET_RF_BW", "SET_CHROMA_SMOOTH",
-                 "SET_WEAK_ADAPT"):
+                 "SET_WEAK_ADAPT", "SET_METHOD"):
         assert f"case {kind}:" in setting, kind
     action = _function(disp, "run_action")
     assert r'"search common\n"' in action and "record_control(ic, !worker && !avi_active, dvr_mode)" in action
     assert r'"set-mode analog band %c ch %c freq %u\n"' in _function(disp, "send_tune")
+
+
+def test_menu_colour_is_read_once_per_opening() -> None:
+    now = _function(_source("n3_analog_disp.c"), "ui_now")
+    read = now[now.index("if (was_open < open_now) {"):]
+    read = read[:read.index("}")]
+    assert "accent = accent_choice() == COLOR_DJI ? 0u" in read and "panel = add < 0 ? 0u : UI_PANEL - PANEL_LESS * 0x010101u + (uint32_t)add;" in read
+    assert now.count("accent_choice()") == now.count("panel_rgb()") == 1 and ".accent = accent, .panel = panel," in now
 
 
 def test_no_key_tunes_or_leaves_by_accident() -> None:

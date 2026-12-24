@@ -413,6 +413,7 @@ static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int 
             ov.strip.rect[ov.strip.count++] = (overlay_rect){0, SHM3_OVL_H, 0, SHM3_OVL_W};
         }
         render_yuv_finish(r->pixels, sl.h, sl.stride, sl.fmt, wide, b->pBuffer, &ov, 0, 1);
+        render_join();
         return;
     }
     if (wide) {

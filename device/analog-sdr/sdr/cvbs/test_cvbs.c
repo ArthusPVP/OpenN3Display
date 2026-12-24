@@ -55,6 +55,17 @@ static const float (*bars)[3] = BARS;
 #define BAR2_R  100
 #define BAR3_R  200
 
+/* picture 17: text (white strokes, black outline) over a panning picture. Picture 18: the same, but line GL_LINE of the
+ * upper text comes out scrambled in fields 9 and 12, and so does the empty line GL_GAP above the lower one; the text at GL_R2 changes in field GL_F; an outlined one-line bar
+ * at the right moves every field, as an artificial horizon does. */
+#define GL_R    100
+#define GL_LINE (GL_R + 8)
+#define GL_R2   150
+#define GL_GAP  (GL_R2 - 2)
+#define GL_F    10
+
+#define FINE_PX 4.25                 /* 2.9 MHz, the 5th line group of the bench pattern (2026-12-23) */
+
 /* reference picture at frame row fr (0 .. 2*rows-1), pixel x, field index f */
 static void picture(const gen_t *g, int fr, int x, int f, float *y, float *u, float *v)
 {
@@ -87,6 +98,30 @@ static void picture(const gen_t *g, int fr, int x, int f, float *y, float *u, fl
         if (row >= BAR2_R && row <= BAR2_R + 1 && x >= xb && x < xb + DASH_LEN) *y = 0.05f;   /* 2-row dark bar */
         if (row >= BAR3_R && row <= BAR3_R + 2 && x >= x3 && x < x3 + DASH_LEN) *y = 1.0f;    /* 3-row light bar */
         if (row == DASH_R2 && x >= xd && x < xd + DASH_LEN) *y = 0.05f;                         /* one-line dash */
+        return;
+    }
+    if (g->picture == 15) {                                 /* fine vertical lines at 2 and 3 MHz over even grey */
+        const double mhz = x < 320 ? 2.0 : 3.0;
+        *y = 0.45f;
+        if (fr < rows2 / 2) *y += 0.12f * (float)sin(2.0 * M_PI * mhz * x * g->S->act_us / 640.0);
+        return;
+    }
+    if (g->picture == 17 || g->picture == 18) {
+        const int row = fr >> 1, bar = 60 + (f * 3) % 120;
+        int t = -1;                                         /* phase in the 16 px of a letter, -1 = no text */
+        *y = 0.35f + 0.12f * (float)sin(2.0 * M_PI * (x - 3 * f + 0.4 * fr) / 180.0);
+        *u = 0.1f; *v = -0.05f;
+        if (x >= 80 && x < 400 && row >= GL_R && row < GL_R + 18) t = x + (g->picture == 18 && row == GL_LINE && (f == 9 || f == 12) ? 7 : 0);
+        if (x >= 80 && x < 400 && row >= GL_R2 && row < GL_R2 + 18) t = x + (f >= GL_F ? 7 : 0);
+        if (g->picture == 18 && x >= 80 && x < 400 && row == GL_GAP && (f == 9 || f == 12) && (x & 15) < 5) { *y = 1.0f; *u = *v = 0.0f; }
+        if (t >= 0 && (t & 15) < 9) { *y = (t & 15) >= 2 && (t & 15) < 7 ? 1.0f : 0.0f; *u = *v = 0.0f; }
+        if (x >= 440 && x < 600 && row >= bar - 1 && row <= bar + 1) { *y = row == bar ? 1.0f : 0.0f; *u = *v = 0.0f; }
+        return;
+    }
+    if (g->picture == 16) {                                 /* fine grey lines, FINE_PX wide, slanted */
+        /* four fields of 160 px: still at 0.13 and 0.5 px per frame row, then the same moving half a line period a frame */
+        const double sl = (x / 160) & 1 ? 0.5 : 0.13, vx = x < 320 ? 0.0 : FINE_PX / 4;
+        *y = 0.45f + 0.3f * (float)sin(2.0 * M_PI * (x - sl * fr - vx * f) / FINE_PX);
         return;
     }
     /* quality bench scenes (test_cvbs_quality.c), frame row fr of rows2 */
@@ -861,18 +896,20 @@ static void ela_impl(int impl, const uint8_t *A, const uint8_t *B, uint8_t *o)
 static void test_deint_kernels(void)
 {
     static uint8_t A[YR], B[YR], A2[YR], B2[YR], pr[YR], ref[YR], out[YR];
-    int bad_ela = 0, bad_ad = 0, bad_still = 0, bad_div = 0;
+    int bad_ela = 0, bad_dot = 0, bad_ad = 0, bad_still = 0, bad_div = 0;
     for (int t = 0; t < 600; t++) {
         const int mode = t % 6;
         fill_rows(mode, A, B, A2, B2, pr);
         ela_impl(0, A, B, ref);
         for (int i = 1; i < N_IMPL; i++) { ela_impl(i, A, B, out); bad_ela += memcmp(ref, out, YR) != 0; }
+        for (int x = 0; x < CVBS_W; x++) bad_dot += ref[x] < (A[x] < B[x] ? A[x] : B[x]) || ref[x] > (A[x] < B[x] ? B[x] : A[x]);
         adaptive_impl(0, A, B, A2, B2, pr, ref);
         for (int i = 1; i < N_IMPL; i++) { adaptive_impl(i, A, B, A2, B2, pr, out); bad_ad += memcmp(ref, out, YR) != 0; }
         if (mode == 5) bad_still += memcmp(ref, pr, YR) != 0;
     }
     printf("deinterlacer kernels: %d implementations x 600 rows, ELA %d / ADAPTIVE %d differ\n", N_IMPL, bad_ela, bad_ad);
     CHECK(!bad_ela, "ELA row: vector differs from the scalar reference in %d rows", bad_ela);
+    CHECK(!bad_dot, "ELA row: %d pixels darker or brighter than both pixels they lie between", bad_dot);
     CHECK(!bad_ad, "ADAPTIVE row: vector differs from the scalar reference in %d rows", bad_ad);
     CHECK(!bad_still, "ADAPTIVE on a still picture is not the woven row");
     /* the vector arithmetic: m = S / 5 as a doubling multiply-high, ((o - p) * 32 j) >> 8 == ((o - p) * j) >> 3 */
@@ -1191,6 +1228,38 @@ static void test_despike_osd(void)
         }
 }
 
+/* A scrambled line of text is repaired over a moving picture; changing text and a moving outlined bar are not touched. */
+static void test_osd_glitch(void)
+{
+    int bad[2] = { 0, 0 }, lines = 0, other = 0;
+    for (int k = 0; k < 3; k++) {                           /* 0 the truth (slot 0), 1 scrambled, 2 scrambled and repaired */
+        const gen_t g = { &CVBS_STD_NTSC_M, 15.36e6, 0, 0.6, 0, k ? 18 : 17 };
+        tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_WEAVE, CVBS_MODE_COLOR);
+        g_tune.no_tnr = 1;
+        g_tune.ext_magic = CVBS_CFG_EXT_MAGIC;
+        g_tune.despike = k == 2;
+        capture_run(&g, 0.35, k > 0);
+        CHECK(g_cap_cnt[k > 0] == CAP_N, "OSD glitch: %d fields", g_cap_cnt[k > 0]);
+        if (!k || g_cap_cnt[0] != CAP_N || g_cap_cnt[1] != CAP_N) continue;
+        for (int c = 0; c < CAP_N; c++) {
+            int n = 0;
+            for (int r = 4; r < g_cap_rows[0] - 4; r++)
+                for (int x = 8; x < CVBS_W - 8; x++) {
+                    const int e = abs(g_cap[1][c][r * YR + x] - g_cap[0][c][r * YR + x]);
+                    if (r == GL_LINE || r == GL_GAP) n += e > 40;
+                    else if (abs(r - GL_LINE) > 1 && abs(r - GL_GAP) > 1) other += e > 2;
+                }
+            bad[k - 1] += n;
+            lines += k == 1 && n > 200;
+        }
+    }
+    g_tune_on = 0;
+    printf("OSD glitch over a moving picture: %d lines, %d wrong pixels, %d after the repair, %d changed elsewhere\n",
+           lines, bad[0], bad[1], other);
+    CHECK(lines >= 1 && bad[1] * 5 < bad[0], "OSD glitch: %d of %d wrong pixels left in %d lines", bad[1], bad[0], lines);
+    CHECK(other == 0, "OSD glitch repair changed %d pixels of other lines", other);
+}
+
 typedef struct { double s, s2; long n; } ystat_t;
 static void ystat_cb(const cvbs_t *d, int idx, void *ctx)
 {
@@ -1422,6 +1491,95 @@ static void test_strips(void)
     g_tune_on = 0;
 }
 
+/* --- luma / chroma split: line comb and frame comb (split_ in cvbs_render.inc) */
+static int g_no_frame_comb;
+static void capture_split(const cvbs_t *d, int idx, void *ctx)
+{
+    capture(d, idx, ctx);
+    if (g_no_frame_comb)                                    /* no earlier frame: every pixel from its own field */
+        for (int i = 0; i < 2 * FC_LINES; i++) ((cvbs_t *)d)->fl[i].lam = INT64_MIN;
+}
+
+static int split_run(const gen_t *g, double seconds, int slot, int no_frame_comb)
+{
+    tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_WEAVE, CVBS_MODE_COLOR);
+    g_tune.no_tnr = 1;
+    g_no_frame_comb = no_frame_comb;
+    g_cap_slot = slot;
+    g_cap_cnt[slot] = 0;
+    run(g, (long)(seconds * g->fs), capture_split, NULL);
+    g_tune_on = g_no_frame_comb = 0;
+    return g_cap_cnt[slot];
+}
+
+/* Picture 16, field k of slot s, quarter q: smallest line contrast of a row (1 = all of it) and rms false colour, codes. */
+static void fine_lines(int s, int k, int q, double *keep, double *colour)
+{
+    const double w = 2.0 * M_PI / FINE_PX, full = 0.3 * 219.0 * (4.0 + 2.0 * cos(w)) / 6.0;   /* after the [1 4 1] / 6 */
+    double worst = 9.0, c2 = 0.0;
+    int n = 0;
+    for (int r = 20; r < g_cap_rows[s] - 20; r++) {
+        const uint8_t *row = g_cap[s][k] + r * YR;
+        double re = 0.0, im = 0.0;
+        for (int x = q * 160 + 12; x < q * 160 + 12 + 136; x++) { re += row[x] * cos(w * x); im += row[x] * sin(w * x); }   /* 32 periods */
+        const double a = 2.0 * sqrt(re * re + im * im) / 136.0 / full;
+        worst = a < worst ? a : worst;
+        for (int i = q * 80 + 6; i < q * 80 + 74; i++) {
+            const double cb = row[CVBS_W + i] - 128.0, cr = row[CVBS_W + CVBS_W / 2 + i] - 128.0;
+            c2 += cb * cb + cr * cr;
+            n++;
+        }
+    }
+    *keep = worst;
+    *colour = sqrt(c2 / n);
+}
+
+static void test_split(void)
+{
+    /* Fine grey lines stay grey and keep their contrast. Moving half a period per frame they look like colour to the
+     * frame comb, and like no change to a comparison with two frames ago. */
+    static const char *const NAME[4] = { "still, 0.13 px/row", "still, 0.5 px/row", "moving, 0.13 px/row", "moving, 0.5 px/row" };
+    const gen_t fine = { &CVBS_STD_NTSC_M, 15.36e6, 0, 0.6, 0, 16 };
+    const int n = split_run(&fine, 0.25, 0, 0), n1 = split_run(&fine, 0.25, 1, 1);
+    CHECK(n >= 6 && n == n1, "fine lines: %d / %d fields", n, n1);
+    for (int q = 0; q < 4 && n >= 6 && n == n1; q++) {
+        double keep[2] = { 9.0, 9.0 }, colour[2] = { 0.0, 0.0 };       /* with, without the frame comb */
+        for (int s = 0; s < 2; s++)
+            for (int k = 2; k < n; k++) {
+                double a, c;
+                fine_lines(s, k, q, &a, &c);
+                keep[s] = a < keep[s] ? a : keep[s];
+                colour[s] = c > colour[s] ? c : colour[s];
+            }
+        printf("NTSC fine lines %-20s contrast kept %.2f, false colour %.1f (own field alone %.2f, %.1f)\n", NAME[q],
+               keep[0], colour[0], keep[1], colour[1]);
+        if (q < 2) CHECK(keep[0] > 0.75 && colour[0] < 1.0, "fine lines %s: contrast %.2f, false colour %.1f", NAME[q], keep[0], colour[0]);
+        else CHECK(keep[0] > keep[1] - 0.05 && colour[0] < colour[1] + 5.0, "fine lines %s: the frame comb makes them worse", NAME[q]);
+    }
+    /* No ghost: panning bars and a moving block come out as without any earlier frame. */
+    const gen_t moving = { &CVBS_STD_NTSC_M, 15.36e6, 0, 0.6, 0, 11 };
+    int worst = 0, many = 0;
+    const int m0 = split_run(&moving, 0.25, 0, 0), m1 = split_run(&moving, 0.25, 1, 1);
+    CHECK(m0 == m1 && m0 >= 6, "motion: %d / %d fields", m0, m1);
+    for (int k = 0; k < m0 && m0 == m1; k++)
+        for (int r = 0; r < g_cap_rows[0] / 2 - 2; r++)
+            for (int x = 8; x < CVBS_W - 8; x++) {
+                const int e = abs(g_cap[0][k][r * YR + x] - g_cap[1][k][r * YR + x]);
+                worst = e > worst ? e : worst;
+                many += e > 6;
+            }
+    printf("NTSC moving bars, with and without the frame comb: luma differs by %d at most, > 6 in %d pixels\n", worst, many);
+    CHECK(worst <= 12 && many < 200, "frame comb leaves a ghost: %d codes, %d pixels", worst, many);
+    /* A camera whose fsc is 2 ppm off its line rate turns the chroma by ~85 deg a frame: no frame comb. */
+    cvbs_std_t loose = CVBS_STD_NTSC_M;
+    loose.fsc *= 1.0 + 2e-6;
+    const gen_t drift = { &loose, 15.36e6, 0, 0.6, 0, 0 };
+    const int d0 = split_run(&drift, 0.25, 0, 0), d1 = split_run(&drift, 0.25, 1, 1);
+    CHECK(d0 == d1 && d0 >= 6, "loose fsc: %d / %d fields", d0, d1);
+    for (int k = 0; k < d0 && d0 == d1; k++)
+        CHECK(!memcmp(g_cap[0][k], g_cap[1][k], (size_t)g_cap_rows[0] * YR), "frame comb used on a drifting subcarrier");
+}
+
 static void test_phase1a(void)
 {
     test_cfg_sanitize();
@@ -1438,8 +1596,10 @@ static void test_phase1a(void)
     test_despike_dash();
     test_despike_pal_bar();
     test_despike_osd();
+    test_osd_glitch();
     test_despike_noise();
     test_mono_comb();
+    test_split();
     test_contrast_brightness();
     test_sharpness();
     test_gamma_pipeline();

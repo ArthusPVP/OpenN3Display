@@ -1,16 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* n3_vsync.h - the panel's refresh timeline and the beam-race present rule, for two opt-in renderer
- * experiments (both off unless their flag file exists; default behaviour is unchanged).
+/* n3_vsync.h - the panel's refresh timeline and the beam-race present rule. Both run by default; N3_RACE_OFF_PATH
+ * turns the race off, and with it the probe unless N3_VS_FLAG_PATH exists.
  *
- * exp_vsync (N3_VS_FLAG_PATH): a probe thread blocks in the display HAL's vsync wait and feeds each return
+ * Timeline: a probe thread blocks in the display HAL's vsync wait and feeds each return
  * time to n3_vs_add(). The renderer reads the estimate (newest edge, period) and reports it on the shm3: line,
  * with the push-to-next-vsync wait.
  *
- * exp_race (N3_RACE_FLAG_PATH, starts the probe too): the renderer may push a field's surface before the field
+ * Race (N3_RACE_FLAG_PATH: margins for a bench run): the renderer may push a field's surface before the field
  * is complete, when every row still to come is predicted to be in the surface before the scan beam reaches it
  * (n3_race_ok). VIDEO0 scans the surface itself (uncached ION, no copy at push), so a row written ahead of the
  * beam is shown in this refresh, up to one whole refresh earlier than a push after the last row. A row the beam
  * passes before it is written shows the surface's older content for that one refresh (a tear), counted as late.
+ *
+ * How often that happens steers the margin (n3_race_guard).
  *
  * Prediction: the previous field's record of when each band of display rows was in the surface, moved on by
  * one field period, plus how late this field is running so far, plus a safety margin.
@@ -25,6 +27,7 @@
 
 #define N3_VS_FLAG_PATH     "/data/local/tmp/odji/exp_vsync"
 #define N3_RACE_FLAG_PATH   "/data/local/tmp/odji/exp_race"
+#define N3_RACE_OFF_PATH    "/data/local/tmp/odji/no_race"
 
 #define N3_VS_NOMINAL_US    16667u   /* 1920x1080 at 60.00 Hz */
 #define N3_VS_PERIOD_MIN_US 12500u   /* 80 Hz */
@@ -132,14 +135,16 @@ static inline uint32_t n3_vs_row_us(uint32_t period_us, uint32_t scan_lines, uin
 
 /* ---- exp_race ---- */
 
-#define N3_RACE_MARGIN_DEFAULT_US 1000u
+#define N3_RACE_MARGIN_SAFE_US    2200u    /* 0 late fields of 2,000 on the bench (ANALOG_RESEARCH 44) */
+#define N3_RACE_MARGIN_DEFAULT_US 1000u    /* the Low delay method: 11 of 2,000, 1.3 ms sooner on average */
 #define N3_RACE_MARGIN_MAX_US     8000u
 #define N3_RACE_LATCH_DEFAULT_US  300u     /* a push this long before the edge is shown from that edge */
 #define N3_RACE_LATCH_MAX_US      4000u
 #define N3_RACE_SCAN_DEFAULT      41u      /* vsync to the first active line: sync 5 + back porch 36 */
 #define N3_RACE_SCAN_MAX          200u
-#define N3_RACE_DECIDE_US         300u     /* wake this long before the push deadline to decide */
-#define N3_RACE_EV_MAX            16u
+#define N3_RACE_DECIDE_US         900u     /* decide from this long before the push deadline on: the renderer looks
+                                            * between pieces of 64 rows, 0.55 ms each */
+#define N3_RACE_EV_MAX            40u      /* pieces of 64 rows and the ends of the receiver's strips */
 #define N3_RACE_FIELD_MIN_US      15000u   /* field period accepted for the estimate (60 and 50 Hz sources) */
 #define N3_RACE_FIELD_MAX_US      21000u
 
@@ -182,6 +187,21 @@ static inline n3_race_cfg n3_race_parse(int present, const char *txt, size_t n)
     else return c;
     if (n3_vs_next_uint(txt, n, &i, &v)) c.scan_lines = v > N3_RACE_SCAN_MAX ? N3_RACE_SCAN_MAX : v;
     return c;
+}
+
+/* Late fields in the 2 s windows so far move the margin: two in one window add half a millisecond (another load on the
+ * goggles, such as a recording), half a minute without takes a quarter back. */
+typedef struct { uint32_t extra_us, quiet; } n3_race_guard;
+
+static inline void n3_race_guard_step(n3_race_guard *g, uint32_t late)
+{
+    if (late >= 2u) {
+        g->extra_us = g->extra_us < 4000u ? g->extra_us + 500u : 4000u;
+        g->quiet = 0u;
+    } else if (g->extra_us && ++g->quiet >= 15u) {
+        g->extra_us -= 250u;
+        g->quiet = 0u;
+    }
 }
 
 /* One field: when each band of display rows was in the surface. rows[] rises; the last band of a whole

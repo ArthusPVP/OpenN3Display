@@ -206,7 +206,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync"])
+@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "tick", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync", "look"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -225,6 +225,8 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [sdr / "test_n3_agc_step.c"]
     elif suite == "dcf":
         sources = [sdr / "test_s2_dcf.c"]
+    elif suite == "tick":  # the 1 ms tick's 32 samples of wrong DC, found and taken off (s2_tick.h)
+        sources = [sdr / "test_s2_tick.c"]
     elif suite == "scale_yuv":
         sources = [ROOT / "test_n3_scale_yuv.c"]
     elif suite == "dvr_mjpeg":
@@ -257,6 +259,10 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [ROOT / "test_n3_vsync.c"]
     elif suite == "iq_pipeline":  # QUAD I/Q: coherent MRC weights (n3_mrc4_iq.h) + A55 IF LPF / FM detector (n3_iq_demod.h)
         sources = [sdr / "test_n3_iq_pipeline.c"]
+    elif suite == "look":  # Settings > Look and sound: home screen picture and button sounds (n3_look.h)
+        if os.name == "nt":
+            pytest.skip("needs POSIX file times")
+        sources = [ROOT / "test_n3_look.c"]
     exe = tmp_path / f"test_{suite}.exe"
     # CI sets N3_TEST_CFLAGS (e.g. ASan/UBSan) on top of the default -O3.
     extra = os.environ.get("N3_TEST_CFLAGS", "").split()

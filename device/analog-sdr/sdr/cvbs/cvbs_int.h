@@ -44,7 +44,7 @@ typedef struct {
     int     dead;                    /* not ok because it was received, but holds no signal */
     int     bbad;                    /* lone burst outlier (cvbs_line_chroma_ref): chroma muted, out of the comb */
     int   nclk, nin;               /* FM clicks removed / input samples (noise telemetry) */
-    float nzy;                     /* weak_adapt / chroma_smooth: mean |px - pedestal| on the porch after the burst */
+    float nzy;                     /* picture noise: mean |px - pedestal| on the porch after the burst */
 } cvbs_aline_t;
 
 typedef struct {                     /* per-slice line scratch */
@@ -56,6 +56,16 @@ typedef struct {                     /* per-slice line scratch */
 } cvbs_scr_t;
 
 typedef struct { float rre, rim, gu, gv, blank; int color; } cvbs_rowc_t;
+
+/* Frame comb (NTSC, colour): the same line one frame ago has the same luma and inverted chroma, two frames ago both the
+ * same. A line of the last two frames, for pixels -FC_M .. CVBS_W + FC_M - 1, in codes. */
+#define FC_LINES 525                 /* lines per frame */
+#define FC_M     8
+typedef struct {
+    int64_t lam;                     /* line index, INT64_MIN = empty */
+    float   blank, rre, rim;         /* of its row: black level, burst reference (0, 0 = no colour) */
+    int8_t  px[CVBS_W + 2 * FC_M];
+} cvbs_fline_t;
 
 struct cvbs {
     cvbs_cfg_t        cfg;
@@ -113,6 +123,7 @@ struct cvbs {
     uint8_t sine_lo[64], sine_hi[64];
     cvbs_scr_t scr[NSL];              /* per-slice scratch */
     cvbs_rowc_t rowc[CVBS_H_MAX];     /* per-row chroma reference (sequential burst PLL) */
+    cvbs_fline_t fl[2 * FC_LINES];    /* decoded lines of the last two frames, by line index modulo 2 frames */
 
     /* output */
     int      rows;                   /* active rows of the current standard */
@@ -135,7 +146,7 @@ struct cvbs {
     uint8_t  gamma_lut[256];             /* HYBRID native rows: Y' = lut[Y] */
     /* weak-signal experiments (cfg.weak_adapt, cfg.chroma_smooth); untouched while both are 0 */
     int      wa, cs;                     /* sub-rules in use (WA_*, CS_*), 0 = off */
-    float    nz, nz_f;                   /* picture noise, porch mean |deviation| in codes: running / fixed per field */
+    float    nz, nz_f;                   /* always measured: picture noise, porch mean |deviation| in codes: running / fixed per field */
     int64_t  cs_lam;                     /* chroma_smooth: line held in cs_last, INT64_MIN = none */
     uint8_t  cs_last[CVBS_YUV_ROW];      /* ... that row before smoothing (the last row of the previous strip) */
     int      cs_gkey;                    /* chroma_smooth CS_CORE: 1 + coring strength in 1/16 codes of cs_glut, 0 = none */
@@ -196,9 +207,10 @@ void   cvbs_line_grid(cvbs_t *d);
 void   cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc);
 void   cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc);
 void   cvbs_line_flag_ahead(cvbs_t *d, int64_t lam);
+void   cvbs_line_keep(cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc);     /* for the frame comb, after the line's render */
 void   cvbs_line_render(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvbs_scr_t *sc, uint32_t *dst,
                         uint8_t *yh, int tnr);
-int    cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, const float *s, const float *u,
+int    cvbs_despike_line(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, const float *s, const float *u,
                          const float *w, cvbs_scr_t *sc, float *out);
 void   cvbs_sharpen_chunk_f32(const float *y, float *Y, float thr, float k, float pmax);   /* test hook */
 
@@ -206,6 +218,9 @@ void   cvbs_sharpen_chunk_f32(const float *y, float *Y, float thr, float k, floa
 #define DSP_MIN   0.14f              /* both notched line differences at least this large (~31 Y codes) ... */
 #define DSP_AGREE 0.06f              /* ... and within this of each other (the lines above and below agree) */
 #define DSP_RUN   4                  /* flagged pixels in a row, one sign: FM streaks are dashes, noise is not */
+#define GLITCH_T  0.20f              /* OSD glitch: text appeared or vanished, change against earlier frames ... */
+#define GLITCH_MIN 6                 /* ... in at least this many px each, or in GLITCH_RUNS places on one line and 4 x as many px */
+#define GLITCH_RUNS 5
 #define DSP_EXT   2                  /* corrected run widened by this much each side (soft dash ends) */
 #define DSP_PREV  0.125f             /* persistence gate: the same outlier in the last same-parity field (output) */
 #define DSP_OSD_HI 188               /* OSD stroke guard, BT.709 Y codes (as n3_scale_yuv.h): a bright pixel ... */
@@ -272,6 +287,13 @@ _Static_assert(sizeof ((cvbs_t *)0)->cs_glut == CS_GLUT * sizeof(int16_t), "cs_g
 void   cvbs_grain_row_t(uint8_t *cur, const uint8_t *prev, int qy, int qc);
 void   cvbs_grain_row_t_ref(uint8_t *cur, const uint8_t *prev, int qy, int qc);
 void   cvbs_grain_q(const cvbs_t *d, int *qy, int *qc);
+/* luma_core: fine detail of one row's luma (y minus its [1 4 6 4 1] / 16 blur) is dropped up to t codes and kept
+ * whole from 2t. Integer, t 1 .. LUMA_CORE_MAX. */
+void   cvbs_luma_core_row(uint8_t *y, int t);
+#ifndef LUMA_CORE_K
+#define LUMA_CORE_K 0.6f             /* t = K x picture noise (Y codes); the bench tried 0.25 .. 1.0 */
+#endif
+#define LUMA_CORE_MAX 24
 
 /* Experiment constants (weak_adapt, chroma_smooth). The bench (test_cvbs_quality.c) measured them. */
 #define WA_ADAPT   1                 /* weak_adapt sub-rules (bits, for the bench; the flag turns on WA_ALL) */

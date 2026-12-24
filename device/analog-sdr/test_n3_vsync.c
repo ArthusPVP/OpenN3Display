@@ -119,8 +119,9 @@ static void test_field_record(void)
     n3_race_note(&f, 300u, 5000u);   /* clamped to the active lines */
     CHECK(f.n == 3u && f.complete && f.rows[2] == N3_VS_ACTIVE_LINES);
     n3_race_field_reset(&f);
-    for (uint32_t i = 1; i <= 40u; i++) n3_race_note(&f, i, i * 20u);
-    CHECK(f.n == N3_RACE_EV_MAX && f.t[N3_RACE_EV_MAX - 1u] == 40u && f.rows[N3_RACE_EV_MAX - 1u] == 800u);
+    for (uint32_t i = 1; i <= N3_RACE_EV_MAX + 10u; i++) n3_race_note(&f, i, i * 20u);
+    CHECK(f.n == N3_RACE_EV_MAX && f.t[N3_RACE_EV_MAX - 1u] == N3_RACE_EV_MAX + 10u &&
+          f.rows[N3_RACE_EV_MAX - 1u] == (N3_RACE_EV_MAX + 10u) * 20u);
     /* field period: out-of-range deltas are ignored */
     CHECK(n3_race_field_period(0u, 16683u) == 16683u);
     CHECK(n3_race_field_period(16683u, 33366u) == 16683u);
@@ -276,6 +277,25 @@ static void test_simulation(void)
     CHECK(shown_race / fields < shown_norm / fields - 5000.0);
 }
 
+/* Late fields raise the margin at once, a quiet half minute lowers it by half as much, and it ends where it began. */
+static void test_guard(void)
+{
+    n3_race_guard g = { 0u, 0u };
+    n3_race_guard_step(&g, 1u);
+    CHECK(g.extra_us == 0u);
+    n3_race_guard_step(&g, 2u);
+    CHECK(g.extra_us == 500u);
+    for (int i = 0; i < 20; i++) n3_race_guard_step(&g, 9u);
+    CHECK(g.extra_us == 4000u);
+    for (int i = 0; i < 14; i++) n3_race_guard_step(&g, 0u);
+    CHECK(g.extra_us == 4000u);
+    n3_race_guard_step(&g, 1u);
+    CHECK(g.extra_us == 3750u);
+    for (int i = 0; i < 15 * 20; i++) n3_race_guard_step(&g, 0u);
+    CHECK(g.extra_us == 0u);
+    CHECK(N3_RACE_MARGIN_SAFE_US + 4000u <= N3_RACE_MARGIN_MAX_US);
+}
+
 int main(void)
 {
     test_grid_locks();
@@ -285,6 +305,7 @@ int main(void)
     test_parse();
     test_field_record();
     test_race_rule();
+    test_guard();
     test_simulation();
     printf("test_n3_vsync: OK\n");
     return 0;

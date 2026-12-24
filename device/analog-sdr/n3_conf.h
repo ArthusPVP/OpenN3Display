@@ -48,7 +48,7 @@ static int conf_get_int(const char *path, const char *key, int fallback)
     return end == p ? fallback : (int)v;
 }
 
-static int conf_set_int(const char *path, const char *key, int value)
+__attribute__((unused)) static int conf_set_int(const char *path, const char *key, int value)
 {
     char buf[CONF_MAX + 1], line[64], tmp[160];
     int n = conf_read(path, buf);

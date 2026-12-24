@@ -2496,7 +2496,11 @@ Until v0.6.1, QUAD4R combined the four chains differentially on the CP and sent 
 
 ### 39.3 10 MHz QUAD4R: half-rate cold starts
 
-About 1 cold start in 4 armed the ring at **7.68 MSPS** instead of 15.36 MSPS: 488 samples a line, 0 % `hsync`. On a `bw5 || quad_mrc` cold start the AP hook now measures the ring rate (`iq_probe_rate()`) and refuses a mismatch with `site=5`, `0xe0000006`. The daemon (`quad_rate_action()`, `QUAD_RATE_RETRIES = 2`) then retunes in place up to 2 times in a row, which re-arms the DMA cold. If that fails, it falls back to one antenna (`g_dual_fallback`). A good epoch resets the count. The rate refusal was seen on the goggles. That the retune clears it has not been confirmed on the bench yet (comment in `s2_sdr_daemon_n3.c`).
+About 1 cold start in 4 seemed to arm the ring at **7.68 MSPS** instead of 15.36 MSPS: 488 samples a line, 0 % `hsync`. On a `bw5 || quad_mrc` cold start the AP hook now measures the ring rate (`iq_probe_rate()`) and refuses a mismatch with `site=5`, `0xe0000006`.
+
+**Corrected 2026-12-23** [measured]: the refused ring moves `meas` = 206,503 words where QUAD needs 412,977. That is 15.36 MSPS at 8 B a sample instead of 16 B: a different format, not half the rate. Retunes did not change it, and the old fallback then used one antenna. The daemon (`quad_rate_refused()`, `g_quad_refused`) now switches to DUAL at once, without a retune or a reset, until the antenna setting is changed or Analog is started again. Seen on the goggles on B3: `ant_active=DUAL2+3`, `dual_fallback=0`, 60 fps, `hsync` 99.
+
+Likely cause [not proven]: a ring carries 16 B a sample while the chains have different path modes and 8 B when they are equal (§28). `quad_path_align()` (2026-12-21, after the live matrix in §39.6) makes them equal, and the QUAD hook reads bytes 8..15. One bench session without the alignment would settle it.
 
 ### 39.4 20 MHz (`bw=5`, `AUTO`): pair averaging and the pipelined chord DC fit (`CP_OP_IQ_30M_PAIR = 9`)
 
@@ -2531,3 +2535,175 @@ Built and unit-tested on the PC only. The checklist for the bench is in [AGENT_K
   - `PERSIST_SCRIPT` in `device.py`: `early_boots` in `/cache/upgrade_test/` counts boots in a row that ended within 60 s. At 3 or more, the script waits 8 s before re-arming and skips `/data/dji/on_boot.sh`. The count is cleared only at 60 s, so a boot that ends while the menu attaches (15–30 s after boot) still counts.
   - `n3_analog_launcher.sh`: a PC `analog-start` is refused with exit 3 while a goggles-started session (`$MENU_SESSION`) owns the radio. `do_recover()` ignores `INT`/`TERM`/`HUP` while it runs. Before, a signal during recovery ran the caller's trap, which called `do_recover` again, and the second call waited forever on the lock the first one held.
 - **PR #18, head-tracking pre-log decoder** (`src/openn3display/headtracking.py`, `tools/read_headtracking.py`; [HEADTRACKING_PRELOG.md](HEADTRACKING_PRELOG.md)). This is a passive decoder for a copied pre-log stream. It writes nothing to the goggles.
+
+## 40. Methods: four ways to show the picture (2026-12-23, PC only until the goggles have run them)
+
+Menu > Settings > **Method**, saved as `method=` in `analog.conf`, `set-method 0..3` in `analog.cmd`. A switch takes effect at the next field. It never retunes, resets the radio or changes the bandwidth. All of it works on the decoded picture, so it does not depend on the antenna mode; DUAL has its FM detection on the CP, so nothing earlier in the chain can be improved from the A55.
+
+| Method | What changes | Delay | Picture |
+|---|---|---|---|
+| 0 Standard | nothing: byte-identical to v0.6.4 (11 of 11 identity cases; until §42) | reference | reference |
+| 1 Low delay | the field is pushed before it is complete when the rest will be ready before the display reads it (`n3_vsync.h`, the `exp_race` rule with its default 1 ms margin) | mean 30.2 -> 17.6 ms NTSC, 33.6 -> 20.9 ms PAL [model] | the same; about 0.4 % of fields can show a short tear [model] |
+| 2 Clean | streak filter, weak-signal adapt and chroma smooth on, plus `luma_core` | about +1.0 ms decode work [estimate] | see below |
+| 3 Sharp | sharpness at least 2, plus `luma_core` | about +0.2 ms decode work [estimate] | see below |
+
+The model is `tools/audit/latency_model.py --race` (capture to scanout, without camera and transmitter). The decode ceiling is 10.5 ms a field; live DUAL is at `dec_us` 8,550. `chroma_smooth` cost 0.82 ms live (§37.4); `luma_core` is ~4,000 A55 cycles a row by `llvm-mca`, ~0.2 ms a field on three threads.
+
+**`luma_core`** (`cvbs_luma_core_row`): fine detail, which is the row minus its [1 4 6 4 1]/16 blur, is dropped up to t and kept whole from 2t, with t = 0.6 x the picture noise that the decoder already measures beside the picture (`cvbs_noise_y`). 0.25, 0.4 and 1.0 were tried: 1.0 is worse on motion and texture at 14-20 dB.
+
+Synthetic bars, Standard -> Clean (`test_cvbs_quality.c`):
+
+| | luma PSNR | chroma PSNR | hue sd |
+|---|---|---|---|
+| NTSC 20 / 14 / 8 dB | 42.5 -> 45.4 / 36.9 -> 40.3 / 29.6 -> 32.3 dB | +1.9 / +1.9 / +1.6 dB | 5.1 -> 4.3 / 12.6 -> 9.6 / 24.6 -> 20.8 deg |
+| PAL 20 / 14 / 8 dB | 41.6 -> 44.6 / 35.9 -> 39.1 / 26.7 -> 28.7 dB | +3.4 / +3.2 / +2.1 dB | 7.7 -> 4.1 / 15.9 -> 9.1 / 33.4 -> 23.9 deg |
+
+Moving bars gain 1.2-2.3 dB. The price is faint fine detail on a weak signal: a 3 MHz line pattern keeps 0.33 instead of 0.53 of its height at 14 dB, and all of it at 26 dB. On moving bars at 8 dB more streaks stand out from the calmer picture (21 instead of 11 a field).
+
+Fine lines at 26 dB (share of a 2 / 3 MHz pattern left, grain in Y codes), NTSC: Standard 0.75 / 0.56, 0.95; Sharp 0.94 / 0.97, 1.21; the Sharpness setting at 2 alone 0.94 / 0.97, 1.43. Sharp has more grain than Standard at every signal level (6.1 against 4.2 at 14 dB PAL), so it is for a strong signal.
+
+**Measuring them live.** `[perf]` and `analog.status` have `method=` and `noise10=` (picture noise in tenths of a Y code). With Low delay on, or with the file `/data/local/tmp/odji/exp_vsync`, the `shm3:` line has `shown_us=p50/p95`: from the field's first samples to the display edge that first shows it. It compares the delay of two methods without a camera; it leaves out the camera, the transmitter and the panel.
+
+**Delay budget and what was left out** (NTSC, model): capture 7.75, radio 1.15, decode 2.84, render 1.26, queue 8.95, scan 8.60 ms. Low delay takes the queue and part of the capture. Not done: pushing only the newest field (`exp_disp_latest`: 31.3 ms, worse), showing strips as they come (23.0 ms, but 69 % of fields torn), a 50 Hz panel mode for PAL and a panel clock that follows the camera (model: 13-15 ms, but both change the display mode or its PLL), and FM de-emphasis (`burst%` 41-44 shows no sign that the transmitter pre-emphasises).
+
+## 41. The one-line dashes: 32 samples of a wrong DC at every 1 ms tick (2026-12-23 to 2026-12-24)
+
+Owner's N3, NTSC transmitter on B3 (5771 MHz), about -20 dB, `DUAL2+3`, 10 MHz.
+
+**What was seen.** Short bright or dark dashes, one line high and 0.4 to 2 us long. In a still scene, 95 % of the 1 ms ticks had a deviation of more than 8 LSB in one 36-sample window, and 33 % had smaller ones in the 18 us behind it.
+
+**Cause.** Read from the raw ring (`readmem 73280000 8a000`, int16 I/Q of both antennas), 14 ring arms:
+
+- At every tick the DC of both antennas sits on a wrong value for **32 samples (2.08 us)**, then on a new one. The signal itself is intact: same radius, phase running on.
+- The wrong value is an absolute one, the same at every tick to within about 2 % of the radius. It changes with a re-arm and with every gain write, even back to the same index. Seen: 0.1 to 2.7 of the radius. A small one leaves no visible dash, which is why the fault came and went.
+- The place is fixed for a ring arm: 10 samples before to 19 behind a multiple of 3,072 ring samples, at one multiple in five.
+- These are the jumps at 0.002 ms of §27.6. The fit of §33.7 works on 512-sample segments, so it could not see a value that lasts 32 samples. What in L1C writes the value is still not known. Replacing `217d`/`297d` by `217c`/`297c` in the prepared RFIC lists at `0x71266000` did not remove it.
+
+**Fix** (`sdr/s2_tick.h`, called from `s2_ap_hook.c`). The AP hook looks at the envelope around the old DC in front of each candidate place. It grows inside the wrong window, while a sync pulse only makes it shrink. After 64 ticks it takes the steepest rise, or tries the next of the five places. From then on it fits the wrong DC with the fit of `s2_dcf.h` and a state of its own, takes it off in the ring before the CP reads the samples, and starts a new segment behind it. No delay is added. It does not learn while the reader is behind (`DCF_LEAN`).
+
+| | Before | After |
+|---|---|---|
+| Synthetic, strong signal: wrong samples per tick | 16.4 | 0.01 |
+| Synthetic, noise 0.25 of the radius: wrong samples per tick | 17.2 | 3.4 |
+| Live, still scene: ticks with a deviation > 8 LSB | 95 % | no tick phase stands out |
+| Live: ring overruns in 15 s / jobs with half the probes | - | 0 / 5 % |
+| Noise only, no transmitter: ring overruns per second | 4.8 | 7.8 |
+
+Learned against raw, live: (224, -200) and (410, 323) against (224, -199) and (411, 325). After gain steps 2 to 1: (180, -81) and (210, 356) against (179, -77) and (210, 361).
+
+**What was checked with which build.** The live rows and the owner's "gone" are from a build that searched 12 samples before to 24 behind. The shipped one differs only in the range, 28 before to 24 behind (`TICK_LEAD` 32). It was started on the goggles (60 fps with the transmitter on), passes the host test, and finds the right place in 18 of 18 raw recordings replayed on the PC. The dashes were not measured live again with it.
+
+**Limits.** 8-byte rings only: 10 MHz with one or two antennas. QUAD fits one DC per job (`quad_dc_probe`) and 20 MHz has 16-byte samples; both are unchanged. After a ring arm it takes 64 to 320 ms to find the place, and a gain step costs a tick or so.
+
+**Space.** `CMD_IQ_STREAM_RAW` (13), which nothing calls, is out of the N3 CP build like 12 before it. `s2_ap_hook.bin` is 24,238 / 24,576 B, built on Linux with the flags of `build_hooks.ps1` and `arm-none-eabi-gcc` 16.2 (180 B smaller than 14.2 for the same source). `readmem` of `g_tick` (address from `nm`, `0x611809b8` in this build): block, block number after the tick's, start + 32, end, count, then the wrong DC in Q10.
+
+**Desync.** Left alone for 25 s, `slips`, `holes` and `ovr` did not move. The counts in earlier status lines came with antenna switches, gain steps and `readmem` during the tests.
+
+**Methods of §40, live.** Clean needs `dec_us` 12.9 to 14 ms and drops to 56-57 fps on this unit, over the 10.5 ms ceiling. Low delay raced only 25 to 50 % of the fields, without a clear gain. The owner saw no difference between the four.
+
+## 42. Rainbows, dots and ragged edges: the luma / chroma split (2026-12-24)
+
+Built into `device/prebuilt/analog/s2_sdr_daemon` (`281c63a0ab7e`) and installed on the owner's N3.
+
+**Input.** Two seconds each of a still test pattern on a laptop screen (`lap.bin`) and of a room (`b3.bin`), int8 FM at 15.36 MSPS from the owner's N3, `DUAL2+3`, NTSC. Averaging the frames of the same subcarrier phase gives a clean reference: it shows the finest line groups without artefacts, so these come from our decoder and not from the signal.
+
+**Causes.**
+
+1. **Rainbows and dots.** The line comb compared lines with the chroma band notched out. Slanted fine detail differs only inside that band, so it passed as colour, and the luma lost it. Luma error 8.5 codes in the 5th line group, 18 in the star.
+2. **Ragged alternate rows.** What is left of the subcarrier flips every frame. The `ADAPTIVE` deinterlacer took it for motion (24.6 % of the still pixels in that group) and drew every other row with ELA, which joined the wrong bars. That raised the error from 8.5 to about 20 codes.
+3. **OSD text, not ours.** The pixel clock of the OSD chip is not locked to the line: its edges move in a sawtooth of 1.0 px, about 0.42 px per line. Line timing of the decoder is not involved (90 % of the line edges within 0.19 samples).
+
+**Change** (`sdr/cvbs/`).
+
+- `split_` in `cvbs_render.inc` replaces `comb_` for colour. The chroma band is only what the lines above and below agree on.
+- Where they disagree and nothing moved, it uses the same line of the last two frames (NTSC: one frame ago the chroma is inverted, two frames ago it is the same). It counts as still only without a change outside the chroma band against one frame ago, without any change against two, and with no more chroma than one of the neighbour lines shows. Otherwise the pixel comes from its own field.
+- It costs as much as the rest of the split, so a 64 px chunk uses it only with at least 16 pixels' worth of doubt about the line comb (`FC_MIN`): 45 % of the chunks instead of 90 %, with the same error on the recordings.
+- Its limits for "still" grow with the noise. Twice the present factors took over dashes of the earlier frames in a moving picture (scene 11: 1.9 -> 5.4 streaks a field at 10 dB).
+- The frame comb is off when the subcarrier did not keep its phase within 10 degrees (a camera whose fsc is not locked), in mono and in PAL.
+- ELA never leaves the range of the two pixels it lies between.
+- History: 2 x 525 lines of int8. Decoder state 5,930,080 of 6,291,456 bytes. No delay is added.
+
+**Result**, error against the reference in codes, 20 frames, before -> after:
+
+| Region | `lap` luma | `lap` colour | `b3` luma | `b3` colour |
+|---|---|---|---|---|
+| 5th line group | 17.58 -> 3.14 | 6.18 -> 1.48 | - | - |
+| 6th line group | 6.87 -> 3.22 | 7.67 -> 2.25 | - | - |
+| Star | 19.77 -> 10.44 | 5.84 -> 2.85 | - | - |
+| OSD left | 20.87 -> 18.34 | 3.94 -> 3.07 | 21.75 -> 18.91 | 3.98 -> 3.04 |
+| OSD right | 18.88 -> 16.52 | 5.28 -> 4.31 | 17.72 -> 14.00 | 3.83 -> 3.38 |
+
+Grain in flat areas is unchanged. Eight clips made by moving recorded frames were all better in luma and colour. Bars that move: 1 code at most between the picture with and without the history, so no ghost.
+
+**Worse or open.** Moving fine slanted lines still show false colour: 24.1 codes in the synthetic worst case, against 36.0 before and 20.2 without the history. At two of the four pattern positions in `b3` the colour error rose slightly (16.12 -> 16.41, 65.61 -> 65.96). There is no PAL recording and none with a moving camera. The `QUALITY` preset has the old ELA (`ela_row` in `cvbs_field.c`).
+
+**Weak signals** (`test_cvbs_quality full`, NTSC, `WA`, 5 seeds), old -> new:
+
+| Scene 11, moving bars | 8 dB | 10 dB | 14 dB | 20 dB |
+|---|---|---|---|---|
+| Luma PSNR | 26.5 -> 26.9 | 28.7 -> 29.0 | 33.2 -> 33.2 | 40.0 -> 39.6 |
+| Streaks a field | 9.9 -> 2.5 | 1.9 -> 0.5 | 3.7 -> 4.2 | 0.7 -> 0.6 |
+
+**Time per field**, measured on the goggles (one Cortex-A55 at 1.2 GHz, decode and deinterlace of the two recordings, `prof.c`): the first version took 1.20 times the old decoder, the shipped one about 0.95. Live with the transmitter on: `dec_us` 8,270 to 8,640 at 60 fps, against 8,850 to 9,300 before (both in `method=3`, builds just before the last change of the noise factors).
+
+What made it faster, all with bit-identical pictures on the PC:
+
+- The split, the chroma low-pass and the streak filter's search work on whole vectors of 8 pixels, with neighbours shifted in registers. The compiler's own loops had reloaded each value up to five times, unaligned, and finished every chunk with a few pixels one by one.
+- The streak filter checked its vetoes for every flagged pixel. A run shorter than `DSP_RUN` can never be kept, so only longer ones are checked.
+- Two loops with long chains of sums run two blocks side by side (`UNROLL2`).
+- No gain: more interleaving of the original loops (slower), prefetching the history lines, splitting the comb over two turns of its loop.
+
+**Reference values.** The default picture changed on purpose: `GOLDEN[]` in `test_cvbs_quality.c`, `MOVED_CASES` in `test_goal4_exp_flags.py` and `tools/audit/golden/expected_sdr.txt` are renewed. They were computed on Linux with gcc 16. The old decoder gave every stored value there, so the new ones should hold on Windows too, which was not checked.
+
+**Section 40 after this.** `Standard` is no longer byte-identical to v0.6.4. All four methods use the new split, and since §44 all four push early.
+
+## 43. One scrambled line in the drone's text (2026-12-24)
+
+**Seen.** After §41 and §42 the owner still reported glitches on the on-screen text. In the recordings one line of all the text comes out wrong, 14 to 30 times a second: white where the gaps between the letters are, dark inside the letters. In one case it came with a change of the voltage from 3.51 to 3.52.
+
+**Cause: in the transmitted signal.** On such a line only pixels of the text differ from the same line two frames before (30 to 160 of them). The rest of the line differs by 1 code, sync and burst by less than 1.1. That fits an OSD chip whose display memory is written while it draws; the flight controller's side was not examined.
+
+**Repair** (`osd_glitch` in `cvbs_line.c`, `glitch_` in `cvbs_render.inc`; runs with the streak filter, NTSC only). A line is taken for a glitch if pixels appear that differ from the same line one and two frames ago by more than 0.2 of the span, while the lines above and below look as they did a frame ago, or, over a moving picture, if both neighbour lines lack them. It needs at least 6 lighter and 6 darker pixels, or 24 in 5 separate places (in the gap between two lines of text there are only light ones). These pixels come from two frames ago, which has the same chroma phase; over a moving picture from the lines above and below.
+
+- Text that really changes does so on several lines, so its neighbours are not still. History keeps the lines as received, so anything that stays is accepted after one frame.
+- One unbroken bar is not a glitch: an artificial horizon over a dark picture looks like that.
+
+| | Before | After |
+|---|---|---|
+| Recording of 2026-12-24, rows with more than 25 pixels off, per field | 1.77 | 0.00 |
+| Recording after the dash fix (2026-12-23) | 1.94 | 0.34 |
+| Synthetic text over a panning picture, 2 glitches, wrong pixels | 687 | 0 |
+| The same: changed pixels on all other lines | - | 0 |
+| Fired on noise (scene 11, 8 to 20 dB) | - | never |
+
+**Verified live:** a first version, without the rule for the gap lines; the owner called it better. The final rule is checked on the recordings and with `test_osd_glitch` only.
+
+**Limits.** NTSC only (the history is). The same line scrambled again exactly two frames later is not seen. The uneven edges of the text stay (§42, cause 3).
+
+## 44. About 10 ms less delay: the early push, now for every method (2026-12-24)
+
+**How it was measured.** A receiver built with `-DN3_BENCH_REPLAY` puts a recording in place of the radio's samples, at the one point where all of them pass (`bb_ring_put`), so everything behind it runs with the radio's own timing. `tools/bench_replay.py` cuts a seamless loop from a `bbdump`. The figure is `shown_us` of the `shm3:` line: a field's first samples at the receiver to the panel edge that first shows it. Camera, transmitter and the panel's own scan are not in it. Camera and panel slide past each other in about 17 s, so each value is a mean over 34 s. Method 3 (Sharp), 16:9, NTSC, HUD on.
+
+| Step | First line to screen | Last line to push (median / p95) | Pushed early | Late fields in 34 s |
+|---|---|---|---|---|
+| Before, whole fields | 31.4 ms | 6.0 / 8.1 ms | - | - |
+| Before, `exp_race` / Low delay | 28.5 ms | 6.2 / 8.2 ms | 25 % | 20 |
+| Last rows without waiting | 30.3 ms | 4.9 / 6.5 ms | - | - |
+| and a look after every piece, margin 1.0 ms (Low delay) | 19.9 ms | 5.1 / 6.5 ms | 60 % | 11 |
+| margin 0.6 / 1.5 / 3.0 ms | 19.0 / 19.2 / 21.6 ms | | 61 / 58 / 46 % | 22 / 7 / 0 |
+| **margin 2.2 ms, the default** (3 runs) | **20.1 to 21.2 ms** | 4.8 / 6.4 ms | 52 to 53 % | 0 to 2 |
+| the same beside two busy loops (`nice 10`, cores 1-3) | 19.8 ms | 4.9 / 6.5 ms | 54 % | 2 |
+
+**What was wrong.**
+
+1. **The early push missed its moment.** It was decided in a window of 0.3 ms, but the display thread looks up only between the receiver's strips, and scales rows for more than half of the time. It now looks after every piece of 64 rows (0.55 ms), and the window is 0.9 ms (`race_step`, `N3_RACE_DECIDE_US`). The record of a field has those pieces too (`N3_RACE_EV_MAX` 40).
+2. **The last rows waited for a helper.** The display thread was through with its share in 1.0 ms and then waited 1.7 to 2.7 ms for the helper on core 1, where the receiver's FIFO threads run. The rest of a field is now cut into pieces of 32 rows. The display thread takes them from the top, the helpers from the bottom. A piece that a helper still has open 0.3 ms after all are taken is drawn again by the display thread, which writes the same bytes; it waits for the helpers only after the push (`render_join`).
+
+**The margin.** A late field shows the older picture in some rows for one refresh. The default leaves 2.2 ms, Low delay 1.0 ms. Two late fields in a 2 s window add 0.5 ms (4 ms at most), half a minute without takes 0.25 ms back (`n3_race_guard`). `no_race` turns the early push off, `exp_race` with a number sets the margin for a bench run.
+
+**No gain.**
+
+- Helpers free to run on any of cores 0 to 2: 7.3 / 11.3 ms from the last line to the push, worse than tied to cores 2 and 1.
+- 6 or 8 strips a field, tried again with the faster decoder of §42: `dec_us` 13.3 to 14.2 ms, `rtdrop=1`, 55 to 58 fps. On one core 8 strips cost only 3 % more, so it is the hand-over between the threads.
+
+**Limits.** Played NTSC recording only. Not tried: PAL, during a recording (no SD card was in the goggles), with the menu open. No camera measurement of the whole way yet.

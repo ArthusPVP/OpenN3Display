@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 import tkinter as tk
 from typing import Any, Callable, Sequence
 
@@ -12,39 +13,44 @@ from ..config import StreamConfig
 from ..flow import Model, Offer, Side, Strip
 from .taskcard import RowList, TaskCard, bullet
 from .theme import AMBER, BG, BLUE, CARD, FG, OK, SOFT, SUB, TONES, Theme, blend
-from .widgets import Box, Button, Choice, Goggles, Scroller, Select, Switch, Text, frame, small_button
+from .widgets import Box, Button, Choice, Goggles, Scroller, Select, Switch, Text, frame, rounded, small_button
 
 Act = Callable[[str], None]
 GAP = 14  # between cards
 
 
 class SidePanel(Box):
-    """The goggles on the left: picture, state and facts."""
+    """The goggles under the page buttons: picture, state and facts."""
 
     FACTS = ("Firmware", "Battery", "Persistent Root", "Analog")
 
     def __init__(self, parent: tk.Misc, theme: Theme) -> None:
         super().__init__(parent, theme)
         px = theme.px
-        self.configure(width=px(256))
-        self.pack_propagate(False)
         self.picture = Goggles(self, theme)
-        self.picture.pack(pady=(px(28), px(18)))
-        self.name = Text(self, "", theme.name, anchor="center")
-        self.name.pack(fill="x", padx=px(20))
-        self.state = Text(self, "", theme.label, anchor="center", wrap=True)
-        self.state.pack(fill="x", padx=px(20), pady=(px(2), 0))
+        self.name = Text(self, "", theme.bold, anchor="center")
+        self.name.pack(fill="x", padx=px(16), pady=(px(16), 0))
+        self.state = Text(self, "", theme.small, anchor="center", wrap=True)
+        self.state.pack(fill="x", padx=px(16), pady=(px(1), px(10)))
         bottom = frame(self)
-        bottom.pack(side="bottom", fill="x", padx=px(20), pady=(0, px(22)))
+        bottom.pack(side="bottom", fill="x", padx=px(16), pady=(0, px(14)))
         self.values: list[Text] = []
         for title in self.FACTS:
             line = frame(bottom)
-            line.pack(fill="x", pady=px(6))
-            Text(line, title, theme.label, fg=SUB).pack(side="left")
-            value = Text(line, "", theme.label_bold)
+            line.pack(fill="x", pady=px(3))
+            Text(line, title, theme.small, fg=SUB).pack(side="left")
+            value = Text(line, "", theme.small_bold)
             value.pack(side="right")
             self.values.append(value)
         self.note = Text(bottom, "", theme.small, fg=SUB, wrap=True)
+
+    def fit(self, room: int) -> None:
+        """Show the picture only where it does not push the facts out of a low window."""
+        fits = room >= self.name.winfo_reqheight() + self.theme.px(330)
+        if fits and not self.picture.winfo_manager():
+            self.picture.pack(before=self.name, pady=(self.theme.px(18), 0))
+        elif not fits:
+            self.picture.pack_forget()
 
     def show(self, side: Side) -> None:
         self.picture.show(side.picture)
@@ -188,10 +194,7 @@ class ScanBar(tk.Canvas):
         px, w, h = self.theme.px, self.winfo_width(), self.winfo_height()
         fill = blend(SOFT, "#ffffff", 0.07) if self.hover else SOFT
         self.delete("all")
-        self.create_rectangle(0, 0, w, h, fill=fill, width=0)
-        r = px(12)
-        for where, x, y in (("nw", 0, 0), ("ne", w, 0), ("sw", 0, h), ("se", w, h)):
-            self.create_image(x, y, image=self.theme.corner(r, fill, CARD, where), anchor=where)  # type: ignore[arg-type]
+        rounded(self, self.theme, 0, 0, w, h, px(12), fill, CARD)
         bar = max(px(3), round(px(66) * min(1.0, self.value)))
         base = h - px(32)
         self.create_rectangle(w // 2 - px(11), base - bar, w // 2 + px(11), base, fill=OK if self.top else "#565c66", width=0)
@@ -330,7 +333,9 @@ LIVE_HINT = Strip(
 
 # ------------------------------------------------------------------ Stream
 
-START_SUB = "Puts your monitor on the goggles. Ctrl+Alt+S also starts and stops it, even inside a game."
+# hotkey.py works everywhere only on Windows; elsewhere the window itself takes the keys.
+_WHERE = "even inside a game" if sys.platform == "win32" else "while this window is in front"
+START_SUB = f"Puts your monitor on the goggles. Ctrl+Alt+S does the same {_WHERE}."
 
 
 class StreamPage(Page):
@@ -353,8 +358,8 @@ class StreamPage(Page):
 
         self.setup, s = self._panel(22)
         Text(s, "Set up the fast connection", theme.title, wrap=True).pack(anchor="w", fill="x")
-        Text(s, "Windows gives the goggles a network address. It asks for permission, once per PC.", theme.body,
-             fg=SUB, wrap=True).pack(anchor="w", fill="x", pady=(px(4), px(16)))
+        Text(s, "This PC gets an address on the goggles' USB network. It may ask for permission, once per PC.",
+             theme.body, fg=SUB, wrap=True).pack(anchor="w", fill="x", pady=(px(4), px(16)))
         line = frame(s)
         line.pack(fill="x")
         self.setup_buttons = (Button(line, theme, "Set up", lambda: act("network")),
@@ -364,8 +369,8 @@ class StreamPage(Page):
 
         self.settings, f = self._panel(10)
         self.connection = Choice(self._line(f, "Connection", 92), theme,
-                                 [("rndis-tcp", "Fast", "25 to 30 ms. One-time setup."),
-                                  ("usb-adb", "Plug and play", "About 10 ms slower. No setup.")],
+                                 [("rndis-tcp", "Fast", "25 to 30 ms. Set up once."),
+                                  ("usb-adb", "Plug and play", "~10 ms slower. No setup.")],
                                  lambda v: change(transport_mode=v), height=58)
         rates = [("8M", "8", ""), ("12M", "12", ""), ("16M", "16", ""), ("20M", "20", "")]
         if cfg.bitrate not in [r[0] for r in rates]:
@@ -442,7 +447,7 @@ class StreamPage(Page):
             self.start.update_button(text="Stop Analog" if m.live.running else "Start streaming", enabled=free)
         for b in self.setup_buttons:
             b.update_button(enabled=free)
-        ready = "25 to 30 ms. Ready on this PC." if m.fast_ready else "25 to 30 ms. One-time setup."
+        ready = "25 to 30 ms. Ready." if m.fast_ready else "25 to 30 ms. Set up once."
         self.connection.chips["rndis-tcp"].update_button(detail=ready)
         self.connection.choose(cfg.transport_mode, enabled=free)
         self.rate.choose(cfg.bitrate, enabled=free)
@@ -473,8 +478,9 @@ class DevicePage(Page):
         self.check = small_button(top, theme, "Check again", lambda: act("refresh"))
         self.check.pack(side="right")
         Text(top, "Device", theme.title).pack(side="left")
-        self.rows = RowList(inner, theme, act)
+        self.rows = RowList(inner, theme, act, one_line=True)
         self.rows.pack(fill="x")
+        self.picture = StripCard(self.home.body, theme, act)
         self.uninstall = StripCard(self.home.body, theme, act)
 
     def show(self, m: Model, cfg: StreamConfig) -> None:
@@ -484,7 +490,11 @@ class DevicePage(Page):
                                  enabled=flow.allowed(m, "refresh"))
         self.rows.show(flow.device_rows(m), lambda a: flow.allowed(m, a))
         self.uninstall.show(UNINSTALL, m)
-        stack([(self.card, True), (self.uninstall, m.goggles is not None)], self.theme.px(GAP))
+        picture = flow.picture_strip(m)
+        if picture:
+            self.picture.show(picture, m)
+        stack([(self.card, True), (self.picture, picture is not None), (self.uninstall, m.goggles is not None)],
+              self.theme.px(GAP))
 
 
 UNINSTALL = Strip("Uninstall everything", "Puts the goggles back to stock.", (("Uninstall", "uninstall"),))
@@ -529,6 +539,11 @@ class LogsPage(Page):
                             width=10, height=4, spacing1=px(2), spacing3=px(2), insertwidth=0, state="disabled",
                             selectbackground=BLUE, selectforeground="#0b1626")
         self.text.pack(fill="both", expand=True, padx=px(18), pady=px(16))
+        # Follow new lines until someone scrolls up. The box also gets its real size after the first lines.
+        self._follow = True
+        self.text.bind("<Configure>", lambda _e: self._follow and self.text.see("end"))
+        for event in ("<MouseWheel>", "<Button-4>", "<Button-5>", "<KeyRelease>", "<ButtonRelease-1>"):
+            self.text.bind(event, lambda _e: self.after_idle(self._scrolled))
         self.lines: list[str] = []
         self.card.pack(fill="both", expand=True)
 
@@ -545,7 +560,11 @@ class LogsPage(Page):
         for key, tab in self.tabs.items():
             tab.update_button(kind="tab_on" if key == self._source else "tab")
 
+    def _scrolled(self) -> None:
+        self._follow = self.text.yview()[1] > 0.999
+
     def _fill(self, text: str) -> None:
+        self._follow = True
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
         self.text.insert("1.0", text)
@@ -564,14 +583,13 @@ class LogsPage(Page):
         if first or len(lines) >= self.KEEP:
             self._fill("\n".join(self.lines))
             return
-        follow = self.text.yview()[1] > 0.999
         self.text.configure(state="normal")
         self.text.insert("end", "\n" + "\n".join(lines))
         extra = int(self.text.index("end-1c").split(".")[0]) - self.KEEP
         if extra > 0:
             self.text.delete("1.0", f"{extra + 1}.0")
         self.text.configure(state="disabled")
-        if follow:
+        if self._follow:
             self.text.see("end")
 
     def clear(self) -> None:

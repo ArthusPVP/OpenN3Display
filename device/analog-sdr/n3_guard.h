@@ -60,6 +60,9 @@ static void *guard_lookup(const char *name); /* provided by the host test */
 
 void EwBspKeyEventProcess(void *a, void *b, void *c, void *d) {
     seen_key = 1;
+#ifdef N3_UI_TICK
+    N3_UI_TICK(); /* EwGuiRun calls this wrapper on the UI thread, again and again */
+#endif
     key_fn next = GUARD_NEXT(stock_key, "EwBspKeyEventProcess");
     poll_fn drain = active ? GUARD_NEXT(get_key, "EwBspGetKeyCommand") : NULL;
     if (!drain) {
@@ -381,12 +384,13 @@ static int guard_resolve(void) {
     ok &= GUARD_NEXT(stock_motion, "MxPowerManagementIdleManager_OnSetGlassMotionState") != NULL;
     return ok;
 }
-static void guard_arm(void) {
+static int guard_firmware(void) {
     char model[PROP_VALUE_MAX], fw[PROP_VALUE_MAX];
     __system_property_get("ro.product.device", model);
     __system_property_get("dji.prop.external_version", fw);
-    if (strcmp(model, "e3t_zv300") || strcmp(fw, "01.00.09.00"))
-        return;
+    return !strcmp(model, "e3t_zv300") && !strcmp(fw, "01.00.09.00");
+}
+static void guard_arm(void) {
     pthread_t thread;
     if (!pthread_create(&thread, NULL, guard_loop, NULL)) {
         pthread_detach(thread);

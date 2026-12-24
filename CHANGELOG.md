@@ -2,6 +2,21 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [Unreleased]
+
+- **Goggles: Settings > Look and sound.** Pick a home picture (DJI's own, three new ones or your own), a menu background color, a highlight color, and button sounds with their volume. The page stands beside **Analog** and applies at once. DJI's warnings and other sounds stay as they are.
+- **Analog: no more one-line dashes.** Once every millisecond the radio chip moves both antennas' signal to a wrong center for 2 microseconds, and each time left a short bright or dark dash in the picture. The receiver now learns that center and takes it off before it decodes the picture, without extra delay (`s2_ap_hook.bin`; 10 MHz with one or two antennas, not yet the 4-antenna mode).
+- **Analog: clean fine detail.** Fine lines and patterns no longer turn into rainbows and dots while the camera is still, and slanted edges are smooth. The decoder now separates color from brightness with the lines above and below and, where nothing moves, with the last two frames (NTSC; PAL uses the lines only). It adds no delay. Weak signals show fewer streaks. The decoder is about 5 % faster than before. The on-screen text of the drone keeps slightly uneven edges: they are in the transmitted signal.
+- **Analog: no more scrambled lines in the drone's text.** Many times a second the text chip of the drone draws one line of its text wrong while the flight controller updates it. The receiver recognizes that line and takes it from two frames earlier (NTSC).
+- **Analog: about 10 ms less delay.** The goggles now start showing a picture while its last lines are still arriving, when they are sure to be there in time. From the first line received to the screen it takes 20 to 21 ms on average instead of 31 (played recording on the N3, not a camera measurement). This works with every method; **Low delay** takes a little more risk for about another millisecond. If pictures ever come too late, the goggles leave more time by themselves. An empty file `/data/local/tmp/odji/no_race` turns it off.
+- **Analog: Method.** Menu > Settings > **Method** switches between Standard, Low delay, Clean and Sharp while you watch. Clean is too slow for full frame rate on the N3 we measured (56 to 57 fps).
+- **Analog: menu colors.** The tile menu in flight uses your menu background and highlight colors.
+- **Analog: two antennas instead of one.** If 4-antenna mode can't start, the receiver now uses two antennas at once, without the extra retunes.
+- **Desktop app: new look.** The pages are in a list on the left with the goggles under them, the Device page fits without scrolling, and there is one color for the main button. The Device page sends your own home picture and menu color to the goggles (`openn3display analog-background FILE` does the picture without the window).
+- **Build on Linux.** `tools/build_analog_userspace.sh` builds the goggles' programs and updates their checksums.
+- **Desktop app on Linux.** The mouse wheel scrolls pages, the Stream page lists every monitor `wf-recorder` finds, headings and logs use fitting fonts, and `Ctrl+Alt+S` works while the window is in front. Texts no longer mention Windows or D3D11 there.
+- **Desktop app.** `Ctrl+1` to `Ctrl+4` open the pages and `F5` checks again. The window opens on the last page, at its last size. The battery level is read again about once a minute (not during Analog). The Logs page opens at the newest line and follows it. The connection texts on the Stream page are no longer cut off.
+
 ## [0.6.3] — (2026-12-21)
 
 - **Analog: lower glass-to-glass latency (`40–50 ms`) & stutter elimination (`s2_sdr_daemon`, `n3_analog_disp`).**

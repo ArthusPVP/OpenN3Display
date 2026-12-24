@@ -16,7 +16,11 @@ typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE
                SET_BRIGHTNESS, SET_CONTRAST, SET_SHARPNESS, SET_GAMMA, SET_DESPIKE, SET_MONO_COMB,
                /* Advanced: radio bandwidth for the next start, and the two weak-signal decoder filters */
                SET_RF_BW, SET_CHROMA_SMOOTH, SET_WEAK_ADAPT,
+               SET_METHOD,
                SET_COUNT } menu_setting_t;
+/* Ways to show the picture, to compare while flying (ANALOG_RESEARCH.md section 40). The receiver uses the same
+ * numbers. Standard is the picture as the other settings make it. */
+enum { METHOD_STANDARD, METHOD_LOW_DELAY, METHOD_CLEAN, METHOD_SHARP, METHODS };
 typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
                ACT_CLIPS_LIST, ACT_CLIP_STEP, ACT_CLIP_PLAY } menu_act_t;
 /* Antenna setting, in the order the menu steps through. DUAL combines ANT2+ANT3; QUAD combines all 4 chains and
@@ -55,7 +59,8 @@ typedef uint8_t menu_row_t[2];
 static const menu_row_t k_page_main[] = { { TILE_CHANNEL, TILE_NONE }, { TILE_RECORD, TILE_FIND },
                                           { SET_ASPECT, SET_SATURATION }, { SET_STATUS_LINE, TILE_CLIPS },
                                           { TILE_MORE, TILE_LEAVE } };
-static const menu_row_t k_page_more[] = { { TILE_PICTURE, TILE_FILTERS }, { TILE_RECEIVER, SET_FORMAT },
+static const menu_row_t k_page_more[] = { { SET_METHOD, TILE_NONE }, { TILE_PICTURE, TILE_FILTERS },
+                                          { TILE_RECEIVER, SET_FORMAT },
                                           { TILE_BACK, TILE_NONE } };
 static const menu_row_t k_page_picture[] = { { SET_BRIGHTNESS, SET_CONTRAST }, { SET_SHARPNESS, SET_GAMMA },
                                              { SET_BW, SET_STANDARD }, { TILE_BACK, TILE_NONE } };

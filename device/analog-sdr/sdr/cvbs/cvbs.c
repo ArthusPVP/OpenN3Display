@@ -27,6 +27,7 @@ static void apply_cfg(cvbs_t *d, const cvbs_cfg_t *c)
         k->despike = k->mono_comb = k->sharpness = k->n_strips = 0;
         k->contrast = k->brightness = k->gamma = 0;
         k->weak_adapt = k->chroma_smooth = 0;
+        k->luma_core = 0;
     }
     k->despike = k->despike != 0;
     k->mono_comb = k->mono_comb != 0;
@@ -52,6 +53,7 @@ static void apply_cfg(cvbs_t *d, const cvbs_cfg_t *c)
 static void drop_lines(cvbs_t *d)
 {
     for (int i = 0; i < NAL; i++) { d->al[i].lam = INT64_MIN; d->al[i].ok = 0; }
+    for (int i = 0; i < 2 * FC_LINES; i++) d->fl[i].lam = INT64_MIN;
 }
 
 static void ae_reset(cvbs_t *d)
@@ -440,6 +442,7 @@ typedef struct {
     cvbs_t *d; const cvbs_view_t *v; int64_t lam_first; int r0;
     int gqy, gqc;                    /* weak_adapt grain filter scale (cvbs_grain_q), fixed per field: once per strip */
     const cvbs_cs_job_t *cs;         /* chroma_smooth of this strip, run in the render slices, 0 = off */
+    int lcore;                       /* luma_core threshold of this strip in Y codes, 0 = off */
 } strip_job_t;
 
 static void load_slice(int i0, int i1, int sl, void *ctx)
@@ -483,6 +486,7 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
         if (a->lam == lam && a->ok && d->yuv) {
             uint8_t *row = (uint8_t *)d->fb + r * CVBS_YUV_ROW;
             cvbs_line_render_yuv(d, lam, &d->rowc[r], &d->scr[sl & (NSL - 1)], row);
+            if (j->lcore) cvbs_luma_core_row(row, j->lcore);
             if (d->grain_prev && (d->wa & WA_GRAIN)) {
                 cvbs_grain_row_t(row, d->grain_prev + r * CVBS_YUV_ROW, j->gqy, j->gqc);
             } else if (d->grain_prev) {
@@ -497,6 +501,7 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
         } else {
             d->row_ok[r] = 0;
         }
+        if (d->row_ok[r]) cvbs_line_keep(d, lam, &d->rowc[r]);
         if (j->cs && i > i0) cvbs_cs_stage(d, j->cs, j->r0 + i0, j->r0 + i1, r - 1);   /* row r - 1's neighbours final */
     }
     if (j->cs && i1 > i0) cvbs_cs_stage(d, j->cs, j->r0 + i0, j->r0 + i1, j->r0 + i1 - 1);
@@ -707,7 +712,7 @@ void cvbs_vsync_check(cvbs_t *d, const cvbs_view_t *v)
 static void render_tracked_strip(cvbs_t *d, const cvbs_view_t *v, int r0, int r1, int cd)
 {
     /* render: load the strip's lines (parallel), burst PLL per row (sequential), rows (parallel) */
-    strip_job_t job = { d, v, row_lam(d, r0) - cd, r0, 256, 256, 0 };
+    strip_job_t job = { d, v, row_lam(d, r0) - cd, r0, 256, 256, 0, 0 };
     cvbs_cs_job_t csj;
     PROF_T(tl);
     cvbs_line_grid(d);
@@ -718,7 +723,7 @@ static void render_tracked_strip(cvbs_t *d, const cvbs_view_t *v, int r0, int r1
         int64_t lam = row_lam(d, r);
         const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
         if (a->lam == lam && a->ok) { d->clk_n += (uint32_t)a->nclk; d->clk_s += (uint32_t)a->nin; }
-        if ((d->wa || d->cs) && a->lam == lam && a->ok && !d->lost[lam & (NAL - 1)]) {
+        if (a->lam == lam && a->ok && !d->lost[lam & (NAL - 1)]) {
             /* picture noise from the porch (no picture there, so no motion and no detail): an FM click is capped */
             const float v = a->nzy < 3.0f * d->nz + 0.5f ? a->nzy : 3.0f * d->nz + 0.5f;
             d->nz += (v - d->nz) * (1.0f / 32);
@@ -741,6 +746,7 @@ static void render_tracked_strip(cvbs_t *d, const cvbs_view_t *v, int r0, int r1
     }
     if (d->grain_prev && (d->wa & WA_GRAIN)) cvbs_grain_q(d, &job.gqy, &job.gqc);
     if (d->cs && d->yuv) { cvbs_cs_begin(d, r0, r1, &csj); job.cs = &csj; }   /* chroma_smooth in the render slices */
+    if (d->cfg.luma_core && d->yuv) job.lcore = clampi((int)(LUMA_CORE_K * cvbs_noise_y(d) + 0.5f), 0, LUMA_CORE_MAX);
     run_slices(d, r1 - r0, render_slice, &job);
     if (job.cs) cvbs_cs_finish(d, &csj);
     PROF_ADD(4, tr);
@@ -884,7 +890,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     if (!recovering && found >= 3) cvbs_grid_fit(d);
     PROF_ADD(2, tf);
     if (k == 0) d->depth_f = d->depth;
-    if (k == 0) d->nz_f = d->nz;
+    if (k == 0) { d->nz_f = d->nz; d->st.noise = cvbs_noise_y(d); }
     o->err = CVBS_OK;
     if (tried >= 8) {
         if (found * 10 < tried * 4) { d->weak++; o->err = CVBS_E_WEAK; d->st.weak++; }

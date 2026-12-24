@@ -44,6 +44,8 @@ static inline int16x8_t vreinterpretq_s16_u16(uint16x8_t a) { int16x8_t r; SHIM_
 
 /* u8 */
 static inline uint8x16_t vsubq_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; SHIM_MAP(r, 16, (uint8_t)(a.v[i_] - b.v[i_])); return r; }
+static inline uint8x16_t vminq_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; SHIM_MAP(r, 16, a.v[i_] < b.v[i_] ? a.v[i_] : b.v[i_]); return r; }
+static inline uint8x16_t vmaxq_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; SHIM_MAP(r, 16, a.v[i_] > b.v[i_] ? a.v[i_] : b.v[i_]); return r; }
 static inline uint8x16_t vrhaddq_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; SHIM_MAP(r, 16, (uint8_t)((a.v[i_] + b.v[i_] + 1) >> 1)); return r; }
 static inline uint8x16_t vbslq_u8(uint8x16_t m, uint8x16_t a, uint8x16_t b)
 {

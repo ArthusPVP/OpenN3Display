@@ -13,6 +13,8 @@
  *     - Channel       : 1 .. 8 (shows live MHz)
  *     - Before you fly: Picture shape, Recording, Status line (analog.conf)
  *     - Test picture  : button, 6 s
+ *   Settings > Look and sound (n3_look.h, look.conf)
+ *     - Home picture, menu background, highlight color, button sounds, sound volume
  *
  * "Start Analog" writes /data/local/tmp/odji/menu_trigger so the
  * supervisor requests guarded Analog with legacy stop/start fallback.
@@ -52,6 +54,12 @@
 #define ID_ANALOG_REC     0x407
 #define ID_ANALOG_STATUS  0x408
 #define ID_ANALOG_TEST    0x409
+#define ID_LOOK_MENU      0x420
+#define ID_LOOK_PICTURE   0x421
+#define ID_LOOK_SOUND     0x422
+#define ID_LOOK_VOLUME    0x423
+#define ID_LOOK_COLOR     0x424
+#define ID_LOOK_PANEL     0x425
 #define ID_OPTIONS        0x010   /* added to a list row's id: its page of options */
 
 /* Row types, from DuThemedControlsMenuItemProvider_NewItem */
@@ -139,6 +147,11 @@ static uint64_t g_ds_vmt_ch[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_shape[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_rec[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_status[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_picture[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_sound[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_volume[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_color[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_panel[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_obj[VMT_DS_QWORDS];
 
 static int g_sel_band = 0; /* R */
@@ -155,6 +168,11 @@ static void mlog(const char *msg)
         close(fd);
     }
 }
+
+static void look_tick(void);
+#define N3_UI_TICK look_tick
+#include "n3_guard.h"
+#include "n3_look.h"
 
 /* Reads the file again only when it changed: the renderer also writes it, after a
  * channel change in flight. */
@@ -242,6 +260,43 @@ static void *ds_rec_name(void *self, int idx)
 
 static int ds_status_size(void *self) { (void)self; return 2; }
 static void *ds_status_name(void *self, int idx) { (void)self; return g_ew_str(idx == 1 ? "Off" : "On"); }
+
+static int ds_picture_size(void *self) { (void)self; return look_picture_count(); }
+static void *ds_picture_name(void *self, int idx)
+{
+    static const char *const k_names[PICTURES] = { "DJI", "Aurora", "Stars", "Contours", "My picture" };
+    (void)self;
+    return g_ew_str(k_names[idx > 0 && idx < PICTURES ? idx : 0]);
+}
+
+static int ds_color_size(void *self) { (void)self; return look_color_count(); }
+static void *ds_color_name(void *self, int idx)
+{
+    (void)self;
+    return g_ew_str(k_color_names[idx > 0 && idx < COLORS ? idx : 0]);
+}
+
+static void *ds_panel_name(void *self, int idx)
+{
+    return idx <= 0 ? g_ew_str("DJI gray") : idx == COLOR_WHITE ? g_ew_str("Black") : ds_color_name(self, idx);
+}
+
+static int ds_sound_size(void *self) { (void)self; return SOUNDS; }
+static void *ds_sound_name(void *self, int idx)
+{
+    static const char *const k_names[SOUNDS] = { "DJI", "Soft", "Chime", "Bubble", "Wood", "Tick", "Off" };
+    (void)self;
+    return g_ew_str(k_names[idx > 0 && idx < SOUNDS ? idx : 0]);
+}
+
+static int ds_volume_size(void *self) { (void)self; return VOLUMES; }
+static void *ds_volume_name(void *self, int idx)
+{
+    (void)self;
+    char buf[8];
+    snprintf(buf, sizeof buf, "%d %%", k_volumes[idx > 0 && idx < VOLUMES ? idx : 0]);
+    return g_ew_str(buf);
+}
 
 /* ---- Property Getters / Setters ---- */
 
@@ -375,6 +430,17 @@ static void set_status(void *obj, int val)
 static int get_status_idx(void *obj) { return !get_status(obj); }
 static void set_status_idx(void *obj, int val) { set_status(obj, val == 0); }
 
+static int get_picture(void *obj) { (void)obj; return look_picture(); }
+static void set_picture(void *obj, int val) { (void)obj; look_set_picture(val); }
+static int get_color(void *obj) { (void)obj; return accent_choice(); }
+static void set_color(void *obj, int val) { (void)obj; look_set_color(val); }
+static int get_panel(void *obj) { (void)obj; return panel_choice(); }
+static void set_panel(void *obj, int val) { (void)obj; look_set_panel(val); }
+static int get_sound(void *obj) { (void)obj; return look_sound_choice(); }
+static void set_sound(void *obj, int val) { (void)obj; look_set_sound(val); }
+static int get_volume(void *obj) { (void)obj; return look_volume(); }
+static void set_volume(void *obj, int val) { (void)obj; look_set_volume(val); }
+
 static void *make_ds(uint64_t *dst_vmt, void *fn_size, void *fn_name)
 {
     memcpy(dst_vmt, g_vmt_selds, sizeof(uint64_t) * VMT_DS_QWORDS);
@@ -413,6 +479,16 @@ static const struct {
       (void *)get_rec, (void *)set_rec },
     { ID_ANALOG_STATUS, "Status line", g_ds_vmt_status, (void *)ds_status_size, (void *)ds_status_name,
       (void *)get_status_idx, (void *)set_status_idx },
+    { ID_LOOK_PICTURE, "Home picture", g_ds_vmt_picture, (void *)ds_picture_size, (void *)ds_picture_name,
+      (void *)get_picture, (void *)set_picture },
+    { ID_LOOK_PANEL, "Menu background", g_ds_vmt_panel, (void *)ds_color_size, (void *)ds_panel_name,
+      (void *)get_panel, (void *)set_panel },
+    { ID_LOOK_COLOR, "Highlight color", g_ds_vmt_color, (void *)ds_color_size, (void *)ds_color_name,
+      (void *)get_color, (void *)set_color },
+    { ID_LOOK_SOUND, "Button sounds", g_ds_vmt_sound, (void *)ds_sound_size, (void *)ds_sound_name,
+      (void *)get_sound, (void *)set_sound },
+    { ID_LOOK_VOLUME, "Sound volume", g_ds_vmt_volume, (void *)ds_volume_size, (void *)ds_volume_name,
+      (void *)get_volume, (void *)set_volume },
 };
 
 /* Each SubMenuSelectorMenuItem (ROW_LIST) MUST have a child submenu containing a
@@ -423,6 +499,18 @@ static void add_list(void *menu, const char *title, int id)
     if (!item) return;
     void *page = g_add_submenu(item, g_ew_str(title), g_vmt_level3, g_ew_str(title));
     if (page) g_add_item2(page, g_ew_str(""), id | ID_OPTIONS);
+}
+
+static void add_look_page(void *settings_menu)
+{
+    void *item = g_add_item2(settings_menu, g_ew_str("Look and sound"), ID_LOOK_MENU);
+    void *page = item ? g_add_submenu(item, g_ew_str("Look and sound"), g_vmt_level3, g_ew_str("Look and sound")) : NULL;
+    if (!page) return;
+    add_list(page, "Home picture", ID_LOOK_PICTURE);
+    add_list(page, "Menu background", ID_LOOK_PANEL);
+    add_list(page, "Highlight color", ID_LOOK_COLOR);
+    add_list(page, "Button sounds", ID_LOOK_SOUND);
+    add_list(page, "Sound volume", ID_LOOK_VOLUME);
 }
 
 /* ---- Hooked Embedded Wizard VMT functions ---- */
@@ -489,6 +577,7 @@ static void hook_define_menu(void *tree)
     else
         add_list(sub_analog, "Status line", ID_ANALOG_STATUS);
     if (g_action4) g_add_item2(sub_analog, g_ew_str("Test picture"), ID_ANALOG_TEST);
+    if (look_on) add_look_page(settings_menu);
     mlog("Appended native Settings > Analog menu with RadioGroup submenus!");
 }
 
@@ -496,6 +585,8 @@ static void *hook_menu_item_data(void *coll, int id)
 {
     if (id == ID_ANALOG_MENU)
         return g_submenu3(coll, g_ew_str("Analog"), ROW_SUBMENU, NULL);
+    if (id == ID_LOOK_MENU)
+        return g_submenu3(coll, g_ew_str("Look and sound"), ROW_SUBMENU, NULL);
     if (id == ID_ANALOG_START && g_action4)
         return g_action4(coll, start_title(), ROW_ACTION, NULL, make_obj(), (void *)start_analog);
     if (id == ID_ANALOG_TEST && g_action4)
@@ -588,8 +679,6 @@ static int check_crash_guard(void)
     return ok ? 1 : 0;
 }
 
-#include "n3_guard.h"
-
 __attribute__((constructor))
 static void mod_n3_menu_init(void)
 {
@@ -602,7 +691,10 @@ static void mod_n3_menu_init(void)
 
     g_inited = 1;
     if (!check_crash_guard()) return;
-    if (resolved) guard_arm();
+    if (guard_firmware()) {
+        if (resolved) guard_arm();
+        look_arm();
+    }
     load_choice();
 
     g_ew_new_obj  = (fn_ew_new_obj_t)dlsym(RTLD_DEFAULT, "EwNewObjectIndirect");

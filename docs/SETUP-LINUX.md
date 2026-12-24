@@ -115,6 +115,9 @@ a standalone Python build can abort on window creation; using your distro's
 system Python (built against the distro Tcl/Tk) avoids that. The headless CLI above
 needs none of this.
 
+`Ctrl+Alt+S` starts and stops the stream only while the app window is in front: Wayland
+has no common way for an app to take a shortcut from every program.
+
 ## PC screen streaming
 
 Stream your desktop to the goggles (1080p60). Run it **inside your Wayland session**

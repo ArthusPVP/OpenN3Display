@@ -257,3 +257,12 @@ def test_the_restart_after_an_update_says_why_it_matters() -> None:
     view = flow.analog_view(model(OLD, setup="restart"))
     assert view is not None and "Recording" in view.sub
     assert [b[0] for b in view.buttons] == ["Restart later"]
+
+
+def test_own_picture_is_offered_once_the_goggles_can_show_it() -> None:
+    ready = Model(usb="ready", goggles=goggles())
+    assert flow.picture_strip(ready).buttons == (("Choose picture", "picture"), ("Choose menu color", "color"))
+    assert flow.picture_strip(Model(usb="ready")) is None
+    assert flow.picture_strip(Model(usb="ready", goggles=goggles(data="old", menu="old"))) is None
+    for busy in ("start", "stop", "bars", "scan", "copy", "tune", "record", "picture", "color"):
+        assert flow.tuner_note(Model(goggles=goggles(), analog_busy=busy))

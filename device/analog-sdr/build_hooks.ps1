@@ -6,6 +6,8 @@
 #
 # Provenance note: both shipped hooks come from this script (arm-none-eabi-gcc 14.2):
 # s2_ap_hook.bin since 2026-12-16 (docs/ANALOG_RESEARCH.md 33.7), s2_cp_hook_n3.bin since 34.8.
+# Exception: the s2_ap_hook.bin of section 41 was built on Linux with the same flags and gcc 16.2, which makes
+# it about 180 B smaller than 14.2 does; check the size if you rebuild it here.
 # Before that the CP hook came from an unrecorded command line that no compiler here reproduces.
 # Bench-verify a changed hook (n3-analog-bench) before a release.
 #

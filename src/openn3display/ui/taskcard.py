@@ -7,14 +7,14 @@ import tkinter as tk
 from typing import Callable
 
 from ..flow import Row, View
-from .theme import AMBER, BLUE, CARD, FG, RAISE, SOFT, SUB, Theme
+from .theme import AMBER, BLUE, CARD, FG, RAISE, SOFT, SUB, Font, Theme
 from .widgets import Box, Button, Mark, Scroller, Text, frame, separator, small_button
 
 STEP_NAMES = ("Connect", "Review", "Install", "Restart")
 Allowed = Callable[[str], bool]
 
 
-def bullet(parent: tk.Misc, theme: Theme, text: str, font: tuple[str, int]) -> tk.Frame:
+def bullet(parent: tk.Misc, theme: Theme, text: str, font: Font) -> tk.Frame:
     line = frame(parent)
     Text(line, "•", font, fg=SUB).pack(side="left", anchor="n", padx=(0, theme.px(8)))
     Text(line, text, font, wrap=True).pack(side="left", fill="x", expand=True)
@@ -24,9 +24,10 @@ def bullet(parent: tk.Misc, theme: Theme, text: str, font: tuple[str, int]) -> t
 class RowList(Box):
     """Rows with a mark, a title, a short text, and a word or a button on the right."""
 
-    def __init__(self, parent: tk.Misc, theme: Theme, act: Callable[[str], None]) -> None:
-        super().__init__(parent, theme, bg=SOFT, outside=str(parent["bg"]), radius=16)
+    def __init__(self, parent: tk.Misc, theme: Theme, act: Callable[[str], None], *, one_line: bool = False) -> None:
+        super().__init__(parent, theme, bg=SOFT, outside=str(parent["bg"]), radius=14)
         self._act = act
+        self._one_line = one_line  # the short text stands beside the title, not under it
         self._rows: tuple[Row, ...] = ()
         self._parts: list[tuple[Mark, Text, Text, Button | None]] = []
         self._holder: tk.Frame | None = None
@@ -38,7 +39,9 @@ class RowList(Box):
             mark.show(row.mark)
             if row.detail != detail["text"] or not detail.winfo_manager():
                 detail.configure(text=row.detail)
-                if row.detail:
+                if row.detail and self._one_line:
+                    detail.pack(side="left", fill="x", expand=True, padx=(self.theme.px(16), 0))
+                elif row.detail:
                     detail.pack(anchor="w", fill="x")
                 else:
                     detail.pack_forget()
@@ -59,7 +62,7 @@ class RowList(Box):
             if i:
                 separator(holder, self.theme).pack(fill="x")
             line = frame(holder)
-            line.pack(fill="x", pady=px(8 if row.button else 10))
+            line.pack(fill="x", pady=px((4 if row.button else 11) if self._one_line else 8 if row.button else 10))
             mark = Mark(line, self.theme, row.mark)
             mark.pack(side="left", padx=(0, px(14)))
             button = None
@@ -70,8 +73,12 @@ class RowList(Box):
             right.pack(side="right", padx=(px(8), px(6)))
             words = frame(line)
             words.pack(side="left", fill="x", expand=True)
-            Text(words, row.title, self.theme.bold).pack(anchor="w")
-            self._parts.append((mark, Text(words, "", self.theme.small, fg=SUB, wrap=True), right, button))
+            title = Text(words, row.title, self.theme.label_bold if self._one_line else self.theme.bold)
+            title.pack(anchor="w", side="left" if self._one_line else "top")
+            detail = Text(words, "", self.theme.small, fg=SUB, wrap=True)
+            if self._one_line:
+                detail.configure(anchor="e", justify="right")
+            self._parts.append((mark, detail, right, button))
 
 
 class TaskCard(Scroller):

@@ -39,6 +39,12 @@ To update the app later, open the **Device** page and click **Check for updates*
    - **Plug and play** needs no setup and is about 10 ms slower.
 5. Click **Stop streaming** (or press **`Ctrl+Alt+S`**) to bring the DJI screen back. The **Device** page shows the state of each part, and **Logs** saves a report for troubleshooting. The report lists the goggles' logs it could not find, and shows your Windows user folder as `%USERPROFILE%`.
 
+**Look of the goggles.** With Analog installed, **Settings > Look and sound** on the goggles changes the home picture, the menu colors and the button sounds. For a picture or a color of your own, use **Device > Look of the goggles** in the app.
+
+**Analog picture.** In flight, press OK and open **Settings > Method**: **Low delay** shows each picture about a millisecond sooner still, with a rare torn line, **Clean** has the least grain but may drop below 60 fps, **Sharp** has the finest detail on a strong signal, and **Standard** is the normal picture.
+
+`Ctrl+1` to `Ctrl+4` open the pages, and `F5` checks the goggles again.
+
 A phone or an emulator may stay connected: the app sends its ADB commands to the goggles only. Connect only one pair of goggles at a time.
 
 ---

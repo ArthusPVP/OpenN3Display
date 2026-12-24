@@ -7,7 +7,7 @@ import tkinter as tk
 from typing import Callable, Sequence
 
 from . import sprites
-from .theme import BG, BLUE, CARD, FG, INK, INK_BLUE, INK_RED, LINE, MUTED, RAISE, RED, SOFT, SUB, Theme, blend
+from .theme import BG, BLUE, CARD, FG, INK_BLUE, INK_RED, LINE, MUTED, RAISE, RED, SOFT, SUB, Font, Theme, blend
 
 Command = Callable[[], None]
 
@@ -33,7 +33,7 @@ class Text(tk.Label):
     """A label. With ``wrap`` it breaks lines to fit its own width."""
 
     def __init__(
-        self, parent: tk.Misc, text: str, font: tuple[str, int], *, fg: str = FG, wrap: bool = False,
+        self, parent: tk.Misc, text: str, font: Font, *, fg: str = FG, wrap: bool = False,
         anchor: str = "w",
     ) -> None:
         super().__init__(parent, text=text, font=font, fg=fg, bg=parent["bg"], bd=0, padx=0, pady=0,
@@ -48,10 +48,23 @@ class Text(tk.Label):
 
 
 _KINDS = {  # fill, text
-    "main": (FG, INK), "ghost": (RAISE, FG), "danger": (RED, INK_RED), "warn": (RAISE, RED),
-    "chip": (SOFT, FG), "chip_on": (BLUE, INK_BLUE), "nav": (BG, SUB), "nav_on": (RAISE, FG),
+    "main": (BLUE, INK_BLUE), "ghost": (RAISE, FG), "danger": (RED, INK_RED), "warn": (RAISE, RED),
+    "chip": (SOFT, SUB), "chip_on": (blend(SOFT, BLUE, 0.3), FG), "nav": (BG, SUB), "nav_on": (SOFT, FG),
+    "field": (SOFT, FG),
     "tab": (CARD, SUB), "tab_on": (RAISE, FG),
 }
+
+
+def rounded(canvas: tk.Canvas, theme: Theme, x0: int, y0: int, x1: int, y1: int, r: int, fill: str,
+            outside: str) -> None:
+    """A filled rectangle with smooth corners."""
+    r = min(r, (y1 - y0) // 2, (x1 - x0) // 2)
+    if r <= 0:
+        return
+    canvas.create_rectangle(x0 + r, y0, x1 - r, y1, fill=fill, width=0)
+    canvas.create_rectangle(x0, y0 + r, x1, y1 - r, fill=fill, width=0)
+    for where, x, y in (("nw", x0, y0), ("ne", x1, y0), ("sw", x0, y1), ("se", x1, y1)):
+        canvas.create_image(x, y, image=theme.corner(r, fill, outside, where), anchor=where)  # type: ignore[arg-type]
 
 
 class Button(tk.Canvas):
@@ -59,7 +72,7 @@ class Button(tk.Canvas):
 
     def __init__(
         self, parent: tk.Misc, theme: Theme, text: str, command: Command | None = None, *, kind: str = "main",
-        height: int = 46, pad: int = 22, radius: int | None = None, font: tuple[str, int] | None = None,
+        height: int = 44, pad: int = 22, radius: int = 12, font: Font | None = None,
         detail: str = "", left: bool = False,
     ) -> None:
         self.theme = theme
@@ -68,7 +81,7 @@ class Button(tk.Canvas):
         self.enabled = True
         self._hover = self._down = self._ring = False
         self._h = theme.px(height)
-        self._r = theme.px(radius) if radius is not None else self._h // 2
+        self._r = theme.px(radius)
         self._pad = theme.px(pad)
         self._font = font or theme.bold
         super().__init__(parent, height=self._h, width=10, bg=parent["bg"], bd=0, highlightthickness=0,
@@ -121,15 +134,7 @@ class Button(tk.Canvas):
             self._draw()
 
     def _pill(self, inset: int, fill: str, outside: str) -> None:
-        w, h = self.winfo_width(), self._h
-        a, b, x, y = inset, inset, w - inset, h - inset
-        r = min(self._r - inset, (y - b) // 2, (x - a) // 2)
-        if r <= 0:
-            return
-        self.create_rectangle(a + r, b, x - r, y, fill=fill, width=0)
-        self.create_rectangle(a, b + r, x, y - r, fill=fill, width=0)
-        for where, cx, cy in (("nw", a, b), ("ne", x, b), ("sw", a, y), ("se", x, y)):
-            self.create_image(cx, cy, image=self.theme.corner(r, fill, outside, where), anchor=where)  # type: ignore[arg-type]
+        rounded(self, self.theme, inset, inset, self.winfo_width() - inset, self._h - inset, self._r - inset, fill, outside)
 
     def _draw(self) -> None:
         self.delete("all")
@@ -137,7 +142,7 @@ class Button(tk.Canvas):
         if not self.enabled:
             fill, ink = (SOFT if self.kind in ("main", "ghost", "danger", "warn") else fill), MUTED
         elif self._down or self._hover:
-            towards = "#000000" if self.kind in ("main", "danger", "chip_on") else "#ffffff"
+            towards = "#000000" if self.kind in ("main", "danger") else "#ffffff"
             fill = blend(fill, towards, 0.14 if self._down else 0.07)
         inset = 0
         if self._ring and self.enabled:
@@ -149,30 +154,31 @@ class Button(tk.Canvas):
         if self.detail:
             gap = self.theme.px(10)
             self.create_text(x, h // 2 - gap, text=self.text, font=self._font, fill=ink, anchor=anchor)  # type: ignore[arg-type]
-            dim = ink if self.kind == "chip_on" or not self.enabled else SUB
+            dim = ink if not self.enabled else blend(SUB, FG, 0.5) if self.kind == "chip_on" else SUB
             self.create_text(x, h // 2 + gap, text=self.detail, font=self.theme.small, fill=dim, anchor=anchor)  # type: ignore[arg-type]
         else:
             self.create_text(x, h // 2, text=self.text, font=self._font, fill=ink, anchor=anchor)  # type: ignore[arg-type]
 
 
 def small_button(parent: tk.Misc, theme: Theme, text: str, command: Command | None, kind: str = "ghost") -> Button:
-    return Button(parent, theme, text, command, kind=kind, height=40, pad=18, font=theme.label_bold)
+    return Button(parent, theme, text, command, kind=kind, height=38, pad=16, radius=10, font=theme.label_bold)
 
 
-class Choice(tk.Frame):
-    """A row of chips; one is chosen."""
+class Choice(Box):
+    """A bar of chips; one is chosen."""
 
     def __init__(self, parent: tk.Misc, theme: Theme, options: Sequence[tuple[str, str, str]],
-                 command: Callable[[str], None], *, height: int = 44) -> None:
-        super().__init__(parent, bg=parent["bg"], bd=0, highlightthickness=0)
+                 command: Callable[[str], None], *, height: int = 38) -> None:
+        super().__init__(parent, theme, bg=SOFT, outside=str(parent["bg"]), radius=12)
         self.value = ""
         self.chips: dict[str, Button] = {}
         for i, (value, text, detail) in enumerate(options):
             self.grid_columnconfigure(i, weight=1, uniform="chip")
-            chip = Button(self, theme, text, lambda v=value: command(v), kind="chip", height=height, pad=16,
-                          radius=12, detail=detail, left=bool(detail))
+            chip = Button(self, theme, text, lambda v=value: command(v), kind="chip", height=height, pad=14,
+                          radius=9, detail=detail, left=bool(detail))
             chip.configure(width=10)
-            chip.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else theme.px(6), 0))
+            edge = theme.px(3)
+            chip.grid(row=0, column=i, sticky="ew", padx=(edge, edge if i == len(options) - 1 else 0), pady=edge)
             self.chips[value] = chip
 
     def choose(self, value: str, *, enabled: bool = True) -> None:
@@ -187,7 +193,7 @@ class Select(tk.Frame):
     def __init__(self, parent: tk.Misc, theme: Theme, command: Callable[[str], None]) -> None:
         super().__init__(parent, bg=parent["bg"], bd=0, highlightthickness=0)
         self.command = command
-        self.button = Button(self, theme, "", self._open, kind="chip", pad=14, radius=12, height=44, left=True)
+        self.button = Button(self, theme, "", self._open, kind="field", pad=14, height=44, left=True)
         self.button.pack(fill="x")
         w, h = theme.px(12), theme.px(7)
         arrow = tk.Canvas(self, width=w, height=h, bg=SOFT, bd=0, highlightthickness=0, cursor="hand2")
@@ -227,21 +233,15 @@ class Switch(tk.Canvas):
         self._ring = ring
         self.show(self.on)
 
-    def _round(self, x0: int, y0: int, x1: int, y1: int, fill: str, outside: str) -> None:
-        r = (y1 - y0) // 2
-        self.create_rectangle(x0 + r, y0, x1 - r, y1, fill=fill, width=0)
-        for where, x, y in (("nw", x0, y0), ("ne", x1, y0), ("sw", x0, y1), ("se", x1, y1)):
-            self.create_image(x, y, image=self.theme.corner(r, fill, outside, where), anchor=where)  # type: ignore[arg-type]
-
     def show(self, on: bool) -> None:
         self.on = on
         self.delete("all")
         track = BLUE if on else "#4a4e56"
-        self._round(0, 0, self._wide, self._high, track, str(self["bg"]))
+        rounded(self, self.theme, 0, 0, self._wide, self._high, self._high, track, str(self["bg"]))
         m, d = self.theme.px(4), self._high - 2 * self.theme.px(4)
         d -= d % 2
         x = self._wide - m - d if on else m
-        self._round(x, m, x + d, m + d, FG, track)
+        rounded(self, self.theme, x, m, x + d, m + d, d, FG, track)
         if self._ring:
             self.create_rectangle(self.theme.px(14), self._high - 2, self._wide - self.theme.px(14), self._high, fill=FG, width=0)
 
@@ -376,4 +376,5 @@ class Scroller(tk.Frame):
 
     def wheel(self, event: tk.Event) -> None:
         if self._shown:
-            self.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+            up = event.delta > 0 or event.num == 4  # X11 sends button 4 or 5, and no delta
+            self.canvas.yview_scroll(-1 if up else 1, "units")

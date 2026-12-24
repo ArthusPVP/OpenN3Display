@@ -55,7 +55,7 @@
 | Legacy `/vendor` OMX | `device/pc-display/` | C (`pc_display.c`, `pc_omx.c`) | Legacy fallback only + ASan/UBSan host parser tests (`test_host.sh`, `test_pc_omx.sh`) |
 | Analog M7 hooks | `device/analog-sdr/` | Thumb-2 C (`arm-none-eabi-gcc`) | `s2_ap_hook.c` (`0x00051000` / `.bss 0x61180000`), `s2_cp_hook_n3.c` (`0x7006e500` / `0x611fe000`), `n3_lk_probe.py`, `sdr/s2_rate.h`, `sdr/s2_cp_offload.h` (CP ops 8 `CP_OP_MRC4_IQ_15M`, 9 `CP_OP_IQ_30M_PAIR`), `sdr/n3_mrc4_iq.h` (AP coherent MRC weights) |
 | Analog SDR & CVBS | `device/analog-sdr/` | C + NEON (`clang` static + NDK) | `s2_sdr_daemon_n3.c` (`iq_demod_main`, `g_iq_ring`), `sdr/n3_iq_demod.h` (A55 6 MHz IF LPF + FM discriminator + click blanker), `sdr/cvbs/*`, `sdr/dvr_mjpeg.h`, `sdr/video_lock.h`, `sdr/sdr_gain.h`, `sdr/n3_agc_step.h` |
-| Analog Display, UI, DVR | `device/analog-sdr/` | C / Bionic NDK + `sh` | `n3_analog_disp.c`, `n3_shm.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_conf.h`, `n3_ui_font.h` (Barlow, OFL-1.1; made by `make_ui_font.ps1`), `n3_scale_yuv.h`, `n3_guard.h`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_mjdec.h`, `n3_play.h`, `mod_n3_menu.c`, `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`, `s2_rf_switch.sh`, `n3_lk_load.{h,c}` (LK loader, default on N3, shell fallback) |
+| Analog Display, UI, DVR | `device/analog-sdr/` | C / Bionic NDK + `sh` | `n3_analog_disp.c`, `n3_shm.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_conf.h`, `n3_ui_font.h` (Barlow, OFL-1.1; made by `make_ui_font.ps1`), `n3_scale_yuv.h`, `n3_guard.h`, `n3_look.h` + `n3_accent.h` (Settings > Look and sound), `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_mjdec.h`, `n3_play.h`, `mod_n3_menu.c`, `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`, `s2_rf_switch.sh`, `n3_lk_load.{h,c}` (LK loader, default on N3, shell fallback) |
 | Prebuilt manifests | `device/prebuilt/` | Binary + `SHA256SUMS.txt` | `device/prebuilt/SHA256SUMS.txt` & `device/prebuilt/analog/SHA256SUMS.txt` |
 | Tests | `tests/` | `pytest` + host C compilation | Unit, FSM, regression, and dynamic C tests (`test_cvbs.c`, `test_n3_scale_yuv.c`, `test_dvr_mjpeg.c`, `test_n3_media.c`, `test_n3_ui.c`) |
 
@@ -71,9 +71,10 @@
   - The DC tracker (`g_dcfit`) is on by default, but only through `dcfit_on()`: it needs a hook that reports `ODJI_CAP_DCFIT`. Never send the flag to an older `s2_ap_hook.bin`: its circle fit mutilates broad V-sync pulses on Sparrow2's 10 MHz filter skirt ([docs/ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md) §33.7).
   - Keep `0x73029db0` slot-hold re-applied strictly after a real `ms>0` channel switch in `n3_tune_and_clock()` (prevents L1C `0xc001` queue consumer stall / startup `site=5`): ordinary retunes/fine-tune/DUAL-heal always hop `nf±1` → `nf`; the first tune after a radio setup skips `nf±1` only when `CUR_NF != nf` so the open-hold window stays inside DJI's ~640 ms `phy_arg_1` gap ([docs/ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md) §35.4).
   - Never change `bw` while streaming: it is chosen at start (`pick_startup_bw`). 20 MHz needs hooks that report `ODJI_CAP_BW5` and a request from the menu (**Settings > Receiver > Bandwidth**: `set-bw 5` or `rf_bw=5` in `analog.conf`, guarded sessions included) or the bench flag `bw5_experimental` (unguarded only). It always runs one antenna (`AUTO`) through `CP_OP_IQ_30M_PAIR`; never run QUAD at 20 MHz (491.52 MB/s laps the ring, [docs/ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md) §39.4).
-  - Shipped defaults (v0.6.2): `ANT_DEFAULT = ANT_QUAD` (falls back to `DUAL` without `ODJI_CAP_QUAD`), `sat=100`, `weak_adapt=1`, `chroma_smooth=0`. Hooks: `s2_ap_hook.bin` 24,549 / 24,576 B, `s2_cp_hook_n3.bin` 6,904 / 6,912 B ITCM; check the free bytes before adding hook code.
+  - Shipped defaults (v0.6.2): `ANT_DEFAULT = ANT_QUAD` (falls back to `DUAL` without `ODJI_CAP_QUAD`), `sat=100`, `weak_adapt=1`, `chroma_smooth=0`. Hooks: `s2_ap_hook.bin` 24,238 / 24,576 B, `s2_cp_hook_n3.bin` 6,904 / 6,912 B ITCM; check the free bytes before adding hook code.
   - QUAD rings carry i8x4 (8 B a sample); never read them as int16 ([docs/ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md) §37.6). FM demodulation of I/Q streams stays on `iq_demod_main` (Cores 1-2, `SCHED_FIFO 38`); the USB3 reader thread only copies into `g_iq_ring` (§39.2).
   - Keep `N3_FAST_GAIN_BENCH` **disabled** and `[1,1]/2 shadd16` **enabled** (`#ifndef CP_NO_IF_LPF`).
+  - The renderer pushes fields early by default (`n3_vsync.h`, [docs/ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md) §44). Measure delay without a transmitter with a `-DN3_BENCH_REPLAY` receiver and `tools/bench_replay.py`, averaged over at least 17 s; never ship that build.
   - Keep DVR worker (`dvr_worker_main`) background CFS (`nice +10`, Cores 1–3) with integer LUT scaling; never `SCHED_FIFO` or synchronous `double` scaling in `demod_worker`.
   - Keep `VOP` (`VIDEO0`/`gfx0`) row strides `256`-byte aligned (`1920x1080` NV12, `OSD_W=384` → `stride=1536`).
 
@@ -102,7 +103,7 @@
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File device/analog-sdr/build_userspace.ps1
    ```
-   *(Rebuilds `s2_sdr_daemon`, `n3_analog_disp`, `n3_lk_load`, `mod_n3_menu.so`; leaves M7 `.bin` hooks untouched unless rebuilt separately with `arm-none-eabi-gcc`.)*
+   *(Rebuilds `s2_sdr_daemon`, `n3_analog_disp`, `n3_lk_load`, `mod_n3_menu.so`; leaves M7 `.bin` hooks untouched unless rebuilt separately with `arm-none-eabi-gcc`. On Linux: `NDK=... bash tools/build_analog_userspace.sh FILE...`)*
 3. **Rebuild native DXGI/NVENC sender + update SHA-256 (`host/dxgi-nvenc-sender/SHA256SUMS.txt`):**
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File host/dxgi-nvenc-sender/build.ps1

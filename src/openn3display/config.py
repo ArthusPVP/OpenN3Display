@@ -119,6 +119,9 @@ class StreamConfig:
     csv_log_path: str = ""
     update_checks: bool = True  # look for a new version of this app on GitHub
     update_channel: str = "stable"  # "stable" or "prerelease"
+    last_page: str = "Analog"  # the window opens on this page, at this size in pixels (0: the usual size)
+    window_width: int = 0
+    window_height: int = 0
     omx: OmxConfig = field(default_factory=OmxConfig)
 
     def effective_host(self) -> str:
@@ -132,9 +135,11 @@ class StreamConfig:
     def validate(self) -> None:
         _check_types(
             self,
-            ("port", "output_idx", "fps", "width", "height", "gop", "video0_max_queued"),
+            ("port", "output_idx", "fps", "width", "height", "gop", "video0_max_queued",
+             "window_width", "window_height"),
             ("dup_frames", "use_experimental_mod", "auto_start_device", "auto_enable_adb", "show_hud"),
-            ("host", "bitrate", "bufsize", "ffmpeg_path", "adb_path", "opendji_root", "backup_dir", "csv_log_path"),
+            ("host", "bitrate", "bufsize", "ffmpeg_path", "adb_path", "opendji_root", "backup_dir", "csv_log_path",
+             "last_page"),
         )
         if not _HOST_RE.fullmatch(self.host):
             raise ValueError(f"Invalid host: {self.host!r}")

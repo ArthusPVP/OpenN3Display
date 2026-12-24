@@ -83,6 +83,8 @@ typedef struct {
     int wide;                                             /* the receiver runs at 20 MHz */
     const char *trying;                                   /* "Trying R5, 5806 MHz" while a search tries channels */
     unsigned anim_ms;
+    uint32_t accent;                                      /* the selected tile's colour, 0xFFrrggbb; 0: white */
+    uint32_t panel;                                       /* the panels' colour, 0xFFrrggbb; 0: UI_PANEL */
 } ui_view;
 
 /* ---- the list ---- */
@@ -385,6 +387,9 @@ static const char *ui_help(int tile, const char *value, int recording)
     case SET_MONO_COMB: return "Finer detail when colour is off";
     case SET_CHROMA_SMOOTH: return "Calmer colours when weak";
     case SET_WEAK_ADAPT: return "Less flicker on a weak signal";
+    case SET_METHOD:
+        return UI_IS("Low delay") ? "Least delay, a rare torn line" : UI_IS("Clean") ? "Least grain, softer when weak"
+             : UI_IS("Sharp") ? "Finest detail, for a strong signal" : "The normal picture";
     case SET_ANTENNA:
         return UI_IS("Quad") ? "Joins all 4 antenna inputs" : UI_IS("Dual") ? "Joins antennas 2 and 3"
              : UI_IS("2") ? "Antenna 2 only" : UI_IS("3") ? "Antenna 3 only" : "Uses the best single antenna";
@@ -401,10 +406,30 @@ static const char *ui_help(int tile, const char *value, int recording)
 #define UI_REC_OFF UI_ICONS
 #define UI_REC_ON (UI_ICONS + 1)
 
-/* One tile: a solid box, an icon (-1: none), a small label and its value. White when selected. */
-static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label, const char *value, int selected)
+/* The colour of what is selected, and of text on it: dark, or white on a dark colour of the user's own. */
+static uint32_t ui_accent(const ui_view *v)
 {
-    const uint32_t bg = selected ? UI_WHITE : UI_PANEL, fg = selected ? UI_INK : UI_WHITE;
+    return v->accent ? v->accent : UI_WHITE;
+}
+static uint32_t ui_on(uint32_t c)
+{
+    return 299 * (c >> 16 & 255) + 587 * (c >> 8 & 255) + 114 * (c & 255) < 110000 ? UI_WHITE : UI_INK;
+}
+/* Behind everything else, and the small text on it: lighter on a coloured panel, to stay as easy to read. */
+static uint32_t ui_panel(const ui_view *v)
+{
+    return v->panel ? v->panel : UI_PANEL;
+}
+static uint32_t ui_key(const ui_view *v)
+{
+    return v->panel ? UI_FG : UI_KEY;
+}
+
+/* One tile: a solid box, an icon (-1: none), a small label and its value. */
+static void ui_tile(ui_list *l, const ui_view *v, int x, int y, int w, int icon, const char *label, const char *value,
+                    int selected)
+{
+    const uint32_t bg = selected ? ui_accent(v) : ui_panel(v), fg = selected ? ui_on(bg) : UI_WHITE;
     ui_rounded(l, x, y, w, UI_TILE_H, 4, bg);
     const int tx = x + (icon >= 0 ? 30 : 10), cy = y + UI_TILE_H / 2;
     if (icon == UI_REC_ON) {
@@ -415,7 +440,7 @@ static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label
     } else if (icon >= 0) {
         ui_icon_at(l, x + 10, cy, icon, fg);
     }
-    ui_text(l, tx, y + 14, UI_LABEL, label, selected ? UI_KEY_ON : UI_KEY);
+    ui_text(l, tx, y + 14, UI_LABEL, label, !selected ? ui_key(v) : bg == UI_WHITE ? UI_KEY_ON : fg);
     char fit[64];
     ui_fit(fit, sizeof fit, UI_VALUE, value ? value : "", x + w - 8 - tx);
     ui_text(l, tx, y + 29, UI_VALUE, fit, fg);
@@ -428,7 +453,7 @@ static const char *const ui_tile_labels[] = {
     [SET_VSIGN] = "NTSC V-sign", [SET_RF_BW] = "Bandwidth", [SET_BRIGHTNESS] = "Brightness",
     [SET_CONTRAST] = "Contrast", [SET_SHARPNESS] = "Sharpness", [SET_GAMMA] = "Gamma",
     [SET_DESPIKE] = "Streak filter", [SET_MONO_COMB] = "Mono comb", [SET_CHROMA_SMOOTH] = "Chroma smooth",
-    [SET_WEAK_ADAPT] = "Weak-signal adapt", [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record",
+    [SET_WEAK_ADAPT] = "Weak-signal adapt", [SET_METHOD] = "Method", [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record",
     [TILE_FIND] = "Find channel", [TILE_CLIPS] = "Clips", [TILE_MORE] = "Settings", [TILE_LEAVE] = "Analog",
     [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters", [TILE_RECEIVER] = "Receiver",
 };
@@ -465,22 +490,22 @@ static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int
     case TILE_BACK: label = v->menu->page == MP_MORE ? "Settings" : "More"; value = "Back"; break;
     default: break;
     }
-    ui_tile(l, x, y, w, icon, label, value, selected);
+    ui_tile(l, v, x, y, w, icon, label, value, selected);
     if (kind == TILE_CHANNEL && v->mhz) {
         char mhz[16];
         snprintf(mhz, sizeof mhz, "%u MHz", v->mhz);
-        ui_text_right(l, x + w - 10, y + 29, UI_BODY, mhz, selected ? UI_INK : UI_WHITE);
+        ui_text_right(l, x + w - 10, y + 29, UI_BODY, mhz, selected ? ui_on(ui_accent(v)) : UI_WHITE);
     }
 }
 
 /* A line of text in its own low tile under the others. */
-static void ui_help_tile(ui_list *l, int y, const char *s)
+static void ui_help_tile(ui_list *l, const ui_view *v, int y, const char *s)
 {
-    ui_rounded(l, UI_TILE_X, y, UI_TILE_W, UI_HELP_H, 4, UI_PANEL);
+    ui_rounded(l, UI_TILE_X, y, UI_TILE_W, UI_HELP_H, 4, ui_panel(v));
     if (!s) return;
     char fit[64];
     ui_fit(fit, sizeof fit, UI_LABEL, s, UI_TILE_W - 12);
-    ui_text(l, UI_TILE_X + (UI_TILE_W - ui_text_width(UI_LABEL, fit)) / 2, y + 13, UI_LABEL, fit, UI_KEY);
+    ui_text(l, UI_TILE_X + (UI_TILE_W - ui_text_width(UI_LABEL, fit)) / 2, y + 13, UI_LABEL, fit, ui_key(v));
 }
 
 /* The first page, More and the three groups. */
@@ -496,34 +521,35 @@ static void ui_tile_page(ui_list *l, const ui_view *v)
                        UI_TILE_Y + r * step, cols == 2 ? UI_TILE_HW : UI_TILE_W, r == m->row && c == m->col);
     if (!help) return;
     const int kind = menu_tile(m->page, m->row, m->col);
-    ui_help_tile(l, UI_TILE_Y + rows * step,
+    ui_help_tile(l, v, UI_TILE_Y + rows * step,
                  m->page == MP_MORE && kind == TILE_BACK ? "Back to the first page"
                  : ui_help(kind, kind < SET_COUNT ? v->value[kind] : "", v->rec_s >= 0));
 }
 
-/* The channel the cursor is on, then the 40 channels: the cursor white, the tuned one outlined. */
+/* The channel the cursor is on, then the 40 channels: the cursor filled, the tuned one outlined. */
 static void ui_channel_page(ui_list *l, const ui_view *v)
 {
     const n3_menu *m = v->menu;
     const int grid_y = UI_TILE_Y + UI_TILE_H + UI_TILE_GAP, grid_h = 139;
+    const uint32_t accent = ui_accent(v);
     ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, grid_y + grid_h - UI_TILE_Y);
-    ui_rounded(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, UI_TILE_H, 4, UI_PANEL);
+    ui_rounded(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, UI_TILE_H, 4, ui_panel(v));
     char name[16], mhz[16];
     snprintf(name, sizeof name, "%c%d", "RFEBA"[m->band], m->ch + 1);
     snprintf(mhz, sizeof mhz, "%u MHz", (unsigned)k_ui_mhz[m->band][m->ch]);
     ui_text(l, UI_TILE_X + 10, UI_TILE_Y + 26, UI_TITLE, name, UI_WHITE);
     ui_text_right(l, UI_TILE_X + UI_TILE_W - 10, UI_TILE_Y + 26, UI_BODY, mhz, UI_WHITE);
-    ui_rounded(l, UI_TILE_X, grid_y, UI_TILE_W, grid_h, 4, UI_PANEL);
+    ui_rounded(l, UI_TILE_X, grid_y, UI_TILE_W, grid_h, 4, ui_panel(v));
     for (int b = 0; b < MENU_BANDS; b++)
         for (int ch = 0; ch < MENU_CHANNELS; ch++) {
             const int x = UI_TILE_X + 6 + ch * 22, y = grid_y + 5 + b * 26;
             const int cursor = b == m->band && ch == m->ch, tuned = b == m->cur_band && ch == m->cur_ch;
-            if (cursor || tuned) ui_rounded(l, x, y, 21, 24, 4, UI_WHITE);
-            if (tuned && !cursor) ui_rounded(l, x + 1, y + 1, 19, 22, 3, UI_PANEL);
+            if (cursor || tuned) ui_rounded(l, x, y, 21, 24, 4, accent);
+            if (tuned && !cursor) ui_rounded(l, x + 1, y + 1, 19, 22, 3, ui_panel(v));
             const char cell[3] = { "RFEBA"[b], (char)('1' + ch), 0 };
             const int size = cursor || tuned ? UI_VALUE : UI_BODY;
-            ui_text(l, x + (21 - ui_text_width(size, cell)) / 2, y + 17, size, cell, cursor ? UI_INK : UI_WHITE);
-            if (v->hits >> (b * MENU_CHANNELS + ch) & 1) ui_rounded(l, x + 9, y + 20, 3, 3, 1, cursor ? UI_HIT_ON : UI_HIT);
+            ui_text(l, x + (21 - ui_text_width(size, cell)) / 2, y + 17, size, cell, cursor ? ui_on(accent) : UI_WHITE);
+            if (v->hits >> (b * MENU_CHANNELS + ch) & 1) ui_rounded(l, x + 9, y + 20, 3, 3, 1, !cursor ? UI_HIT : accent == UI_WHITE ? UI_HIT_ON : ui_on(accent));
         }
 }
 
@@ -535,16 +561,17 @@ static void ui_clips_page(ui_list *l, const ui_view *v)
     while (n < 3 && v->clip_name[n]) n++;
     ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, (n ? n : 1) * step - UI_TILE_GAP);
     if (!n) {
-        ui_tile(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, -1, "Clips", v->clip_note ? v->clip_note : "No recordings yet", 0);
+        ui_tile(l, v, UI_TILE_X, UI_TILE_Y, UI_TILE_W, -1, "Clips", v->clip_note ? v->clip_note : "No recordings yet", 0);
         return;
     }
     for (int i = 0; i < n; i++) {
         const int y = UI_TILE_Y + i * step, selected = i == v->clip_pick;
-        ui_rounded(l, UI_TILE_X, y, UI_TILE_W, UI_TILE_H, 4, selected ? UI_WHITE : UI_PANEL);
-        ui_icon_at(l, UI_TILE_X + 10, y + UI_TILE_H / 2, UI_IC_CLIPS, selected ? UI_INK : UI_WHITE);
+        const uint32_t fg = selected ? ui_on(ui_accent(v)) : UI_WHITE;
+        ui_rounded(l, UI_TILE_X, y, UI_TILE_W, UI_TILE_H, 4, selected ? ui_accent(v) : ui_panel(v));
+        ui_icon_at(l, UI_TILE_X + 10, y + UI_TILE_H / 2, UI_IC_CLIPS, fg);
         char fit[64];
         ui_fit(fit, sizeof fit, UI_VALUE, v->clip_name[i], UI_TILE_W - 38);
-        ui_text(l, UI_TILE_X + 30, y + 23, UI_VALUE, fit, selected ? UI_INK : UI_WHITE);
+        ui_text(l, UI_TILE_X + 30, y + 23, UI_VALUE, fit, fg);
     }
 }
 
@@ -553,15 +580,16 @@ static void ui_ask_page(ui_list *l, const ui_view *v)
 {
     const int find = v->menu->page == MP_ASK_SCAN, ay = UI_TILE_Y + 42 + UI_TILE_GAP, ah = 29;
     ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, ay + ah - UI_TILE_Y);
-    ui_rounded(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, 42, 4, UI_PANEL);
+    ui_rounded(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, 42, 4, ui_panel(v));
     ui_text(l, UI_TILE_X + 10, UI_TILE_Y + 17, UI_VALUE, find ? "Find your channel?" : "Leave Analog?", UI_WHITE);
     ui_text(l, UI_TILE_X + 10, UI_TILE_Y + 33, UI_LABEL,
-            find ? "The picture stops while it searches" : "The DJI screen comes back", UI_KEY);
+            find ? "The picture stops while it searches" : "The DJI screen comes back", ui_key(v));
     for (int c = 0; c < 2; c++) {
         const int x = UI_TILE_X + c * (UI_TILE_HW + UI_TILE_GAP), selected = c == v->menu->col;
         const char *s = c ? (find ? "Search" : "Leave") : "Stay";
-        ui_rounded(l, x, ay, UI_TILE_HW, ah, 4, selected ? UI_WHITE : UI_PANEL);
-        ui_text(l, x + (UI_TILE_HW - ui_text_width(UI_VALUE, s)) / 2, ay + 19, UI_VALUE, s, selected ? UI_INK : UI_WHITE);
+        ui_rounded(l, x, ay, UI_TILE_HW, ah, 4, selected ? ui_accent(v) : ui_panel(v));
+        ui_text(l, x + (UI_TILE_HW - ui_text_width(UI_VALUE, s)) / 2, ay + 19, UI_VALUE, s,
+                selected ? ui_on(ui_accent(v)) : UI_WHITE);
     }
 }
 
@@ -573,30 +601,30 @@ static void ui_wait_page(ui_list *l, const ui_view *v)
         int at = (int)(v->anim_ms / 8 % (unsigned)(2 * way));
         if (at > way) at = 2 * way - at;
         ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, UI_TILE_H);
-        ui_rounded(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, UI_TILE_H, 4, UI_PANEL);
+        ui_rounded(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, UI_TILE_H, 4, ui_panel(v));
         ui_text(l, UI_TILE_X + 10, UI_TILE_Y + 18, UI_VALUE, "Loading menu", UI_WHITE);
         ui_fill(l, UI_TILE_X + 10, UI_TILE_Y + 27, w, 3, UI_LINE);
-        ui_fill(l, UI_TILE_X + 10 + at, UI_TILE_Y + 27, part, 3, UI_WHITE);
+        ui_fill(l, UI_TILE_X + 10 + at, UI_TILE_Y + 27, part, 3, ui_accent(v));
         return;
     }
     ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, UI_TILE_H + UI_TILE_GAP + UI_HELP_H);
     ui_tile_of(l, v, TILE_RECORD, UI_TILE_X, UI_TILE_Y, UI_TILE_W, 1);
-    ui_help_tile(l, UI_TILE_Y + UI_TILE_H + UI_TILE_GAP, "Change channels in the PC app");
+    ui_help_tile(l, v, UI_TILE_Y + UI_TILE_H + UI_TILE_GAP, "Change channels in the PC app");
 }
 
 /* A tile at the top left while the panel is closed: a title, a line under it and a note on the right. */
-static void ui_info_tile(ui_list *l, const char *title, const char *line, const char *note)
+static void ui_info_tile(ui_list *l, const ui_view *v, const char *title, const char *line, const char *note)
 {
     const int h = line ? 42 : UI_TILE_H;
     ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, h);
-    ui_rounded(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, h, 4, UI_PANEL);
+    ui_rounded(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, h, 4, ui_panel(v));
     char fit[64];
     ui_fit(fit, sizeof fit, UI_VALUE, title, UI_TILE_W - 20 - (note ? ui_text_width(UI_BODY, note) + 8 : 0));
     ui_text(l, UI_TILE_X + 10, UI_TILE_Y + (line ? 17 : 23), UI_VALUE, fit, UI_WHITE);
-    if (note) ui_text_right(l, UI_TILE_X + UI_TILE_W - 10, UI_TILE_Y + (line ? 17 : 23), UI_BODY, note, UI_KEY);
+    if (note) ui_text_right(l, UI_TILE_X + UI_TILE_W - 10, UI_TILE_Y + (line ? 17 : 23), UI_BODY, note, ui_key(v));
     if (!line) return;
     ui_fit(fit, sizeof fit, UI_LABEL, line, UI_TILE_W - 20);
-    ui_text(l, UI_TILE_X + 10, UI_TILE_Y + 33, UI_LABEL, fit, UI_KEY);
+    ui_text(l, UI_TILE_X + 10, UI_TILE_Y + 33, UI_LABEL, fit, ui_key(v));
 }
 
 /* Centred in what the panel leaves free, above the corners. */
@@ -799,14 +827,14 @@ static void ui_draw(ui_list *l, const ui_view *v)
     case MP_CLOSED:
         if (v->searching) {
             snprintf(note, sizeof note, "%u MHz", v->searching);
-            ui_info_tile(l, "Searching", NULL, note);
+            ui_info_tile(l, v, "Searching", NULL, note);
         } else if (v->trying) {
-            ui_info_tile(l, v->trying, NULL, NULL);
+            ui_info_tile(l, v, v->trying, NULL, NULL);
         } else if (v->hud->card) {
             char title[32];
             snprintf(title, sizeof title, "No signal on %s", v->channel);
             if (v->mhz) snprintf(line, sizeof line, "Is your drone on, and set to %u MHz?", v->mhz);
-            ui_info_tile(l, title, v->mhz ? line : "Is your drone on?", NULL);
+            ui_info_tile(l, v, title, v->mhz ? line : "Is your drone on?", NULL);
         }
         break;
     case MP_MAIN: case MP_MORE: case MP_PICTURE: case MP_FILTERS: case MP_RECEIVER: ui_tile_page(l, v); break;
@@ -819,7 +847,7 @@ static void ui_draw(ui_list *l, const ui_view *v)
     const int panel_right = page == MP_CLOSED || !l->areas ? 0 : (int)l->area[0].right;
     const int stack = v->tall && UI_CORNERS_STACK_43 && v->status_line;
     if (v->hud->warn == WARN_NOTICE && v->notice)
-        ui_warning(l, v->notice, v->notice_bad ? UI_DARK : UI_FG, v->notice_bad ? UI_RED : UI_PANEL, panel_right,
+        ui_warning(l, v->notice, v->notice_bad ? UI_DARK : UI_FG, v->notice_bad ? UI_RED : ui_panel(v), panel_right,
                    stack ? UI_MSG_Y_TALL : UI_MSG_Y);
     ui_corners(l, v);
 }

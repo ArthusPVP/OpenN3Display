@@ -102,6 +102,7 @@ def test_settings_of_the_wrong_type_are_reset_with_a_warning(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize("field,value", [
+    ("window_width", 900.5), ("window_height", None), ("last_page", None),
     ("port", 5572.0), ("port", True), ("output_idx", 1.0), ("output_idx", False), ("fps", 60.5),
     ("width", 1920.0), ("height", "1080"), ("gop", 120.0), ("video0_max_queued", 3.0),
     ("show_hud", "false"), ("dup_frames", 1), ("auto_enable_adb", None), ("use_experimental_mod", 0),

@@ -88,11 +88,13 @@ typedef struct {
     uint8_t  sharpness;        /* 0 = [1 4 1] / 6 soften (default); 1..3: cored horizontal peaking instead */
     uint8_t  n_strips;         /* strips per field: 0 = CVBS_STRIPS; CVBS_STRIPS .. CVBS_STRIPS_MAX (smaller strips, earlier rows) */
     /* Weak-signal experiments (overnight Goal 4), off by default; also behind ext_magic. With both 0 the output is
-     * byte-identical to the decoder without them (test_cvbs_quality.c checks golden hashes). */
+     * byte-identical to the decoder without them (test_cvbs_quality.c checks golden hashes); the same for luma_core. */
     uint8_t  weak_adapt;       /* 1: thresholds that follow the measured picture noise (ADAPTIVE motion test, grain filter, comb match) */
     uint8_t  chroma_smooth;    /* 1: HYBRID vertical chroma average on weak colour (burst-reference gated) + noise-power coring */
+    uint8_t  luma_core;        /* 1: HYBRID luma grain below the measured picture noise removed along the row (0 = off) */
 } cvbs_cfg_t;
 #define CVBS_EXP_FLAGS 1       /* cvbs_cfg_t has weak_adapt / chroma_smooth */
+#define CVBS_LUMA_CORE 1       /* ... and luma_core */
 
 typedef struct {
     int rows_from, rows_to;    /* field rows finished by this call */
@@ -108,6 +110,7 @@ typedef struct {               /* telemetry, cumulative */
     uint32_t fields, strips, rows_concealed, cuts, reacq, slips, weak, late, vsync_fix;
     float    sync_h, blank, burst;
     float    click_rate;       /* fraction of samples that were FM clicks (EMA over fields) */
+    float    noise;            /* picture noise measured beside the picture, Y codes */
     double   line_len;
     int      std, interlaced, parity, color;
 } cvbs_stats_t;

@@ -14,6 +14,15 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wpsabi"   /* vectors only between static inline functions */
+#endif
+
+#if defined(__clang__)
+#define UNROLL2 _Pragma("clang loop unroll_count(2)")   /* two blocks side by side: each waits on its own long chain of sums */
+#else
+#define UNROLL2
+#endif
 
 #define FC_HZ 5.0e6                  /* input low-pass: video to 4.2 MHz, FM noise (rising with f) above */
 
@@ -338,11 +347,9 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
         ni -= (px[k] - pedestal) * d->lo_s[k];
     }
     a->porch_amp = 2.0f * m_sqrtf(nr * nr + ni * ni) / (float)(p1 - p0);
-    if (d->wa || d->cs) {           /* picture noise: no picture on the porch */
-        float dev = 0.0f;
-        for (int k = p0; k < p1; ++k) dev += m_fabsf(px[k] - pedestal);
-        a->nzy = dev / (float)(p1 - p0);
-    }
+    float dev = 0.0f;               /* picture noise: no picture on the porch */
+    for (int k = p0; k < p1; ++k) dev += m_fabsf(px[k] - pedestal);
+    a->nzy = dev / (float)(p1 - p0);
     a->nre = nr * a->cth + ni * a->sth;
     a->nim = ni * a->cth - nr * a->sth;
     a->ok = 1;
@@ -352,6 +359,34 @@ static const cvbs_aline_t *slot(const cvbs_t *d, int64_t lam)
 {
     const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
     return (a->lam == lam && a->ok) ? a : 0;
+}
+
+#define FC_AGREE 0.985f              /* cos 10 deg: luma keeps 9 % of the chroma at that phase error */
+static inline int fc_idx(int64_t lam) { return (int)(((lam % (2 * FC_LINES)) + 2 * FC_LINES) % (2 * FC_LINES)); }
+
+/* Line lam of an earlier frame for the frame comb of a row with reference rc: 0 if it was not decoded, or if the
+ * subcarrier has not kept its phase since then (a camera whose fsc is not locked to its line rate). */
+static const cvbs_fline_t *frame_line(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc)
+{
+    const cvbs_fline_t *f = &d->fl[fc_idx(lam)];
+    return f->lam == lam && f->rre * rc->rre + f->rim * rc->rim > FC_AGREE ? f : 0;
+}
+
+void cvbs_line_keep(cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc)
+{
+    if (d->v_period != FC_LINES || d->std->comb_d != 1) return;
+    const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
+    const float *px = a->px + PXO - FC_M;
+    cvbs_fline_t *f = &d->fl[fc_idx(lam)];
+    if (a->bbad) { f->lam = INT64_MIN; return; }
+    for (int i = 0; i < CVBS_W + 2 * FC_M; i++) {
+        const int q = (int)(px[i] + (px[i] < 0.0f ? -0.5f : 0.5f));
+        f->px[i] = (int8_t)(q < -128 ? -128 : q > 127 ? 127 : q);
+    }
+    f->lam = lam;
+    f->blank = rc->blank;
+    f->rre = rc->color ? rc->rre : 0.0f;
+    f->rim = rc->color ? rc->rim : 0.0f;
 }
 
 /* Burst PLL (EMA over lines), ACC and colour killer for one row; sequential over the rows of a strip.
@@ -534,103 +569,156 @@ static inline float prev_luma(const cvbs_t *d, const uint32_t *P, int row, int x
     return (float)((((p >> 16) & 255) + 2 * ((p >> 8) & 255) + (p & 255)) >> 2) * (1.0f / 255.0f);
 }
 
-int cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, const float *s, const float *u,
+typedef int dsp_flags_fn(const float *s, const float *u, const float *w, const float *p1, const float *n1, const float *bp,
+                         float tmin, float tag, int8_t *fl);          /* flags_ in cvbs_render.inc */
+static dsp_flags_fn flags_f32;
+#if defined(__aarch64__)
+static dsp_flags_fn flags_f16;
+#define FLAGS_F16 flags_f16
+#else
+#define FLAGS_F16 flags_f32
+#endif
+#define DSP_SHORT 8
+/* Vetoes (see above) for a pixel flagged with the sign of f, px index j of row r. */
+static int dsp_veto(const cvbs_t *d, const uint32_t *P, int r, int j, int f, const float *s, const float *u, const float *w,
+                    float hiT, float loT)
+{
+    const int cd = d->std->comb_d;
+    for (int k = -2; k <= 2; k++) {
+        const int jj = j + k, xx = jj - PXO;
+        if (s[jj] >= hiT)                                   /* OSD stroke guard */
+            for (int q = -3; q <= 3; q++) if (u[jj + q] <= loT || w[jj + q] <= loT) return 1;
+        if (xx < 0 || xx >= CVBS_W) continue;
+        for (int dr = -1; dr <= 1; dr++) {                  /* persistence gate (+-1 row absorbs V-sync lock-in jitter) */
+            const int rr = r + dr;
+            if (rr - cd < 0 || rr + cd >= d->rows) continue;
+            if (!prev_valid(d, P, rr, xx) || !prev_valid(d, P, rr - cd, xx) || !prev_valid(d, P, rr + cd, xx))
+                return 1;                                   /* partial/unrendered history row: never despike blind */
+            const float pc = prev_luma(d, P, rr, xx);
+            const float pu = pc - prev_luma(d, P, rr - cd, xx), pd = pc - prev_luma(d, P, rr + cd, xx);
+            if (f > 0 ? (pu > DSP_PREV && pd > DSP_PREV) : (pu < -DSP_PREV && pd < -DSP_PREV)) return 1;
+        }
+    }
+    return 0;
+}
+
+typedef int dsp_glitch_fn(const float *s, const float *u, const float *w, const int8_t *h1, const int8_t *h2, const int8_t *hu,
+                          const int8_t *hw, float o1, float o2, float on, const float *bp, float Tf, const int8_t *fl, int8_t *gm);
+static dsp_glitch_fn glitch_f32;
+#if defined(__aarch64__)
+static dsp_glitch_fn glitch_f16;
+#define GLITCH_F16 glitch_f16
+#else
+#define GLITCH_F16 glitch_f32
+#endif
+static inline float dsp_mean(const cvbs_t *d, const float *u, const float *w, int j, int color)
+{
+    const float m2 = u[j] + w[j];                           /* twice the neighbours' mean */
+    if (!color) return 0.5f * m2;
+    return 0.5f * m2 - (d->bp[0] * m2 + d->bp[1] * (u[j - 1] + w[j - 1] + u[j + 1] + w[j + 1]) +
+                        d->bp[2] * (u[j - 2] + w[j - 2] + u[j + 2] + w[j + 2]));
+}
+
+/* OSD glitch: when the flight controller writes to the OSD chip while it draws, one line of all its text comes out
+ * scrambled, 14 to 30 times a second (docs/ANALOG_RESEARCH.md 43). Light and dark pixels appear in that line only (in the
+ * gap between two lines of text light ones, but in many places: a bar of an artificial horizon is one), where the frames
+ * before had other text and the lines above and below stand still. Those pixels are taken from two frames
+ * ago (same chroma phase); flagged ones over a moving picture from the lines above and below, as a streak. Text that
+ * really changes does so on more than one line, and is in the history a frame later. 1 if out was written. */
+static int is_glitch(int light, int dark, int runs)
+{
+    return (light >= GLITCH_MIN && dark >= GLITCH_MIN) || (runs >= GLITCH_RUNS && light + dark >= 4 * GLITCH_MIN);
+}
+
+static int osd_glitch(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, const float *s, const float *u, const float *w,
+                      float span, const int8_t *fl, float *out)
+{
+    if (d->std->comb_d != 1) return 0;
+    int light = 0, dark = 0, runs = 0;
+    for (int j = PXO; j < PXO + CVBS_W; j++) { light += fl[j] > 0; dark += fl[j] < 0; runs += fl[j] && (j == PXO || !fl[j - 1]); }
+    if (!is_glitch(light, dark, runs)) return 0;
+    const cvbs_fline_t *h1 = frame_line(d, lam - FC_LINES, rc), *h2 = frame_line(d, lam - 2 * FC_LINES, rc);
+    const cvbs_fline_t *hu = frame_line(d, lam - FC_LINES - 1, rc), *hw = frame_line(d, lam - FC_LINES + 1, rc);
+    int8_t gm[CVBS_W + 8];
+    if (!h1 || !h2 || !hu || !hw) return 0;
+    const float o2 = rc->blank - h2->blank;
+    if (!(d->cfg.fp16 ? GLITCH_F16 : glitch_f32)(s, u, w, h1->px, h2->px, hu->px, hw->px, rc->blank - h1->blank, o2,
+                                                rc->blank - h1->blank, d->bp, GLITCH_T * span, fl, gm)) return 0;
+    light = dark = runs = 0;
+    for (int x = 0; x < CVBS_W; x++) { light += (gm[x] & 2) != 0; dark += (gm[x] & 4) != 0; runs += (gm[x] & 6) && (!x || !(gm[x - 1] & 6)); }
+    if (!is_glitch(light, dark, runs)) return 0;
+    for (int j = 0; j < PX_N; j++) out[j] = s[j];
+    for (int x = 0; x < CVBS_W; x++) {
+        const int j = PXO + x;
+        int near = 0, flag = 0;                             /* the soft ends of a stroke belong to it */
+        for (int q = -3; q <= 3; q++) near |= x + q >= 0 && x + q < CVBS_W && (gm[x + q] & 6);
+        for (int q = -1; q <= 1; q++) flag |= x + q >= 0 && x + q < CVBS_W && fl[j + q];
+        const float old = (float)h2->px[FC_M + x] + o2;
+        if ((gm[x] & 1) && near) out[j] = old;
+        else if (flag && m_fabsf(s[j] - old) > GLITCH_T * span) out[j] = dsp_mean(d, u, w, j, rc->color);
+    }
+    return 1;
+}
+
+int cvbs_despike_line(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, const float *s, const float *u,
                       const float *w, cvbs_scr_t *sc, float *out)
 {
     const cvbs_std_t *S = d->std;
+    const float blank = rc->blank;
+    const int color = rc->color;
     const uint32_t *P = d->spike_prev;
     const float span = (float)S->span_ratio * d->depth_f;
     const int cd = S->comb_d, r = (int)(lam - d->lam0 - S->first_active);
     if (!P || !(span > 0.0f) || r - cd < 0 || r + cd >= d->rows) return 0;
-    const float b0 = d->bp[0], b1 = d->bp[1], b2 = d->bp[2];
     const float tmin = DSP_MIN * span, tag = DSP_AGREE * span;
     const int j0 = PXO, j1 = PXO + CVBS_W;                  /* the picture; the margins are never changed */
     int8_t *fl = sc->fm;                                    /* flag per px index: -1 dark, +1 light, 0 */
-    int any = 0;
-#define DSP_D(a, j) (s[j] - a[j])
-#define DSP_N(a, j) (DSP_D(a, j) - (b0 * DSP_D(a, j) + b1 * (DSP_D(a, (j) - 1) + DSP_D(a, (j) + 1)) + \
-                                    b2 * (DSP_D(a, (j) - 2) + DSP_D(a, (j) + 2))))
-    if (cd == 1) {                                          /* NTSC: the comb neighbours are the immediate ones */
-        for (int j = j0; j < j1; j++) {
-            const float fu = DSP_N(u, j), fd = DSP_N(w, j);
-            int8_t f = 0;
-            if ((fu > 0.0f) == (fd > 0.0f) && m_fabsf(fu) > tmin && m_fabsf(fd) > tmin && m_fabsf(fu - fd) < tag)
-                f = fu > 0.0f ? 1 : -1;
-            fl[j] = f;
-            any |= f;
-        }
-    } else {
+    const float *p1 = 0, *n1 = 0;
+    if (cd != 1) {                                          /* NTSC: the comb neighbours are the immediate ones */
         /* PAL (comb_d = 2): a 2- or 3-row bar also differs from lam +- 2. A one-line dash differs from lam +- 1 as
          * well, with the same sign; a bar matches one of them. Either immediate neighbour missing: no flags. */
         const cvbs_aline_t *pa = &d->al[(lam - 1) & (NAL - 1)], *na = &d->al[(lam + 1) & (NAL - 1)];
         if (!(pa->lam == lam - 1 && pa->ok && na->lam == lam + 1 && na->ok)) return 0;
-        const float *p1 = pa->px, *n1 = na->px;
-        for (int j = j0; j < j1; j++) {
-            const float fu = DSP_N(u, j), fd = DSP_N(w, j);
-            int8_t f = 0;
-            if ((fu > 0.0f) == (fd > 0.0f) && m_fabsf(fu) > tmin && m_fabsf(fd) > tmin && m_fabsf(fu - fd) < tag) {
-                const float gu = DSP_N(p1, j), gd = DSP_N(n1, j);
-                if ((gu > 0.0f) == (fu > 0.0f) && (gd > 0.0f) == (fu > 0.0f) && m_fabsf(gu) > tmin && m_fabsf(gd) > tmin)
-                    f = fu > 0.0f ? 1 : -1;
-            }
-            fl[j] = f;
-            any |= f;
-        }
+        p1 = pa->px;
+        n1 = na->px;
     }
-#undef DSP_N
-#undef DSP_D
-    if (!any) return 0;
-    /* vetoes, per flagged pixel (few) */
+    if (!(d->cfg.fp16 ? FLAGS_F16 : flags_f32)(s, u, w, p1, n1, d->bp, tmin, tag, fl)) return 0;
+    if (osd_glitch(d, lam, rc, s, u, w, span, fl, out)) return 1;
+    /* Runs of one sign: >= DSP_RUN px in a row unvetoed -> 1; vetoed -> 4 (left alone, also by the widening); else 0.
+     * A shorter run can never be kept: DSP_SHORT, vetoed only if the widening asks. Most flags are such runs. */
     const float hiT = blank + (DSP_OSD_HI - 16) * (1.0f / 219.0f) * span, loT = blank + (DSP_OSD_LO - 16) * (1.0f / 219.0f) * span;
-    for (int j = j0; j < j1; j++) {
-        if (!fl[j]) continue;
-        const int x = j - PXO;
-        int veto = 0;
-        for (int k = -2; k <= 2 && !veto; k++) {
-            const int jj = j + k, xx = x + k;
-            if (s[jj] >= hiT)                               /* OSD stroke guard */
-                for (int q = -3; q <= 3 && !veto; q++) veto = u[jj + q] <= loT || w[jj + q] <= loT;
-            if (veto || xx < 0 || xx >= CVBS_W) continue;
-            for (int dr = -1; dr <= 1 && !veto; dr++) {      /* persistence gate (+-1 row absorbs V-sync lock-in jitter) */
-                const int rr = r + dr;
-                if (rr - cd < 0 || rr + cd >= d->rows) continue;
-                if (!prev_valid(d, P, rr, xx) || !prev_valid(d, P, rr - cd, xx) || !prev_valid(d, P, rr + cd, xx)) {
-                    veto = 1;                                /* partial/unrendered history row: never despike blind */
-                    break;
-                }
-                const float pc = prev_luma(d, P, rr, xx);
-                const float pu = pc - prev_luma(d, P, rr - cd, xx), pd = pc - prev_luma(d, P, rr + cd, xx);
-                veto = fl[j] > 0 ? (pu > DSP_PREV && pd > DSP_PREV) : (pu < -DSP_PREV && pd < -DSP_PREV);
-            }
-        }
-        if (veto) fl[j] = (int8_t)(2 * fl[j]);              /* +-2: vetoed, still splits runs below */
-    }
-    /* runs of one sign, unvetoed, >= DSP_RUN px -> 1; vetoed -> 4 (left alone, also by the widening); else 0 */
     int kept = 0;
     for (int j = j0; j < j1;) {
+        uint64_t next8;
+        __builtin_memcpy(&next8, fl + j, sizeof next8);
+        if (!next8) { j += 8; continue; }
         const int8_t f = fl[j];
         int e = j + 1;
         while (e < j1 && fl[e] == f) e++;
-        const int keep = (f == 1 || f == -1) && e - j >= DSP_RUN;
-        for (int i = j; i < e; i++) fl[i] = (int8_t)(keep ? 1 : (f == 2 || f == -2) ? 4 : 0);
-        kept |= keep;
+        if (f && e - j < DSP_RUN) for (int i = j; i < e; i++) fl[i] = (int8_t)(DSP_SHORT * f);
+        else if (f)
+            for (int i = j, n = 0; i <= e; i++) {
+                const int veto = i == e || dsp_veto(d, P, r, i, f, s, u, w, hiT, loT);
+                if (!veto) { n++; continue; }
+                for (int k = i - n; k < i; k++) fl[k] = (int8_t)(n >= DSP_RUN);
+                kept |= n >= DSP_RUN;
+                n = 0;
+                if (i < e) fl[i] = 4;
+            }
         j = e;
     }
     if (!kept) return 0;
     for (int j = j0; j < j1; j++) {                         /* widen the kept runs into unflagged pixels -> 3 */
         if (fl[j] != 1) continue;
-        for (int q = 1; q <= DSP_EXT; q++) {
-            if (j - q >= j0 && !fl[j - q]) fl[j - q] = 3;
-            if (j + q < j1 && !fl[j + q]) fl[j + q] = 3;
+        for (int q = -DSP_EXT; q <= DSP_EXT; q++) {
+            const int i = j + q;
+            if (i < j0 || i >= j1) continue;
+            if (fl[i] == DSP_SHORT || fl[i] == -DSP_SHORT)
+                fl[i] = (int8_t)(dsp_veto(d, P, r, i, fl[i], s, u, w, hiT, loT) ? 4 : 0);
+            if (!fl[i]) fl[i] = 3;
         }
     }
-    for (int j = 0; j < PX_N; j++) {
-        if (j < j0 || j >= j1 || (fl[j] != 1 && fl[j] != 3)) { out[j] = s[j]; continue; }
-        const float m2 = u[j] + w[j];                       /* twice the neighbours' mean */
-        out[j] = 0.5f * m2;
-        if (color)
-            out[j] -= b0 * m2 + b1 * (u[j - 1] + w[j - 1] + u[j + 1] + w[j + 1]) + b2 * (u[j - 2] + w[j - 2] + u[j + 2] + w[j + 2]);
-    }
+    for (int j = 0; j < PX_N; j++) out[j] = j >= j0 && j < j1 && (fl[j] == 1 || fl[j] == 3) ? dsp_mean(d, u, w, j, color) : s[j];
     return 1;
 }
 
@@ -641,6 +729,13 @@ int cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, cons
 #define LUMA_C 4.0f                                         /* luma [1 C 1] / (C + 2) */
 #endif
 #define CORE2 (0.03f * 0.03f)
+/* Frame comb: changes up to which a pixel counts as still, fractions of the picture span (none of it from twice them) */
+#ifndef FC_MIN
+#define FC_MIN 16                                           /* doubt per 64 px chunk that is worth the frame comb */
+#endif
+#define FC_LF 0.03f                                         /* against one frame ago, outside the chroma band */
+#define FC_HF 0.06f                                         /* against two frames ago, mean over 3 px */
+#define FC_CH 0.03f                                         /* chroma beyond what the lines above and below show, x 2 */
 /* HYBRID: decoded (y, u, v) -> BT.709 Y'CbCr, through R = y + 1.1403 v, G = y - 0.3947 u - 0.5806 v, B = y + 2.0325 u */
 #define K709_YU (0.0722f * 2.0325f - 0.7152f * 0.3947f)
 #define K709_YV (0.2126f * 1.1403f - 0.7152f * 0.5806f)
@@ -748,6 +843,7 @@ void cvbs_sharpen_chunk_f32(const float *y, float *Y, float thr, float k, float 
             const float16x8_t vbl = vdupq_n_f16(bl), vinv = vdupq_n_f16(inv), z = vdupq_n_f16(0), one = vdupq_n_f16(1); \
             const float16x8_t k255 = vdupq_n_f16(255), half = vdupq_n_f16(0.5f), core = vdupq_n_f16(CORE2); \
             const float16_t hgu = (float16_t)gu, hgv = (float16_t)gv, hre = (float16_t)rre, him = (float16_t)rim; \
+            UNROLL2 \
             for (; i + 8 <= CH; i += 8) { \
                 float16x8_t y = vmulq_f16(vsubq_f16(vld1q_f16((const float16_t *)(Y + i)), vbl), vinv); \
                 float16x8_t sat = vmulq_f16(vminq_f16(vmaxq_f16(vmulq_n_f16(vsubq_f16(vdupq_n_f16(1.04f), y), (float16_t)(1.0f / 0.12f)), z), one), \
@@ -786,6 +882,7 @@ void cvbs_sharpen_chunk_f32(const float *y, float *Y, float thr, float k, float 
             const float16x8_t vbl = vdupq_n_f16(bl), vinv = vdupq_n_f16(inv), z = vdupq_n_f16(0), one = vdupq_n_f16(1); \
             const float16x8_t core = vdupq_n_f16(CORE2), c255 = vdupq_n_f16(255), cy0 = vdupq_n_f16(16.5f), cc0 = vdupq_n_f16(128.5f); \
             const float16_t hgu = (float16_t)gu, hgv = (float16_t)gv, hre = (float16_t)rre, him = (float16_t)rim; \
+            UNROLL2 \
             for (; i + 8 <= CH; i += 8) { \
                 float16x8_t y = vmulq_f16(vsubq_f16(vld1q_f16((const float16_t *)(Y + i)), vbl), vinv); \
                 float16x8_t sat = vmulq_f16(vminq_f16(vmaxq_f16(vmulq_n_f16(vsubq_f16(vdupq_n_f16(1.04f), y), (float16_t)(1.0f / 0.12f)), z), one), \

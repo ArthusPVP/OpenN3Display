@@ -101,6 +101,42 @@ def test_an_old_answer_is_dropped_after_a_change() -> None:
     assert app.m.goggles is not None
 
 
+def test_battery_is_read_again_now_and_then_but_not_during_analog() -> None:
+    app = headless_app()
+    app.m.goggles, app.m.usb = goggles(battery=78), "ready"
+    with stand_ins() as ins:
+        ctl = ins.analog_cls.return_value
+        ctl.dev.read_telemetry.return_value.battery_percent = 77
+        for running, tick, battery in ((True, app_mod.BATTERY_TICKS, 78), (False, 3, 78), (False, app_mod.BATTERY_TICKS, 77)):
+            ctl.read_live.return_value = {"analog_running": running, "dji_screen": True}
+            app._watch_goggles(0, True, True, True, tick)
+            assert app.m.goggles.battery == battery
+        ctl.dev.read_telemetry.return_value.battery_percent = None  # not in the log just now
+        ctl.read_live.return_value = {"analog_running": False, "dji_screen": True}
+        app._watch_goggles(0, True, True, True, app_mod.BATTERY_TICKS)
+        assert app.m.goggles.battery == 77
+
+
+def test_charging_leaves_the_battery_card() -> None:
+    app = headless_app()
+    app.m.goggles, app.m.setup = goggles(battery=20), "battery"
+    status = {"analog_running": False, "dji_screen": True}
+    app._seen(0, "ready", True, True, True, True, status, 39)
+    assert app.m.setup == "battery"
+    app._seen(0, "ready", True, True, True, True, status, 40)
+    assert app.m.setup == ""
+
+
+def test_a_held_shortcut_counts_once() -> None:
+    app = headless_app()
+    app._on_hotkey = MagicMock()
+    for ms in (5000, 5600, 5630, 5660):
+        app._on_window_hotkey(MagicMock(time=ms))
+    app._on_hotkey.assert_called_once()
+    app._on_window_hotkey(MagicMock(time=9000))
+    assert app._on_hotkey.call_count == 2
+
+
 def test_nobody_looks_at_the_goggles_while_something_runs() -> None:
     app = headless_app(AppState.STREAMING)
     app._safe_after = lambda *_a: None
@@ -266,6 +302,36 @@ def test_failed_start_is_shown_and_frees_the_buttons() -> None:
     assert app.m.notices["Analog"].text == "ERROR: no radio"
 
 
+def test_own_picture_goes_to_the_goggles_or_says_why_not() -> None:
+    app = headless_app()
+    ctl = _analog(app, None)
+    ctl.send_background.return_value = (False, "This file can't be read as a picture.")
+    with stand_ins() as ins, patch.object(app_mod.filedialog, "askopenfilename", side_effect=["", "/x/me.png", "/x/me.png"]):
+        ins.analog_cls.return_value = ctl
+        app._on_send_picture()  # closed without a choice
+        assert not ctl.send_background.called and not app.m.analog_busy
+        app._on_send_picture()
+        wait(lambda: "Device" in app.m.notices and app.m.analog_busy == "")
+        assert app.m.notices["Device"].text == "This file can't be read as a picture."
+        ctl.send_background.return_value = (True, "ok")
+        app._on_send_picture()
+        wait(lambda: app.m.notices["Device"].title == "Your picture is on the goggles" and app.m.analog_busy == "")
+
+
+def test_own_menu_color_goes_to_the_goggles() -> None:
+    app = headless_app()
+    ctl = _analog(app, None)
+    ctl.send_menu_color.return_value = (True, "ok")
+    answers = [(None, None), ((32, 64, 255), "#2040ff")]
+    with stand_ins() as ins, patch.object(app_mod.colorchooser, "askcolor", side_effect=answers):
+        ins.analog_cls.return_value = ctl
+        app._on_send_color()  # closed without a choice
+        assert not ctl.send_menu_color.called and not app.m.analog_busy
+        app._on_send_color()
+        wait(lambda: "Device" in app.m.notices and app.m.analog_busy == "")
+    ctl.send_menu_color.assert_called_once_with(0x2040FF)
+
+
 # ------------------------------------------------------------------ streaming
 
 def test_failed_check_is_kept_and_the_screen_is_not_restored() -> None:
@@ -320,16 +386,18 @@ def test_a_failed_return_to_the_dji_screen_is_reported() -> None:
 def window(request: pytest.FixtureRequest) -> Iterator[Any]:
     """One real window, with the timers that look for goggles switched off.
 
-    An indirect parameter sets the display scaling in percent. Without one it is the scaling of this PC.
+    An indirect parameter sets the display scaling in percent, or (percent, settings). Without one it is
+    the scaling of this PC.
     """
     import tkinter as tk
 
     cls = app_mod.OpenN3DisplayApp
     quiet = {n: patch.object(cls, n, lambda self: None)
              for n in ("_watch", "_probe_gpu_async", "_register_global_hotkey", "_refresh_all_status_async")}
-    percent = getattr(request, "param", None)
+    param = getattr(request, "param", None)
+    percent, cfg = param if isinstance(param, tuple) else (param, StreamConfig())
     dpi = patch.object(cls, "winfo_fpixels", lambda self, _d: 96 * percent / 100) if percent else nullcontext()
-    with patch.object(app_mod, "load_settings", return_value=StreamConfig()), \
+    with patch.object(app_mod, "load_settings", return_value=cfg), \
          patch.object(app_mod, "save_settings"), patch.object(app_mod, "RotatingLogWriter"), dpi, \
          quiet["_watch"], quiet["_probe_gpu_async"], quiet["_register_global_hotkey"], quiet["_refresh_all_status_async"]:
         for attempt in range(3):  # Tcl sometimes fails to start when many windows come and go
@@ -436,12 +504,109 @@ def test_tab_key_goes_through_the_pages_from_left_to_right(window: Any) -> None:
     assert reached == [window._nav[p] for p in app_mod.PAGES]
 
 
+def test_page_is_back_in_its_place_after_a_resize(window: Any) -> None:
+    window.update()
+    before = window._holder.pack_info()
+    window._last_win_size = (1, 1)
+    window._on_root_configure(MagicMock(widget=window, width=901, height=701))
+    assert not window._holder.winfo_manager()
+    window._finish_resize()
+    assert window._holder.pack_info() == before
+
+
+@pytest.mark.parametrize("height, shown", [(520, False), (670, True)])
+def test_goggles_picture_gives_way_in_a_low_window(window: Any, height: int, shown: bool) -> None:
+    window._side.fit(window.theme.px(height - 32 - 230))
+    assert bool(window._side.picture.winfo_manager()) == shown
+    assert window._side.name.winfo_manager()
+
+
 def test_log_page_keeps_the_newest_lines(window: Any) -> None:
     window._logs.KEEP = 5
     for i in range(12):
         window._logs.add([f"line {i}"])
     shown = window._logs.text.get("1.0", "end-1c").splitlines()
     assert shown == [f"line {i}" for i in range(7, 12)]
+
+
+def test_log_page_opens_at_the_newest_line_and_follows(window: Any) -> None:
+    """It opened a line above the end, and then no longer followed."""
+    window._logs.add([f"line {i}" for i in range(80)])
+    window._select_page("Logs")
+    window.update()
+    text = window._logs.text
+    assert text.yview()[1] == 1.0
+    window._logs.add(["new"])
+    window.update()
+    assert text.yview()[1] == 1.0
+    text.event_generate("<MouseWheel>", delta=120 * 200)  # up, to the older lines
+    window.update()
+    window._logs.add(["newer"])
+    window.update()
+    assert text.yview()[0] == 0.0
+    window._logs.pick("pc")
+    window._logs.add(["newest"])
+    window.update()
+    assert text.yview()[1] == 1.0
+
+
+def test_mouse_wheel_scrolls_a_page_on_x11(window: Any) -> None:
+    if window.tk.call("tk", "windowingsystem") != "x11":
+        pytest.skip("only X11 sends the wheel as buttons")
+    window.minsize(1, 1)
+    window.geometry("900x420")
+    window._set(goggles=goggles())
+    window._select_page("Device")
+    window.update()
+    page = window._pages["Device"]
+    if not page.home._shown:
+        pytest.skip("the window manager chose the size")
+    page.rows.event_generate("<Button-5>")
+    assert page.home.canvas.yview()[0] > 0.0
+    page.rows.event_generate("<Button-4>")
+    assert page.home.canvas.yview()[0] == 0.0
+
+
+@pytest.mark.parametrize("window", [100, 125, 150, 200], indirect=True)
+def test_connection_texts_fit_on_their_chips(window: Any) -> None:
+    window._set(goggles=goggles())
+    window._select_page("Stream")
+    for ready in (False, True):
+        window._set(fast_ready=ready)
+        window.update()
+        for chip in window._stream.connection.chips.values():
+            wide = int(window.tk.call("font", "measure", window.theme.small, chip.detail))
+            assert chip._pad + wide <= chip.winfo_width(), chip.detail
+
+
+def test_page_keys_go_by_their_place_on_the_keyboard(window: Any) -> None:
+    import sys
+
+    first = 0x31 if sys.platform == "win32" else 10
+    for i, page in enumerate(app_mod.PAGES):
+        window._on_page_key(MagicMock(keycode=first + i))
+        assert window._page == page
+    window._on_page_key(MagicMock(keycode=first + len(app_mod.PAGES)))
+    window._on_page_key(MagicMock(keycode=first - 1))
+    assert window._page == app_mod.PAGES[-1]
+
+
+@pytest.mark.parametrize("window", [(100, StreamConfig(last_page="Logs", window_width=960, window_height=600))], indirect=True)
+def test_window_opens_as_it_was_closed(window: Any) -> None:
+    assert window._page == "Logs" and window.geometry().startswith(("960x600", "1x1"))  # 1x1: not drawn yet
+    window._last_win_size = (970, 610)
+    window._select_page("Device")
+    window._remember_window()
+    saved = app_mod.save_settings.call_args.args[0]
+    assert (saved.last_page, saved.window_width, saved.window_height) == ("Device", 970, 610)
+
+
+@pytest.mark.parametrize("window", [(100, StreamConfig(last_page="Gone", window_width=9, window_height=99999))], indirect=True)
+def test_window_ignores_a_size_and_page_that_cannot_be(window: Any) -> None:
+    window.update()
+    assert window._page == "Analog"
+    assert window.winfo_width() >= min(880, window.winfo_screenwidth())
+    assert window.winfo_height() <= window.winfo_screenheight()
 
 
 def test_picture_sheets_match_their_table() -> None:

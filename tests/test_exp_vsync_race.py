@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Overnight sub-30 ms work, renderer side (n3_analog_disp.c, n3_vsync.h). Offline checks only.
 
-exp_vsync / exp_race are opt-in: nothing of them runs, and the shm3: line is unchanged but for restage=, unless
-/data/local/tmp/odji/exp_vsync or exp_race exists. The race rule itself is unit-tested in C
+The vsync probe and the race run by default (docs/ANALOG_RESEARCH.md 44); no_race turns both off, and exp_vsync keeps
+the probe for its numbers. The race rule itself is unit-tested in C
 (device/analog-sdr/test_n3_vsync.c, suite vsync of tests/test_analog_native.py); the latency it buys comes from
 tools/audit/latency_model.py --race (tests/test_latency_race_model.py). The prestage chunks and restage= are on
 by default and change no pixel."""
@@ -38,21 +38,43 @@ def test_header_is_ours_and_pure() -> None:
     assert '#define N3_RACE_FLAG_PATH   "/data/local/tmp/odji/exp_race"' in VS
 
 
-def test_flags_are_opt_in() -> None:
+def test_race_is_on_with_an_opt_out() -> None:
     assert "if (!present) return c;" in _function(VS, "n3_race_parse")
     assert "if (!c->on ||" in _function(VS, "n3_race_ok")
     update = _function(DISP, "exp_vsync_update")
     assert "exp_flag_read(N3_RACE_FLAG_PATH" in update and "exp_flag_read(N3_VS_FLAG_PATH" in update
-    # the probe thread starts only when a flag asks for it, and only once
+    assert '#define N3_RACE_OFF_PATH    "/data/local/tmp/odji/no_race"' in VS
+    assert "n3_race_parse(access(N3_RACE_OFF_PATH, F_OK) != 0, buf, n);" in update
+    # the probe thread starts only for the race or its flag file, and only once
     assert update.index("if (!want || g_vs_started) return;") < update.index("pthread_create(&t, NULL, vsync_probe_main")
     read = _function(DISP, "exp_flag_read")
     assert "if (fd < 0) return 0;" in read
     main = _function(DISP, "main")
-    # both experiments are re-read at start and at every 2 s report
-    assert main.count("exp_vsync_update();") == 2
+    # the files are re-read at start and at every 2 s report
+    assert main.count("exp_vsync_update(ic.method == METHOD_LOW_DELAY);") == 3   # and when the method changes
     # the HAL symbols are looked up without must_sym (no "missing symbol" line on a stock run) and never called here
     assert 'dlsym(h_hal, "duss_hal_display_wait_sync_signal")' in main
     assert main.count("g_vs_wait(") == 0 and main.count("g_vs_timing_get(") == 0
+
+
+def test_every_method_races_and_low_delay_has_the_smaller_margin() -> None:
+    """tests/test_latency_race_model.py has its delay: about 12 ms less than the normal push, in the model."""
+    update = _function(DISP, "exp_vsync_update")
+    assert "if (!race) c.margin_us = low_delay ? N3_RACE_MARGIN_DEFAULT_US : N3_RACE_MARGIN_SAFE_US;" in update
+    assert "c.margin_us += g_race_guard.extra_us;" in update
+    assert "const int want = c.on || exp_flag_read(N3_VS_FLAG_PATH" in update
+    main = _function(DISP, "main")
+    assert "n3_race_guard_step(&g_race_guard, g_rc.late);" in main
+    # the switch waits until a field is finished: no raced surface is left behind when the rule goes off
+    switch = main.index("if (g_low_delay != (ic.method == METHOD_LOW_DELAY)) exp_vsync_update(")
+    assert main.index("if (g_vs_want) race_field_end(") < switch < main.index("if (now - t_report >= 2000000ULL)")
+
+
+def test_shown_us_counts_from_the_first_line_of_the_field() -> None:
+    main = _function(DISP, "main")
+    assert "uint64_t edge = raced ? g_rc.v_us : 0u;" in main
+    assert "if (g_vs_want) edge = vsync_note_push(now_us());" in main
+    assert "if (edge && g_rc.field_us) n3_lat_add(&g_shown, sts - g_rc.field_us, edge);" in main
 
 
 def test_probe_stops_itself_and_stays_off_the_rt_budget_of_other_cores() -> None:
@@ -75,8 +97,12 @@ def test_race_push_is_gated_and_a_raced_surface_is_never_pushed_twice() -> None:
         assert cond in gate, cond
     assert decide.index("n3_race_ok(") < decide.index("disp_push_counted(inst, plane, desc[surf])")
     main = _function(DISP, "main")
-    assert "race_decide(disp_inst, plane, pending_slot, tn);" in main
-    assert main.index("if (g_race.on) {") < main.index("race_decide(disp_inst, plane, pending_slot, tn);")
+    # looked at after every staged piece, not only between the receiver's strips: the push may fall into one
+    step = _function(DISP, "race_step")
+    assert step.index("if (!g_race.on) return;") < step.index("race_track(") < step.index("race_decide(")
+    stage = _function(DISP, "try_prestage_yuv")
+    assert stage.index("st->done_y = y = y1;") < stage.index("race_step(st);") < stage.index("!= commit0) break;")
+    assert main.index("g_rc.staging = pending_slot;") < main.index("try_prestage_yuv(") < main.index("race_step(&staged);")
     # at the commit: the normal push is skipped for a raced surface; a raced surface of another field is given up
     commit = main[main.index("const int same_field ="):]
     assert commit.index("if (raced && !same_field) {") < commit.index("slot = next_surface(surf_seq++);")
@@ -107,9 +133,22 @@ def test_restage_counts_frames_scaled_from_row_zero() -> None:
     assert report.index("(unsigned)restage_n, dl, vs);") < report.index("restage_n = 0;")
 
 
+def test_last_rows_do_not_wait_for_a_held_up_helper() -> None:
+    finish = _function(DISP, "render_yuv_finish")
+    # the helpers' last field is done before its description is overwritten, and the pieces are claimed once
+    assert finish.index("render_join();") < finish.index("tail.src =") < finish.index("jobs[i].busy = 1;")
+    assert "while (!__atomic_load_n(&tail.done[k], __ATOMIC_ACQUIRE))" in finish
+    assert "if (now_us() >= until) tail_draw(k, &yuv_cache);" in finish
+    # the canvas and the overlay are not touched again before the helpers are through
+    main = _function(DISP, "main")
+    assert main.index("rc = disp_push(disp_inst, plane, desc[slot]);") < main.index("render_join();")
+    avc = _source("n3_avc.h")
+    assert avc.index("render_yuv_finish(") < avc.index("render_join();")
+
+
 def test_experiment_fields_only_reach_the_line_when_on() -> None:
     main = _function(DISP, "main")
-    report = main[main.index('char vs[224] = "";'):main.index('"shm3: frames=%u')]
+    report = main[main.index('char vs[256] = "";'):main.index('"shm3: frames=%u')]
     assert report.index("if (g_vs_want) {") < report.index("vs_ok=%d")
     assert report.index("if (g_race.on && k > 0") < report.index("race=%u race_late=%u race_abort=%u")
 

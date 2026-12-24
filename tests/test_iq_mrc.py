@@ -89,7 +89,7 @@ ANT = r'''
 typedef unsigned int u32;
 #define ODJI_CAP_QUAD   (1u << 5)
 #define ODJI_CAP_IQ_MRC (1u << 6)
-static int g_dual_fallback, g_video_mode, g_quad_pa_fallback;
+static int g_dual_fallback, g_video_mode, g_quad_pa_fallback, g_quad_refused;
 static u32 g_rf_bw, g_hook_caps, g_cp_ready;
 '''
 
@@ -448,9 +448,9 @@ int main(void)
             assert not refused                                        # 20 MHz AUTO runs, as I/Q or as lag-2 FM
 
 
-def test_daemon_quad_rate_action(tmp_path: Path) -> None:
-    defines = "\n".join(re.findall(r"^#define (?:ANT_|QUAD_RATE_)\w+.*$", DAEMON, re.M))
-    fn = _between(DAEMON, "static int quad_rate_action(", "\n}\n") + "\n}\n"
+def test_daemon_quad_rate_refused(tmp_path: Path) -> None:
+    defines = "\n".join(re.findall(r"^#define ANT_\w+.*$", DAEMON, re.M))
+    fn = _between(DAEMON, "static int quad_rate_refused(", "\n}\n") + "\n}\n"
     out = _run(tmp_path, "#include <stdio.h>\ntypedef unsigned int u32;\ntypedef long long s64;\n" + defines + "\n" + fn + r'''
 int main(void)
 {
@@ -460,44 +460,29 @@ int main(void)
     for (int r = 0; r < 2; r++)
     for (u32 ant = 0u; ant <= ANT_QUAD; ant++)
     for (u32 bw = 4u; bw <= 5u; bw++)
-    for (u32 t = 0u; t <= 3u; t++)
-        printf("%u %d %u %u %u %d\n", sites[s], r, ant, bw, t, quad_rate_action(sites[s], rcs[r], ant, bw, t));
+        if (quad_rate_refused(sites[s], rcs[r], ant, bw)) printf("%u %d %u %u\n", sites[s], r, ant, bw);
     return 0;
 }''')
-    rows = [list(map(int, ln.split())) for ln in out.splitlines()]
-    assert len(rows) == 2 * 2 * 7 * 2 * 4
-    for site, r, ant, bw, t, act in rows:
-        if site == 5 and r == 0 and ant == 6 and bw == 4:
-            assert act == (1 if t < 2 else 2)        # two retunes, then the single-antenna fallback
-        else:
-            assert act == 0
+    assert out.splitlines() == ["5 0 6 4"]
 
 
-def test_daemon_retunes_a_10_mhz_quad_rate_refusal_before_falling_back() -> None:
+def test_a_refused_quad_runs_as_dual_and_stays_there() -> None:
+    """Live 2026-12-23: the refusal comes back after every retune and radio reset, and the old end of the ladder was one
+    antenna. DUAL at once, with no tune and no reset; the latch outlives a new channel, not a new antenna setting."""
     err = _between(DAEMON, "                    int site5 = (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u);",
                    "                    } else {\n                        if (g_stream_err_site == 5u) g_ant_probe_rem = 0u;")
-    assert ("quad_rate_action(g_stream_err_site, g_stream_err_rc, sel_ant, g_rf_bw,\n"
-            "                                                           quad_rate_tries);") in err
-    # bw=5 keeps its own branch (back to 10 MHz); the QUAD branches come before the generic site=5 ones
-    i_bw5, i_retune = err.index("0xe0000006u && g_rf_bw == 5u"), err.index("} else if (quad_rate == 1) {")
-    i_fb, i_frozen = err.index("} else if (quad_rate == 2) {"), err.index("} else if (site5 && !site5_reclock && q_frozen != 0) {")
-    assert i_bw5 < i_retune < i_fb < i_frozen
-    retune, fallback = err[i_retune:i_fb], err[i_fb:i_frozen]
-    assert "quad_rate_tries++;" in retune and "n3_tune_and_clock(fd, nf)" in retune
-    assert "close_sparrow2_bulk10" not in retune and "run_rf_switch" not in retune   # no radio reset
-    assert "pipe_pending_reset = 1;" in retune and "bb_pause_worker();" in retune
-    assert "g_dual_fallback = 1;" in fallback and "quad_rate_tries = 0u;" in fallback
-    assert "n3_tune_and_clock" not in fallback
-    # Cold start (start_wait && g_start_tries < START_TRIES_MAX) resets Sparrow2 to recover QUAD4R;
-    # mid-flight (else) falls back without resetting the radio.
-    assert "if (start_wait && g_start_tries < START_TRIES_MAX) {" in fallback
-    reset_br, mid_br = fallback.split("} else {", 1)
-    assert "close_sparrow2_bulk10(fd);" in reset_br and "dead_streak = 1u;" in reset_br
-    assert "close_sparrow2_bulk10" not in mid_br and "g_dual_fallback = 1;" in mid_br
-    # the count is per run of failed cold starts: a good epoch clears it
-    ok = _between(DAEMON, "                                          &rsp, 3000) == 0) {", "u64 usb_dt_ms")
-    assert "quad_rate_tries = 0u;" in ok
-    assert DAEMON.count("u32 quad_rate_tries = 0u;") == 1
+    # bw=5 keeps its own branch (back to 10 MHz); the QUAD branch comes before the generic site=5 ones
+    i_bw5, i_quad = err.index("0xe0000006u && g_rf_bw == 5u"), err.index("} else if (quad_rate_refused(")
+    i_frozen = err.index("} else if (site5 && !site5_reclock && q_frozen != 0) {")
+    assert i_bw5 < i_quad < i_frozen
+    branch = err[i_quad:i_frozen]
+    assert "g_quad_refused = 1;" in branch and "pipe_pending_reset = 1;" in branch
+    for no in ("n3_tune_and_clock", "close_sparrow2_bulk10", "run_rf_switch", "g_dual_fallback", "CMD_W32"):
+        assert no not in branch, no
+    assert "g_quad_refused" not in _between(DAEMON, "static int n3_tune_and_clock(int fd, u32 nf)", "\n}\n")
+    assert "g_quad_refused = 0;" in _between(DAEMON, "            if (cur_ant != prev_ant) {", "g_ant_probe_rem = 1u;")
+    assert "g_quad_refused = 0;" in _between(DAEMON, "static void revert_to_stock_digital(int *fdp)\n{", "\n}\n")
+    assert DAEMON.count("g_quad_refused = ") == 4          # definition, set, and the two clears
 
 
 # ---- QUAD path modes (sdr/n3_path_align.h PA_TABLE, byte 2 of word 0): chains in different modes run as DUAL ----
@@ -544,13 +529,13 @@ int main(void)
 {
     g_hook_caps = ODJI_CAP_QUAD; g_cp_ready = 1u;
     for (u32 bw = 4; bw <= 5; bw++)
-    for (int fb = 0; fb <= 1; fb++) {
-        g_rf_bw = bw; g_quad_pa_fallback = fb;
+    for (int fb = 0; fb <= 2; fb++) {                       /* 1: mixed path modes, 2: the hook refused the ring */
+        g_rf_bw = bw; g_quad_pa_fallback = fb == 1; g_quad_refused = fb == 2;
         printf("%u %d %u %u\n", bw, fb, ant_in_use(ANT_QUAD), ant_in_use(ANT_DUAL));
     }
     return 0;
 }''')
-    assert out.splitlines() == ["4 0 6 5", "4 1 5 5", "5 0 0 0", "5 1 0 0"]
+    assert out.splitlines() == ["4 0 6 5", "4 1 5 5", "4 2 5 5", "5 0 0 0", "5 1 0 0", "5 2 0 0"]
 
 
 def test_quad_path_mode_check_wiring() -> None:
@@ -581,7 +566,7 @@ def test_quad_path_mode_check_wiring() -> None:
     assert "g_quad_pa_fallback = 0;" in handler and "g_quad_pa_checked = 0;" in handler
     # ant_in_use: QUAD -> DUAL only (never AUTO) on this fallback
     use = _between(DAEMON, "static u32 ant_in_use(u32 ant)", "\n}\n")
-    assert "g_video_mode != 1 && !g_quad_pa_fallback &&" in use
+    assert "g_video_mode != 1 && !g_quad_pa_fallback && !g_quad_refused &&" in use
 
 
 def test_quad_pa_plan_one(tmp_path: Path) -> None:

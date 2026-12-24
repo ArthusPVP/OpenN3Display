@@ -591,6 +591,14 @@ line, no radio-side or renderer line moved, and every moved line keeps its field
 field mostly lower (scene 11 CNR 20 shipped 1.80 -> 1.27, WA CNR 8 13.47 -> 8.87), a few slightly higher (scene 11
 CNR 14 shipped 28.40 -> 28.73). Offline only; not yet run on the goggles.
 
+### 11.3 Luma / chroma split and OSD glitch repair (2026-12-24)
+
+ANALOG_RESEARCH §42 and §43 changed the default picture on purpose. `expected_sdr.txt` rewritten from the full matrix
+(gcc 16.2 -O3, x86-64 Linux; the old decoder gave all 3,273 stored values there): 1,664 lines moved, 482 `dec.field`,
+700 `dec.native` and 482 `dec.canvas`. 1,536 decoder lines and every line of the other stages did not, and every moved
+line keeps its field count. `GOLDEN[]` in `test_cvbs_quality.c`: all 11 cases (`MOVED_CASES`). The new values were not
+checked on Windows.
+
 ## 12. Commits
 
 `git log --oneline origin/main..HEAD` before this report's own commit (the report is the next commit on the branch):

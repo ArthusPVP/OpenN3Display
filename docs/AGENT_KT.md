@@ -134,10 +134,11 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 | In-flight menu keys | `menu_stick()` in `n3_menu.h` | The joystick counts only with `guard_on` and `event3` open. Without it: `Loading menu`, after 60 s a page with Record only. OK is ignored for 0.5 s after the joystick appears |
 | Channel shown in the menu and HUD | `n3_channel.h` | Our own change wins for 10 s. Another channel in `analog.status` is taken over after two reads. The receiver drops commands sent during a scan, so the menu takes no keys then; only holding Back works |
 | What a search ends on | `n3_channel.h` | The scan measures strength only. The channels that stood out (at most 6) and the old channel are tuned until one shows a picture. The receiver then goes 3 MHz below it, because `carrier_khz` in `analog.status` tells how far the drone is only when tuned below the drone (ANALOG_RESEARCH §32.3), and the search moves to the drone's channel. Without any picture the old channel comes back. Sync quality does not identify a channel: 5 MHz below the right one it is 100 % |
+| Look and sound of DJI's menus | `n3_look.h`, `n3_accent.h` | Settings are in `/data/dji/analog/look.conf`, read once a second. DJI's four panel pictures are copied and repainted, never changed in place. Never keep a pointer to a view: menus free them, and a call on a freed view ends the UI. The root for a redraw comes from `CoreRoot__DoesNeedUpdate`. Home pictures must be JPEG 4:2:0 |
 | Drawing the menu and HUD | `n3_ui_draw.h` | Positions are in 640x360 units, pixels are drawn at 1920x1080 on rows in normal memory. Never blend in the display's own memory: it is not cached |
-| `site=5` recovery | `l1c_c001_queue_frozen()`, `quad_rate_action()` | Frozen or unreadable queue: Sparrow2 reset. Healthy queue: one in-place re-arm, then reset. `0xe0000006` at `bw=5`: reset to 10 MHz. `0xe0000006` on a 10 MHz QUAD cold start (ring armed at 7.68 MSPS, caught by `iq_probe_rate()`): up to 2 in-place retunes, then one antenna (ANALOG_RESEARCH §39.3) |
+| `site=5` recovery | `l1c_c001_queue_frozen()`, `quad_rate_refused()` | Frozen or unreadable queue: Sparrow2 reset. Healthy queue: one in-place re-arm, then reset. `0xe0000006` at `bw=5`: reset to 10 MHz. `0xe0000006` on a 10 MHz QUAD cold start (the ring carries 8 B a sample instead of 16, caught by `iq_probe_rate()`): DUAL at once, no retune, until the antenna setting changes or Analog is started again (ANALOG_RESEARCH §39.3) |
 | Hook capabilities (v0.6.2) | PING status `ODJI_CAP_*`; CP `bench[CP_CAPS3_WORD]` | `ODJI_CAP_QUAD` (`1<<5`); `ODJI_CAP_IQ_MRC` (`1<<6`) and `ODJI_CAP_IQ_PAIR` (`1<<7`) only when the CP reports `'CIQ2'` (`0x32514943`). CP ops 8 `CP_OP_MRC4_IQ_15M`, 9 `CP_OP_IQ_30M_PAIR`. Opt-out file `no_iq_mrc` |
-| Hook sizes (v0.6.2) | `device/prebuilt/analog/` | `s2_ap_hook.bin` 24,549 / 24,576 B ITCM, `s2_cp_hook_n3.bin` 6,904 / 6,912 B |
+| Hook sizes | `device/prebuilt/analog/` | `s2_ap_hook.bin` 24,238 / 24,576 B ITCM (since ANALOG_RESEARCH §41; 24,549 in v0.6.2), `s2_cp_hook_n3.bin` 6,904 / 6,912 B |
 | CP cache for I/Q output | MPU R12 `0x61180000..0x611fffff` (`RASR 0x030b0025`), R13 `cp_ctrl_t` non-cacheable | Write-Back Write-Allocate. Output cleaned with `SCB_DCCMVAC`; invalidations over 8 KiB by set/way (`SCB_DCCISW`) |
 | A55 I/Q demod | `g_iq_ring` (1 MiB SPSC), `iq_demod_main` | The USB3 reader (Core 0, `SCHED_FIFO 45`) only copies. Demod on Cores 1-2, `SCHED_FIFO 38`, 75 % / 120 ms RT budget, `sdr/n3_iq_demod.h` (ANALOG_RESEARCH §39.2) |
 | Boot Persistence | `/cache/upgrade_test/persist.sh` + `/data/dji/on_boot.sh` | Runs in `start_dji_system`; claims each `boot_id` once |
@@ -233,9 +234,9 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 - **Host Native Sender (`host/dxgi-nvenc-sender/`):** `n3_dxgi_nvenc.cpp`, `nvEncodeAPI.h`, `build.ps1`.
 - **Device `VIDEO0` PC Receiver (`device/video0-rx/`):** `n3_video0_rx.c`, `v0_link.h` (shared link logic and the 1 MiB `V0_MAX_AU_BYTES` limit, also used by the sender; `test_video0_rx.c`), `v0_rx_serve.h` (TCP framing loop behind a decoder-ops table; `test_video0_rx_framing.c` runs it over real loopback sockets) (`libduml_hal.so` + `/dev/vdec0` + `plane 5 gfx0` HUD).
 - **Device Analog SDR & Menu (`device/analog-sdr/`):**
-  - **Radio firmware (`arm-none-eabi-gcc` via `build_hooks.ps1`, GPL-3.0-or-later):** `s2_ap_hook.c` / `.ld`, `s2_ring_snap.h` (+ `test_ring_snap.c`), `s2_cp_hook_n3.c` / `.ld`, `atan2_6x6_itcm.h`, `sdr/s2_cp_offload.h`, `sdr/s2_dcf.h`, `sdr/s2_rate.h`, `sdr/n3_path_align.h`, `sdr/n3_scan_slot.h`, `sdr/n3_gain_map.h` (also used by the daemon), `sdr/n3_fast_gain.h`, `sdr/n3_mrc4_iq.h` (coherent 4-antenna MRC weights).
+  - **Radio firmware (`arm-none-eabi-gcc` via `build_hooks.ps1`, GPL-3.0-or-later):** `s2_ap_hook.c` / `.ld`, `s2_ring_snap.h` (+ `test_ring_snap.c`), `s2_cp_hook_n3.c` / `.ld`, `atan2_6x6_itcm.h`, `sdr/s2_cp_offload.h`, `sdr/s2_dcf.h`, `sdr/s2_tick.h`, `sdr/s2_rate.h`, `sdr/n3_path_align.h`, `sdr/n3_scan_slot.h`, `sdr/n3_gain_map.h` (also used by the daemon), `sdr/n3_fast_gain.h`, `sdr/n3_mrc4_iq.h` (coherent 4-antenna MRC weights).
   - **Userspace SDR + CVBS + DVR (`clang`, GPL-3.0-or-later):** `s2_sdr_daemon_n3.c`, `sdr/n3_iq_demod.h` (A55 IF filter, FM discriminator and click blanker; `sdr/test_n3_iq_pipeline.c`), `sdr/n3_rt_budget.h`, `sdr/cvbs/*` (`cvbs.c`, `cvbs_sync.c`, `cvbs_line.c`, `cvbs_field.c`, `cvbs_yuv.c`, `cvbs_render.inc`, `channel.h`, `test_cvbs.c`), `sdr/dvr_mjpeg.h`, `sdr/test_dvr_mjpeg.c`, `sdr/sdr_gain.h` (gain command parsing; there is no `sdr/gain_ctl.h`), `sdr/n3_agc_step.h`, `sdr/video_lock.h`, `sdr/sdr_shm3.h`, `sdr/sdr_command_reader.h`.
-  - **Display + Menu + DVR, launchers and LK loader (GPL-3.0-or-later):** `n3_analog_disp.c`, `n3_shm.h` (finds the shared picture), `n3_menu.h` (pages and keys), `n3_hud.h` (bars, warnings, log and status parsing), `n3_channel.h` (channel memory, scan result), `n3_ui_draw.h`, `n3_ui_font.h` (Barlow, OFL-1.1), `n3_conf.h`, `test_n3_ui.c`, `n3_scale_yuv.h` (clean-room rewrite), `n3_overlay_yuv.h`, `n3_guard.h`, `n3_avc.h`, `n3_avc_queue.h`, `n3_dvr.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h` (MIT, adapted from djAI), `test_n3_media.c`, `test_n3_scale_yuv.c`, `test_n3_overlay_yuv.c`, `mod_n3_menu.c`, `n3_lk_probe.py`, `n3_lk_load.{h,c}` (LK loader, default on N3), `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`, `s2_rf_switch.sh`, `build_userspace.ps1`.
+  - **Display + Menu + DVR, launchers and LK loader (GPL-3.0-or-later):** `n3_analog_disp.c`, `n3_shm.h` (finds the shared picture), `n3_menu.h` (pages and keys), `n3_hud.h` (bars, warnings, log and status parsing), `n3_channel.h` (channel memory, scan result), `n3_ui_draw.h`, `n3_ui_font.h` (Barlow, OFL-1.1), `n3_conf.h`, `n3_look.h` (home picture, colours and button sounds of DJI's menus; `test_n3_look.c`), `n3_accent.h` (the colours, for both menus), `test_n3_ui.c`, `n3_scale_yuv.h` (clean-room rewrite), `n3_overlay_yuv.h`, `n3_guard.h`, `n3_avc.h`, `n3_avc_queue.h`, `n3_dvr.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h` (MIT, adapted from djAI), `test_n3_media.c`, `test_n3_scale_yuv.c`, `test_n3_overlay_yuv.c`, `mod_n3_menu.c`, `n3_lk_probe.py`, `n3_lk_load.{h,c}` (LK loader, default on N3), `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`, `s2_rf_switch.sh`, `build_userspace.ps1`, `tools/build_analog_userspace.sh` (the same on Linux).
 
 ---
 
@@ -246,7 +247,7 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 | Item | Value |
 |---|---|
 | Version | `0.6.2` (`pyproject.toml`, `src/openn3display/__init__.py`) |
-| Radio hooks | `s2_ap_hook.bin` 24,549 / 24,576 B ITCM, `s2_cp_hook_n3.bin` 6,904 / 6,912 B, both RAM-only |
+| Radio hooks | `s2_ap_hook.bin` 24,238 / 24,576 B ITCM, `s2_cp_hook_n3.bin` 6,904 / 6,912 B, both RAM-only |
 | Antenna default | `QUAD4R` at 10 MHz: coherent 4-antenna MRC on the CP, int8 I/Q to the A55 (`ANT_DEFAULT = ANT_QUAD`, ANALOG_RESEARCH §39.1). Falls back to `DUAL` without `ODJI_CAP_QUAD`, and to one antenna after repeated rate refusals (§39.3) |
 | Bandwidth | 10 MHz default. 20 MHz from **Settings > Receiver > Bandwidth**, next start, always `AUTO` on one antenna, pair-averaged (§39.4) |
 | Picture defaults | `sat=100`, `weak_adapt=1`, `chroma_smooth=0`, despiker `DSP_MIN=0.14f` / `DSP_RUN=4`, single-line burst clamp on (§39.5) |
@@ -268,7 +269,7 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] A signal sent during `do_recover()` does not stop or repeat the recovery.
    - [ ] Reinstall Persistent Root so the goggles get the new `PERSIST_SCRIPT`. `persist-status` must report `on` (the new `PERSIST_HASH`), not `older`.
 3. **Latency & `quad_path_align`** — **LIVE-VERIFIED on N3 (2026-12-21)**
-   - [x] Glass-to-glass with a 240 fps camera on `dev` (`A1 5865 MHz`, `exp_race` OFF and ON): **40–50 ms** (down from 67–75 ms, on par with a conventional analog receiver). `exp_race` stays off by default (opt-in flag only).
+   - [x] Glass-to-glass with a 240 fps camera on `dev` (`A1 5865 MHz`, `exp_race` OFF and ON): **40–50 ms** (down from 67–75 ms, on par with a conventional analog receiver). `exp_race` was opt-in then; since ANALOG_RESEARCH §44 the race runs by default.
    - [x] `restage=` counter + Core-0 `iq_demod_main` fix verified: `restage=0`, `59.8–60.2 fps`, `lat_us=8.3–12.4 ms`, `0` new `rtdrop`/`holes`.
    - [x] `exp_vsync` probe verified (`vs_ok=1`, `vs_p_us=16666–16668`, `vs_jit_us=33–153 µs`, `vs_bad=0`, `vs_err=0`).
    - [x] `quad_path_align()` live-verified on N3: `[quad] aligned path modes 3->2 (mask=0xd, was m0..m3=3,2,3,3)` with clean revert to stock digital.
@@ -276,3 +277,18 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] Clean-signal sanity check on our N3 (`A1 5865 MHz`, `QUAD4R`, `sat=100`): confirm `60.0 fps`, `hsync=100%`, `rtdrop=0`, no `dec_us` regression, and clean SHM3 PNG capture.
    - [ ] Weak-signal / fade test (attenuated VTX or antenna cover/tap): confirm grid holds through brief fades, recovers cleanly without rolling/shifted frame or false snow flash, and channel hopping / VTX power-cycle cleanly re-acquires.
    - [ ] PAL sync holdover and longer (>2 s) fade recovery (only synthetic-tested in PR #40 so far).
+5. **Dash fix** (`sdr/s2_tick.h`, `s2_ap_hook.bin` 24,238 B, ANALOG_RESEARCH §41) - installed on the owner's N3 on 2026-12-24
+   - [x] Dashes gone live at 10 MHz `DUAL`, 60 fps, no overruns in 15 s, right again after gain steps (build with the narrower search range).
+   - [x] The same with the shipped build (2026-12-24): 2.6 % of the samples off at the worst place of the millisecond against 1.9 % elsewhere (50.6 % before the fix).
+   - [ ] Weak signal and flight; one antenna (`ant2`, `ant3`); a long run (`ovr`, `holes`).
+6. **Luma / chroma split and OSD glitch repair** (`sdr/cvbs/`, ANALOG_RESEARCH §42 and §43) - installed on the owner's N3 on 2026-12-24
+   - [x] Live: `dec_us` 8.3 to 8.6 ms, 60 fps, no `holes`, `slips` or `ovr` while left alone. The owner: "the image looks good", and the text "better" with the first version of the repair.
+   - [ ] The installed build with a transmitter: the text (final glitch rule), and `dec_us`. It started without errors and decodes the recordings.
+   - [ ] In flight: ghosts, colour on moving fine lines, an artificial horizon over a dark picture, weak signal.
+   - [ ] PAL: only synthetic tests so far.
+   - Recordings, both builds and the speed test: `build/bench-2026-12-24/` (not in git).
+7. **Early push by default, last rows without waiting** (`n3_analog_disp.c`, `n3_vsync.h`, ANALOG_RESEARCH §44) - installed on the owner's N3 on 2026-12-24
+   - [x] With a recording played through the live path (`-DN3_BENCH_REPLAY`): 31.4 -> 20 to 21 ms from the first line to the screen, 0 to 2 late fields in 34 s, also with two busy loops beside it.
+   - [ ] With a transmitter: does the owner see torn lines in fast motion? `race_late=` on the `shm3:` line, `race on margin_us=` in `analog_disp.log`.
+   - [ ] While recording (needs an SD card) and with the menu open: the same numbers.
+   - [ ] PAL, and glass-to-glass with the 240 fps camera; README still has the v0.6.3 value.

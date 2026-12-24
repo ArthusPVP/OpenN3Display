@@ -138,6 +138,9 @@ def main(argv: list[str] | None = None) -> int:
     p_advr.add_argument("--format", choices=["auto", "avi", "mp4", "mp4-osd"], default="auto",
                         help="auto records MP4, then AVI if MP4 fails. Every format needs an SD card in the goggles")
 
+    p_abg = sub.add_parser("analog-background", help="Show your own picture on the goggles' home screen")
+    p_abg.add_argument("picture")
+
     args = ap.parse_args(argv)
     cfg = load_settings()
 
@@ -274,6 +277,12 @@ def main(argv: list[str] | None = None) -> int:
             print(("OK: " if ok else "FAILED: ") + msg)
             return 0 if ok else 1
         ok, msg = ctl.set_dvr(args.action, args.format)
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "analog-background":
+        from pathlib import Path
+        ok, msg = AnalogController(cfg, on_log=print).send_background(Path(args.picture))
         print(("OK: " if ok else "FAILED: ") + msg)
         return 0 if ok else 1
 

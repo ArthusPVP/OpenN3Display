@@ -132,6 +132,9 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #if !defined(ENABLE_CP_OFFLOAD) || defined(TARGET_G3_1400)
 #define ODJI_IQ_STREAM_I8    1
 #endif
+#if !defined(ENABLE_CP_OFFLOAD) || defined(TARGET_G3_1400)
+#define ODJI_IQ_STREAM_RAW   1    /* no caller either: its ~1 KB of the N3 CP build holds s2_tick.h (13 answers 0xdead0001) */
+#endif
 #define CMD_IQ_STREAM_RAW    13u  /* a0=bytes, a1=ant_mask(4/8/0xc), a2=bw(0=keep,4=15.36M,5=30.72M), a3=tap */
 #define CMD_RESTORE_DIGITAL  14u
 #define CMD_IQ_FIELD_FM      15u  /* a0=fm_bytes, a1=ant(0..3=1ant,4=DUAL23 0x0c), a2=bw, a3=flags */
@@ -1653,7 +1656,8 @@ static __attribute__((noinline)) uint32_t fm_seed_dc_env(
 }
 
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
-#include "s2_dcf.h"
+#include "s2_tick.h"
+static s2_tick_t g_tick;   /* where the ring's 1 ms ticks are; warm streams keep it */
 #define DCF_LEAN_LAG 19200u   /* unread samples, 1.25 ms. With two antennas about 1 job in 5 is above it */
 #endif
 
@@ -2452,6 +2456,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
             g_mrc4.seeded = 0u;
 #endif
+            for (uint32_t i = 0u; i < sizeof(g_tick) / 4u; i++) ((volatile uint32_t *)&g_tick)[i] = 0u;
         }
 #endif
     }
@@ -2870,23 +2875,11 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 const uint32_t lng = avail_samps > DCF_LEAN_LAG ? DCF_LEAN : DCF_LONG;
                 if (lng == DCF_LEAN) cpc->ring_len++;
                 if (fm_ma_ab[0] == 0u) fm_ma_ab[0] = live_mean_abs;
-                uint32_t ns = 0u, off = 0u;
-                while (off < take && ns < CP_MAX_SEG) {
-                    uint32_t len = take - off;
-                    /* a short rest joins the last segment: too few samples for a fit of its own */
-                    if (len >= DCF_TAKE + DCF_TAKE / 4u && ns < CP_MAX_SEG - 1u) len = DCF_TAKE;
-                    const uint32_t *s = chunk_src + off * ws;
-                    stg[ns][0] = len;
-                    if (dual_mrc) {
-                        dcf_update2(s, ws, b_off, len, lng, fm_dc_q10, fm_ma_ab, fm_idle, &stg[ns][1]);
-                    } else {
-                        stg[ns][1] = dcf_update(s, ws, len, lng, &fm_dc_q10[0], &fm_dc_q10[1], &fm_ma_ab[0],
-                                                &fm_idle[0]);
-                        stg[ns][2] = 0u;
-                    }
-                    ns++;
-                    off += len;
-                }
+                /* the 1 ms tick's 32 samples of wrong DC are looked for in the rings of 8 B samples only */
+                const uint32_t ns = tick_segments(&g_tick, wide || ring_len % (TICK_BLK * 8u) ? 0u : ring_len / (TICK_BLK * 8u),
+                                                  (uint32_t *)(uintptr_t)ring_base, rd_off >> samp_shift, take, ws,
+                                                  dual_mrc ? b_off : 0u, lng, fm_dc_q10, fm_ma_ab, fm_idle, stg,
+                                                  CP_MAX_SEG);
                 const uint32_t fc = DWT_CYCCNT_REG - fit_c0;
                 /* the previous job must be done before its control block is reused */
                 if (!cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs)) { dma_frozen = 1; break; }
@@ -3112,7 +3105,7 @@ static __attribute__((noinline)) void run_iq_stream_raw(void *dev, uint32_t tota
         out_sent += chunk;
     }
 }
-#else
+#elif defined(ODJI_IQ_STREAM_RAW)
 static __attribute__((noinline)) void run_iq_stream_raw(void *dev, uint32_t total_out_bytes, uint32_t ant_mask,
                               uint32_t bw_code, uint32_t tap_sel)
 {
@@ -3680,10 +3673,12 @@ static void odji_sdr_task(void *arg)
             break;
         }
 #endif
+#ifdef ODJI_IQ_STREAM_RAW
         case CMD_IQ_STREAM_RAW: {
             run_iq_stream_raw(opened, req->a0, req->a1, req->a2, req->a3);
             break;
         }
+#endif
         case CMD_RESTORE_DIGITAL: {
             restore_digital_stock();
             uint32_t ok = REG32(L1C_SCAN_BW);

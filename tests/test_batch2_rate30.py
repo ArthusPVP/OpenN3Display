@@ -627,7 +627,7 @@ def test_daemon_bandwidth_is_startup_only() -> None:
     assert "CMD_SET_BW, g_rf_bw" in scan and "CMD_SET_BW, 4u" not in scan
     # A hook that cannot decode the delivered rate: back to 10 MHz through a full reset.
     err = d[d.index("0xe0000006u && g_rf_bw == 5u"):]
-    err = err[:err.index("} else if (quad_rate == 1) {")]
+    err = err[:err.index("} else if (quad_rate_refused(")]
     assert "g_bw5_refused = 1" in err and "recov_fast_tries = 2u" in err and "n3_tune_and_clock" not in err
 
 

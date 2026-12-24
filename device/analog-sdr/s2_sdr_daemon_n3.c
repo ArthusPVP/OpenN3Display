@@ -1001,6 +1001,9 @@ static u32 quad4r_wanted(void);
  * set-antenna quad. */
 static int g_quad_pa_fallback = 0;
 static int g_quad_pa_checked = 0;
+/* 1: the hook refused QUAD's ring (quad_rate_refused): DUAL on every channel, until the antenna setting is changed or
+ * the radio goes back to DJI. */
+static int g_quad_refused = 0;
 static u32 g_quad_pa_moved_mask = 0u;
 static u32 g_quad_pa_old[4][PA_WORDS];
 static u32 g_quad_pa_now[4][PA_WORDS];
@@ -1304,6 +1307,10 @@ static int g_sharpness  = 0;          /* analog.cmd set-sharpness 0..3: 0 = [1 4
 #define PATH_EXP_CHROMA_SMOOTH ODJI_DIR "/exp_chroma_smooth"
 static int g_weak_adapt    = 1;       /* analog.cmd set-weak-adapt 0|1 */
 static int g_chroma_smooth = 0;       /* analog.cmd set-chroma-smooth 0|1 */
+/* Settings > Method (n3_menu.h has the same numbers), analog.cmd set-method 0..3. 0: the picture as the other
+ * settings make it. 1, Low delay, is the renderer's (n3_vsync.h) and changes nothing here. ANALOG_RESEARCH.md section 40. */
+enum { METHOD_LOW_DELAY = 1, METHOD_CLEAN, METHOD_SHARP };
+static int g_method = 0;
 /* L2 epoch pipelining on the sync N3 path: on by default (section 36, m7lag_us 1250-2000 -> 250-1000). Off for
  * this session: set-pipe-epoch 0; off for good: the file no_pipe_epoch. A failed read turns it off until the
  * link reopens (pipe_epoch_fallback). */
@@ -2325,6 +2332,7 @@ static volatile u32   g_bb_ch             = 5u;
 
 /* Live decoder numbers for analog.status (the menu's LIVE STATS and ANTENNA rows), set once per perf window. */
 static volatile u32 g_st_dec_us = 0u, g_st_conc_pct = 0u, g_st_fp16 = 0u, g_st_chain = 0u, g_st_dual_fb = 0u;
+static volatile u32 g_st_noise10 = 0u;                         /* picture noise, tenths of a Y code */
 static volatile u32 g_st_valid = 0u;
 static volatile u32 g_st_on_time = 0u;
 static volatile s32 g_st_carrier_khz = 0; /* the transmitter beside the tuned channel; means something while on_time > 0 */
@@ -2363,6 +2371,8 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
         }
         p = buf_str(p, "fps=");        p = buf_u64(p, (u64)g_live_fps);                                        p = buf_str(p, "\n");
         p = buf_str(p, "dec_us=");     p = buf_u64(p, (u64)__atomic_load_n(&g_st_dec_us, __ATOMIC_RELAXED));   p = buf_str(p, "\n");
+        p = buf_str(p, "method=");     p = buf_u64(p, (u64)g_method);                                          p = buf_str(p, "\n");
+        p = buf_str(p, "noise10=");    p = buf_u64(p, (u64)__atomic_load_n(&g_st_noise10, __ATOMIC_RELAXED));  p = buf_str(p, "\n");
         p = buf_str(p, "conc_pct=");   p = buf_u64(p, (u64)__atomic_load_n(&g_st_conc_pct, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
         p = buf_str(p, "fp16=");       p = buf_u64(p, (u64)__atomic_load_n(&g_st_fp16, __ATOMIC_RELAXED));    p = buf_str(p, "\n");
         p = buf_str(p, "ant_active="); p = buf_str(p, ant_chain_name(__atomic_load_n(&g_st_chain, __ATOMIC_RELAXED))); p = buf_str(p, "\n");
@@ -2566,8 +2576,8 @@ static u32 ant_in_use(u32 ant)
     if (ant == ANT_QUAD) {
         if (g_dual_fallback || g_rf_bw == 5u) return 0u;
         /* The hook streams QUAD only through the CP at full rate: 0xe0000006 for B/W FAST or without the CP.
-         * Chains in different path modes (g_quad_pa_fallback): DUAL. */
-        const int quad_ok = (g_hook_caps & ODJI_CAP_QUAD) && g_video_mode != 1 && !g_quad_pa_fallback &&
+         * Chains in different path modes (g_quad_pa_fallback), or a refused ring (g_quad_refused): DUAL. */
+        const int quad_ok = (g_hook_caps & ODJI_CAP_QUAD) && g_video_mode != 1 && !g_quad_pa_fallback && !g_quad_refused &&
                             __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
         return quad_ok ? ANT_QUAD : ANT_DUAL;
     }
@@ -2732,17 +2742,14 @@ static void quad_path_mode_check(int fd)
     lp = buf_str(lp, "), falling back to DUAL\n");
     out_str(lb);
 }
-/* 10 MHz QUAD4R refused at a cold start for its ring rate (stream site 5, 0xe0000006): the hook probes the rate and
- * found something other than 15.36 MSPS at 16 B a slot. On the bench about 1 cold start in 4 armed at 7.68 MSPS
- * (488 samples a line, hsync 0 %, start tune 260-305 ms). A retune in place re-arms the DMA cold and should clear it
- * (not yet bench-verified), so retune up to QUAD_RATE_RETRIES times in a row (a good epoch resets the count), then
- * fall back to one antenna (g_dual_fallback). 0 = not this case, 1 = retune now, 2 = fall back. bw=5 has its own
+/* 10 MHz QUAD4R refused at a cold start for its ring rate (stream site 5, 0xe0000006): the hook needs 16 B a sample at
+ * 15.36 MSPS (meas ~412977) and found half the bytes (~206500), which is 8 B a sample: seen with all four chains in
+ * path mode 2. Retunes and radio resets did not clear it (live, 2026-12-23), and one antenna is worse than two, so
+ * run DUAL at once: L1C is on the channel already, the next epoch only needs another antenna mask. bw=5 has its own
  * branch. */
-#define QUAD_RATE_RETRIES 2u
-static int quad_rate_action(u32 site, s64 rc, u32 sel_ant, u32 rf_bw, u32 tries)
+static int quad_rate_refused(u32 site, s64 rc, u32 sel_ant, u32 rf_bw)
 {
-    if (site != 5u || (u32)rc != 0xe0000006u || sel_ant != ANT_QUAD || rf_bw == 5u) return 0;
-    return (tries < QUAD_RATE_RETRIES) ? 1 : 2;
+    return site == 5u && (u32)rc == 0xe0000006u && sel_ant == ANT_QUAD && rf_bw != 5u;
 }
 static volatile u32 g_ant_probe_idx = 0u;
 
@@ -3261,6 +3268,7 @@ static void revert_to_stock_digital(int *fdp)
     } else {
         g_quad_pa_moved_mask = 0u;
     }
+    g_quad_refused = 0;
     out_str("s2_sdr_daemon: reverting Sparrow2 to stock DJI O4 digital RF...\n");
     run_rf_switch("revert");
     g_rf_hooked = 0;
@@ -3668,9 +3676,39 @@ static u64 bb_arrival_us(u64 pos)
     return t;
 }
 
+#ifdef N3_BENCH_REPLAY
+/* Bench builds only (-DN3_BENCH_REPLAY, tools/bench_replay.py): the samples of PATH_BBPLAY in place of the radio's, with
+ * the radio's own timing, so the whole live path can be measured without a transmitter. The file is one loop of int8 FM
+ * plus its first 64 KiB again. */
+#define PATH_BBPLAY ODJI_DIR "/bbplay.bin"
+static const u8 *bench_replay(const u8 *src, u32 n)
+{
+    static u8 *buf;
+    static u64 len, pos;
+    if (!len) {
+        const int fd = (int)sys_open(PATH_BBPLAY, O_RDONLY, 0);
+        const s64 sz = fd >= 0 ? sys_lseek(fd, 0, 2) : 0;
+        len = 1u;                                           /* asked once */
+        if (sz > 1 << 20) {
+            buf = sys_mmap(NULL, (size_t)sz, PROT_READ | PROT_WRITE, 0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+            sys_lseek(fd, 0, SEEK_SET);
+            for (s64 k = 0, r; k < sz && (r = sys_read(fd, buf + k, (size_t)(sz - k))) > 0; k += r) {}
+            len = (u64)sz - 65536u;
+        }
+    }
+    if (!buf || n > 65536u) return src;
+    const u8 *p = buf + pos;
+    pos = (pos + n) % len;
+    return p;
+}
+#endif
+
 static void bb_ring_put(const u8 *src, u32 n)
 {
     if (n == 0u) return;
+#ifdef N3_BENCH_REPLAY
+    src = bench_replay(src, n);
+#endif
     u64 wr = __atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED);
     if (g_dump_buf && g_dump_len < g_dump_cap) {
         if (g_dump_len == 0ULL) g_dump_wr0 = wr;
@@ -4552,6 +4590,10 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.n_strips   = CVBS_STRIPS;   /* 6 and 8 strips were measured and rejected (section 36: RT throttle) */
     c.weak_adapt    = (u8)(g_weak_adapt ? 1 : 0);
     c.chroma_smooth = (u8)(g_chroma_smooth ? 1 : 0);
+    /* The method goes on top: the user's own settings stay as they are and count again with Standard. */
+    c.luma_core  = (u8)(g_method == METHOD_CLEAN || g_method == METHOD_SHARP);
+    if (g_method == METHOD_CLEAN) c.despike = c.weak_adapt = c.chroma_smooth = 1;
+    if (g_method == METHOD_SHARP && c.sharpness < 2) c.sharpness = 2;
     if (reset_demod || !g_cv_inited || g_cv_fs != want_fs) {
         cvbs_init(g_cv, &c);
         g_cv_inited = 1;
@@ -4850,6 +4892,7 @@ static void demod_worker_main(void)
                 __atomic_store_n(&g_st_fp16, (u32)(g_fp16_on && cpu_has_fp16()), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_chain, cur_chain, __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_dual_fb, (u32)(g_dual_fallback ? 1 : 0), __ATOMIC_RELAXED);
+                __atomic_store_n(&g_st_noise10, (u32)(st->noise * 10.0f), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_valid, 1u, __ATOMIC_RELAXED);
                 pp = buf_str(pp, "[perf] mode=V10 vm="); pp = buf_u64(pp, (u64)cur_vmode); pp = buf_str(pp, " fp16="); pp = buf_u64(pp, (u64)(g_fp16_on && cpu_has_fp16()));
                 pp = buf_str(pp, " std="); pp = buf_str(pp, st->std == CVBS_PAL ? "PAL" : "NTSC");
@@ -4859,6 +4902,8 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " ant="); pp = buf_str(pp, ant_chain_name(cur_chain));
                 pp = buf_str(pp, " fps="); pp = buf_u64(pp, (u64)g_live_fps);
                 pp = buf_str(pp, " dec_us="); pp = buf_u64(pp, p_dec_us / p_fields);
+                pp = buf_str(pp, " method="); pp = buf_u64(pp, (u64)g_method);
+                pp = buf_str(pp, " noise10="); pp = buf_u64(pp, (u64)(st->noise * 10.0f));
                 pp = buf_str(pp, " steps="); pp = buf_u64(pp, (u64)p_steps);
                 pp = buf_str(pp, " par="); pp = buf_u64(pp, (u64)g_par_calls); pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)g_par_disp);
                 pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)g_par_ok);
@@ -5390,7 +5435,6 @@ int c_main(int argc, char **argv)
     int site5_reclock = 0;
     u32 dup_streak = 0u;
     u32 dup_fix_tries = 0u;
-    u32 quad_rate_tries = 0u; /* quad_rate_action() retunes since the last good epoch */
     u64 last_dup_fix_us = 0ULL;
     shm_share_start();
     lock_hot_memory();
@@ -5712,6 +5756,7 @@ int c_main(int argc, char **argv)
                             if (cur_ant != prev_ant) {
                                 g_dual_fallback = 0;
                                 g_dual_crashed = 0;
+                                g_quad_refused = 0;
                                 if (cur_ant == 0u) {
                                     g_ant_probe_idx = 0u;
                                     g_ant_probe_rem = 1u;
@@ -5890,6 +5935,8 @@ int c_main(int argc, char **argv)
                             g_weak_adapt = parse_dec(line + 15) ? 1 : 0;
                         } else if (starts_with(line, "set-chroma-smooth ")) {
                             g_chroma_smooth = parse_dec(line + 18) ? 1 : 0;
+                        } else if (starts_with(line, "set-method ")) {
+                            g_method = clamp_int(parse_dec(line + 11), 0, METHOD_SHARP);
                         } else if (starts_with(line, "set-contrast ")) {
                             g_contrast = clamp_int(parse_dec(line + 13), -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
                         } else if (starts_with(line, "set-brightness ")) {
@@ -6239,7 +6286,6 @@ int c_main(int argc, char **argv)
                                           &rsp, 3000) == 0) {
                     dead_streak = 0u;
                     site5_reclock = 0;
-                    quad_rate_tries = 0u;
                     u64 usb_dt_ms = (now_us() - t_u0) / 1000ULL;
                     __atomic_store_n(&g_bb_usb_ms, (u32)usb_dt_ms, __ATOMIC_RELAXED);
                     u32 cur_pk_iq = (rsp.status >> 16) & 0xffffu;
@@ -6329,8 +6375,6 @@ int c_main(int argc, char **argv)
                     }
                     int site5 = (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u);
                     int q_frozen = (site5 && !site5_reclock) ? l1c_c001_queue_frozen(fd) : 0;
-                    const int quad_rate = quad_rate_action(g_stream_err_site, g_stream_err_rc, sel_ant, g_rf_bw,
-                                                           quad_rate_tries);
                     if (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000006u && g_rf_bw == 5u) {
                         /* The hook measured a ring rate at bw=5 that it cannot decode and did not start.
                          * Back to 10 MHz through a full radio reset, not a live bandwidth switch. */
@@ -6348,60 +6392,19 @@ int c_main(int argc, char **argv)
                         dead_streak = 1u;
                         recov_fast_tries = 2u;
                         last_recov_us = 0ULL;
-                    } else if (quad_rate == 1) {
-                        /* 10 MHz QUAD cold start at the wrong ring rate (the hook stopped its DMA): retune in
-                         * place, the next epoch arms cold again. Same steps as the site=5 re-arm below. */
-                        quad_rate_tries++;
-                        {
-                            struct odji_rsp drsp;
-                            u32 meas = 0u;
-                            (void)s2_cmd(fd, CMD_R32, 0x6118001cu, 1u, 0, 0, &drsp, &meas, 4u, 500);
-                            char rb_msg[128], *rp = rb_msg;
-                            rp = buf_str(rp, "[sdr] QUAD 10 MHz: cold start ring rate is not 15.36 MSPS (meas=");
-                            rp = buf_u64(rp, meas);
-                            rp = buf_str(rp, ") -> retune in place (");
-                            rp = buf_u64(rp, quad_rate_tries);
-                            rp = buf_str(rp, "/2)\n");
-                            out_str(rb_msg);
-                        }
-                        site5_reclock = 1;
-                        g_ant_probe_rem = 0u;
+                    } else if (quad_rate_refused(g_stream_err_site, g_stream_err_rc, sel_ant, g_rf_bw)) {
+                        struct odji_rsp drsp;
+                        u32 meas = 0u;
+                        (void)s2_cmd(fd, CMD_R32, 0x6118001cu, 1u, 0, 0, &drsp, &meas, 4u, 500);
+                        char rb_msg[128], *rp = rb_msg;
+                        rp = buf_str(rp, "[sdr] QUAD 10 MHz: ring format not decodable (meas=");
+                        rp = buf_u64(rp, meas);
+                        rp = buf_str(rp, ", needs ~412977) -> DUAL until antenna/mode change\n");
+                        out_str(rb_msg);
+                        g_quad_refused = 1;
                         bb_pause_worker();
                         bb_signal_epoch(0);
-                        u32 nf = last_tuned_nf ? last_tuned_nf
-                                               : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
-                        if (nf) {
-                            if (n3_tune_and_clock(fd, nf) != -1) last_tuned_nf = nf;
-                        }
-                        if (g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
-                            reapply_rf_gain(fd);
-                        }
-                        sleep_ms(15);
                         pipe_pending_reset = 1;
-                    } else if (quad_rate == 2) {
-                        /* Bench-verified: once a cold start arms at 7.68 MSPS (meas ~206k), in-place retunes do not
-                         * clear it. Before the first picture (start_wait, bounded by START_TRIES_MAX), do one orderly
-                         * Sparrow2 reset so QUAD4R comes up at 15.36 MSPS; mid-flight, never reset — fall back instead. */
-                        quad_rate_tries = 0u;
-                        bb_pause_worker();
-                        bb_signal_epoch(0);
-                        if (start_wait && g_start_tries < START_TRIES_MAX) {
-                            out_str("[sdr] QUAD 10 MHz: ring rate still wrong after 2 retunes -> Sparrow2 reset\n");
-                            g_ant_probe_rem = 0u;
-                            close_sparrow2_bulk10(fd);
-                            fd = -1;
-                            g_usb_2k_framing = 0;
-                            site5_reclock = 1;
-                            dead_streak = 1u;
-                            recov_fast_tries = 2u;
-                            last_recov_us = 0ULL;
-                        } else {
-                            out_str("[sdr] QUAD 10 MHz: ring rate still wrong after 2 retunes -> best single antenna\n");
-                            g_dual_fallback = 1;
-                            g_ant_probe_idx = 0u;
-                            g_ant_probe_rem = 1u;
-                            pipe_pending_reset = 1;
-                        }
                     } else if (site5 && !site5_reclock && q_frozen != 0) {
                         /* Frozen (or unreadable) 0xc001 consumer: no in-place cure exists, so
                          * go straight to an orderly reset. In guarded mode run_rf_switch refuses

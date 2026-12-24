@@ -68,8 +68,9 @@ class _Goggles:
         return SimpleNamespace(returncode=0, stdout="device", stderr="")
 
     def shell(self, command: str, timeout: float = 0) -> SimpleNamespace:
-        command = command.replace("/vendor/mod_n3_menu.so", str(self.home / "menu.so"))
-        return subprocess.run([SH, "-c", command.replace(analog.DEVICE_ANALOG_HOME, str(self.home))],
+        home = self.home.as_posix()              # Git's sh on Windows: a backslash would escape the next letter
+        command = command.replace("/vendor/mod_n3_menu.so", f"{home}/menu.so")
+        return subprocess.run([SH, "-c", command.replace(analog.DEVICE_ANALOG_HOME, home)],
                               capture_output=True, text=True, timeout=20)
 
 
@@ -87,7 +88,7 @@ def ctl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> analog.AnalogControl
 
 
 def test_sending_keeps_the_sound_settings(ctl: analog.AnalogController, tmp_path: Path) -> None:
-    (tmp_path / "look.conf").write_text("picture=1\nsound=2\nvolume=150")
+    (tmp_path / "look.conf").write_text("picture=1\nsound=2\nvolume=150", newline="\n")
     ok, _ = ctl.send_background(tmp_path / "me.png")
     assert ok
     assert (tmp_path / "bg_mine.jpg").read_bytes() == b"new picture"
@@ -97,7 +98,7 @@ def test_sending_keeps_the_sound_settings(ctl: analog.AnalogController, tmp_path
 
 def test_a_damaged_copy_leaves_everything_as_it_was(ctl: analog.AnalogController, tmp_path: Path) -> None:
     (tmp_path / "bg_mine.jpg").write_bytes(b"old picture")
-    (tmp_path / "look.conf").write_text("picture=2\n")
+    (tmp_path / "look.conf").write_text("picture=2\n", newline="\n")
     ctl.dev.damaged = True
     ok, msg = ctl.send_background(tmp_path / "me.png")
     assert not ok and "complete" in msg
@@ -114,7 +115,7 @@ def test_goggles_without_the_new_menu_are_not_written(ctl: analog.AnalogControll
 
 
 def test_own_menu_color_keeps_the_other_settings(ctl: analog.AnalogController, tmp_path: Path) -> None:
-    (tmp_path / "look.conf").write_text("panel=1\npicture=3\nmy_color=5\nsound=2\n")
+    (tmp_path / "look.conf").write_text("panel=1\npicture=3\nmy_color=5\nsound=2\n", newline="\n")
     assert ctl.send_menu_color(0x2040FF)[0]
     assert (tmp_path / "look.conf").read_text().split() == ["picture=3", "sound=2", f"my_color={0x2040FF}", "panel=9"]
     assert not ctl.send_menu_color(-1)[0] and not ctl.send_menu_color(0x1000000)[0]

@@ -569,6 +569,8 @@ def test_mouse_wheel_scrolls_a_page_on_x11(window: Any) -> None:
 
 @pytest.mark.parametrize("window", [100, 125, 150, 200], indirect=True)
 def test_connection_texts_fit_on_their_chips(window: Any) -> None:
+    if window.winfo_screenwidth() < window.theme.px(640):
+        pytest.skip("the screen has no room for the page at this scale")   # GitHub's Windows machines: 1024x768
     window._set(goggles=goggles())
     window._select_page("Stream")
     for ready in (False, True):
@@ -577,6 +579,23 @@ def test_connection_texts_fit_on_their_chips(window: Any) -> None:
         for chip in window._stream.connection.chips.values():
             wide = int(window.tk.call("font", "measure", window.theme.small, chip.detail))
             assert chip._pad + wide <= chip.winfo_width(), chip.detail
+
+
+def test_connection_chips_go_below_each_other_where_they_are_too_narrow(window: Any) -> None:
+    import tkinter as tk
+
+    from openn3display.ui.widgets import Choice
+
+    top = tk.Toplevel(window)
+    choice = Choice(top, window.theme, [("a", "One", "a longer second line"), ("b", "Two", "short")], lambda _v: None)
+    choice.place(x=0, y=0, width=window.theme.px(600))
+    rows = []
+    for wide in (600, 200, 600):
+        choice.place_configure(width=window.theme.px(wide))
+        window.update()
+        rows.append([int(c.grid_info()["row"]) for c in choice.chips.values()])
+    assert rows == [[0, 0], [0, 1], [0, 0]]
+    top.destroy()
 
 
 def test_page_keys_go_by_their_place_on_the_keyboard(window: Any) -> None:

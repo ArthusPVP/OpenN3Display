@@ -165,21 +165,40 @@ def small_button(parent: tk.Misc, theme: Theme, text: str, command: Command | No
 
 
 class Choice(Box):
-    """A bar of chips; one is chosen."""
+    """A bar of chips; one is chosen. Chips with a second line go below each other where it would be cut off."""
 
     def __init__(self, parent: tk.Misc, theme: Theme, options: Sequence[tuple[str, str, str]],
                  command: Callable[[str], None], *, height: int = 38) -> None:
         super().__init__(parent, theme, bg=SOFT, outside=str(parent["bg"]), radius=12)
         self.value = ""
         self.chips: dict[str, Button] = {}
-        for i, (value, text, detail) in enumerate(options):
-            self.grid_columnconfigure(i, weight=1, uniform="chip")
+        self._edge = theme.px(3)
+        self._stacked: bool | None = None
+        for value, text, detail in options:
             chip = Button(self, theme, text, lambda v=value: command(v), kind="chip", height=height, pad=14,
                           radius=9, detail=detail, left=bool(detail))
             chip.configure(width=10)
-            edge = theme.px(3)
-            chip.grid(row=0, column=i, sticky="ew", padx=(edge, edge if i == len(options) - 1 else 0), pady=edge)
             self.chips[value] = chip
+        self._arrange(False)
+        if any(detail for _v, _t, detail in options):
+            self.bind("<Configure>", lambda e: self._arrange(e.width < self._room()), add="+")
+
+    def _room(self) -> int:
+        """The width that shows every second line whole."""
+        widest = max(int(self.tk.call("font", "measure", c.theme.small, c.detail)) + 2 * c._pad for c in self.chips.values())
+        return len(self.chips) * (widest + self._edge) + self._edge
+
+    def _arrange(self, stacked: bool) -> None:
+        if stacked == self._stacked:
+            return
+        self._stacked = stacked
+        last = len(self.chips) - 1
+        for i, chip in enumerate(self.chips.values()):
+            row, column = (i, 0) if stacked else (0, i)
+            self.grid_columnconfigure(i, weight=int(not stacked or i == 0), uniform="" if stacked else "chip")
+            end = self._edge if stacked or i == last else 0
+            chip.grid(row=row, column=column, sticky="ew", padx=(self._edge, end),
+                      pady=(self._edge, self._edge if not stacked or i == last else 0))
 
     def choose(self, value: str, *, enabled: bool = True) -> None:
         self.value = value

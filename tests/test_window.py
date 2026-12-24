@@ -584,9 +584,10 @@ def test_connection_texts_fit_on_their_chips(window: Any) -> None:
 def test_connection_chips_go_below_each_other_where_they_are_too_narrow(window: Any) -> None:
     import tkinter as tk
 
+    from openn3display.ui.theme import BG
     from openn3display.ui.widgets import Choice
 
-    top = tk.Toplevel(window)
+    top = tk.Toplevel(window, bg=BG)                        # its own color is a name on Windows, not #rrggbb
     choice = Choice(top, window.theme, [("a", "One", "a longer second line"), ("b", "Two", "short")], lambda _v: None)
     choice.place(x=0, y=0, width=window.theme.px(600))
     rows = []

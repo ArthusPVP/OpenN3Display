@@ -2,7 +2,7 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
-## [Unreleased]
+## [0.6.5] — (2026-12-24)
 
 - **Goggles: Settings > Look and sound.** Pick a home picture (DJI's own, three new ones or your own), a menu background color, a highlight color, and button sounds with their volume. The page stands beside **Analog** and applies at once. DJI's warnings and other sounds stay as they are.
 - **Analog: no more one-line dashes.** Once every millisecond the radio chip moves both antennas' signal to a wrong center for 2 microseconds, and each time left a short bright or dark dash in the picture. The receiver now learns that center and takes it off before it decodes the picture, without extra delay (`s2_ap_hook.bin`; 10 MHz with one or two antennas, not yet the 4-antenna mode).

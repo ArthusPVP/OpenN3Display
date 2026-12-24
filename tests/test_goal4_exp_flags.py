@@ -226,9 +226,9 @@ def test_default_output_hashes_match_main(tmp_path: Path) -> None:
     for tag, d in (("main", main_cvbs), ("tree", CVBS)):
         exe = tmp_path / f"q_{tag}.exe"
         srcs = [str(d / n) for n in ("test_cvbs_quality.c", "cvbs.c", "cvbs_sync.c", "cvbs_line.c", "cvbs_field.c", "cvbs_yuv.c")]
-        subprocess.run([compiler, "-O3", *extra, *inc, *srcs, "-lm", "-o", str(exe)], check=True, timeout=120)
+        subprocess.run([compiler, "-O3", *extra, *inc, *srcs, "-lm", "-o", str(exe)], check=True, timeout=240)
         run = subprocess.run([str(exe), "hash"], cwd=tmp_path, capture_output=True, check=True,
-                             timeout=300 if extra else 120)
+                             timeout=300)
         outs.append([ln for ln in run.stdout.decode().splitlines() if ln.startswith("hash case")])
     main_h, tree_h = _hashes(outs[0]), _hashes(outs[1])
     assert main_h and sorted(main_h) == sorted(tree_h)

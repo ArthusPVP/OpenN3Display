@@ -30,7 +30,7 @@ from openn3display.streamer import AUD, split_aus
 
 
 def test_version_matches_release() -> None:
-    assert __version__ == "0.6.4"
+    assert __version__ == "0.6.5"
 
 
 def test_goggles_panel_names_what_analog_is_doing() -> None:
